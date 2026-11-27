@@ -1,122 +1,95 @@
 # Storage format upgrades
 
-This guide covers opening a persistent store created by Maryk 0.13.0 with
-Maryk 0.14.0. New stores need no legacy conversion.
-Storage formats are independent of application model versions and portable backup
-formats. Memory has no persisted layout; Remote uses its backend's layout.
+The current release opens **storage format 2** directly and can upgrade the
+released unversioned layout from **Maryk 0.13.0** during startup. RocksDB,
+FoundationDB and IndexedDB use a resumable converter for this step. Memory has
+no persisted layout, and Remote inherits its backend's behavior.
 
-## Before upgrading
+Maryk **0.14.0** also supports the conversion and can be used as an intermediate
+release when needed. For earlier releases, consult their supported upgrade
+paths. Storage format, application model versions, replication cursors and
+portable backup formats have separate compatibility requirements.
 
-1. Keep a recoverable copy of the original store and its schemas and encryption keys.
-2. Complete pending application schema migrations with the original library.
-3. Stop old writers. Do not downgrade a converted store or run mixed old/new writers.
-4. Open with the stored source models first. Changed primary-key bytes require an
-   explicit key/reference migration; the opening conversion rejects them.
-5. Allow time and space for the resumable conversion. On interruption, reopen with
-   the same source schemas and required providers; retain checkpoint/staging data.
-6. Restart scans and replication subscriptions from a fresh snapshot after conversion.
+## Upgrade an existing store
 
-Conversion can stop when released bytes do not establish collection presence or
-incrementing-map allocation history. Review the engine's recovery requirements
-before rollout; a retry cannot recreate lost source information.
+1. Stop all writers and settle in-flight work. Keep a recoverable copy of the
+   source, its model definitions and encryption keys. Finish pending application
+   schema migrations using the source runtime.
+2. Open a copy with the current release, compatible model definitions and the
+   required field encryption providers. Let the format conversion finish before
+   serving requests. A pending conversion must resume with its original inputs
+   and intact checkpoint data. Complete any required index rebuild before
+   cutover.
+3. Verify current records, retained revisions and indexes. Restart cursors and
+   subscriptions from a fresh snapshot. Active serialized schemas use
+   `MultipleV2`, `NormalizeV2`, `TypedBranch` for typed branch indexes,
+   `rowFormat: 2` on `Split`, and `coordinateFormat: 2` on `GeoHash`.
+   Changed primary-key bytes require an explicit key and reference migration.
 
-## Engine guides
+A failed conversion can require the original schemas or authoritative source
+history. For example, some released collection counts do not distinguish a
+deleted collection from an empty one, and surviving map entries cannot prove
+all allocated IDs. Use the recovery guidance for
+[RocksDB](../../rocksdb/documentation/migrations.md#released-storage-recovery-limits),
+[FoundationDB](../../foundationdb/docs/migrations.md#released-storage-recovery-limits)
+or [IndexedDB](../../indexeddb/docs/storage.md#incrementing-map-lifetime-metadata-and-opening-recovery).
+An opening failure never authorizes manually adding or deleting a format marker.
+An existing stamp with an unfinished upgrade checkpoint is also rejected.
+Conflicting definitions with the same name inside a persisted schema bundle
+stop opening before the source schema is used for a migration. Recover the
+original definitions from a matching backup or another authoritative copy.
 
-- [RocksDB migrations](../../rocksdb/documentation/migrations.md#released-storage-recovery-limits)
-  and [conversion layout](../../rocksdb/documentation/storage.md#opening-storage-format-2).
-- [FoundationDB migrations](../../foundationdb/docs/migrations.md#released-storage-recovery-limits)
-  and [conversion layout](../../foundationdb/docs/storage.md#opening-storage-format-2).
-- [IndexedDB migrations](../../indexeddb/docs/migrations.md)
-  and [conversion layout](../../indexeddb/docs/storage.md#opening-storage-format-2).
+## Move to a clean store
 
-## What changes
+Use portable backup and restore to populate a new, isolated destination in the
+current format. Source and target model identities and key encodings must agree
+or be explicitly mapped. Use a [history backup](history-backups.md) when you
+need retained revisions, or a [state backup](state-backups.md) when current
+values and known allocation maxima suffice. Verify the restored values,
+revisions, indexes and next allocation IDs. Close and reopen the destination
+before switching traffic.
 
-The opening conversion rewrites affected current and historic fields, collection
-qualifiers, packed value objects and unique lookups, including contextual
-ciphertext and sensitive lookup tokens. Original record IDs and versions remain.
-Unchanged cells and index encodings are preserved. Variable-width index entries
-use escaped boundaries and UTF-16 string ordering. Fixed floating or packed-value
-map/set ancestors also need descriptor conversion, even for unchanged integer leaves.
+The storage-format marker identifies the engine layout. Restore completeness
+requires verification before cutover. Portable backup excludes transaction
+receipts and replication positions. Resolve outstanding retries against the
+source before switching. Records or revisions erased by hard deletion require
+another authoritative source if they are in scope.
 
-The store publishes `maryk.storage/format = 2` only after verification. Later opens
-skip conversion. Durable checkpoints and temporary staging make key movement
-resumable; temporary sensitive-token translations are removed before publication.
-Legacy field encryption needs separate conversion. Old scan cursors are rejected.
-
-Retained transaction receipts keep their request identity. New receipts use the
-current request fingerprint; retries against released receipts use the released
-codec. If that encoding cannot establish identity, resolution fails explicitly
-and preserves the receipt instead of applying the mutation again.
-
-## Format and recovery contract
-
-Storage format 2 unifies ordinary Float/Double and ordered index bytes. It has one
-opening migration from the released, unversioned layout, separate from model
-schema versions. Backups use
-format 3 because packed value objects can contain the changed bytes; restore
-rejects earlier formats instead of guessing or wrapping legacy backup payloads.
-
-The same opening boundary selects the released Protobuf codec for NANOS DateTime
-collections in persisted logs and schema defaults. Source model/dependency
-definitions are re-encoded together with a per-model codec marker before final
-publication, so interruption cannot mix legacy and current default encodings.
-Property references containing packed floating value objects retain that legacy
-context while their map keys and set items are decoded.
-
-Persisted schema definitions retain each reference's key width using the existing
-`Name(width)` representation. This metadata context leaves ordinary request and
-receipt encodings unchanged. Source roots are loaded before compatibility checks;
-each stored pair keeps its own recursive dependencies and decoder. A parent
-definition's explicit source width remains authoritative across a separate target
-migration, and source value reads consume that width.
-
-Older Protobuf definitions stored reference target names without widths. Registered
-source roots supply those widths during opening, including references to later
-models and reference-based primary keys. An old external target absent from the
-persisted source catalogue has no recoverable width. Opening reports that an
-authoritative source schema is required; it does not trust the configured target's
-possibly changed width. New persisted definitions retain external widths directly.
-The released-layout opening conversion persists these widths before application
-migration callbacks run. An intermediate, unreleased format-2 definition without
-widths cannot establish an old parent's width after a referenced target has already
-been re-keyed and published. Resume that state only with an authoritative source
-schema snapshot; the surviving target catalogue is not proof of the old width.
-
-This boundary supports the released legacy layout. Intermediate development
-layouts that mixed new transport bytes with missing format markers cannot be
-identified from the payload safely. Do not remove a current format stamp to
-rerun legacy conversion; recover those stores from a known source snapshot.
-
-Resuming an opening conversion validates its phase cursor, staged entries and
-target ownership inventory before applying further writes. A current format
-stamp with an unfinished checkpoint is also rejected. Missing or inconsistent
-upgrade metadata requires recovery from authoritative checkpoint and staging
-data; opening does not skip the missing work or publish a completed stamp.
-
-Opening conversion also tags retained transaction receipts with their source
-codec. Identical retries are checked against an exact released request encoding
-before their original response is returned; they never execute the mutation
-again. Requests whose released encoding lost collection element boundaries or
-typed-empty identity cannot be proven from the receipt digest. They return an
-explicit invalid-state response and require resolution in the original
-source-format environment. Changing the transaction ID would bypass that
-protection and must not be used as a recovery procedure.
-Current receipts retain only the request digest and response metadata. Generated
-incrementing-map values are restored from their exact original request operation
-when replaying the receipt, rather than persisting sensitive request values.
-
-Opening conversion leaves unaffected ciphertext and sensitive unique tokens
-byte-for-byte intact. Encryption providers are required for affected encrypted
-values or qualifiers and for encrypted logs containing changed value objects or
-legacy NANOS DateTime framing;
-retained models with unaffected sensitive fields do not require their keys merely
-to convert another plaintext Float/Double field.
+History exports use archive format 4. History restore accepts format 3 for
+models without incrementing maps. Versioned maxima require allocation evidence;
+the converter cannot recreate missing revisions.
 
 ## Opening maintenance
 
-In RocksDB and FoundationDB, per-model `maryk.storage/maintenance` metadata separately records completion of
-clock repair and optional history/tombstone backfills. Later opens read these
-completion flags and the operational clock watermark, skipping old repair-marker
-checks and scans. Models first opened later and newly enabled history still get
-their required maintenance. This is engine metadata, independent of model schema
-versions, with no extra fields on application records.
+The current runtime still performs application schema migrations and rebuilds
+derived indexes when needed. Existing per-model `maryk.storage/maintenance`
+metadata in RocksDB and FoundationDB records clock, history and tombstone
+maintenance. Current-format stores also require current codec markers on their
+persisted schemas. Transaction receipts and FoundationDB log payloads carried
+forward by the upgrade retain their replay semantics.
+
+On opening, RocksDB and FoundationDB also recognize coverage written by the
+older reader that missed keys in maps of collections. They treat this coverage
+as incomplete even when it includes retained history.
+
+Opening a model with missing or obsolete coverage clears its secondary-index
+namespaces for the current retention mode, including rows left by retired
+descriptors. It then rebuilds active indexes from primary records and retained
+history before publishing coverage. Removing an index clears its current and
+retained historical rows before publishing the changed model definition. Adding
+that descriptor again rebuilds its namespace from the stored records.
+
+RocksDB and FoundationDB also rebuild update-history coverage from retained
+replication tombstones. This restores the exact key and revision for surviving
+hard deletes. New hard deletes made with full retention and update-history
+indexing disabled queue their key and revision with the delete. Re-enabling
+the index moves those events into update history, even if the replication
+tombstone was compacted or replaced. Older deletions whose only marker was
+removed need an authoritative update log to recover.
+
+The native stores now resolve retained historical tables during hard deletion
+in current-only mode. Use a verified current-state export into a clean target
+when old deletions already left unreachable history and the retention gap
+precludes a complete historical export. For a RocksDB store with populated
+legacy historical unique entries, finish the existing historical-unique
+upgrade before hard deleting across that retained history.

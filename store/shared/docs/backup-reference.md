@@ -9,11 +9,11 @@ For normal use, start with [choosing a backup](backup-restore.md), then follow t
 | Format | Current version | Payload |
 | --- | --- | --- |
 | State | 2 | Current values, keys, creation/update versions, soft-delete state and lifetime allocation maxima |
-| History | 3 | Retained creation and change history at a Maryk boundary |
+| History | 4 | Retained creation and change history and versioned allocation maxima at a Maryk boundary |
 
-Readers require the exact supported format version; they do not guess how to
-interpret other versions. State, history and native engine backups are separate
-formats. A format change requires a new version and an explicit compatibility policy.
+Readers require a supported format version. History format 3 is supported for
+models without incrementing maps. State, history and native engine backups
+have independent format versions.
 
 Registered model names and major versions must match. Review minor/patch schema
 changes too: matching major versions alone does not prove compatibility. State
@@ -33,13 +33,13 @@ not establish this guarantee.
 | RocksDB | One pinned engine snapshot; later writes and hard deletes cannot alter it |
 | Memory | Actor read scope that excludes writes during capture |
 | IndexedDB | Actor exclusion plus a cross-context writer fence; no suspended native browser transaction |
-| FoundationDB | One pinned engine read version; expiry fails capture |
+| FoundationDB | Bounded native snapshots under one durable Maryk revision; a changed revision fails capture |
 | Remote | One server-owned capture using the backing store's scope |
 
 Finish migrations before capture. Every model is checked before the view is
 pinned, and readiness is checked again while reading. Direct IndexedDB writers
 that bypass Maryk's ownership protocol are outside its consistency guarantee.
-An isolated FoundationDB cluster still has the same snapshot lifetime.
+FoundationDB's native lifetime still applies to each bounded read.
 
 State chunks follow manifest model order and strictly increasing record keys.
 The `allocations` map belongs to the records: retain it even when its references
@@ -49,8 +49,9 @@ allocation maxima after entries have been removed.
 ## Writer and reader contracts
 
 Writers must keep partial output private and publish it durably and atomically
-only when `complete()` succeeds. Do not call the source datastore from writer
-callbacks. Keep callbacks bounded and cancellation-aware; failed output is discarded.
+only when `complete()` succeeds. During state capture, a callback that calls the
+source can wait on its own read scope. Keep callbacks bounded and
+cancellation-aware, and discard failed output.
 
 `StateBackupArchiveWriter` encodes contextual protobuf records inside bounded
 binary frames. Chained SHA-256 checksums, a required completion frame and EOF
@@ -67,7 +68,10 @@ replay. Custom transports must preserve all record metadata and allocation maps.
 History adapters implement `DataStoreBackupWriter` / `DataStoreBackupReader`.
 They must provide their own durable storage and integrity checks. Export rejects
 missing creation history, conflicting or unordered revisions, and revisions
-outside its snapshot boundary instead of publishing an incomplete history.
+outside its snapshot boundary. When the persistent store has an update-history
+index, export also checks that events for retained lifetimes through the cutoff
+have primary history. This adds a verification pass to history export and can
+detect missing intermediate revisions even when replay reproduces the latest value.
 
 ## Resource limits
 
@@ -88,7 +92,15 @@ Backend transaction/work limits can still reject a batch atomically at execution
 State restore streams batches without whole-archive staging. History restore
 stages each reader once and replays groups in global source-version order. It
 releases old unique claims and validates final ownership inside each transaction,
-so transfers and cyclic swaps do not depend on record order.
+so transfers and cyclic swaps do not depend on record order. The history
+preflight checks apparently absent archive keys for primary rows and malformed
+replication tombstones before applying any archive group. It also rejects an
+archived creation at or before a retained target deletion when the target
+supports creation-version verification. A later creation may reuse that key.
+When an archive and target have different creation versions for the same key,
+merge can skip the archive's record only if every archived revision and allocation
+predates the target's creation. Overlap, including at the creation version,
+causes the merge to fail before replay.
 
 Custom history targets must implement `VersionedRestoreDataStore`; unsupported
 targets fail before replay. Remote negotiates the equivalent server capability.

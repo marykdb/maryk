@@ -6,11 +6,22 @@ migration handler. A `Partial` outcome persists progress and pauses opening;
 reopen with the same target to resume through `MigrationContext.previousState`.
 Version-update callbacks run after required index backfills and can query them.
 
+A model name stays bound to its stored numeric ID, including when an opening
+configuration omits that ID. Reconcile a database with duplicate bindings before
+reopening it. An initial version-update callback records the intended schema
+before it can write. Resume an interrupted initialization with the original
+schema and callback. Existing rows without a published schema or an initialization
+identity require recovery with the original writing definition or a known backup.
+
 ## Opening an older store
 
 Read the [storage upgrade guide](../../shared/docs/storage-format-upgrades.md)
 before opening a released store. Engine-specific collection and incrementing-map
 recovery requirements are in the [storage layout](./storage.md#incrementing-map-lifetime-metadata-and-opening-recovery).
+
+If an opening configuration omits a stored model, the upgrade records its
+remaining deletion and change-log work. Opening that model later finishes the
+work with its stored schema before application migration callbacks run.
 
 ## Pending migrations and other browser contexts
 

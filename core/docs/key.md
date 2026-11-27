@@ -26,6 +26,9 @@ Key structures must have fixed byte lengths so they can be indexed and scanned e
 Properties used in a key must be required and final. Use an immutable creation
 time for time-based keys; an editable timestamp belongs in a secondary index.
 Changing a key property cannot move an existing record to another key.
+When an add or replay supplies an explicit key, its property-derived parts must
+match the values in the record. Generated UUID parts can retain their supplied
+bytes.
 
 Key parts must have predictable sizes. Numbers, dates, fixed bytes, references, enums, booleans, multi‑type type IDs and small value objects all qualify. Strings, flexible bytes, collections and embedded models cannot be used because their length varies.
 

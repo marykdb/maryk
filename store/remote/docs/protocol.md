@@ -10,8 +10,9 @@ or [history](../../shared/docs/history-backups.md) guide. This page describes th
 ## Request limits and authorization
 
 - `Authorization: Bearer <token>` on every endpoint when server authentication is configured.
-- `Content-Type: application/x-maryk-protobuf` on ordinary `POST` endpoints;
-  state restore uses `application/x-maryk-state-backup`.
+- Ordinary `POST` endpoints use `application/x-maryk-protobuf`.
+  State restore uses `application/x-maryk-state-backup-v2`. Versioned restore
+  and replication use `application/x-maryk-schema-bound-update`.
 - Empty request bodies are rejected except for the query-parameter-only state cancellation endpoint.
 - Ordinary request body max size is 16 MiB; a state restore batch is limited to 5 MiB.
 - Execute batches are limited to 256 requests. Query filters are limited to
@@ -38,8 +39,30 @@ or [history](../../shared/docs/history-backups.md) guide. This page describes th
 | `POST /v1/execute` | `Requests` in. Legacy single-request clients receive one raw ProtoBuf response; clients requesting `X-Maryk-Execute-Protocol: 2` receive length-prefixed response frames and may send batches. |
 | `POST /v1/flow` | `Requests` (single fetch) in, stream of length-prefixed `UpdatesResponse` |
 | `POST /v1/restore-version` | one complete source-version group, committed atomically |
+| `POST /v1/restore-target-absence?model=...` | verify apparent absences before history replay |
+| `POST /v1/restore-target-empty?model=...` | verify that a model is empty before default history or state restore |
 | `POST /v1/process-update` | `UpdateResponse` in, `ProcessResponse` out |
 | `POST /v1/admin/migrations` | versioned migration status/control payloads |
+
+When `supportsRestoreTargetCreation` is advertised, the restore target endpoint
+accepts `application/vnd.maryk.restore-creations`. It reads a batch of fixed-width
+primary keys followed by their unsigned 64-bit big-endian creation versions in
+the same order. It checks the creation versions against retained replication
+tombstones. The legacy key-only request continues to use `application/octet-stream`.
+
+`supportsRestoreTargetAbsence` in `/v1/info` advertises the merge verification
+endpoint. A request names the model in the query and sends up to 250 concatenated
+fixed-width record keys in an `application/octet-stream` body. The server uses
+its model's key width, checks `Get` and `ProcessUpdate`/`Add` authorization, and
+returns HTTP 409 if it finds surviving record data. A successful read-only check
+returns the protobuf acknowledgement `verified = true` (field 1).
+
+`supportsRestoreTargetEmptiness` advertises the server-side emptiness check. It
+takes the model name in the query, has no request body, and requires `Scan`
+authorization. The backing store checks the directory and its independent
+record evidence. A nonempty or inconsistent target returns HTTP 409. A verified
+empty model returns the same `verified = true` acknowledgement. Clients perform
+this check for each declared model before reading the restore archive.
 
 Retained-history point-in-time export and backup require `GET /v1/snapshot-version`. Upgrade the
 Remote client and server together before relying on that guarantee: a newer
@@ -67,6 +90,28 @@ The client accumulates large bodies and frames as bytes arrive, transferring cha
 to false when absent. It reflects the backing store's state capability. It does
 not grant authorization or remove the history-disabled target requirement.
 
+State clients retain the `X-Maryk-State-Schema` binding from `GET /v1/info`
+and send it with each state backup or restore request. Backup responses echo
+the binding before any archive data. The binding changes when the server
+registers its routes again. Reconnect to negotiate current definitions after
+a server restart or a binding mismatch. Both ends need to support this
+binding for state backup and restore. The portable archive remains state-v2.
+
+For ordinary execute and flow requests, clients that received a binding use
+`application/x-maryk-schema-bound-request` and send that binding. The server
+checks it before decoding and echoes it on the response. The same binding is
+checked and echoed for snapshot versions, history allocation and coverage
+reads, and restore target verification. Older servers and clients can still
+use the original ordinary request format without a binding.
+Schema-bound write and subscription requests reject unknown fields and
+duplicate scalar assignments before they can silently change the payload.
+
+Versioned restore and replication also require this binding. Send it with
+`POST /v1/restore-version` and `POST /v1/process-update` using
+`application/x-maryk-schema-bound-update` for the request. Responses use the
+usual protobuf content type. A missing or stale binding fails before payload
+decoding. Upgrade both peers for these operations.
+
 `GET /v1/state-backup` requires a fresh UUID `captureId` and accepts `batchSize` (1–1,000) and `maxChunkBytes` (1–1 MiB).
 It responds with `application/x-maryk-state-backup-stream`: a four-byte big-endian
 length followed by up to 64 KiB of shared archive bytes. A zero length is a
@@ -86,7 +131,7 @@ also fails. Capture registration must complete within 30 seconds of the incoming
 Clients must not reuse capture UUIDs. Unknown pending cancellations require export
 authorization; exhausted registration capacity rejects new captures until it clears.
 
-`POST /v1/state-restore` uses `application/x-maryk-state-backup`. The body is one
+`POST /v1/state-restore` uses `application/x-maryk-state-backup-v2`. The body is one
 complete archive containing exactly one model and one nonempty records chunk,
 not the heartbeat-framed export response. Maximum body size is 5 MiB, including
 archive framing. Shared limits still apply: at most 1,000 records and 1 MiB of
@@ -107,6 +152,9 @@ terminates the response without a successfully validated complete archive.
   and frames larger than 16 MiB.
 - Clients requesting `X-Maryk-Flow-Protocol: 2` accept zero-length heartbeat frames.
   The payload frame format remains unchanged.
+- For a request with `X-Maryk-Flow-Gap: 1`, a server can echo that header
+  and signal a backend subscription gap with a terminal signed length of
+  `-1` and no payload. This frame ends the flow and requires a fresh snapshot.
 
 ## Remote regular-expression filters
 

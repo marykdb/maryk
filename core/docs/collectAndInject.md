@@ -48,6 +48,9 @@ The following `GetRequest` fetches their friends. `Inject` pulls the friend
 references from `collectedResponse` and injects them into the new request.
 
 Batch responses are returned in request order. Execution stops at the first failure.
+An injection without a property path uses the whole collected response. If a
+specified path is absent, the dependent request fails. An empty list produced
+by a collection projection is a valid value.
 The batch is not transactionally atomic: writes completed before a later failure
 remain committed.
 

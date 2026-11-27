@@ -35,6 +35,11 @@ Created when `keepAllVersions` is enabled.
 | `huk:modelId` | key scope + historic unique row key | historic unique row key |
 
 `ht:modelId` lets historic point, table and referenced-property reads resolve the latest snapshot at or before `toVersion`.
+An accepted replicated revision with no field changes stores a snapshot with the
+same values and newer metadata, along with an empty change list in `c:modelId`.
+When emitting a creation through `getUpdates` or `scanUpdates`, the store returns
+the values and deletion state at creation. It uses the retained snapshot at that
+revision or reconstructs the creation from its change log.
 Snapshot identities must contain the exact length-prefixed record scope followed
 by eight version bytes. Readers skip malformed identities before selecting the
 latest snapshot, including across native cursor batches. They leave those rows
@@ -44,34 +49,76 @@ stored row version and `firstVersion <= lastVersion`. Mismatched metadata raises
 readers do not reconstruct unknown data.
 
 Change-log readers apply inclusive version bounds to the stored row identity
-before decrypting or decoding its payload. Excluded payloads cannot make a bounded
+before decrypting or decoding its payload. Readers and index rebuilds check the
+model's key width and the exact revision suffix before using a versioned row. Excluded payloads cannot make a bounded
 query fail. Included `c:modelId` and `uh:modelId` payloads must contain exactly one
 revision matching the row's record key and version. A mismatch raises
 `StorageException`; readers neither rewrite the row nor attach its changes to a
 different record or version. Cross-context change-journal replay applies the same
 payload identity check.
+When the optional update-history index lacks a copy of a logged change and its
+exact retained snapshot exists, change and update reads compare the change
+against that snapshot.
+
+With retained history, point and scan change reads can reconstruct a missing
+creation entry from the exact creation snapshot. A missing change at the visible
+record's latest revision fails the read when that revision is in the query window.
 
 `hi:modelId` lets historic index scans use IndexedDB ranges over Maryk index values. The reader collapses the latest visible row per indexed row so historic tombstones are handled correctly.
+
+Before counting an index candidate toward the result limit, indexed value,
+change, and update scans verify that it matches the record at the requested
+revision. A historic index marker must be a single byte, either zero or one.
+Readers skip malformed markers before resolving the latest visible row.
+When secondary index coverage is missing, opening the store rebuilds
+current entries from current records and reconstructs historic entries and
+cleanup keys from retained snapshots. A coverage marker records completion of
+the rebuild. Use [secondary index verification and repair](../../shared/docs/migrations.md#secondary-index-verification-and-repair)
+to check the entries when that marker is already valid.
 
 `hu:modelId` lets historic unique scans resolve the latest visible key for a unique value at or before `toVersion`.
 
 `hik:modelId` and `huk:modelId` are cleanup sidecars. They let hard delete purge only historic secondary rows owned by the deleted object, instead of scanning whole historic secondary stores.
+Cleanup derives the target from the scoped key. For a secondary index it checks
+the record key embedded in that target. For a unique-value release it checks
+which record held the preceding claim. An ambiguous release stays in history.
+Index retirement and targeted rebuilds also identify cleanup targets from
+their scoped keys, so a damaged sidecar value cannot remove another index's
+cleanup entry.
+Secondary index verification checks that each historic index row with a valid
+marker has its cleanup key. Repair reconstructs those keys from retained snapshots.
 
 ## Update History Store
 
-Created when both `keepAllVersions` and `keepUpdateHistoryIndex` are enabled.
+Created when `keepUpdateHistoryIndex` is enabled.
 
 | Store | Key | Value |
 | --- | --- | --- |
-| `uh:modelId` | inverted version + record key | versioned change payload |
+| `uh:modelId` | inverted version + record key | versioned change payload or hard-delete marker |
 
-`scanUpdateHistory` uses this store for newest-first history scans.
+`scanUpdateHistory` uses this store for newest-first history scans and
+requires both `keepAllVersions` and `keepUpdateHistoryIndex`.
+Each creation or change uses the snapshot at that exact revision for filtering
+and projection. If the snapshot is missing, the query reports a storage error.
+A change-log entry at the same key and revision also prevents a contradictory
+hard-delete marker from emitting a removal.
 
 History row keys must contain exactly eight version bytes followed by the model's
 fixed-size record key. Paging and the hard-delete/sensitive-history startup
 migrations validate this identity before decoding or deriving other rows.
+Legacy deletion backfill and change-log encryption use the stored model's key
+width and sensitive-field definitions, so a rejected application schema change
+leaves history readable with its original schema.
 Malformed short or long identities are skipped without consuming a page entry,
 creating deletion metadata, or rewriting the malformed source row.
+
+Hard-delete scans skip malformed entries in `hdk:modelId` before applying the
+result limit. When a filtered scan reconciles a client's ordered keys, it checks
+whether each missing key existed at the requested revision. If the key was
+deleted and reused, the old deletion applies only until the replacement was
+created. A replication deletion marker in `hd:modelId` must contain exactly
+eight version bytes. Replication and compaction report a storage error if they
+cannot establish its version.
 
 ## Key Scoping
 
@@ -92,8 +139,7 @@ retain this lifetime maximum; hard deletion clears it. A separate
 `maryk.incmap.verified/<modelId>/` record attests complete recovery of a released
 record's allocations and is also cleared on hard deletion.
 
-The released unversioned layout upgrades directly to storage format 2 in the
-unreleased 0.14 transition. It physically removed deleted table rows and rebuilt
+The released unversioned layout upgrades directly to storage format 2. It physically removed deleted table rows and rebuilt
 complete snapshots, so retained collection count `[0]` proves a present empty
 collection. Those ordinary bytes are preserved. All collection-bearing schemas
 are inventoried even when they have no floating-point properties.
@@ -115,10 +161,11 @@ incrementing-map qualifiers or their key definitions.
 
 Commit journal keys contain eight committed-clock bytes and four sequence bytes.
 The encoded event version must be at or below that clock; imported historical
-events may retain an older event version. Replay rejects malformed identities,
-truncated record keys and future events with `StorageException`. The existing
-listener failure path asks consumers to resubscribe for a fresh snapshot and
-leaves stored entries untouched.
+events may retain an older event version. An addition's snapshot must carry
+that event version as both its creation and latest revision. Replay reports a
+`StorageException` for revision mismatches or malformed framing, including
+truncated keys and extra bytes in changes or deletions. Active listeners must
+resubscribe for a fresh snapshot. Replay preserves the stored journal entry.
 
 ### Ordered checks
 
@@ -162,21 +209,7 @@ Read the [storage upgrade guide](../../shared/docs/storage-format-upgrades.md)
 for rollout, conversion and recovery requirements. The details below describe this
 engine's persisted layout.
 
-IndexedDB also converts opaque floating-point value-object bytes in its persisted
-Protobuf change logs and update-history payloads; ordinary Float/Double wire values
-remain unchanged. Current record snapshots in `k:modelId` are converted alongside
-the table rows and historic snapshots. Metadata-only current records and
-update-history deletion markers remain unchanged.
-The same opening upgrade reframes released nanosecond DateTime collection
-payloads in both log stores, including models without floating-point fields.
-Encrypted affected logs require their field encryption provider.
-Stored source schemas are decoded with their original codec so defaults and
-value-object bounds retain their meaning. Before completion, each root schema and
-its dependent definitions are rewritten atomically with a per-model source-schema
-format marker; reopening after an interrupted rewrite reads the correct codec.
-Index descriptors with fixed floating-point map or set ancestors are converted
-alongside their current, historic, and cleanup rows, even when their leaf value
-uses an unchanged integer encoding. Retained transaction receipts in metadata
-are tagged with the released codec so identical retries return their original
-response after upgrade and reopen. Ambiguous released request identities stop
-with an explicit recovery error rather than running another mutation.
+The converter rewrites records, retained snapshots, index descriptors and
+change logs. It publishes the store format marker after verified conversion
+and rewrites the per-model schema codec markers with their definitions. Tagged transaction receipts
+retain their replay semantics.

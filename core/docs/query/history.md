@@ -15,6 +15,9 @@ at that version (for example: `ObjectCreate`, `Change`, `ObjectDelete`).
 
 Notes:
 - Default `maxVersions` is 1; requesting more than 1 version or using `toVersion` requires the store to enable `keepAllVersions`.
+- For complete retained history, request more than one version and make sure
+  the version limit covers the requested window. Replay then retains the
+  original fields at creation as well as their later revisions.
 - Aggregations are not supported for changes requests.
 - For `ScanChanges`, filters cannot use mutable (non-final or non-required) properties. Ordering is allowed only on the
   primary key order or on required, final properties. These checks include enclosing
@@ -74,6 +77,8 @@ not include an `OrderedKeysUpdate` header.
 `limit` counts matching `(key, version)` entries, rather than records or property
 versions. All selected changes at one record version are returned together.
 Both requests require `keepAllVersions` and a ready `keepUpdateHistoryIndex`.
+Without a field projection, an accepted replicated revision with no field
+changes appears as a `ChangeUpdate` with an empty change list.
 The get request filters the key before materializing record data. Current engines
 use the existing model-wide history index, so this does not promise a separate
 record-key index lookup or constant scan work.

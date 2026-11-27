@@ -8,10 +8,17 @@ restore. For current records or backend transfer without earlier revisions, use
 
 - Enable `keepAllVersions` on the source before data is written. Enabling it later
   cannot recreate missing history.
+- RocksDB and FoundationDB record writes made with history disabled. When the
+  marker is present, opening those records with full history requires an explicit
+  migration to a verified baseline. Earlier unretained intervals may predate the
+  marker, so verify the source's retention history before exporting it.
 - Open an isolated target with compatible models and `keepAllVersions = true`.
-  By default, the addressed target models must be empty.
-- Coordinate hard deletion with the entire backup. It can erase history even
-  after a snapshot version has been captured; use soft deletion until export ends.
+  By default, the addressed target models must be empty. RocksDB, FoundationDB
+  and IndexedDB also check primary data and retained history for records missing
+  from the directory before reading the archive. The remote client requires a
+  server that advertises this check for default history restore.
+- Coordinate hard deletion and replay of earlier revisions with the entire
+  backup. Both can alter the history below a captured cutoff.
 
 ## Export and restore
 
@@ -34,14 +41,87 @@ val result = target.restore(historyReader)
 Keep the target unavailable to application traffic until restore finishes and
 application validation succeeds. Verify current values, historical reads, indexed
 queries, soft deletes and unique constraints before switching to it.
+Start fresh update-history scans on the restored store. A cursor depends on a
+verified history window held by the store instance that issued it.
+
+FoundationDB, RocksDB and IndexedDB cross-check the record directory against
+retained primary evidence before scanning. A detected gap stops publication
+even when the historical scan would return no record at all.
+IndexedDB also cross-checks retained snapshots and change-log entries in both
+directions, then verifies that each change reproduces its intermediate snapshot.
+A capture checks the ordered keys, complete archived histories, and allocation
+evidence again before publication when the source changed or cannot provide a
+transaction revision. This detects a replacement with the same key, revision
+numbers and final value. Writes above the cutoff can coexist with export.
+If writes overlap a verification pass on a transactional store, retry the capture.
 
 Restore replays complete source-version groups atomically, including groups across
-models. The whole restore is not one transaction. If any later group fails,
-discard the partial target and start again.
+models. Before replay starts, it checks creation values and keys and rejects
+incompatible source property definitions when the reader supplies them. Each
+group still commits separately. If any later group fails, discard the partial
+target and start again.
+
+Each submitted group is copied for replay. Its keys and source version must
+match the original group. A change to the caller's copy after submission cannot
+change what the datastore replays.
+
+Merge mode (`requireEmpty = false`) still requires an isolated target. Before
+replay, it checks the staged archive against the creation revisions of overlapping
+keys, including soft-deleted records. A newer archived revision can update an existing key only when both
+records have the same creation revision. For that lifetime, the target must
+contain every overlapping archive revision with matching values, deletion state,
+and any archived allocation metadata. Restore rejects a conflict before it
+replays any records. An older record lifetime already superseded by the target
+is skipped. An archive with a newer creation revision for an existing key is
+rejected even if the target has a later edit. A Remote merge needs Get permission
+and, for archived allocation history, GetChanges permission for the archived models.
+RocksDB, FoundationDB and IndexedDB check archived keys missing from the record
+directory against primary data and retained history before replay begins. Every
+atomic restore group checks again before creating a record at an apparently
+unused key. Remote merge negotiates this check with the server and stops before
+replay if an archived key appears absent and the server cannot verify it.
+
+An accepted replicated update can advance a record's revision without changing
+any fields. Keep these revisions as entries with an empty change list. They prevent
+older updates from overwriting restored values, including after a restore to an
+explicit cutoff. A source that retained only the live revision can supply that
+terminal revision when it is inside the cutoff and the archived state agrees.
+When the live record has advanced past the cutoff, the exporter checks its
+historical snapshot at the cutoff. A mismatch stops the export before publication.
+The exporter also checks that replaying the archived changes reproduces the
+record's values and deletion state at the cutoff, even when the final revisions
+match.
+Earlier unrecorded revisions and incomplete archives require a source event log
+or a verified backup with the missing evidence.
+
+History archive format 4 carries record revisions and allocation maxima
+by source revision. An ID issued and removed within one transaction is still
+part of the allocation history. The format restores that maximum in the same
+transaction as the rest of the source revision. Replay checks the creation
+revision and installs allocation metadata only for records eligible to apply
+that source revision. For each record of a model
+with incrementing maps, persist its allocation entry in `DataStoreBackupChunk`,
+including an empty entry when it has no allocations before the cutoff.
+When the cutoff includes the live revision, persistent stores also verify that
+the recorded allocation history accounts for the live counters.
+
+Format 3 remains readable for models without incrementing maps. For affected
+legacy archives or persistent records with unversioned counters, supply
+independent evidence of which IDs were issued at each relevant revision before
+creating a format 4 archive. The exporter refuses old counters without
+versioned coverage. If only the current state is needed, a state backup can
+carry the current counter to a target opened with history disabled.
+
+Upgrade every process that can write to a persistent source before relying on
+the new versioned allocation evidence. A history export through Remote also
+requires the updated allocation endpoint on the server. Use portable history
+backup and restore for models with incrementing maps, including when working
+from the App.
 
 ## Choosing a snapshot version
 
 Memory, RocksDB and IndexedDB can capture their own authoritative Maryk boundary.
+RocksDB and IndexedDB persist reserved boundaries across reopen.
 Remote negotiates that ability with its backing store. If automatic capture is
 unavailable, export fails rather than combining reads from different points in time.
 
@@ -53,9 +133,14 @@ when exporting:
 source.backup(historyWriter, snapshotVersion = authoritativeMarykVersion)
 ```
 
-`authoritativeMarykVersion` above is supplied by the application; it is not an FDB
-engine read version or a timestamp guessed by the caller. If you cannot establish
-that boundary, use [FoundationDB's native recovery tools](../../foundationdb/docs/backups.md)
+`authoritativeMarykVersion` is an exclusive boundary in Maryk's version space.
+The archive includes revisions strictly below it. To include revision `v`, supply
+a coordinated Maryk version greater than `v`. The boundary itself can be
+`ULong.MAX_VALUE`. Each archived record and allocation revision must still fit
+the supported replay clock range.
+FoundationDB engine read versions
+use a separate clock. If you cannot establish that boundary, use
+[FoundationDB's native recovery tools](../../foundationdb/docs/backups.md)
 or a [state export](state-backups.md) that fits its capture window.
 
 ## Size limits
@@ -76,6 +161,10 @@ Both peers and the backend must support atomic version-group restore. Source
 snapshot capture also requires a compatible server, unless the application supplies
 an authoritative boundary. Upgrade missing capabilities instead of falling back to
 individual update requests.
+
+Remote negotiates the backing store's history coverage check. Upgrade both
+peers to use it over HTTP. It uses the same model-level Scan and GetChanges
+permissions as the history export.
 
 A lost HTTP acknowledgement may follow a committed group. Restore into a
 disposable target and restart after an uncertain outcome. See

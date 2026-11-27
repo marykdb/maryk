@@ -114,7 +114,10 @@ checkpoint: other pages can contain older records or concurrent writes.
    (from `maryk.datastore.shared`) and use that boundary as
    `toVersion` for every initial scan page. Follow `nextCursor` until it is absent.
 2. Apply every page before persisting the captured snapshot boundary.
-3. Fetch subsequent chronological updates with `ScanUpdates(fromVersion = checkpoint)`.
+3. Fetch subsequent chronological updates with
+   `ScanUpdates(fromVersion = checkpoint, filterSoftDeleted = false)`.
+   Enable the update-history index on a persistent source to include retained
+   hard-delete events in an unfiltered primary-key catch-up scan.
 4. Apply complete returned revisions in source-version order. When replaying into
    a Maryk store, await each target `processUpdate` call before sending the next.
    Do not treat a record/page limit or

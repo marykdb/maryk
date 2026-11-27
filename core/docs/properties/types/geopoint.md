@@ -126,6 +126,13 @@ not supported. A compatible GeoHash index uses the polygon bounds for candidate
 scanning and exact point-in-polygon matching removes false positives.
 
 `GeoHash` index precision is byte-aligned: use 8, 16, 24, 32, 40, or 48 bits.
+
+GeoHash keys and index entries use coordinates rounded to the stored
+`GeoPoint` precision of seven decimal places. Kotlin `GeoHash(...)` uses this
+format. Set `coordinateFormat` to `2` when upgrading an existing YAML or JSON
+definition. Secondary indexes rebuild from persisted records. A primary GeoHash
+key requires an explicit migration that checks for key collisions and updates
+references to affected records.
 Planning uses prefixes at that precision, reducing precision in 8-bit steps until
 no more than 256 candidate cells are scanned, then applies the exact spatial
 predicate. Geohash order is cell order, not distance or nearest-neighbour order.

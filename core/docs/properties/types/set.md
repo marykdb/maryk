@@ -64,6 +64,12 @@ Change(
 
 Set properties can be indexed on any set value with `any()` (`set.*` in string notation).
 
+For sets of unique floating-point members, Maryk uses the same canonical NaN
+representation for the qualifier, stored member and uniqueness check. Signed
+zeros remain distinct. Older schema definitions used raw floating payloads for
+unique claims. Resolve any conflicting owners before migrating a model to
+`canonicalUniqueMembers: true`.
+
 Example:
 ```kotlin
 object ExampleModel : RootDataModel<ExampleModel>(

@@ -72,6 +72,10 @@ atomicity still apply; no transaction results are cached across requests.
 
 ## Write validation and collection boundaries
 
+Persistent stores report an invalid stored soft-delete flag as a storage error
+when they read it. A damaged flag cannot make a deleted record visible or be
+exported as a live record in a backup.
+
 Write validation runs inside the backend mutation boundary. Typed replacements
 validate their declared case, and changes retain predecessor-dependent `final`
 and `typeIsFinal` checks. Collection deltas respect the targeted property's
@@ -103,6 +107,11 @@ Persistent stores permanently erase current and historic values on hard deletion
 even with `keepAllVersions`. Use soft deletion when recovery is needed. Memory
 retains archived hard-deleted records for history queries during its lifetime.
 
+RocksDB and FoundationDB also clean up retained history when opened in
+current-only mode. With full retention and update-history indexing disabled,
+the delete keeps a separate key and revision entry until the index rebuild
+can publish it. Compaction of replication tombstones does not clear that entry.
+
 With `filterSoftDeleted = false`, persistent stores use primary-key table scans
 so multiple deleted records with the same formerly unique value remain visible.
 Table-scan permissions and minimum key-range bounds still apply. Explicit
@@ -118,14 +127,26 @@ claim from its exact source version; it does not substitute an older value.
 ## Replication
 
 Submit updates in source-version order and await each call before sending the next.
-Stores serialize arrival order; they do not reorder or buffer concurrent deliveries.
+Stores serialize separate deliveries in arrival order. Within one initial-change
+batch, replay follows source-version order across records. Statuses retain the
+order of the submitted records and revisions. At a shared revision across distinct
+keys, replay applies soft deletions and existing-record changes before creations.
+When a unique claim depends on another record in the same batch, replay retries
+the claim after processing its owner. A cycle still requires atomic version-group
+restore.
+When a key has a current record, replay compares the incoming revision with
+the record's last committed revision. A hard-delete tombstone guards an absent
+key. Backfills keep deletions from earlier lifetimes in history without letting
+them suppress writes to a later lifetime.
 Accepted no-op replication changes advance the replay watermark so older events
-cannot overwrite acknowledged state. Local no-op requests keep their existing
-version and listener behavior.
+cannot overwrite acknowledged state. With `keepAllVersions`, stores retain the
+revision for portable history backup and replay. Local no-op requests keep their
+existing version and listener behavior.
 
 Replay uses committed values and resolved incrementing-map keys in source operation
 order. Source checks and derived index/type notifications are not new mutations.
-Missing allocation keys or values reject that version. Replicated creations retain
+An initial-change batch with missing allocation keys or values is rejected before
+applying any revision. Replicated creations retain
 their final soft-delete state and do not claim active unique indexes until undeleted.
 
 ## Checks, typed children and value ownership
@@ -143,6 +164,8 @@ Activate a case through the multi-type parent before changing its children.
 Simple case values are stored inline on that parent; replace it with a `TypedValue`
 rather than writing a separate typed child qualifier or simple-case alias.
 
+The local store copies built-in mutation and replication operands before they
+enter its execution queue. Replication validates the same copy it will execute.
 Stored simple typed cells own immutable wrappers. Retained addition/change events
 copy built-in containers and mutation operands so caller reuse cannot rewrite
 stored history or later replication events.

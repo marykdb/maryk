@@ -30,6 +30,9 @@ No changes are published when a preview, validation or conflict check fails.
 These conservative conflicts provide serializable isolation without keeping a
 native database transaction open while application code suspends.
 
+An interactive opening requires a datastore revision and staging version.
+The client rejects an opening response that omits either value.
+
 ## Staging and savepoints
 
 Each operation replays the bounded journal in private staging. `executeBatch`
@@ -38,6 +41,7 @@ but means many individual operations cost more than one grouped batch. Savepoint
 retain journal positions: `savepoint`, `rollbackTo` and `release` support nested
 work. A statement validation/limit failure can recover to an earlier savepoint;
 a revision conflict requires a new transaction. `rollback` discards staging.
+Cancelling a scoped savepoint discards its staged writes before the scope exits.
 Read-only scopes use `transaction(readOnly = true)` or
 `beginTransaction(readOnly = true)`. A nested scope uses a savepoint.
 
@@ -100,6 +104,9 @@ automatic expiry, so they also consume storage (or process memory in Memory).
 
 Submitted request values, keys and predicates are copied into the client journal.
 Changes to caller-owned collections cannot alter a previously staged operation.
+For a direct `executeTransaction` or `executeAtomic` call, the store takes its
+own copy before queuing the request. The receipt and the committed operations
+use the same submitted contents.
 Check-only Change requests are allowed in read-only scopes. Record creation uses
 Add; generated replication changes are rejected before staging. A single mutation
 request targets each key once. Use separate requests or `executeBatch` for ordered

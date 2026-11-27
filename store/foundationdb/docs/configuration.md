@@ -32,6 +32,8 @@ For schema handling, use `onlyCheckModelVersion`, `migrationConfiguration`,
 The `directoryLayer` overload supports explicitly configured directory trees.
 Pass the same layer to the stored-model inspection helpers; opening does not
 copy data from another layer.
+Version-only mode still compares persisted primary-key and secondary-index descriptors.
+A physical layout change can require a rebuild even at the same model version.
 
 Example: set database-level retry options
 
@@ -173,7 +175,9 @@ Concurrency defaults to 8 and must be in `1..64`. Duplicate record keys are
 rejected before import. Each record commits independently and retains normal
 validation and uniqueness checks. Response statuses and local notifications
 retain input order. At most one concurrency window of notification payloads is
-buffered. Ordinary `execute`
+buffered. An interrupted bulk call can leave committed rows. If publication
+is interrupted, affected listeners receive a gap and need a fresh opening.
+Ordinary `execute`
 ordering and explicit atomic requests keep their existing contracts. Bulk import
 is not available inside a transaction scope.
 

@@ -53,8 +53,10 @@ at each event version before the returned selection is applied. See
 [history paging](../../core/docs/query.md#getscan-update-history) for bounds,
 continuation, and hard-delete retention limits.
 
-- Mutations use a writer lock or renewable fenced lease across browser contexts,
-  then commit through native `readwrite` batches. Snapshot capture includes
+- Mutations use a renewable fenced writer lease across browser contexts and an
+  exclusive Web Lock where available, then commit through native `readwrite`
+  batches. A reopen after a writer crash can wait for the lease to expire.
+  Snapshot capture includes
   commits from other tabs. See [consistency](docs/architecture.md#mutation-consistency).
 - Interrupted or partial migrations persist their progress and resume on reopen.
   See the [migration guide](docs/migrations.md) for callback and recovery rules.
@@ -84,6 +86,23 @@ Browser checks when available:
 ./gradlew :store:indexeddb:wasmJsBrowserTest
 ```
 
+The process recovery test starts a disposable Chromium profile, kills its
+browser while an IndexedDB atomic write is pending and again after an
+acknowledged commit, then reopens each profile to check the rows, indexes and
+receipt. It also kills the browser after a durable source-removal checkpoint
+in storage conversion and after secondary-index repair invalidates coverage.
+Reopening must recover the values and indexes, including historical index
+results after repair. Run it separately from the browser suite.
+
+```bash
+./gradlew :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync
+npm ci --prefix store/indexeddb/browser-smoke
+node store/indexeddb/browser-smoke/indexeddb-process-recovery.mjs
+```
+
+Set `CHROME_BIN` to use an installed Chrome executable. Otherwise install
+Playwright Chromium in the browser-smoke environment.
+
 ## Sensitive field indexes
 
 Sensitive properties cannot contribute to primary keys or secondary indexes,
@@ -96,7 +115,11 @@ store with safe definitions and retire old database copies and backups.
 
 ## Serializable transaction scopes
 
-IndexedDB previews replay against a private byte-store overlay while the existing Web Lock or fenced writer lease protects Maryk data writers. Commit publishes the final byte batch, revision and receipt in one native readwrite transaction. No browser transaction is held across application suspension. Custom byte-store adapters must implement the atomic writer-fencing contract before advertising support.
+IndexedDB previews replay against a private byte-store overlay while the fenced
+writer lease protects Maryk data writers. Commit publishes the final byte batch,
+revision and receipt in one native readwrite transaction. No browser transaction
+is held across application suspension. Custom byte-store adapters must implement
+the atomic writer-fencing contract before advertising support.
 
 The [shared contract](../../core/docs/query.md#serializable-transactions) describes
 read-your-own-writes, savepoints, conservative revision conflicts, deadlines and
@@ -107,7 +130,7 @@ For optional SQL queries and writes, see the [SQL guide](../../sql/README.md).
 
 ## Upgrading existing stores
 
-Opening a released store can run a resumable storage-format conversion before
+Opening a supported older store runs storage-format conversion before
 application schema migrations. Stop old writers, retain a recoverable source copy,
 and read the [storage upgrade guide](../shared/docs/storage-format-upgrades.md)
 before rollout. Some legacy collection/allocation states require authoritative

@@ -127,6 +127,12 @@ When applied, it will deliver an [`ValuesResponse`](../../src/commonMain/kotlin/
 with a list of [`ValuesWithMetaData`](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
 containing the `key`, `object`, `firstVersion`, `lastVersion`, and `isDeleted`.
 
+On current Get and Scan requests, `lastVersion` identifies the whole record
+revision even when `select` limits the returned fields. Use it for a guarded
+write after reading a projection. In a live Get or Scan, an edit that changes
+only unselected fields can send a `ChangeUpdate` with an empty `changes` list.
+Apply it to advance the cached row's `lastVersion`.
+
 **Example:**
 
 ```kotlin
@@ -174,6 +180,12 @@ filter does not meet the model's minimum scan range. Explicit secondary-index
 ordering with `filterSoftDeleted=false` is rejected rather than returning an
 incomplete page. Normal scans that filter deleted records retain indexed ordering.
 
+On RocksDB, FoundationDB and IndexedDB, a primary-key-ordered scan with
+`allowTableScan=true` falls back to primary records if its unique-value lookup
+finds no indexed owner. This applies to current and historical queries. A
+lookup for a value that does not exist can therefore read the permitted table
+range.
+
 Additionally, you can view the objects at a certain version with `toVersion` if the store supports historical views.
 
 When applied, it will deliver an [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
@@ -191,12 +203,23 @@ versioned cursor stores both the primary key and the effective ordering boundary
 index pagination does not need to re-read the boundary record. It is bound to the
 model and query; changing the filter, order, selection, or historical version rejects
 the cursor. `startKey` remains supported for direct boundaries and legacy clients,
-but cannot be combined with `cursor`.
+but cannot be combined with `cursor`. On RocksDB and FoundationDB, a historical
+index scan with a `startKey` can recover the boundary from the retained index if
+the boundary record's indexed fields are unreadable. If the historical index
+also lacks a usable boundary, the scan reports a storage error.
 The cursor also carries a fingerprint of the root-key and secondary-index storage
 layouts. A cursor created before a key or secondary-index layout change is rejected
 even when the model name and query are unchanged; start a fresh scan after the
 storage-layout migration. Changes to validation, defaults, or unindexed properties
 remain compatible.
+When upgrading from 0.14, restart filtered or explicitly ordered scans at their first page.
+Their cursor fingerprints changed with the planner corrections. Unfiltered scans in
+default primary-key order can continue with their existing cursors.
+On models with multiple secondary indexes, restart secondary-index scans when
+upgrading from a release that did not fingerprint index declaration order. Restart
+these scans after reordering index declarations as well. When several indexes
+satisfy a query, their declaration order can determine which index supplies the
+page boundary.
 For multi-entry indexes, cursor paging emits each record once through its first
 eligible entry in the requested direction.
 Live scans retain this rule as records change: a row whose first eligible entry

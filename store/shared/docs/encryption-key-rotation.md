@@ -28,26 +28,46 @@ the Maryk process, and restore/test old keys before removing them from the activ
 deployment. Key IDs in envelopes are selectors, not secret material and not a
 substitute for key backup.
 
-## Rotation sequence
+## Routine payload-key rotation
 
-1. Add the new provider to the keyring. Keep the old provider and make the new
-   key ID active.
-2. Keep previous deterministic-token key IDs in `tokenReadKeyIds`. Writes use
-   only the active token; reads and unique-conflict checks try active then the
-   retained candidates. This avoids permanent duplicate unique rows while
-   allowing old rows to remain addressable.
-3. Run `runReEncryptionBatch` repeatedly, persisting the returned
-   `ReEncryptionState` after each call. Its `read`, `write`, and state storage
-   callbacks are supplied by the application/backend integration. Each
-   `EncryptedFieldRecord` must contain the model ID, record key, property
-   reference, and complete persisted field payload beginning with MKE1 or MKE2;
-   exclude backend version bytes. The write callback receives a complete MKE2
-   replacement payload. It must be idempotent because a failure before state
-   persistence can replay a batch.
-4. Rebuild or otherwise migrate remaining deterministic unique-index rows to
-   the active token. Do not remove previous token keys before this has finished.
-5. After all encrypted payloads and index rows have migrated, remove the old
-   provider and, last, the legacy fallback.
+Configure `KeyringFieldEncryptionProvider` with a separate `tokenProvider`
+and keep that provider stable across writers. Deploy the new and retained
+payload key providers to every writer. Switch `activeKeyId` only after all
+readers can decrypt both generations. Keep the same token provider for unique
+claims and lookups throughout the rollout.
+
+Call `runReEncryptionBatch` repeatedly and persist the returned
+`ReEncryptionState` after each batch. Include the model ID, record key, property
+reference and complete MKE1 or MKE2 field payload in each encrypted record.
+Exclude backend version bytes. Retain old payload keys until current rows,
+retained history and recoverable backups no longer need them.
+
+The batch checks the authenticity of a contextual payload even if its envelope
+names the active key. A failed check leaves the checkpoint at the previous
+batch. Successful writes before the failure can remain committed. A retry
+authenticates those payloads without changing their ciphertext.
+
+## Changing the lookup token key
+
+Pause every writer for the affected datastore. Inventory uniqueness and resolve
+any pre-existing duplicate ownership before rebuilding. Rebuild current and
+required historical indexes under the new token key, verify the result, then
+resume writers with one configuration. A portable restore into a new isolated
+store can rebuild derived rows under the new provider. Retain the old
+deployment and key material through verification and rollback.
+
+FoundationDB persists the token generations that have been active for each
+model. A transaction checks that its provider can derive every registered
+generation. If another process activates a generation that an older writer
+cannot derive, FoundationDB fences that writer before the mutation can commit.
+Stop older writers before establishing the fence and supply the existing
+lookup and payload keys. The first open checks current and retained historical
+claims against their source property values before registering the keys. The
+startup check handles up to 1,024 claims per sensitive unique property. Use an
+isolated fresh directory when the baseline exceeds that limit or the source
+cannot establish ownership. The registry retains generations for the life of
+the store. Retire key material by rebuilding into a fresh directory during
+the planned cutover.
 
 The generic re-encryption loop deliberately does not provide record discovery,
 transaction, or cursor persistence itself: the datastore integration owns

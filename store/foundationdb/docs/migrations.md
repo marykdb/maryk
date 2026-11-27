@@ -12,6 +12,9 @@ Preferred API:
 Follow the [shared migration contract](../../shared/docs/migrations.md) for schema
 compatibility, hook outcomes and target recovery.
 
+Use [secondary index verification and repair](../../shared/docs/migrations.md#secondary-index-verification-and-repair)
+to check model indexes against retained primary data.
+
 ## Handler contract
 
 Hooks receive `MigrationContext<FoundationDBDataStore>` and return `MigrationOutcome`.
@@ -34,8 +37,7 @@ Model migrations are ordered by dependency graph.
 
 ## Released storage recovery limits
 
-The released unversioned layout upgrades directly to storage format 2 during the
-unreleased 0.14 transition. All collection storage is inspected, including models
+The released unversioned layout upgrades directly to storage format 2. All collection storage is inspected, including models
 without floating-point fields. Ordinary empty collection counts remain `[0]`.
 Released FoundationDB also wrote `[0]` for historic deletions. A count at the
 record's original creation version proves a present empty collection; a later

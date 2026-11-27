@@ -42,15 +42,18 @@ The common Maryk processor suspends between validation, reads, scans, and write 
 
 Instead:
 
-- mutation requests run under an exclusive Web Locks API lock when available;
-- browsers without Web Locks use a renewable per-database lease stored atomically in IndexedDB;
+- mutation requests acquire a renewable per-database lease stored atomically in IndexedDB;
+- where available, an exclusive Web Lock serializes contenders before they acquire the lease;
 - lease release notifications use `BroadcastChannel`, with timed retries as a compatibility fallback;
-- fallback write batches verify the lease in the same native transaction, so an expired owner cannot commit;
+- write batches verify the lease in the same native transaction, so an expired owner cannot commit;
 - final writes are committed with one native IndexedDB `readwrite` batch transaction.
 
-This gives good browser behavior without pretending IndexedDB transactions are long-lived coroutine scopes.
+If a tab or browser process dies while holding the lease, a new open or write can
+wait for the remaining lease lifetime. The current lease expires 30 seconds
+after its last renewal. The fencing check protects the write even if a stalled
+context later resumes.
 
-Atomic requests reuse the writer lock or fenced lease for the complete planning
+Atomic requests keep the fenced lease for the complete planning
 phase. A coroutine-local byte-store overlay provides read-your-own-writes without
 exposing staged data to background readers. Record writes, index/history changes,
 commit-journal rows, the clock, and the retry receipt are sent to one native
@@ -113,7 +116,10 @@ adapters retain full metadata checks.
 Current Gets of up to 256 keys can read record snapshots and the schema revision
 in one native transaction. The schema is validated before value decoding. Historical
 reads, referenced filters, legacy table fallbacks and larger requests may span
-transactions, so they also validate the schema generation before publication.
+transactions. Before publishing those results, IndexedDB verifies that the
+schema generation and datastore revision remained stable. If another writer
+commits during the read, the reader retries from the beginning up to three
+attempts before returning a retryable error.
 
 Projections retain the fields needed for filtering, aggregations and index
 ordering, then apply the requested response selection. Unsupported dependencies
@@ -149,12 +155,18 @@ a recent catch-up; new commits or an aging consumer heartbeat trigger a fenced
 drain and retention-gap check. Background notifications and polling continue to
 refresh heartbeats.
 
+If notification publication fails after the journal cursor advances, existing
+subscriptions fail with `UpdateStreamGapException`. A fresh subscription reads
+the committed state and resumes after the accepted snapshot.
+
 Bulk mutations reuse journal preparation only while holding the same writer
 fence. Each record still commits its data and journal entry together. When the
 writer verifies that it is the sole consumer and the journal is empty, it can
 prune immediately consumed entries and advance the floor in the data commit.
 Peer registration uses that same fence; multiple consumers retain ordinary
-journal retention.
+journal retention. An active consumer without an acknowledgement protects the
+journal from its start until the retention cap forces a gap. An acknowledgement
+contains a complete committed-clock and sequence key.
 
 ## Relationship To Other Stores
 

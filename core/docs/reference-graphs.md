@@ -76,6 +76,14 @@ val graph = User.graph {
 Map-key selections use the map's declared key codec in JSON and YAML. Brackets
 inside string keys are preserved, and simple key types such as geographic points
 and value objects use the same textual representation as their definitions.
+Live map-entry edits use the same stored key identity as the selection. For
+example, geographic coordinates that round to the same stored point address
+the same entry when applying an update or deletion. Set-member edits also
+use the stored member identity.
+
+A map selected by key is empty when the stored map exists and none of its
+entries are selected. If an unselected entry creates the map, a live value
+subscription can refresh the row to preserve that distinction.
 
 To retrieve a whole map entry without selecting its fields, reference that entry:
 

@@ -18,12 +18,23 @@ Notes:
 - `baseUrl` must not contain query params, fragments, user info, or leading/trailing whitespace.
 - For direct internet exposure, terminate TLS in a reverse proxy and forward to the loopback server.
 - Flow reconnect is opt-in to preserve legacy completion behavior. `Default` retries
-  five times with bounded exponential backoff. A reconnect obtains a fresh state and
-  delivers it at least once: it can repeat updates, and consumers must handle duplicates.
-  It does not provide durable or exactly-once replay.
+  five times with bounded exponential backoff. Delivery is at least once.
+- A `ScanUpdates` flow with explicit `orderedKeys` rebuilds the view on
+  automatic reconnect after its first ordered header. Apply the retry's
+  empty `InitialValuesUpdate` before the following snapshot rows. The query
+  checkpoint stays at or above the previous opening's checkpoint.
+- A `GetUpdates` flow also preserves its previous opening checkpoint on
+  automatic reconnect. Its reset and snapshot rows rebuild the point cache
+  while retaining each row's record revision. The reconnect count resets
+  after the complete opening arrives. Repeated incomplete openings can
+  exhaust the configured retry limit and end collection with a disconnect error.
 - Set `heartbeatTimeoutMillis` when the client must reconnect stalled connections.
   Protocol-v2 clients negotiate server heartbeat frames; legacy clients never
   receive them.
+- If an upgraded server reports a backend subscription gap or its listener
+  queue overflows, the flow fails with `UpdateStreamGapException`. Automatic
+  transport retries stop. Open a fresh subscription snapshot before applying
+  more live updates.
 
 If you supply your own `RemoteStoreConfig.httpClient`, close it when you're done
 and configure it to avoid automatically replaying writes. A lost response can
@@ -61,6 +72,9 @@ val responses = remote.execute(
 `Requests.create(context = ...)` also supports Collect & Inject batches containing
 unresolved `Inject` values. Responses preserve request order. Execution is fail-fast
 and is not transactionally atomic.
+Remote rejects batches that contain both a mutation and a dependency that has
+yet to resolve. When a dependent read fails after earlier requests completed,
+`RemoteBatchOutcomeUnknownException.completedRequestCount` reports that prefix.
 
 The `/info` response advertises atomic limit metadata whenever atomic requests
 are supported. Remote exposes it through `atomicCapabilities` and rejects count
@@ -116,8 +130,15 @@ server does not gain the new request type through a client upgrade. See
 Use the shared `backupState` / `restoreState` APIs on `RemoteDataStore`; check
 `remote.supportsStateBackup` first. Both peers and the backing store must support
 it. Export uses one server-owned capture and inherits the backing store's limits.
+Reconnect after a server restart to refresh the state schema binding before
+starting a backup or restore.
 Follow the [state backup guide](../../shared/docs/state-backups.md) for storage
 adapters, target settings and restore steps.
+
+State restore and default history restore (`requireEmpty = true`) also require
+`remote.supportsRestoreTargetEmptiness`. The server verifies that every declared
+model is empty, including primary evidence that a scan might miss, before the
+client reads the archive. This check uses the model's `Scan` permission.
 
 Closing the remote store cancels its state operations without closing an
 application-supplied HTTP client. On export failure, the SDK also attempts an
@@ -134,11 +155,24 @@ bounds, admission and cancellation behavior.
 
 ## Atomic backup restore
 
+History backup and restore for models with incrementing maps require the
+server's versioned allocation capability. Export checks `GetChanges`
+authorization for the model. Restore requires `Change` authorization when a
+revision carries allocation metadata.
+
 For retained history, both peers and the backing store must support atomic
 source-version replay. The client negotiates that capability and sends each group
-to `/v1/restore-version`; an older unsupported server is refused. Authorization
-checks cover every affected model and the group's `ProcessUpdate` operations
-before replay. The group commits atomically and preserves original versions.
+to `/v1/restore-version` with the schema binding. Reconnect after a server
+restart before starting or resuming a restore or replication session.
+Authorization checks cover every affected model and the group's
+`ProcessUpdate` operations before replay. The group commits atomically and
+preserves original versions.
+
+For a merge (`requireEmpty = false`), the client checks archived keys that the
+directory lookup omitted before submitting any version groups. This requires a
+server that advertises restore target verification. An older server can still
+merge an archive whose keys all resolve in the record directory. Verification
+checks `Get` and `ProcessUpdate` with `Add` authorization for the model.
 
 Follow the [history backup guide](../../shared/docs/history-backups.md) for source
 and target settings. A lost response can have a committed outcome; use an isolated,

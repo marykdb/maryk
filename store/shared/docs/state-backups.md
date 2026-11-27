@@ -13,8 +13,18 @@ For engine recovery or retained history, start with [choosing a backup](backup-r
 - Finish schema and index migrations before exporting.
 - Open a new target with compatible models and `keepAllVersions = false`.
   Its addressed models must be empty, including soft-deleted records.
+  Local RocksDB, FoundationDB and IndexedDB also check for primary data
+  missing from an apparently empty target's directory before reading the archive.
 
 Source history can be enabled or disabled. The export includes all registered models.
+An archive registry must have a unique name for each model. When an input record
+supplies its source definition, the encoder checks it for compatibility with the
+registered definition. Keep the source model definitions with the archive.
+The manifest stores model names and major versions. A matching major version
+does not establish that two definitions give the same meaning to a field.
+For example, signed and unsigned integers can use the same wire type.
+Open the archive with its original definitions so restore can check them
+against the target before applying each batch.
 
 ## Create a backup
 
@@ -41,7 +51,8 @@ data fails rather than losing fields.
 
 ## Restore and switch
 
-Here, `target` is the empty, history-disabled datastore opened above, and `input`
+Here, `target` is the empty, history-disabled datastore opened above,
+`archivedSourceModels` is the original model registry, and `input`
 is your archive reader. Its `readUpTo` returns up to the requested byte count,
 including short reads, and an empty array only at EOF.
 
@@ -50,11 +61,14 @@ import maryk.datastore.shared.openStateBackupArchive
 import maryk.datastore.shared.restoreState
 
 val reader = openStateBackupArchive(
-    dataModelsById = target.dataModelsById,
+    dataModelsById = archivedSourceModels,
     readBytes = { maximumBytes -> input.readUpTo(maximumBytes) },
 )
 val result = target.restoreState(reader)
 ```
+
+Remote state restore requires a server that can verify that every addressed model
+is empty before the client reads the first archive batch.
 
 Keep application traffic away from the target until restore and application
 validation succeed. Check known records, counts, indexed queries and unique
@@ -80,6 +94,10 @@ still has the normal read-byte and snapshot-age limits. Direct native writes
 outside Maryk's storage contract are not covered by the revision fence. Use
 [native FoundationDB backups](../../foundationdb/docs/backups.md) for online
 recovery while application writes continue.
+
+RocksDB, FoundationDB and IndexedDB cross-check current primary storage with
+the metadata used to enumerate records. A detected inconsistency fails capture
+before the archive is published. Recover the primary metadata before retrying.
 
 The archive verifies checksums and completion. Checksums do not authenticate a
 backup against deliberate replacement, and exported values may be decrypted.

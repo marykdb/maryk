@@ -66,10 +66,18 @@ The “qualifier” is generated from Maryk’s property references. Collections
 
 - Latest values in `table`: stored as `(version || value)`
   - `version` is Maryk’s HLC timestamp (8 bytes, big‑endian). We use it for concurrency control, “last write wins”, and to expose `firstVersion`/`lastVersion` to clients.
+
 - Historic values in `table_versioned`: stored on a separate key with inverted version bytes in the key suffix:
   - Key: `historicTablePrefix + key + encodeZeroFree(qualifier) + 0x00 + inverted(version)`
   - Value: just `value` (no version prefix, since it is already in the key)
   - Inverting bytes for the version makes newer versions sort before older versions lexicographically, so a forward range scan gives “latest first”.
+  - Reserved qualifier `0x08` stores an empty payload for an accepted replicated revision with no field changes.
+
+Historical snapshot reads determine `lastVersion` from the visible qualifier
+revisions at the cutoff. A projection, including an empty one, limits the
+returned values. FoundationDB may read the record's full retained qualifier
+range to determine its revision, including when the last write affected only
+an unselected field.
 
 Property deletion uses an empty historic payload. Retained current tombstones
 use an exact two-byte `00 00` payload, distinct from the canonical one-byte zero
@@ -122,7 +130,7 @@ Indexes are stored in `index` as:
 
 - Key:   `indexPrefix + indexRef + (indexValueBytes || keyBytes)`
 - Value (latest): `version`
-- Historic: `index_versioned + encodeZeroFree(indexRef || (indexValueBytes || keyBytes)) + 0x00 + inverted(version)` → entries record index changes. Historic index scans read these entries within the computed range and map back to keys for ordering and filtering at a given `toVersion`.
+- Historic: `index_versioned + encodeZeroFree(indexRef || (indexValueBytes || keyBytes)) + 0x00 + inverted(version)` → entries record index changes. An empty value activates the entry and a single byte `1` removes it. Historic scans skip malformed markers when choosing the newest eligible state and map visible entries back to records at `toVersion`.
 
 This design enables:
 
@@ -180,9 +188,13 @@ This maps neatly to FoundationDB’s range read strengths, while preserving Mary
 When `keepUpdateHistoryIndex = true`, each add/change/delete also writes:
 
 - Key: `updateHistoryPrefix + inverted(version) + key`
-- Value: empty
+- Value: empty for an ordinary event or one byte `1` for a hard delete.
 
 This is used for `scanUpdates(order = null)` so a forward scan returns newest-first object updates.
+
+A malformed marker cannot assert a hard delete. History reads reconstruct
+ordinary events from primary history. The newest-first object scan accepts a
+damaged marker only when the primary record's latest revision matches it.
 
 ## Opening storage format 2
 
@@ -190,22 +202,9 @@ Read the [storage upgrade guide](../../shared/docs/storage-format-upgrades.md)
 for rollout, conversion and recovery requirements. The details below describe this
 engine's persisted layout.
 
-Temporary staging includes both old and new keys. When this envelope exceeds
-FoundationDB's 100,000-byte value limit, the upgrade chunks it in a separate
-temporary metadata subspace. Chunks, their manifest and the checkpoint commit
-together; cleanup removes them before the format is published. This also permits
-conversion of floating collection qualifiers whose unchanged value is close to
-the native value limit.
-
-Stored source model definitions and their dependencies use the legacy transport
-reader during upgrade, preserving NANOS DateTime collection defaults. Before
-publication each source definition pair is rewritten with its own current-format
-marker in one guarded transaction. A restart can therefore distinguish rewritten
-schemas from remaining legacy pairs while the global upgrade is unfinished.
-This preserves source schemas and versions, including models not registered by
-the opener; application schema migrations still run afterward.
-Read-only schema discovery used by the App and CLI selects the same legacy/current
-reader from the store format and each source-pair marker before opening the store.
+Opening conversion rewrites source definitions and dependencies with their
+current codec markers. Once the store format is published, persisted schemas
+must carry those markers.
 
 Opening maintenance flags and clock/history backfills follow the
 [shared opening contract](../../shared/docs/storage-format-upgrades.md#opening-maintenance).
@@ -218,10 +217,8 @@ one current framed value. Old queued payloads can be read without a queue rewrit
 or extra log-envelope bytes.
 
 FoundationDB stores the released receipt tag in its manifest and reconstructs
-the tagged logical receipt from unchanged 80,000-byte chunks. Manifest conversion
-uses the same staged opening-upgrade checkpoints as other format-sensitive
-metadata. Receipt limits include the fingerprint and current envelope, and the
-released manifest adds its envelope only once during reconstruction.
+the tagged logical receipt from unchanged 80,000-byte chunks. Converted manifests retain their format tag. Receipt limits include the fingerprint and
+current envelope.
 
 ## Unique ownership and replication
 

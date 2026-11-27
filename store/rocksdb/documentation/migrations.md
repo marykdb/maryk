@@ -9,12 +9,12 @@ Use `versionUpdateHandler` for post-migration work.
 
 Opening compares stored and configured model definitions. Compatible changes are
 handled automatically; incompatible changes require the migration hooks below.
+Startup rejects incomplete model metadata, duplicate IDs, and model names bound
+to more than one ID before using the inventory.
 
-Opening a released store can also run a resumable storage-format conversion
-before application schema migrations. Stop old writers, retain a recoverable
-source copy, and read the [storage upgrade guide](../../shared/docs/storage-format-upgrades.md)
-before rollout. Some legacy collection/allocation states require authoritative
-recovery; do not remove upgrade metadata to bypass a failure.
+Opening can upgrade the supported released layout before application schema
+migrations. Stop old writers, retain a recoverable source copy, and follow the
+[storage upgrade guide](../../shared/docs/storage-format-upgrades.md).
 
 Older stores receive a one-time version-watermark repair by scanning current
 rows and replication tombstones per model. The scan uses constant memory, but
@@ -46,30 +46,11 @@ Migrations are executed in dependency order across models.
   therefore read the finalized dependency data.
 - Cycles are rejected before execution with `MigrationException`.
 
-This prevents dependent models from migrating against stale referenced schemas.
-Compatible legacy index-format conversion runs before dependency version hooks use
-normal requests. When combining a legacy index-format upgrade with incompatible
-dependent schema changes, first open with the compatible source models to convert
-the index format, then apply the dependent schema migrations. Requests remain
-blocked while an incompatible legacy format has not yet been converted.
-
-Legacy index rebuilds reconstruct each retained record version and compare complete
-index-entry sets. Collection members, fan-out and composite indexes keep independent
-add/remove boundaries, including field removal and soft-delete/undelete transitions.
-A later change to one indexed value cannot remove another retained value from
-historical scans. Current indexes exclude soft-deleted records.
-
-The storage-format upgrade also converts defaults embedded in persisted source
-model and dependency definitions, including released packed nanosecond DateTime
-collections. Each original schema pair and its format marker publish atomically;
-reopening after interruption reads converted pairs with the current decoder while
-unconverted pairs retain the legacy decoder. Source names and schema versions are
-preserved until the separate application migration publishes a replacement.
+Dependent migrations read finalized schema and index state from their dependencies.
 
 ## Released storage recovery limits
 
-The unversioned released layout upgrades directly to storage format 2 in the
-unreleased 0.14 transition. The upgrade inventories collection storage even when
+The unversioned released layout upgrades directly to storage format 2. The upgrade inventories collection storage even when
 a model has no floating-point properties. Ordinary empty counts remain `[0]`.
 An old retained current `[0]` can also mean deletion: its original creation version
 proves an empty collection present, while an exact-version historic empty payload

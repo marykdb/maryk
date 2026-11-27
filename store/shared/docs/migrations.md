@@ -1,15 +1,32 @@
 # Model migration contract
 
 Model migrations change an application's schema. They are separate from the
-[storage format upgrade](storage-format-upgrades.md) performed when opening an
-older persistent layout. Read the engine guide for its ownership and startup rules.
+[storage format upgrade](storage-format-upgrades.md) performed when opening
+a supported older persistent layout. Read the engine guide for its ownership and startup rules.
 
 ## Schema compatibility
 
 Stores compare persisted model definitions with configured models at opening.
 New models, compatible property/index additions and relaxed validation can be
-handled automatically; incompatible types, removals and stricter constraints need
-a migration. Keep reference key widths and dependent definitions compatible.
+handled automatically. Removing a property is compatible when the target
+reserves its index, name and all its aliases. Carry those reservations forward
+in subsequent schemas. Dropping a reservation requires an explicit migration
+because retained rows and history can still contain the old field. Incompatible
+types and stricter constraints also need a migration. Keep reference key widths
+and dependent definitions compatible.
+
+A compatible change to an embedded model can require publication of the
+root's stored schema bundle even when none of the root's own fields changed.
+The published bundle carries the embedded model's reservations forward.
+
+Adding an optional field with a default does not backfill existing records.
+The typed values accessor can return the default for an absent field while
+the raw value remains absent. A new record created with defaults enabled stores
+that value on insertion.
+
+IndexedDB reads retained change logs against the active schema. It omits
+operations on explicitly retired fields and preserves the revision and
+the order of the remaining operations.
 
 ## Phases and outcomes
 
@@ -45,6 +62,11 @@ marker can be cleaned automatically only when the independently published schema
 proves that its target was completed. Normal state serialization and storage-format
 versions are unchanged.
 
+When a model appears new, startup checks for retained primary data and
+replication tombstones before publishing a schema. If the record directory is
+missing but those rows survive, recover the schema that wrote them before
+reopening the store.
+
 ## Operator controls
 
 RocksDB and FoundationDB expose `pendingMigrations`, `migrationStatus`,
@@ -59,6 +81,111 @@ Operator semantics:
 - While paused, the model remains request-blocked.
 - `resumeMigration(modelId)` allows the next background loop iteration to continue from the persisted `MigrationState`.
 - After `cancelMigration`, the current store instance keeps the model blocked. Reopening the store resumes from the persisted phase/cursor.
+
+## Secondary index verification and repair
+
+IndexedDB, RocksDB and FoundationDB implement `SecondaryIndexMaintenance`.
+Run the check on an open store with the model's registered numeric ID. The
+check derives expected current entries and historical membership transitions
+from primary records and retained history, even when index coverage metadata
+is valid. It also checks for unexpected current and historical entries. A
+missing entry and an unexpected entry can leave the total row count unchanged.
+
+```kotlin
+val before = store.verifySecondaryIndexes(1u)
+if (!before.isComplete) {
+    store.repairSecondaryIndexes(1u)
+    check(store.verifySecondaryIndexes(1u).isComplete)
+}
+```
+
+Repair checks again under the store's maintenance safeguards and returns the
+counts it found before rebuilding. A repair with no findings leaves the indexes
+as they were. Counts distinguish missing entries and unexpected entries in
+each index. One record can contribute several entries. The check compares
+stored historical markers with the record at the marker's revision. A
+soft-deleted record can retain an activation for its stored value. A removal
+marker can also rely on the deletion to establish invisibility. IndexedDB
+also counts missing cleanup rows used by hard delete. Verification leaves
+primary records and live index rows untouched. FoundationDB uses temporary
+scratch rows to replay retained history and pages historical reads in bounded
+transactions.
+
+RocksDB and FoundationDB check creation metadata against the primary table in
+current-only stores and against retained creation records when history is enabled.
+They stop secondary index maintenance when this metadata is missing
+or inconsistent, even when the only evidence left is a primary property row.
+Automatic rebuilds on open also check this metadata before clearing existing
+indexes. Recover the primary metadata before rebuilding the index.
+
+Repair rebuilds the model's secondary indexes, including the removal transitions
+needed for historical scans. RocksDB replaces them in one transaction. IndexedDB
+serializes writers and fences reads during the rebuild. FoundationDB stops the
+check if a concurrent commit changes the datastore revision and uses its schema
+fence to publish the rebuild. If a fenced rebuild is interrupted, reopen with
+the same model definitions and retention settings to resume it. After FoundationDB
+publishes a new fence epoch, reopen other connections that still use the old
+epoch. Run fresh scans or recreate subscriptions to get the repaired result set.
+
+The check covers membership derived from readable data. Unique indexes and
+update-history indexes use separate coverage. Repair can restore membership
+only for primary data and history the store still retains.
+
+Adds, changes, and deletes check for primary rows when the current directory
+entry is missing. They report a storage error if those rows survive, including
+when a replication tombstone would otherwise acknowledge a stale update.
+The same rule applies when rebuilding legacy replication tombstones at startup.
+If a candidate key still has primary data, startup stops before writing a
+deletion marker for it. Recover its directory metadata and retry the open.
+Versioned mutations reject a latest version that is missing or precedes
+creation. Replay rejects malformed replication tombstones. Recover the record
+metadata before retrying the write.
+
+## Update-history index verification and repair
+
+RocksDB, FoundationDB and IndexedDB implement `UpdateHistoryIndexMaintenance`
+when opened with `keepUpdateHistoryIndex` enabled. The check reads independent
+primary data for a registered model and looks for missing event rows, invalid
+markers, or conflicting IndexedDB payloads, even when index coverage metadata
+reports a completed build. With `keepAllVersions` it checks retained revisions
+in both directions. A live index event with no corresponding primary revision
+is evidence of missing history, and repair preserves that evidence for recovery.
+In current-only mode RocksDB and FoundationDB check
+the latest revision of each live record. IndexedDB orders live records from
+primary data and checks its hard-delete indexes in current-only mode.
+
+```kotlin
+if (!store.verifyUpdateHistoryIndex(1u)) {
+    store.repairUpdateHistoryIndex(1u)
+    check(store.verifyUpdateHistoryIndex(1u))
+}
+```
+
+Repair restores missing rows and replaces invalid markers in place
+using retained revisions and independent hard-delete evidence. RocksDB and
+FoundationDB can recover a hard-delete marker from a retained replication
+tombstone. IndexedDB can also recover either deletion index from the other
+after the tombstone has been compacted. Compaction and record-key reuse
+preserve recoverable hard-delete history in the same transaction that clears
+the tombstone. Compaction reports a storage error when it finds a malformed
+tombstone version or a tombstone beside primary rows whose creation metadata
+is missing. This check also runs when history and its index are disabled.
+Compaction preserves the conflicting marker for diagnosis and must run
+outside application transactions. A malformed replication tombstone version
+also makes full history-index verification fail. Index repair reports a
+storage error and leaves the tombstone in place. IndexedDB replays
+changes against retained snapshots during verification, including when the
+stored change log and index agree.
+Repair uses the same check before copying a payload into the index. When a
+change cannot reproduce its snapshot, repair preserves the surviving evidence
+and reports the conflict. IndexedDB change and catch-up reads also compare
+the copies available in the requested version range.
+
+Verification and repair run on demand. They traverse the applicable primary
+data and can be expensive for large models. Repair writes only entries that
+need recovery and can be retried if interrupted. FoundationDB aborts the operation
+if it detects a concurrent datastore mutation. Start a fresh history scan from
+the first page after repair to include recovered events.
 
 ## Observability
 

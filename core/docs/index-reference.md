@@ -100,6 +100,16 @@ Important:
 - part order matters
 - leading parts decide which scans can use the index efficiently
 
+Kotlin `Multiple(...)` writes a length-framed index descriptor. Use
+`MultipleV2` in YAML or JSON definitions to upgrade existing compound indexes.
+The descriptor changes the secondary index namespace and preserves the bytes
+of compound primary keys when the key parts themselves stay the same.
+
+Use `TypedBranch` in YAML or JSON for an index targeting a specific simple
+multi-type branch. Kotlin references such as `multi simpleAtType TypeA` select
+that descriptor automatically. The type discriminator gives each indexed
+branch a separate namespace. The stored property qualifiers keep their format.
+
 ## Search index building blocks
 
 These building blocks are different. They are about emitting search values, not about stable sort order.
@@ -127,6 +137,13 @@ Current split options:
 - `van der Waals`
 
 Use `Split` when one stored field should be searchable as multiple terms.
+
+The standalone index writes one row per distinct term. A Kotlin `Split(...)`
+uses the complete row format. For an existing YAML or JSON model definition,
+set `rowFormat` to `2` on its `Split` declaration. The changed index descriptor
+requests a rebuild from stored records and retained revisions on open. Enable
+schema comparison or advance the model version when it is checked by version
+alone. Open the upgraded model after stopping writers on the previous version.
 
 ### `AnyOf`
 

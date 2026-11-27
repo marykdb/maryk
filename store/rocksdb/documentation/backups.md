@@ -83,9 +83,11 @@ checksums and the embedded Maryk metadata, then restores the matching
 `MARYK_META.yml`. It does not switch the application or migrate its schema.
 Validate the recovered store before changing application configuration.
 
-A failed restore can leave a `.maryk-restore-incomplete` directory. Maryk refuses
-to open that destination. Discard it and retry into another absent path; do not
-remove the guard to bypass a failed restore.
+Maryk creates a sibling guard named `.<destination>-maryk-restore-incomplete`
+before creating the destination directory. It may also leave a
+`.maryk-restore-incomplete` directory inside the destination. Either guard
+blocks normal opening. After a failed restore, retry into another absent path.
+The guarded destination and its sibling guard can be discarded together.
 
 ## Check recovery and keep an off-device copy
 

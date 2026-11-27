@@ -24,12 +24,19 @@ The column family name is a compact byte array made of two parts: a single type 
 | Unique | 5 | Always |
 | Historic Table | 6 | `keepAllVersions = true` |
 | Historic Index | 7 | `keepAllVersions = true` |
-| Historic Unique | 8 | `keepAllVersions = true` |
+| Historical Unique (retired) | 8 | Legacy stores only |
 | Update History | 9 | `keepUpdateHistoryIndex = true` |
+| Replication Tombstone | 10 | Always |
+| Historical Unique | 11 | `keepAllVersions = true` |
 
 The model id is the `UInt` key from `dataModelsById` passed to `RocksDBDataStore.open`.
 
-For efficient scans, the `Table` and `HistoricTable` families use a fixed‑length prefix extractor sized to the model key. The historic families use a custom comparator so qualifiers sort before versions (see `VersionedComparator`).
+For efficient scans, the `Table` and `HistoricTable` families use a fixed‑length prefix extractor sized to the model key. The historical table and secondary index use a custom comparator so qualifiers sort before versions (see `VersionedComparator`).
+
+Historical secondary index values use an empty marker for an active entry,
+one byte `0` for a removal, and one byte `1` for a soft-deletion marker.
+Readers skip malformed markers before choosing the visible state at the
+requested revision.
 
 ## Model
 Stores the persisted model definition for the data.
@@ -73,7 +80,8 @@ Unique entries map a unique value (or composite) to exactly one record key.
 Stores all versions of values by appending the inverted version to the qualifier. Newest versions sort first.
 
 - `KEY` → `VERSION` – Creation version (also stored in historic).
-- `KEY || SOFT_DELETE_INDICATOR || inverted(VERSION)` → empty value (flag marker).
+- `KEY || SOFT_DELETE_INDICATOR || inverted(VERSION)` → one-byte deletion flag.
+- `KEY || 0x08 || inverted(VERSION)` → empty value (accepted replication revision with no field changes).
 - `KEY || QUALIFIER || inverted(VERSION)` → `VALUE`.
 
 ## Historic Index
@@ -82,20 +90,35 @@ Supports “as of” queries on indexes.
 - `INDEX_REF || VALUE_BYTES || KEY || inverted(VERSION)` → empty (set) or `[0x00]` (unset) marker.
   When an index value changes, the previous value is recorded as an `unset` at the same version.
 
-## Historic Unique
-Stores unique value history.
+## Historical Unique
 
-- `UNIQUE_REF || VALUE_BYTES || inverted(VERSION)` → `KEY` (set) or empty (unset tombstone).
+Historical unique ownership uses bytewise column family 11. Each key contains
+two separately framed components, the property reference and value or token,
+followed by the complemented eight-byte big-endian revision. Inside a
+component, `00 FF` encodes zero and `00 00` ends the component. A claim stores
+`01 | record key`. A release stores `00`.
 
-This enables resolving which key owned a unique value at or before a given version.
+On first history-enabled open of a legacy model, RocksDB rebuilds the column
+family from retained primary history under its exclusive database lock. It
+validates ownership transitions and compares the rebuilt final snapshot with the
+current primary record. Older releases could advance the latest revision for a
+replicated no-op without writing a history cell. Startup publishes the new metadata envelope and durable
+completion marker after verification, then drops the retired family. Interrupted
+builds restart from primary history. Use compatible source schemas and any keys needed to
+read sensitive records. Keep the original engine backup for rollback because
+the metadata version prevents older runtimes from opening the migrated store.
 
 ## Update History
 Supports model-wide update scans ordered by latest change.
 
-- `inverted(VERSION) || KEY` → empty
+- `inverted(VERSION) || KEY` → empty for an ordinary event or one byte `1` for a hard delete.
 
 `scanUpdates(order = null)` uses this family when `keepUpdateHistoryIndex = true`.
 Forward scan yields newest-first.
+
+A malformed marker cannot assert a hard delete. History reads reconstruct
+ordinary events from primary history. The newest-first object scan accepts a
+damaged marker only when the primary record's latest revision matches it.
 
 ## Opening storage format 2
 
@@ -107,9 +130,8 @@ Opening maintenance flags and clock/history backfills follow the
 [shared opening contract](../../shared/docs/storage-format-upgrades.md#opening-maintenance).
 
 The transaction revision nonce now uses a separate metadata key from receipt
-IDs. The formerly colliding transaction ID `revision` remains valid. Only an exact
-16-byte legacy nonce is moved; receipt-sized values at that key are preserved.
-
+IDs. The formerly colliding transaction ID `revision` remains valid. Opening conversion moves an exact 16-byte legacy nonce and preserves receipts at
+that key. A current-format store with an unconverted nonce requires recovery.
 ## Unique ownership and replication
 
 See [store behavior](../../shared/docs/store-behavior.md) for deletion, final unique

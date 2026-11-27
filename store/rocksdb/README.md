@@ -34,9 +34,8 @@ closes the store; otherwise, call `close()` when finished to release native reso
 
 The defaults retain history and use a shared 64 MiB cache, 10-bit Bloom filters,
 automatic index search for bytewise families, and LZ4/Zstandard compression.
-Existing stores remain readable; opening can run a required storage-format or
-schema migration. Read the [upgrade guidance](documentation/migrations.md#opening-existing-stores)
-before upgrading a deployed store.
+Opening a store can run an application schema migration or a supported
+[storage format upgrade](../shared/docs/storage-format-upgrades.md).
 
 ## Guides
 
@@ -46,6 +45,7 @@ before upgrading a deployed store.
 | Configure history, page revisions or use transactions | [History and transactions](documentation/history-and-transactions.md) |
 | Encrypt sensitive properties and manage key ownership | [Field encryption](documentation/encryption.md) |
 | Upgrade storage or migrate model definitions | [Migrations and upgrades](documentation/migrations.md) |
+| Check and repair missing secondary index entries | [Secondary index verification and repair](../shared/docs/migrations.md#secondary-index-verification-and-repair) |
 | Create and restore physical recovery backups | [RocksDB backups](documentation/backups.md) |
 | Transfer data between storage backends | [Portable backups](../shared/docs/backup-restore.md) |
 | Understand the implementation | [Architecture](documentation/architecture.md) and [storage layout](documentation/storage.md) |

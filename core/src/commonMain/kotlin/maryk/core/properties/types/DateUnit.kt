@@ -81,9 +81,9 @@ fun LocalDate.roundToDateUnit(dateUnit: DateUnit) = when (dateUnit) {
         LocalDate(year, newMonth, 1)
     }
     Years -> LocalDate(year, 1, 1)
-    Decades -> LocalDate(year - (year % 10), 1, 1)
-    Centuries -> LocalDate(year - (year % 100), 1, 1)
-    Millennia -> LocalDate(year - (year % 1000), 1, 1)
+    Decades -> LocalDate(year - year.mod(10), 1, 1)
+    Centuries -> LocalDate(year - year.mod(100), 1, 1)
+    Millennia -> LocalDate(year - year.mod(1000), 1, 1)
     else -> this // Else unit is lower and does not need rounding
 }
 

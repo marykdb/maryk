@@ -1,5 +1,6 @@
 package maryk.core.properties.types
 
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -36,6 +37,24 @@ class DecimalRoundingTest {
         }
         assertEquals("-0.666667", Decimal.parse("2").divideRounded(Decimal.parse("-3"), 6u).toString())
         assertEquals("333333333333333333333333.333333", Decimal.parse("1000000000000000000000000").divideRounded(Decimal.parse("3"), 6u).toString())
+    }
+
+    @Test
+    fun divisionMatchesNearestEvenRationalOracle() {
+        for (numerator in -19L..19L) {
+            for (denominator in (-12L..12L).filter { it != 0L }) {
+                for ((scale, units) in listOf(0u to 1L, 1u to 10L, 2u to 100L)) {
+                    val unscaled = numerator * units
+                    val approximate = unscaled / denominator
+                    val expected = (approximate - 1..approximate + 1).minWith(
+                        compareBy<Long> { abs(it * denominator - unscaled) }.thenBy { it and 1L },
+                    )
+                    val actual = Decimal.fromUnscaled(numerator, 0u).divideRounded(Decimal.fromUnscaled(denominator, 0u), scale)
+                    assertEquals(Decimal.fromUnscaled(expected, scale), actual, "$numerator / $denominator at scale $scale")
+                    assertEquals(scale, actual.scale)
+                }
+            }
+        }
     }
 
     @Test

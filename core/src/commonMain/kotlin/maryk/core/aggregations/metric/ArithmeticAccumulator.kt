@@ -6,12 +6,16 @@ import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.types.Decimal
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
+import maryk.lib.CompensatedDoubleSum
 
-/** Integral/decimal sums stay exact until division or conversion to the public result type. */
+/** Integral/decimal sums stay exact, and finite floating sums retain headroom for averaging. */
 internal class ArithmeticAccumulator<T : Comparable<T>>(private val definition: IsArithmeticDefinition<T>) {
+    private val numericType = (definition as? NumberDefinition<*>)?.type
+    private val floating = numericType == Float32 || numericType == Float64
     private val exact = definition is DecimalDefinition || definition is NumberDefinition<*> &&
-        definition.type != Float32 && definition.type != Float64
+        !floating
     private var exactSum: Decimal? = null
+    private var floatingSum: CompensatedDoubleSum? = null
     private var sum: T? = null
     var count = 0L
         private set
@@ -22,20 +26,33 @@ internal class ArithmeticAccumulator<T : Comparable<T>>(private val definition: 
             val decimal = if (definition is DecimalDefinition) (value as Decimal).rescaleExact(definition.scale)
                 else Decimal.fromUnscaled(value.toString(), 0u)
             exactSum = exactSum?.plus(decimal) ?: decimal
+        } else if (floating) {
+            val number = (value as Number).toDouble()
+            floatingSum?.add(number) ?: run { floatingSum = CompensatedDoubleSum(number) }
         } else {
             sum = sum?.let { definition.add(it, value) } ?: value
         }
         count++
     }
 
-    fun sum(): T? = if (exact) exactSum?.let(::result) else sum
+    fun sum(): T? = when {
+        exact -> exactSum?.let(::result)
+        floating -> floatingSum?.let { floatingResult(it.sum()) }
+        else -> sum
+    }
 
     fun average(): T? = if (exact) exactSum?.let {
         val average = if (definition is DecimalDefinition) {
             it.divideRounded(Decimal.fromUnscaled(count, 0u), definition.scale)
         } else it.divideAndRemainder(count).first
         result(average)
+    } else if (floating) {
+        floatingSum?.let { floatingResult(it.average(count)) }
     } else sum?.let { definition.average(it, count) }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun floatingResult(value: Double): T =
+        if (numericType == Float32) value.toFloat() as T else value as T
 
     @Suppress("UNCHECKED_CAST")
     private fun result(value: Decimal): T = when (definition) {

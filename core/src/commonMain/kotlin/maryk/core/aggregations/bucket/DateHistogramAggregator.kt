@@ -8,7 +8,7 @@ import maryk.core.properties.types.roundToDateUnit
 data class DateHistogramAggregator<T: Comparable<*>>(
     override val request: DateHistogram<T>
 ) : IsAggregator<T, DateHistogram<T>, DateHistogramResponse<T>> {
-    private var bucketAggregates = mutableListOf<BucketAggregator<T>>()
+    private val bucketAggregates = mutableMapOf<T, BucketAggregator<T>>()
 
     override fun aggregate(valueFetcher: ValueByPropertyReference<*>) {
         @Suppress("UNCHECKED_CAST")
@@ -17,25 +17,19 @@ data class DateHistogramAggregator<T: Comparable<*>>(
         if (value != null) {
             val roundedValue = value.roundToDateUnit(request.dateUnit)
 
-            @Suppress("UNCHECKED_CAST")
-            val index = bucketAggregates.binarySearch { it.key as Comparable<Any> compareTo roundedValue }
-            val bucket = if (index < 0) {
-                BucketAggregator(roundedValue, request.aggregations).also {
-                    bucketAggregates.add(index * -1 - 1, it)
-                }
-            } else {
-                bucketAggregates[index]
+            val bucket = bucketAggregates.getOrPut(roundedValue) {
+                BucketAggregator(roundedValue, request.aggregations)
             }
-
             bucket.aggregate(valueFetcher)
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
     override fun toResponse() =
         DateHistogramResponse(
             request.reference,
-            bucketAggregates.map { value ->
-                value.toResponse()
-            }
+            bucketAggregates.values.sortedWith { first, second ->
+                (first.key as Comparable<T>).compareTo(second.key)
+            }.map { it.toResponse() }
         )
 }

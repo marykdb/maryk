@@ -6,11 +6,32 @@ import maryk.core.aggregations.AggregationsResponse
 import maryk.core.aggregations.metric.Sum
 import maryk.core.aggregations.metric.SumResponse
 import maryk.core.properties.types.DateUnit.Hours
+import maryk.core.properties.types.DateUnit.Decades
+import maryk.core.properties.types.DateUnit.Centuries
+import maryk.core.properties.types.DateUnit.Millennia
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.expect
 
 class DateHistogramAggregatorTest {
+    @Test
+    fun bucketsBeforeYearZeroStartAtOrBeforeTheirDatesAndStaySorted() {
+        for ((unit, width) in listOf(Decades to 10, Centuries to 100, Millennia to 1000)) {
+            val histogram = DateHistogram(TestMarykModel.ref { dateTime }, dateUnit = unit).createAggregator()
+            for (year in listOf(1, -1, -width, -width - 1, 0)) {
+                histogram.aggregate { LocalDateTime(year, 6, 1, 0, 0) }
+            }
+            assertEquals(
+                listOf(
+                    Bucket(LocalDateTime(-2 * width, 1, 1, 0, 0), AggregationsResponse(emptyMap()), 1uL),
+                    Bucket(LocalDateTime(-width, 1, 1, 0, 0), AggregationsResponse(emptyMap()), 2uL),
+                    Bucket(LocalDateTime(0, 1, 1, 0, 0), AggregationsResponse(emptyMap()), 2uL),
+                ),
+                histogram.toResponse().buckets,
+            )
+        }
+    }
     @Test
     fun aggregate() {
         val dateHistogramAggregator = DateHistogram(

@@ -12,6 +12,7 @@ import maryk.core.properties.types.numeric.UInt64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 
 private object OverflowModel : RootDataModel<OverflowModel>() {
     val byte by number(1u, type = SInt8)
@@ -23,6 +24,64 @@ private object OverflowModel : RootDataModel<OverflowModel>() {
 }
 
 class AggregationOverflowTest {
+    @Test
+    fun cancellingLargeValuesPreservesTheSmallerContribution() {
+        val stats = StatsAggregator(Stats(OverflowModel.ref { double }))
+        listOf(1e16, 1.0, -1e16).forEach { value -> stats.aggregate { value } }
+        assertEquals(1.0, stats.toResponse().sum)
+        assertEquals(1.0 / 3, stats.toResponse().average)
+    }
+
+    @Test
+    fun finiteFloatingAveragesSurviveAnOutOfRangeSum() {
+        val floats = AverageAggregator(Average(OverflowModel.ref { float }))
+        val doubles = AverageAggregator(Average(OverflowModel.ref { double }))
+        repeat(2) {
+            floats.aggregate { Float.MAX_VALUE }
+            doubles.aggregate { Double.MAX_VALUE }
+        }
+        assertEquals(Float.MAX_VALUE, floats.toResponse().value)
+        assertEquals(Double.MAX_VALUE, doubles.toResponse().value)
+    }
+
+    @Test
+    fun meanOfIdenticalMaximumDoublesPreservesTheirValueAfterScaling() {
+        for (value in listOf(Double.MAX_VALUE, -Double.MAX_VALUE)) {
+            val average = AverageAggregator(Average(OverflowModel.ref { double }))
+            repeat(5) { average.aggregate { value } }
+            assertEquals(value, average.toResponse().value)
+        }
+    }
+
+    @Test
+    fun oppositeFiniteValuesCanRecoverAnOverflowedFloatingSum() {
+        val stats = StatsAggregator(Stats(OverflowModel.ref { double }))
+        listOf(Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE).forEach { value -> stats.aggregate { value } }
+        assertEquals(Double.MAX_VALUE, stats.toResponse().sum)
+        assertEquals(Double.MAX_VALUE / 3, assertNotNull(stats.toResponse().average), Double.MAX_VALUE * 1e-16)
+    }
+
+    @Test
+    fun subnormalContributionsSurviveScalingAndCancellation() {
+        for (scaleUpFirst in listOf(false, true)) {
+            val max = Double.MAX_VALUE
+            val tiny = Double.MIN_VALUE
+            val values = if (scaleUpFirst) listOf(max, max, tiny, -max, -max)
+                else listOf(max, tiny, max, -max, -max)
+            val sum = SumAggregator(Sum(OverflowModel.ref { double }))
+            values.forEach { value -> sum.aggregate { value } }
+            assertEquals(tiny, sum.toResponse().value)
+        }
+    }
+
+    @Test
+    fun scalingRemainderIsIncludedBeforeAveraging() {
+        val average = AverageAggregator(Average(OverflowModel.ref { double }))
+        val max = Double.MAX_VALUE
+        listOf(max, max, 7 * Double.MIN_VALUE, -max, -max).forEach { value -> average.aggregate { value } }
+        assertEquals(Double.MIN_VALUE, average.toResponse().value)
+    }
+
     @Test
     fun floatAveragesKeepFractionsWhenTheSumIsWhole() {
         val average = AverageAggregator(Average(OverflowModel.ref { float }))

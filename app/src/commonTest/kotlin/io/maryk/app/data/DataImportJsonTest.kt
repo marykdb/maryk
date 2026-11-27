@@ -10,7 +10,14 @@ import kotlin.test.assertEquals
 class DataImportJsonTest {
     @Test
     fun recognizesEmptyYamlCollectionAsNoRecords() {
-        assertEquals(emptyList(), splitYamlDocuments("[]\n"))
+        assertEquals(emptyList(), splitYamlDocuments("[]\n").toList())
+    }
+
+    @Test
+    fun yamlDocumentsPreserveTrailingScalarWhitespace() {
+        val first = "label: |+\n  first  \n\n"
+        val second = "label: |+\n  second  \n\n"
+        assertEquals(listOf(first, second), splitYamlDocuments("---\n$first---\n$second").toList())
     }
 
     @Test

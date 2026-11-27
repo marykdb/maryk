@@ -6,12 +6,14 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.requests.IsFlowRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.add
 import maryk.core.query.responses.AddResponse
+import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.IsDataResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
@@ -48,6 +50,7 @@ object DataImportHeapProbe {
             val values = HeapImportModel.create {
                 id with 1u
                 number with 1u
+                text with " retained 🐈 "
             }
             source.execute(HeapImportModel.add(values))
             exportRowDataToFolder(
@@ -59,15 +62,16 @@ object DataImportHeapProbe {
                 folder = folder.toString(),
             )
             val record = Files.readString(folder.resolve("${HeapImportModel.Meta.name}.1.json"))
+            val recordBytes = record.encodeToByteArray().size
             val path = folder.resolve("records.json")
             Files.newBufferedWriter(path).use { writer ->
                 writer.append('[')
                 var first = true
                 var written = 1L
-                while (written + record.length + 1 < 63L * 1024L * 1024L) {
+                while (written + recordBytes + 1 < 63L * 1024L * 1024L) {
                     if (!first) writer.append(',')
                     writer.append(record)
-                    written += record.length + if (first) 0 else 1
+                    written += recordBytes + if (first) 0 else 1
                     first = false
                 }
                 writer.append(']')
@@ -92,6 +96,7 @@ private object HeapImportModel : RootDataModel<HeapImportModel>(
 ) {
     val id by number(index = 1u, type = UInt32, final = true)
     val number by number(index = 2u, type = UInt32)
+    val text by string(index = 3u)
 }
 
 private object CountingDataStore : IsDataStore {
@@ -107,7 +112,9 @@ private object CountingDataStore : IsDataStore {
         request: RQ,
     ): RP {
         check((request as AddRequest<*>).objects.size <= 100)
-        return AddResponse(request.dataModel, emptyList()) as RP
+        return AddResponse(request.dataModel, checkNotNull(request.keysForObjects).map {
+            AddSuccess(it, 1uL, emptyList())
+        }) as RP
     }
 
     override suspend fun <DM : IsRootDataModel, RQ : IsFlowRequest<DM, RP>, RP : IsDataResponse<DM>> executeFlow(

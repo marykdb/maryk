@@ -1,6 +1,7 @@
 package io.maryk.app.data
 
 import kotlinx.coroutines.runBlocking
+import maryk.core.exceptions.RequestException
 import maryk.core.models.RootDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.asValues
@@ -11,18 +12,29 @@ import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.createRequestContext
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.scan
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
-import maryk.core.query.responses.updates.ProcessResponse
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.VersionedRestoreDataStore
+import maryk.json.JsonWriter
 import maryk.yaml.YamlWriter
 import java.nio.file.Files
 import kotlin.coroutines.cancellation.CancellationException
@@ -32,6 +44,121 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DataImportProtoScopeTest {
+    @Test
+    fun singleYamlImportRejectsExtraDocumentsBeforeWriting() = runBlocking {
+        val model = ProtoScopeModel
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        val target = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        val folder = Files.createTempDirectory("maryk-import-extra-document-")
+        try {
+            source.execute(model.add(model.create { id with 1u; number with 10u }, model.create { id with 2u; number with 20u }))
+            for (history in listOf(false, true)) {
+                exportModelDataToFolder(source, model, DataExportFormat.YAML, folder.toString(), includeVersionHistory = history)
+                val suffix = if (history) ".versions" else ""
+                val path = folder.resolve("${model.Meta.name}.data$suffix.yaml").toString()
+                val failure = assertFailsWith<IllegalArgumentException> {
+                    if (history) importVersionedDataFromFile(target, model, DataExportFormat.YAML, DataImportScope.SINGLE, path)
+                    else importDataFromFile(target, model, DataExportFormat.YAML, DataImportScope.SINGLE, path)
+                }
+                assertEquals("Expected a single YAML record", failure.message)
+                assertTrue(target.execute(model.scan(allowTableScan = true)).values.isEmpty())
+            }
+        } finally {
+            source.close()
+            target.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun currentRowImportRejectsFieldsMissingFromTheTargetModel() = runBlocking {
+        val sourceModel = AmbiguousProtoScopeModel
+        val targetModel = ProtoScopeModel
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to sourceModel))
+        val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to targetModel))
+        val folder = Files.createTempDirectory("maryk-import-unmapped-field-")
+        try {
+            source.execute(sourceModel.add(sourceModel.create { id with 7u; number with 42u; label with "retain me" }))
+            for (format in DataExportFormat.entries) {
+                exportModelDataToFolder(source, sourceModel, format, folder.toString())
+                val path = folder.resolve("${sourceModel.Meta.name}.data.${format.extension}")
+                val failure = assertFailsWith<Exception>(format.label) {
+                    importDataFromFile(target, targetModel, format, DataImportScope.MULTIPLE, path.toString())
+                }
+                assertTrue(generateSequence<Throwable>(failure) { it.cause }.any {
+                    it.message.orEmpty().contains("without data loss")
+                }, format.label)
+                assertTrue(target.execute(targetModel.scan(allowTableScan = true)).values.isEmpty(), format.label)
+            }
+        } finally {
+            source.close()
+            target.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun historyImportRejectsARecordWithoutCreationEvidence() = runBlocking {
+        val model = ProtoScopeModel
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        val path = Files.createTempFile("maryk-incomplete-history-", ".json")
+        try {
+            val key = model.key(model.create { id with 7u; number with 42u })
+            val incomplete = DataObjectVersionedChange<IsRootDataModel>(key, changes = listOf(
+                VersionedChanges(102uL, listOf(Change(model.id.ref() with 7u, model.number.ref() with 42u))),
+            ))
+            val context = model.createRequestContext()
+            Files.writeString(path, buildString {
+                DataObjectVersionedChange.Serializer.writeJson(
+                    DataObjectVersionedChange.asValues(incomplete, context),
+                    JsonWriter { append(it) },
+                    context,
+                )
+            })
+
+            assertFailsWith<RequestException> {
+                importVersionedDataFromFile(store, model, DataExportFormat.JSON, DataImportScope.SINGLE, path.toString())
+            }
+            assertTrue(store.execute(model.get(key)).values.isEmpty())
+        } finally {
+            store.close()
+            Files.deleteIfExists(path)
+        }
+    }
+
+    @Test
+    fun importingASoftDeletedRowPreservesDeletionOrFailsBeforeWriting() = runBlocking {
+        val model = ProtoScopeModel
+        val models = mapOf(1u to model)
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+        val values = model.create { id with 7u; number with 42u }
+        val key = model.key(values)
+        try {
+            source.processUpdate(UpdateResponse(model, AdditionUpdate(key, 10uL, 10uL, 0, true, values)))
+            for (format in DataExportFormat.entries) {
+                val destination = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+                val folder = Files.createTempDirectory("maryk-deleted-row-")
+                try {
+                    fun exportedPath() = Files.list(folder).use { it.findFirst().get().toString() }
+                    exportRowDataToFolder(source, model, key, "7", format, folder.toString())
+                    assertFailsWith<IllegalArgumentException> {
+                        importDataFromFile(destination, model, format, DataImportScope.SINGLE, exportedPath())
+                    }
+                    assertTrue(destination.execute(model.get(key, filterSoftDeleted = false)).values.isEmpty())
+                    Files.delete(folder.resolve(exportedPath()))
+                    exportRowDataToFolder(source, model, key, "7", format, folder.toString(), includeVersionHistory = true)
+                    assertEquals(ImportResult(1, 0), importVersionedDataFromFile(destination, model, format, DataImportScope.SINGLE, exportedPath()))
+                    assertTrue(destination.execute(model.get(key, filterSoftDeleted = false)).values.single().isDeleted)
+                } finally {
+                    destination.close()
+                    folder.toFile().deleteRecursively()
+                }
+            }
+        } finally {
+            source.close()
+        }
+    }
+
     @Test
     fun writeGuardRejectsCurrentAndVersionedImportsAfterPreflightForEveryFormat() = runBlocking {
         val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to ProtoScopeModel))
@@ -64,7 +191,7 @@ class DataImportProtoScopeTest {
     }
 
     @Test
-    fun versionedImportsUseProcessUpdateAndPreserveHistoryForEveryFormat() = runBlocking {
+    fun versionedImportsUseAtomicVersionGroupsAndPreserveHistoryForEveryFormat() = runBlocking {
         val source = InMemoryDataStore.open(
             keepAllVersions = true,
             dataModelsById = mapOf(1u to ProtoScopeModel),
@@ -78,7 +205,11 @@ class DataImportProtoScopeTest {
             val key = ProtoScopeModel.key(values)
             source.execute(ProtoScopeModel.add(values))
             source.execute(ProtoScopeModel.delete(key))
+            val deletion = source.execute(ProtoScopeModel.get(key, filterSoftDeleted = false)).values.single().lastVersion
+            val watermark = deletion + 2uL
+            source.processUpdate(UpdateResponse(ProtoScopeModel, ChangeUpdate(key, watermark, 0, emptyList())))
             val expectedHistory = loadCompleteChangesForKey(source, ProtoScopeModel, key)
+            assertEquals(watermark, expectedHistory?.changes?.last()?.version)
 
             DataExportFormat.entries.forEach { format ->
                 val destination = InMemoryDataStore.open(
@@ -86,17 +217,11 @@ class DataImportProtoScopeTest {
                     dataModelsById = mapOf(1u to ProtoScopeModel),
                 )
                 try {
-                    var updatesProcessed = 0
-                    val importStore = object : IsDataStore by destination {
-                        override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
-                            request: RQ,
-                        ): RP = error("Versioned imports must use processUpdate")
-
-                        override suspend fun <DM : IsRootDataModel> processUpdate(
-                            updateResponse: UpdateResponse<DM>,
-                        ): ProcessResponse<DM> {
-                            updatesProcessed += 1
-                            return destination.processUpdate(updateResponse)
+                    val restoredVersions = mutableListOf<ULong>()
+                    val importStore = object : IsDataStore by destination, VersionedRestoreDataStore by destination {
+                        override suspend fun restoreVersion(request: RestoreVersionRequest) {
+                            destination.restoreVersion(request)
+                            restoredVersions += request.version
                         }
                     }
                     exportModelDataToFolder(
@@ -119,7 +244,11 @@ class DataImportProtoScopeTest {
                         ),
                         format.label,
                     )
-                    assertEquals(1, updatesProcessed, format.label)
+                    destination.processUpdate(UpdateResponse(ProtoScopeModel,
+                        ChangeUpdate(key, watermark - 1uL, 0, listOf(Change(ProtoScopeModel.number.ref() with 73u)))))
+                    val restored = destination.execute(ProtoScopeModel.get(key, filterSoftDeleted = false)).values.single()
+                    assertEquals(42u to watermark, restored.values { number } to restored.lastVersion, format.label)
+                    assertEquals(expectedHistory?.changes?.map { it.version }, restoredVersions, format.label)
                     assertEquals(expectedHistory, loadCompleteChangesForKey(destination, ProtoScopeModel, key), format.label)
                 } finally {
                     destination.close()
@@ -132,7 +261,70 @@ class DataImportProtoScopeTest {
     }
 
     @Test
-    fun preservesPartialOutcomeWhenVersionedRecordApplicationFails() = runBlocking {
+    fun importsTheHighestAdmittedRecordRevision() = runBlocking {
+        val model = ProtoScopeModel
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        val folder = Files.createTempDirectory("maryk-history-exclusive-boundary-")
+        try {
+            val values = model.create { id with 17u; number with 90u }
+            val key = model.key(values)
+            val version = ULong.MAX_VALUE - 2uL
+            source.processUpdate(UpdateResponse(model, AdditionUpdate(key, version, version, 0, false, values)))
+            val original = source.execute(model.get(key, toVersion = version)).values
+            assertEquals(version, original.single().lastVersion)
+            for (format in DataExportFormat.entries) {
+                val destination = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+                try {
+                    exportModelDataToFolder(source, model, format, folder.toString(), includeVersionHistory = true, snapshotVersion = version)
+                    val path = folder.resolve("${model.Meta.name}.data.versions.${format.extension}")
+                    assertEquals(ImportResult(1, 0), importVersionedDataFromFile(
+                        destination, model, format, DataImportScope.MULTIPLE, path.toString(),
+                    ))
+                    assertEquals(original, destination.execute(model.get(key, toVersion = version)).values)
+                } finally {
+                    destination.close()
+                }
+            }
+        } finally {
+            source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancellationAfterDispatchDoesNotClaimSuccessOrDuplicateARecord() = runBlocking {
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to ProtoScopeModel))
+        val destination = InMemoryDataStore.open(dataModelsById = mapOf(1u to ProtoScopeModel))
+        val folder = Files.createTempDirectory("maryk-cancelled-import-")
+        try {
+            val values = ProtoScopeModel.create { id with 1u; number with 1u }
+            source.execute(ProtoScopeModel.add(values))
+            exportModelDataToFolder(source, ProtoScopeModel, DataExportFormat.JSON, folder = folder.toString())
+            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.json").toString()
+            val interrupted = object : IsDataStore by destination {
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    val response = destination.execute(request)
+                    if (request is AddRequest<*>) throw CancellationException("cancelled after commit")
+                    return response
+                }
+            }
+            assertFailsWith<CancellationException> {
+                importDataFromFile(interrupted, ProtoScopeModel, DataExportFormat.JSON, DataImportScope.MULTIPLE, path)
+            }
+            val original = destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values.single()
+            assertEquals(ProtoScopeModel.key(values), original.key)
+            assertEquals(ImportResult(imported = 0, failed = 1),
+                importDataFromFile(destination, ProtoScopeModel, DataExportFormat.JSON, DataImportScope.MULTIPLE, path))
+            assertEquals(listOf(original), destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values)
+        } finally {
+            source.close()
+            destination.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lostHistoryReplyReportsOnlyConfirmedCreations() = runBlocking {
         val source = InMemoryDataStore.open(
             keepAllVersions = true,
             dataModelsById = mapOf(1u to ProtoScopeModel),
@@ -143,18 +335,8 @@ class DataImportProtoScopeTest {
         )
         val folder = Files.createTempDirectory("maryk-import-versioned-partial-outcome-")
         try {
-            source.execute(
-                ProtoScopeModel.add(
-                    ProtoScopeModel.create {
-                        id with 1u
-                        number with 1u
-                    },
-                    ProtoScopeModel.create {
-                        id with 2u
-                        number with 2u
-                    },
-                ),
-            )
+            source.execute(ProtoScopeModel.add(ProtoScopeModel.create { id with 1u; number with 1u }))
+            source.execute(ProtoScopeModel.add(ProtoScopeModel.create { id with 2u; number with 2u }))
             exportModelDataToFolder(
                 dataStore = source,
                 model = ProtoScopeModel,
@@ -162,15 +344,13 @@ class DataImportProtoScopeTest {
                 folder = folder.toString(),
                 includeVersionHistory = true,
             )
-            val failingStore = object : IsDataStore by destination {
+            val failingStore = object : IsDataStore by destination, VersionedRestoreDataStore by destination {
                 var versionedUpdates = 0
 
-                override suspend fun <DM : IsRootDataModel> processUpdate(
-                    updateResponse: UpdateResponse<DM>,
-                ): ProcessResponse<DM> {
+                override suspend fun restoreVersion(request: RestoreVersionRequest) {
                     versionedUpdates += 1
-                    if (versionedUpdates == 2) throw IllegalStateException("second versioned record failed")
-                    return destination.processUpdate(updateResponse)
+                    destination.restoreVersion(request)
+                    if (versionedUpdates == 2) error("second version group reply lost")
                 }
             }
             val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.versions.json")
@@ -186,7 +366,8 @@ class DataImportProtoScopeTest {
             }
 
             assertEquals(ImportResult(imported = 1, failed = 0), failure.outcome)
-            assertEquals(1, destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values.size)
+            assertTrue(failure.outcomeUncertain)
+            assertEquals(2, destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values.size)
         } finally {
             source.close()
             destination.close()
@@ -195,7 +376,38 @@ class DataImportProtoScopeTest {
     }
 
     @Test
-    fun preservesPartialOutcomeWhenABatchFailsAfterEarlierBatchesImported() = runBlocking {
+    fun restoresUniqueValueTransferInSourceVersionOrder() = runBlocking {
+        val model = HistoryTransferModel
+        val models = mapOf(1u to model)
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+        val destination = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+        val folder = Files.createTempDirectory("maryk-import-unique-transfer-")
+        try {
+            val original = model.create { id with 2u; name with "shared" }
+            val next = model.create { id with 1u; name with "shared" }
+            source.execute(model.add(original))
+            source.execute(model.change(model.key(original).change(Change(model.name.ref() with "released"))))
+            source.execute(model.add(next))
+            exportModelDataToFolder(source, model, DataExportFormat.JSON, folder.toString(), includeVersionHistory = true)
+            val path = folder.resolve("${model.Meta.name}.data.versions.json")
+
+            assertEquals(ImportResult(2, 0), importVersionedDataFromFile(
+                destination, model, DataExportFormat.JSON, DataImportScope.MULTIPLE, path.toString(),
+            ))
+            assertEquals(listOf("shared", "released"), destination.execute(model.scan(allowTableScan = true)).values.map { it.values[model.name.ref()] })
+            for (values in listOf(original, next)) {
+                val key = model.key(values)
+                assertEquals(loadCompleteChangesForKey(source, model, key), loadCompleteChangesForKey(destination, model, key))
+            }
+        } finally {
+            source.close()
+            destination.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lostReplyReportsUnconfirmedBatchAndRetryKeepsRecordIdentity() = runBlocking {
         val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to ProtoScopeModel))
         val destination = InMemoryDataStore.open(dataModelsById = mapOf(1u to ProtoScopeModel))
         val folder = Files.createTempDirectory("maryk-import-partial-outcome-")
@@ -222,7 +434,10 @@ class DataImportProtoScopeTest {
                 ): RP {
                     if (request is AddRequest<*>) {
                         addCalls += 1
-                        if (addCalls == 2) throw IllegalStateException("second batch failed")
+                        if (addCalls == 2) {
+                            destination.execute<DM, RQ, RP>(request)
+                            throw IllegalStateException("second batch reply lost")
+                        }
                     }
                     return destination.execute(request)
                 }
@@ -240,7 +455,14 @@ class DataImportProtoScopeTest {
             }
 
             assertEquals(ImportResult(imported = 100, failed = 0), failure.outcome)
-            assertEquals(100, destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values.size)
+            assertTrue(failure.outcomeUncertain)
+            val beforeRetry = destination.execute(ProtoScopeModel.scan(allowTableScan = true, limit = 200u)).values
+            assertEquals(101, beforeRetry.size)
+            assertEquals(ImportResult(imported = 0, failed = 101), importDataFromFile(
+                dataStore = destination, model = ProtoScopeModel, format = DataExportFormat.JSON,
+                scope = DataImportScope.MULTIPLE, path = path.toString(),
+            ))
+            assertEquals(beforeRetry, destination.execute(ProtoScopeModel.scan(allowTableScan = true, limit = 200u)).values)
         } finally {
             source.close()
             destination.close()
@@ -701,6 +923,13 @@ private object ProtoScopeModel : RootDataModel<ProtoScopeModel>(
 ) {
     val id by number(index = 1u, type = UInt32, final = true)
     val number by number(index = 2u, type = UInt32)
+}
+
+private object HistoryTransferModel : RootDataModel<HistoryTransferModel>(
+    keyDefinition = { HistoryTransferModel.id.ref() },
+) {
+    val id by number(index = 1u, type = UInt32, final = true)
+    val name by string(index = 2u, unique = true)
 }
 
 private object AmbiguousProtoScopeModel : RootDataModel<AmbiguousProtoScopeModel>(

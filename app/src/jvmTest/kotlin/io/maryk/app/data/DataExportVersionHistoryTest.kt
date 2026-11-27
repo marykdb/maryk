@@ -2,6 +2,8 @@ package io.maryk.app.data
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runBlocking
+import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
@@ -10,7 +12,9 @@ import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
 import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.GetRequest
@@ -19,24 +23,281 @@ import maryk.core.query.requests.IsFlowRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.IsDataResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.ValuesResponse
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.ProcessResponse
+import maryk.datastore.shared.HistoryBackupCoverage
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.memory.InMemoryDataStore
+import maryk.datastore.rocksdb.RocksDBDataStore
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DataExportVersionHistoryTest {
+    @Test
+    fun pagedHistoryExportRejectsARecordThatLandsBehindTheCursor() = runBlocking {
+        checkPagedExportDuringReplication(history = true)
+    }
+
+    @Test
+    fun pagedCurrentExportRejectsARecordThatLandsBehindTheCursor() = runBlocking {
+        checkPagedExportDuringReplication(history = false)
+    }
+
+    @Test
+    fun pagedExportCanPublishWhenTheNewRecordIsAboveTheCutoff() = runBlocking {
+        checkPagedExportDuringReplication(history = true, aboveCutoff = true)
+    }
+
+    @Test
+    fun currentRowExportFailsWhenTheRecordDisappeared() = runBlocking {
+        val model = ExportHistoryModel
+        val folder = Files.createTempDirectory("maryk-export-missing-row-")
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        try {
+            val key = model.key(model.create { id with 12u; number with 42u })
+            val destination = folder.resolve("${model.Meta.name}.12.yaml")
+            Files.writeString(destination, "previous row export")
+            assertFailsWith<RequestException> {
+                exportRowDataToFolder(store, model, key, "12", DataExportFormat.YAML, folder.toString())
+            }
+            assertEquals("previous row export", Files.readString(destination))
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    private suspend fun checkPagedExportDuringReplication(history: Boolean, aboveCutoff: Boolean = false) {
+        val model = ExportHistoryModel
+        val folder = Files.createTempDirectory("maryk-export-late-record-")
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val records = (2u..252u).map { idValue -> model.create { id with idValue; number with idValue } }
+            val existing = source.execute(model.add(*records.toTypedArray())).statuses.map { it as AddSuccess }
+            val cutoff = existing.maxOf { it.version } + 1uL
+            val replicationVersion = if (aboveCutoff) cutoff + 1uL else cutoff
+            val late = model.create { id with 1u; number with 1u }
+            val key = model.key(late)
+            var injected = false
+            val store = object : IsDataStore by source {
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (request !is ScanRequest<*>) return source.execute(request)
+                    val page = source.execute(request)
+                    if (!injected) {
+                        injected = true
+                        assertEquals(existing.first().key, page.values.first().key)
+                        assertTrue(page.nextCursor != null)
+                        source.processUpdate(UpdateResponse(model, AdditionUpdate(key, replicationVersion, replicationVersion, 0, false, late)))
+                        assertEquals(replicationVersion, source.execute(model.get(key)).values.single().lastVersion)
+                    }
+                    return page as RP
+                }
+            }
+            val destination = folder.resolve(dataExportFileName(model, DataExportFormat.YAML, history))
+            Files.writeString(destination, "previous export")
+            if (aboveCutoff) {
+                exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), history, cutoff)
+                val exported = Files.readString(destination).lineSequence().map(String::trim).toList()
+                assertTrue("id: 252" in exported)
+                assertFalse("id: 1" in exported)
+            } else {
+                assertFailsWith<RequestException> {
+                    exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), history, cutoff)
+                }
+                assertEquals("previous export", Files.readString(destination))
+            }
+            assertTrue(injected)
+        } finally {
+            source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun historyExportExcludesARecordChangeAtTheCapturedBoundary() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-export-exclusive-boundary-")
+        val model = ExportHistoryModel
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val added = source.execute(model.add(model.create { id with 15u; number with 2u })).statuses.single() as AddSuccess
+            var boundary: ULong? = null
+            val store = object : SnapshotVersionProvider, IsDataStore by source {
+                override suspend fun captureSnapshotVersion(): ULong {
+                    val cutoff = source.captureSnapshotVersion()
+                    source.processUpdate(UpdateResponse(model, ChangeUpdate(
+                        added.key, cutoff, 0, listOf(Change(model.number.ref() with 3u)),
+                    )))
+                    assertEquals(cutoff, source.execute(model.get(added.key)).values.single().lastVersion)
+                    boundary = cutoff
+                    return cutoff
+                }
+            }
+            exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true)
+            val output = Files.readString(folder.resolve("${model.Meta.name}.data.versions.yaml"))
+            assertTrue(output.contains("version: ${added.version}"))
+            assertTrue(!output.contains("version: ${requireNotNull(boundary)}"), output)
+        } finally {
+            source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun historyModelExportChecksThatReadableRecordsAreCoveredByTheScan() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-export-missing-directory-")
+        val model = ExportHistoryModel
+        val delegate = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val added = delegate.execute(model.add(model.create { id with 15u; number with 2u })).statuses.single() as AddSuccess
+            var verifiedAt: ULong? = null
+            val store = object : HistoryBackupCoverage, IsDataStore by delegate {
+                override suspend fun verifyHistoryBackupCoverage(model: IsRootDataModel, toVersion: ULong) {
+                    verifiedAt = toVersion
+                    throw StorageException("Readable record missing from the scan")
+                }
+
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    val response = delegate.execute(request)
+                    if (request is ScanRequest<*>) return (response as ValuesResponse<DM>).copy(values = emptyList()) as RP
+                    return response
+                }
+            }
+            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            Files.writeString(destination, "previous export")
+            assertFailsWith<StorageException> {
+                exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true, added.version)
+            }
+            assertEquals(added.version, verifiedAt)
+            assertEquals("previous export", Files.readString(destination))
+        } finally {
+            delegate.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun versionedExportKeepsDenseAndSparseChangesAtTheSameRevision() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-export-sparse-history-")
+        val model = ExportHistoryModel
+        val store = RocksDBDataStore.open(
+            relativePath = folder.toString(),
+            keepAllVersions = true,
+            dataModelsById = mapOf(1u to model),
+        )
+        try {
+            val created = store.execute(model.add(model.create {
+                id with 13u
+                number with 0u
+            })).statuses.single() as AddSuccess
+            val key = created.key
+            val early = store.execute(model.change(key.change(Change(
+                model.number.ref() with 1u, model.sparse.ref() with 11u,
+            )))).statuses.single() as ChangeSuccess
+            val versions = mutableListOf(created.version, early.version)
+            for (n in 2u..1004u) {
+                val result = store.execute(model.change(key.change(Change(model.number.ref() with n))))
+                versions += (result.statuses.single() as ChangeSuccess).version
+            }
+            store.execute(model.delete(key))
+            val history = loadCompleteChangesForKey(store, model, key, versions.last())!!
+            assertEquals(versions, history.changes.map { it.version })
+            val earlyFields = history.changes[1].changes.filterIsInstance<Change>().flatMap { it.referenceValuePairs }
+            assertEquals(setOf(model.number.ref(), model.sparse.ref()), earlyFields.map { it.reference }.toSet())
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aDiscoveredRecordWithMissingHistoryFailsWithoutReplacingTheExport() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-export-missing-history-")
+        val model = ExportHistoryModel
+        val delegate = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            delegate.execute(model.add(model.create { id with 15u; number with 2u }))
+            val store = object : IsDataStore by delegate {
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (request is GetChangesRequest<*>) return ChangesResponse(request.dataModel, emptyList()) as RP
+                    return delegate.execute(request)
+                }
+            }
+            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            Files.writeString(destination, "previous export")
+            assertFailsWith<RequestException> {
+                exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true, ULong.MAX_VALUE)
+            }
+            assertEquals("previous export", Files.readString(destination))
+
+            val key = model.key(model.create { id with 15u; number with 2u })
+            val rowDestination = folder.resolve("${model.Meta.name}.15.versions.yaml")
+            Files.writeString(rowDestination, "previous row export")
+            assertFailsWith<RequestException> {
+                exportRowDataToFolder(store, model, key, "15", DataExportFormat.YAML, folder.toString(), true, ULong.MAX_VALUE)
+            }
+            assertEquals("previous row export", Files.readString(rowDestination))
+        } finally {
+            delegate.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun historyExportRejectsAMissingRevisionAtTheRequestedCutoff() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-export-cutoff-")
+        val model = ExportHistoryModel
+        val delegate = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val added = delegate.execute(model.add(model.create { id with 15u; number with 2u })).statuses.single() as AddSuccess
+            val cutoff = (delegate.execute(model.change(
+                added.key.change(Change(model.number.ref() with 3u)),
+            )).statuses.single() as ChangeSuccess).version
+            delegate.execute(model.change(added.key.change(Change(model.number.ref() with 4u))))
+            val missingRevision = object : IsDataStore by delegate {
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    val response = delegate.execute(request)
+                    if (request is GetChangesRequest<*>) {
+                        val history = response as ChangesResponse<ExportHistoryModel>
+                        return history.copy(changes = history.changes.map { record ->
+                            record.copy(changes = record.changes.filter { it.version != cutoff })
+                        }) as RP
+                    }
+                    return response
+                }
+            }
+            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            Files.writeString(destination, "previous export")
+            assertFailsWith<RequestException> {
+                exportModelDataToFolder(missingRevision, model, DataExportFormat.YAML, folder.toString(), true, cutoff)
+            }
+            assertEquals("previous export", Files.readString(destination))
+        } finally {
+            delegate.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun currentStateRowExportUsesExplicitVersionForEveryFormat() = runBlocking {
         val values = ExportHistoryModel.create {
@@ -121,6 +382,9 @@ class DataExportVersionHistoryTest {
             override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
                 request: RQ,
             ): RP {
+                if (request is GetRequest<*>) return ValuesResponse(
+                    ExportHistoryModel, listOf(ValuesWithMetaData(key, values, 77uL, 77uL, isDeleted = false)),
+                ) as RP
                 check(request is GetChangesRequest<*>)
                 requestedToVersion = request.toVersion
                 return ChangesResponse(
@@ -246,7 +510,7 @@ class DataExportVersionHistoryTest {
                 is GetRequest<*> -> ValuesResponse(
                     dataModel = request.dataModel,
                     values = listOf(
-                        ValuesWithMetaData(key, initialValues, 1uL, 1uL, isDeleted = false),
+                        ValuesWithMetaData(key, initialValues, 1uL, 1uL, isDeleted = true),
                     ) as List<ValuesWithMetaData<DM>>,
                 ) as RP
                 else -> throw NotImplementedError("Unexpected request: ${request::class.simpleName}")
@@ -266,9 +530,10 @@ class DataExportVersionHistoryTest {
 
         val history = loadCompleteChangesForKey(store, ExportHistoryModel, key)
 
+        assertTrue(ObjectSoftDeleteChange(true) in history!!.changes.first().changes)
         assertEquals(
             50u,
-            history!!.changes.first().changes
+            history.changes.first().changes
                 .filterIsInstance<Change>()
                 .flatMap { it.referenceValuePairs }
                 .single { it.reference == ExportHistoryModel.ref { number } }
@@ -298,6 +563,9 @@ class DataExportVersionHistoryTest {
             override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
                 request: RQ,
             ): RP {
+                if (request is GetRequest<*>) return ValuesResponse(
+                    ExportHistoryModel, listOf(ValuesWithMetaData(key, values, 1uL, 1uL, isDeleted = false)),
+                ) as RP
                 check(request is GetChangesRequest<*>)
                 requestedToVersion = request.toVersion
                 return ChangesResponse(
@@ -334,7 +602,7 @@ class DataExportVersionHistoryTest {
                 includeVersionHistory = true,
             )
 
-            assertEquals(123uL, requestedToVersion)
+            assertEquals(122uL, requestedToVersion)
         } finally {
             folder.toFile().deleteRecursively()
         }
@@ -442,6 +710,9 @@ class DataExportVersionHistoryTest {
                             values = scanValues,
                         ) as RP
                     }
+                    is GetRequest<*> -> ValuesResponse(
+                        ExportHistoryModel, listOf(ValuesWithMetaData(key, values, 1uL, 1uL, isDeleted = false)),
+                    ) as RP
                     is GetChangesRequest<*> -> {
                         @Suppress("UNCHECKED_CAST")
                         ChangesResponse(
@@ -503,6 +774,10 @@ class DataExportVersionHistoryTest {
             number with 42u
         }
         val key = ExportHistoryModel.key(values)
+        val updatedValues = ExportHistoryModel.create {
+            id with 7u
+            number with 43u
+        }
         val store = object : IsDataStore {
             override val dataModelsById: Map<UInt, IsRootDataModel> = mapOf(1u to ExportHistoryModel)
             override val dataModelIdsByString: Map<String, UInt> = mapOf(ExportHistoryModel.Meta.name to 1u)
@@ -523,39 +798,32 @@ class DataExportVersionHistoryTest {
                             values = listOf(
                                 ValuesWithMetaData(
                                     key = key,
-                                    values = values,
+                                    values = updatedValues,
                                     firstVersion = 1uL,
-                                    lastVersion = 1uL,
+                                    lastVersion = 2uL,
                                     isDeleted = false,
                                 )
                             ) as List<ValuesWithMetaData<DM>>,
                         ) as RP
                     }
+                    is GetRequest<*> -> {
+                        val atCreation = request.toVersion == 1uL
+                        val record = if (atCreation) ValuesWithMetaData(key, values, 1uL, 1uL, isDeleted = false)
+                            else ValuesWithMetaData(key, updatedValues, 1uL, 2uL, isDeleted = false)
+                        ValuesResponse(ExportHistoryModel, listOf(record)) as RP
+                    }
                     is GetChangesRequest<*> -> {
                         if (request.maxVersions > 1u) {
                             throw IllegalStateException("backend only accepts maxVersions=1")
                         }
-                        val version = when (request.fromVersion) {
-                            0uL -> 1uL
-                            2uL -> 2uL
-                            else -> null
-                        }
-                        @Suppress("UNCHECKED_CAST")
+                        val history = listOf(
+                            VersionedChanges(1uL, listOf(ObjectCreate)),
+                            VersionedChanges(2uL, listOf(Change(ExportHistoryModel.ref { number } with 43u))),
+                        )
+                        val boundary = request.toVersion ?: ULong.MAX_VALUE
                         ChangesResponse(
-                            dataModel = request.dataModel,
-                            changes = version?.let {
-                                listOf(
-                                    DataObjectVersionedChange(
-                                        key = key,
-                                        changes = listOf(
-                                            VersionedChanges(
-                                                version = it,
-                                                changes = listOf(ObjectCreate),
-                                            )
-                                        ),
-                                    )
-                                )
-                            }.orEmpty(),
+                            ExportHistoryModel,
+                            listOf(DataObjectVersionedChange(key, changes = history.filter { it.version <= boundary })),
                         ) as RP
                     }
                     else -> throw NotImplementedError("Unexpected request: ${request::class.simpleName}")
@@ -604,4 +872,5 @@ private object ExportHistoryModel : RootDataModel<ExportHistoryModel>(
 ) {
     val id by number(index = 1u, type = UInt32, final = true)
     val number by number(index = 2u, type = UInt32)
+    val sparse by number(index = 3u, type = UInt32, required = false)
 }

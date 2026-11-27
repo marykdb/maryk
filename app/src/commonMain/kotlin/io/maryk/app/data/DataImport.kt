@@ -1,5 +1,6 @@
 package io.maryk.app.data
 
+import maryk.core.exceptions.RequestException
 import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
@@ -29,16 +30,12 @@ import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.requests.add
-import maryk.core.query.responses.AddOrChangeResponse
-import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
-import maryk.core.query.responses.statuses.ChangeSuccess
-import maryk.core.query.responses.statuses.IsAddOrChangeResponseStatus
-import maryk.core.query.responses.statuses.IsAddResponseStatus
-import maryk.core.query.responses.updates.InitialChangesUpdate
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.pairs.IsReferenceValueOrNullPair
 import maryk.core.query.pairs.ReferenceNullPair
 import maryk.core.query.pairs.with
@@ -46,12 +43,20 @@ import maryk.core.values.ObjectValues
 import maryk.core.values.MutableValueItems
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.DataStoreBackupChunk
+import maryk.datastore.shared.DataStoreBackupManifest
+import maryk.datastore.shared.DataStoreBackupReader
+import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.VersionedRestoreDataStore
+import maryk.datastore.shared.requireSafeUpdateVersion
+import maryk.datastore.shared.restore
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.file.File
 import maryk.json.JsonReader
 import maryk.json.JsonToken
 import maryk.json.IsJsonLikeReader
 import maryk.core.yaml.MarykYamlReader
+import maryk.lib.bytes.decodeUtf8Strict
 
 enum class DataImportScope {
     SINGLE,
@@ -66,8 +71,11 @@ internal data class ImportResult(
 internal class ImportPartialFailure(
     val outcome: ImportResult,
     cause: Throwable,
+    val outcomeUncertain: Boolean = false,
 ) : IllegalStateException(
-    "Import stopped after ${outcome.imported} imported and ${outcome.failed} failed records: ${cause.message ?: cause::class.simpleName}",
+    "Import stopped after ${outcome.imported} confirmed imports and ${outcome.failed} rejected records." +
+        (if (outcomeUncertain) " The last write may have committed." else "") +
+        " ${cause.message ?: cause::class.simpleName}",
     cause,
 )
 
@@ -75,7 +83,26 @@ internal class ImportSnapshot private constructor(
     private val bytes: ByteArray,
 ) {
     internal fun bytes(): ByteArray = bytes
-    internal fun text(): String = bytes.decodeToString()
+    internal fun text(): String = bytes.decodeUtf8Strict()
+
+    internal fun jsonReader(): JsonReader {
+        var offset = 0
+        var chunk = ""
+        var position = 0
+        return JsonReader {
+            if (position == chunk.length) {
+                if (offset == bytes.size) return@JsonReader null
+                val boundary = minOf(offset + 16 * 1024, bytes.size)
+                var end = boundary
+                // Finish a character that straddles the buffer boundary.
+                while (end < bytes.size && end < boundary + 3 && (bytes[end].toInt() and 0xc0) == 0x80) end++
+                chunk = bytes.decodeUtf8Strict(offset, end)
+                offset = end
+                position = 0
+            }
+            chunk[position++]
+        }
+    }
 
     companion object {
         fun read(path: String): ImportSnapshot {
@@ -106,17 +133,27 @@ internal suspend fun importDataFromSnapshot(
     snapshot: ImportSnapshot,
     beforeWrite: () -> Unit = {},
 ): ImportResult {
-    val requestContext = model.createRequestContext()
+    val requestContext = model.createImportRequestContext()
     var imported = 0
     var failed = 0
+    var writeUnconfirmed = false
     val records = mutableListOf<Pair<Key<IsRootDataModel>, Values<IsRootDataModel>>>()
 
     suspend fun importBatch(batch: List<Pair<Key<IsRootDataModel>, Values<IsRootDataModel>>>) {
         beforeWrite()
+        writeUnconfirmed = true
         val response = dataStore.execute(model.add(*batch.toTypedArray()))
-        val (ok, errors) = countStatuses(response.statuses)
-        imported += ok
-        failed += errors
+        check(response.statuses.size == batch.size) { "Import received an incomplete batch response" }
+        for (status in response.statuses) {
+            when (status) {
+                is AddSuccess -> imported++
+                is ServerFail -> Unit
+                else -> failed++
+            }
+        }
+        val serverFailure = response.statuses.filterIsInstance<ServerFail<*>>().firstOrNull()
+        if (serverFailure != null) throw RequestException(serverFailure.reason)
+        writeUnconfirmed = false
     }
 
     suspend fun handleRecord(values: ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) {
@@ -139,7 +176,9 @@ internal suspend fun importDataFromSnapshot(
     }
 
     readRecords { values ->
-        ValuesWithMetaData(values)
+        require(!ValuesWithMetaData(values).isDeleted) {
+            "Current-row import would reactivate a soft-deleted record. Import its version history to retain its deletion state."
+        }
     }
     try {
         readRecords(::handleRecord)
@@ -147,7 +186,9 @@ internal suspend fun importDataFromSnapshot(
     } catch (e: Throwable) {
         e.rethrowIfFatal()
         val outcome = ImportResult(imported = imported, failed = failed)
-        if (outcome.imported > 0 || outcome.failed > 0) throw ImportPartialFailure(outcome, e)
+        if (writeUnconfirmed || outcome.imported > 0 || outcome.failed > 0) {
+            throw ImportPartialFailure(outcome, e, writeUnconfirmed)
+        }
         throw e
     }
     return ImportResult(imported = imported, failed = failed)
@@ -169,21 +210,9 @@ internal suspend fun importVersionedDataFromSnapshot(
     snapshot: ImportSnapshot,
     beforeWrite: () -> Unit = {},
 ): ImportResult {
-    val requestContext = model.createRequestContext()
+    val requestContext = model.createImportRequestContext()
     var imported = 0
-    var failed = 0
-
-    suspend fun handleRecord(values: ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) {
-        val record = DataObjectVersionedChange(values)
-        val normalized = normalizeVersionedRecord(model, record, requestContext)
-        beforeWrite()
-        val success = applyVersionedRecord(dataStore, model, normalized)
-        if (success) {
-            imported += 1
-        } else {
-            failed += 1
-        }
-    }
+    var writeUnconfirmed = false
 
     suspend fun readRecords(
         onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
@@ -195,18 +224,65 @@ internal suspend fun importVersionedDataFromSnapshot(
         }
     }
 
+    val recordsByCreationVersion = mutableMapOf<ULong, Int>()
+    var boundary = 0uL
     readRecords { values ->
-        normalizeVersionedRecord(model, DataObjectVersionedChange(values), requestContext)
+        val record = DataObjectVersionedChange(values)
+        require(record.changes.isNotEmpty()) { "Import record has no version history" }
+        val creation = record.changes.minBy { it.version }
+        if (ObjectCreate !in creation.changes) throw RequestException("Import record is missing its creation history")
+        val afterLastVersion = record.changes.maxOf { it.version }.also(::requireSafeUpdateVersion) + 1uL
+        boundary = maxOf(boundary, afterLastVersion)
+        val creationVersion = creation.version
+        recordsByCreationVersion[creationVersion] = recordsByCreationVersion.getOrElse(creationVersion) { 0 } + 1
+    }
+    if (recordsByCreationVersion.isEmpty()) return ImportResult(0, 0)
+
+    val target = dataStore as? VersionedRestoreDataStore
+        ?: error("This datastore does not support atomic history import")
+    val guardedStore = object : IsDataStore by dataStore, VersionedRestoreDataStore by target {
+        override suspend fun restoreVersion(request: RestoreVersionRequest) {
+            beforeWrite()
+            writeUnconfirmed = true
+            target.restoreVersion(request)
+            writeUnconfirmed = false
+            imported += recordsByCreationVersion.getOrElse(request.version) { 0 }
+        }
+    }
+    val modelName = model.Meta.name
+    val reader = object : DataStoreBackupReader {
+        override val manifest = DataStoreBackupManifest(
+            formatVersion = 3u,
+            snapshotVersion = boundary,
+            modelNames = listOf(modelName),
+            modelMajorVersions = mapOf(modelName to model.Meta.version.major),
+        )
+
+        override suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit) {
+            val batch = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
+            readRecords { values ->
+                batch += normalizeVersionedRecord(model, DataObjectVersionedChange(values), requestContext)
+                if (batch.size == IMPORT_BATCH_SIZE) {
+                    consumer(DataStoreBackupChunk(modelName, batch))
+                    batch.clear()
+                }
+            }
+            if (batch.isNotEmpty()) consumer(DataStoreBackupChunk(modelName, batch))
+        }
     }
     try {
-        readRecords(::handleRecord)
+        guardedStore.restore(reader)
     } catch (e: Throwable) {
         e.rethrowIfFatal()
-        val outcome = ImportResult(imported = imported, failed = failed)
-        if (outcome.imported > 0 || outcome.failed > 0) throw ImportPartialFailure(outcome, e)
+        if (writeUnconfirmed || imported > 0) throw ImportPartialFailure(ImportResult(imported, 0), e, writeUnconfirmed)
         throw e
     }
-    return ImportResult(imported = imported, failed = failed)
+    return ImportResult(imported, 0)
+}
+
+private fun IsRootDataModel.createImportRequestContext() = createRequestContext().also {
+    it.requireKnownJsonFields = true
+    it.rejectUnknownProtoBufFields = true
 }
 
 private const val IMPORT_BATCH_SIZE = 100
@@ -271,14 +347,12 @@ internal fun detectImportScope(
 ): DataImportScope {
     return when (format) {
         DataExportFormat.JSON -> {
-            val content = snapshot.text()
-            val first = content.firstNonWhitespaceChar()
-            if (first == '[') DataImportScope.MULTIPLE else DataImportScope.SINGLE
+            if (snapshot.jsonReader().nextToken() is JsonToken.StartArray) DataImportScope.MULTIPLE else DataImportScope.SINGLE
         }
         DataExportFormat.YAML -> {
             val content = snapshot.text()
             val docs = splitYamlDocuments(content)
-            if (docs.size > 1) DataImportScope.MULTIPLE else DataImportScope.SINGLE
+            if (docs.drop(1).any()) DataImportScope.MULTIPLE else DataImportScope.SINGLE
         }
         DataExportFormat.PROTO -> {
             val bytes = snapshot.bytes()
@@ -293,8 +367,7 @@ private suspend fun readJsonRecords(
     scope: DataImportScope,
     onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
 ) {
-    val content = snapshot.text()
-    val reader = jsonReader(content)
+    val reader = snapshot.jsonReader()
     when (scope) {
         DataImportScope.SINGLE -> {
             val values = ValuesWithMetaData.Serializer.readJson(reader, requestContext)
@@ -330,52 +403,23 @@ private suspend fun readYamlRecords(
     scope: DataImportScope,
     onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
 ) {
-    val content = snapshot.text()
-    when (scope) {
-        DataImportScope.SINGLE -> {
-            var read = false
-            forEachYamlDocument(content) { document ->
-                if (!read) {
-                    val reader = MarykYamlReader(document)
-                    onRecord(ValuesWithMetaData.Serializer.readJson(reader, requestContext))
-                    ensureYamlDocumentEnded(reader)
-                    read = true
-                }
-            }
-        }
-        DataImportScope.MULTIPLE -> {
-            forEachYamlDocument(content) { document ->
-                val reader = MarykYamlReader(document)
-                onRecord(ValuesWithMetaData.Serializer.readJson(reader, requestContext))
-                ensureYamlDocumentEnded(reader)
-            }
-        }
+    forEachYamlDocument(snapshot.text(), scope) { reader ->
+        val record = ValuesWithMetaData.Serializer.readJson(reader, requestContext)
+        ensureYamlDocumentEnded(reader)
+        onRecord(record)
     }
 }
 
-internal fun splitYamlDocuments(content: String): List<String> {
-    val trimmed = content.trim()
-    if (trimmed.isEmpty() || trimmed == "[]") return emptyList()
-    val raw = trimmed.split(Regex("(?m)^---\\s*$"))
-    return raw.map { it.trim() }.filter { it.isNotEmpty() }
-}
+private val yamlDocumentStartMarker = Regex("(?m)^---[ \\t]*(?:\\r?\\n|$)")
 
-private suspend fun forEachYamlDocument(content: String, onDocument: suspend (String) -> Unit) {
-    val trimmed = content.trim()
-    if (trimmed.isEmpty() || trimmed == "[]") return
-    var start = 0
-    for (separator in Regex("(?m)^---\\s*$").findAll(trimmed)) {
-        val document = trimmed.substring(start, separator.range.first).trim()
-        if (document.isNotEmpty()) {
-            ensureYamlDocumentTerminatedAtEnd(document)
-            onDocument(document)
-        }
-        start = separator.range.last + 1
-    }
-    val document = trimmed.substring(start).trim()
-    if (document.isNotEmpty()) {
+internal fun splitYamlDocuments(content: String): Sequence<String> =
+    if (content.trim() == "[]") emptySequence() else yamlDocumentStartMarker.splitToSequence(content).filterNot(String::isBlank)
+
+private suspend fun forEachYamlDocument(content: String, scope: DataImportScope, onDocument: suspend (IsJsonLikeReader) -> Unit) {
+    for ((index, document) in splitYamlDocuments(content).withIndex()) {
+        require(scope == DataImportScope.MULTIPLE || index == 0) { "Expected a single YAML record" }
         ensureYamlDocumentTerminatedAtEnd(document)
-        onDocument(document)
+        onDocument(MarykYamlReader(document))
     }
 }
 
@@ -437,8 +481,7 @@ private suspend fun readVersionedJsonRecords(
     scope: DataImportScope,
     onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
 ) {
-    val content = snapshot.text()
-    val reader = jsonReader(content)
+    val reader = snapshot.jsonReader()
     when (scope) {
         DataImportScope.SINGLE -> {
             val values = DataObjectVersionedChange.Serializer.readJson(reader, requestContext)
@@ -474,26 +517,10 @@ private suspend fun readVersionedYamlRecords(
     scope: DataImportScope,
     onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
 ) {
-    val content = snapshot.text()
-    when (scope) {
-        DataImportScope.SINGLE -> {
-            var read = false
-            forEachYamlDocument(content) { document ->
-                if (!read) {
-                    val reader = MarykYamlReader(document)
-                    onRecord(DataObjectVersionedChange.Serializer.readJson(reader, requestContext))
-                    ensureYamlDocumentEnded(reader)
-                    read = true
-                }
-            }
-        }
-        DataImportScope.MULTIPLE -> {
-            forEachYamlDocument(content) { document ->
-                val reader = MarykYamlReader(document)
-                onRecord(DataObjectVersionedChange.Serializer.readJson(reader, requestContext))
-                ensureYamlDocumentEnded(reader)
-            }
-        }
+    forEachYamlDocument(snapshot.text(), scope) { reader ->
+        val record = DataObjectVersionedChange.Serializer.readJson(reader, requestContext)
+        ensureYamlDocumentEnded(reader)
+        onRecord(record)
     }
 }
 
@@ -556,15 +583,9 @@ private fun ensureYamlDocumentEnded(reader: IsJsonLikeReader) {
     }
 }
 
-private fun jsonReader(content: String): JsonReader {
-    val iterator = content.iterator()
-    return JsonReader { if (iterator.hasNext()) iterator.nextChar() else null }
-}
-
 private fun detectVersionedJson(snapshot: ImportSnapshot, requestContext: RequestContext): Boolean {
-    val content = snapshot.text()
     return runCatching {
-        val reader = jsonReader(content)
+        val reader = snapshot.jsonReader()
         when (reader.nextToken()) {
             is JsonToken.StartArray -> when (reader.nextToken()) {
                 is JsonToken.EndArray -> false
@@ -698,18 +719,6 @@ private fun validateVersionedProtoRecord(
     DataObjectVersionedChange(values)
 }
 
-private suspend fun applyVersionedRecord(
-    dataStore: IsDataStore,
-    model: IsRootDataModel,
-    record: DataObjectVersionedChange<IsRootDataModel>,
-): Boolean {
-    val lastVersion = record.changes.maxOfOrNull { it.version } ?: return false
-    val update = InitialChangesUpdate(lastVersion, listOf(record))
-    val response = dataStore.processUpdate(UpdateResponse(model, update))
-    val result = response.result as? AddOrChangeResponse<IsRootDataModel> ?: return false
-    return result.statuses.all { it.isSuccessStatus() }
-}
-
 private fun normalizeVersionedRecord(
     model: IsRootDataModel,
     record: DataObjectVersionedChange<IsRootDataModel>,
@@ -728,6 +737,7 @@ private fun normalizeVersionedRecord(
                 buildList {
                     add(ObjectCreate)
                     firstChange?.let { add(it) }
+                    first.changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.let { add(it) }
                 }
             )
         )
@@ -982,19 +992,6 @@ private data class EmbeddedBuffer(
     val dataModel: IsValuesDataModel,
     val items: MutableValueItems,
 )
-
-private fun countStatuses(statuses: List<IsAddResponseStatus<IsRootDataModel>>): Pair<Int, Int> {
-    var ok = 0
-    var failed = 0
-    statuses.forEach { status ->
-        if (status is AddSuccess) ok += 1 else failed += 1
-    }
-    return ok to failed
-}
-
-private fun IsAddOrChangeResponseStatus<IsRootDataModel>.isSuccessStatus(): Boolean {
-    return this is AddSuccess || this is ChangeSuccess
-}
 
 private data class VarIntRead(
     val value: Int,

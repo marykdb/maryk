@@ -171,13 +171,27 @@ The form editor provides:
     row/model/all history exports and model/all current-state exports capture a
     point-in-time version before paging. Otherwise the app refuses a
     point-in-time export.
-  - Version-history exports include soft-deleted records and their deletion
-    changes.
-  - Without historical retention, current-state export remains available, but
-    concurrent writes can appear across pages.
+  - Version-history exports include soft-deleted records, deletion changes, and
+    retained replication revisions with no field changes.
+  - Live model and all-data exports stop and require a retry if the transaction
+    revision changes during capture. For a fixed historical cutoff, or when no
+    transaction revision is available, the export rechecks the record identities
+    and exported contents before publishing. A failed verification leaves the
+    previous export available.
 - Data import:
   - Auto-detect format/scope.
   - Expects Maryk export structures (metadata + versioned changes where applicable).
+  - Rejects fields absent from the target schema before writing any records.
+  - History imports require an empty target model in a store that retains full
+    history and supports atomic version restore. Each record must start with its
+    creation revision. The app replays all records in the file in source-version
+    order. Each file covers one model. Use a portable datastore backup to retain
+    the atomic grouping of changes across models.
+  - Models with incrementing maps require portable history backup and restore.
+    Portable history backup preserves allocation history for IDs issued and
+    removed within one revision.
+  - To import a soft-deleted row, export and import its version history. Current-row
+    import rejects soft-deleted inputs before writing.
 
 ## Shortcuts
 

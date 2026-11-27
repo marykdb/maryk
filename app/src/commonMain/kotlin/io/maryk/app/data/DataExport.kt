@@ -2,27 +2,28 @@ package io.maryk.app.data
 
 import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.exceptions.RequestException
+import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.asValues
+import maryk.core.models.graph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.Bytes
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IsChange
-import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.requests.get
-import maryk.core.query.requests.getChanges
-import maryk.core.query.requests.scan
-import maryk.core.query.requests.ScanCursor
 import maryk.core.protobuf.WriteCache
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RecordInventoryCapture
 import maryk.datastore.shared.DEFAULT_HISTORY_VERSIONS_PER_RECORD
 import maryk.datastore.shared.captureSnapshotVersion
-import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.readCompleteRecordHistory
+import maryk.datastore.shared.verifyBackupHistoryAtCutoff
+import maryk.datastore.shared.withVerifiedRecordInventory
+import maryk.datastore.shared.readVerifiedExportRecord
 import maryk.file.File
 import maryk.file.publishManagedRevisionStreaming
 import maryk.json.JsonWriter
@@ -46,6 +47,18 @@ internal fun DataExportFormat.extensionsForImport(): List<String> = when (this) 
     DataExportFormat.PROTO -> listOf("proto")
 }
 
+private fun requirePortableHistoryForAllocations(model: IsRootDataModel) {
+    if (model.hasLegacyIncrementingMapStorage()) {
+        throw RequestException("Use portable history backup to preserve incrementing-map allocation history for ${model.Meta.name}")
+    }
+}
+
+private suspend fun IsDataStore.captureExportReadVersion(): ULong {
+    val boundary = captureSnapshotVersion()
+    if (boundary == 0uL) throw RequestException("The export snapshot has no inclusive read version")
+    return boundary - 1uL
+}
+
 internal suspend fun exportRowDataToFolder(
     dataStore: IsDataStore,
     model: IsRootDataModel,
@@ -57,23 +70,32 @@ internal suspend fun exportRowDataToFolder(
     toVersion: ULong? = null,
 ) {
     if (includeVersionHistory) {
-        val snapshotVersion = toVersion ?: dataStore.captureSnapshotVersion()
+        requirePortableHistoryForAllocations(model)
+        val snapshotVersion = toVersion ?: dataStore.captureExportReadVersion()
         val requestContext = buildRequestContext(model)
-        val change = loadFullChangesForKey(dataStore, model, key, snapshotVersion) ?: return
+        val bytes = dataStore.readVerifiedExportRecord {
+            val change = loadFullChangesForKey(dataStore, model, key, snapshotVersion)
+                ?: throw RequestException("No history found for the requested ${model.Meta.name} record")
+            when (format) {
+                DataExportFormat.JSON -> serializeVersionedToJson(change, requestContext).encodeToByteArray()
+                DataExportFormat.YAML -> serializeVersionedToYaml(change, requestContext).encodeToByteArray()
+                DataExportFormat.PROTO -> serializeVersionedToProto(change, requestContext)
+            }
+        }
         val fileName = buildRowFileName(model.Meta.name, keyText, format, "versions")
         val path = joinExportPath(folder, fileName)
         exportToTemporaryPath(path) { temporaryPath ->
-            when (format) {
-                DataExportFormat.JSON -> File.writeText(temporaryPath, serializeVersionedToJson(change, requestContext))
-                DataExportFormat.YAML -> File.writeText(temporaryPath, serializeVersionedToYaml(change, requestContext))
-                DataExportFormat.PROTO -> File.writeBytes(temporaryPath, serializeVersionedToProto(change, requestContext))
-            }
+            File.writeBytes(temporaryPath, bytes)
         }
     } else {
         val response = dataStore.execute(
             model.get(key, toVersion = toVersion, filterSoftDeleted = false)
         )
-        val record = response.values.firstOrNull() ?: return
+        val record = response.values.singleOrNull()
+            ?: throw RequestException("Expected one ${model.Meta.name} record for export")
+        if (response.dataModel != model || record.key != key) {
+            throw RequestException("Export response did not match the requested ${model.Meta.name} record")
+        }
         val fileName = buildRowFileName(model.Meta.name, keyText, format)
         val path = joinExportPath(folder, fileName)
         val requestContext = buildRequestContext(model)
@@ -94,71 +116,12 @@ internal suspend fun exportModelDataToFolder(
     folder: String,
     includeVersionHistory: Boolean = false,
     snapshotVersion: ULong? = null,
-    fileNameOverride: String? = null,
 ) {
-    val effectiveSnapshotVersion = snapshotVersion ?: if (dataStore.keepAllVersions) {
-        dataStore.captureSnapshotVersion()
-    } else {
-        null
-    }
-    if (includeVersionHistory) {
-        exportModelVersionedDataToFolder(dataStore, model, format, folder, effectiveSnapshotVersion, fileNameOverride)
-    } else {
-        val requestContext = buildRequestContext(model)
-        val fileName = fileNameOverride ?: buildModelFileName(model.Meta.name, format)
-        val path = joinExportPath(folder, fileName)
-        exportToTemporaryPath(path) { temporaryPath ->
-            writeBufferedFile(temporaryPath) { append ->
-                val batchSize = 250u
-                var cursor: ScanCursor? = null
-                var hasAny = false
-                var jsonFirst = true
-
-                if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
-
-                while (true) {
-                    val response = dataStore.execute(
-                        model.scan(
-                            cursor = cursor,
-                            limit = batchSize,
-                            toVersion = effectiveSnapshotVersion,
-                            filterSoftDeleted = true,
-                            allowTableScan = true,
-                        )
-                    )
-                    if (response.values.isEmpty()) break
-                    response.values.forEach { record ->
-                        when (format) {
-                            DataExportFormat.JSON -> {
-                                val json = serializeRecordToJson(record, requestContext)
-                                val prefix = if (jsonFirst) "" else ",\n"
-                                append((prefix + json).encodeToByteArray())
-                                jsonFirst = false
-                            }
-                            DataExportFormat.YAML -> {
-                                val yaml = serializeRecordToYaml(record, requestContext)
-                                val prefix = if (hasAny) "\n---\n" else "---\n"
-                                append((prefix + yaml).encodeToByteArray())
-                            }
-                            DataExportFormat.PROTO -> {
-                                val bytes = serializeRecordToProto(record, requestContext)
-                                append(bytes.size.toVarBytes())
-                                append(bytes)
-                            }
-                        }
-                        hasAny = true
-                    }
-                    cursor = response.nextCursor ?: break
-                }
-
-                when (format) {
-                    DataExportFormat.JSON -> append("\n]\n".encodeToByteArray())
-                    DataExportFormat.YAML -> {
-                        append((if (hasAny) "\n" else "[]\n").encodeToByteArray())
-                    }
-                    DataExportFormat.PROTO -> Unit
-                }
-            }
+    val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions }?.captureExportReadVersion()
+    val fileName = dataExportFileName(model, format, includeVersionHistory)
+    exportToTemporaryPath(joinExportPath(folder, fileName)) { temporaryPath ->
+        dataStore.withVerifiedRecordInventory {
+            writeModelData(dataStore, model, format, temporaryPath, includeVersionHistory, readVersion)
         }
     }
 }
@@ -173,18 +136,15 @@ internal suspend fun exportAllDataToManagedRevision(
 ) {
     val exportModels = models.toList()
     val fileNames = dataExportFileNames(exportModels.map { it.Meta.name }, format, includeVersionHistory)
+    val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions && exportModels.isNotEmpty() }
+        ?.captureExportReadVersion()
     publishManagedRevisionStreaming(folder) {
-        exportModels.forEach { model ->
-            val fileName = fileNames.getValue(model.Meta.name)
-            exportModelDataToFolder(
-                dataStore = dataStore,
-                model = model,
-                format = format,
-                folder = path(fileName).substringBeforeLast('/'),
-                includeVersionHistory = includeVersionHistory,
-                snapshotVersion = snapshotVersion,
-                fileNameOverride = fileName,
-            )
+        val staging = this
+        dataStore.withVerifiedRecordInventory {
+            for (model in exportModels) {
+                val fileName = fileNames.getValue(model.Meta.name)
+                writeModelData(dataStore, model, format, staging.path(fileName), includeVersionHistory, readVersion)
+            }
         }
     }
 }
@@ -263,69 +223,68 @@ internal fun dataExportFileNames(
     buildModelFileName(modelName, format, if (includeVersionHistory) "versions" else null)
 }
 
-private suspend fun exportModelVersionedDataToFolder(
+private suspend fun RecordInventoryCapture.writeModelData(
     dataStore: IsDataStore,
     model: IsRootDataModel,
     format: DataExportFormat,
-    folder: String,
-    snapshotVersion: ULong?,
-    fileNameOverride: String?,
+    path: String,
+    includeVersionHistory: Boolean,
+    readVersion: ULong?,
 ) {
+    if (includeVersionHistory) {
+        requirePortableHistoryForAllocations(model)
+        if (readVersion != null && dataStore.keepAllVersions) verifyHistoryCoverage(model, readVersion)
+    }
+    val selection = if (includeVersionHistory) model.graph { emptyList() } else null
     val requestContext = buildRequestContext(model)
-    val fileName = fileNameOverride ?: buildModelFileName(model.Meta.name, format, "versions")
-    val path = joinExportPath(folder, fileName)
-    exportToTemporaryPath(path) { temporaryPath ->
-        writeBufferedFile(temporaryPath) { append ->
-            val batchSize = 250u
-            var cursor: ScanCursor? = null
-            var hasAny = false
-            var jsonFirst = true
+    writeBufferedFile(path) { append ->
+        var hasAny = false
+        if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
 
-            if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
-
-            while (true) {
-                val response = dataStore.execute(
-                    model.scan(
-                        cursor = cursor,
-                        limit = batchSize,
-                        toVersion = snapshotVersion,
-                        filterSoftDeleted = false,
-                        allowTableScan = true,
-                    )
-                )
-                if (response.values.isEmpty()) break
-                response.values.forEach { record ->
-                    val change = loadFullChangesForKey(dataStore, model, record.key, snapshotVersion) ?: return@forEach
-                    when (format) {
-                        DataExportFormat.JSON -> {
-                            val json = serializeVersionedToJson(change, requestContext)
-                            val prefix = if (jsonFirst) "" else ",\n"
-                            append((prefix + json).encodeToByteArray())
-                            jsonFirst = false
-                        }
-                        DataExportFormat.YAML -> {
-                            val yaml = serializeVersionedToYaml(change, requestContext)
-                            val prefix = if (hasAny) "\n---\n" else "---\n"
-                            append((prefix + yaml).encodeToByteArray())
-                        }
-                        DataExportFormat.PROTO -> {
-                            val bytes = serializeVersionedToProto(change, requestContext)
-                            append(bytes.size.toVarBytes())
-                            append(bytes)
-                        }
+        scanWithEvidence(model, readVersion, batchSize = 250u, filterSoftDeleted = !includeVersionHistory, select = selection,
+            materialize = { record ->
+                val change = if (includeVersionHistory) {
+                    val history = loadFullChangesForKey(dataStore, model, record.key, readVersion)
+                        ?: throw RequestException("Discovered export record is missing its history")
+                    if (history.changes.firstOrNull()?.version != record.firstVersion) {
+                        throw RequestException("Export record creation version differs from the scanned record")
                     }
-                    hasAny = true
-                }
-                cursor = response.nextCursor ?: break
-            }
+                    history
+                } else null
 
-            when (format) {
-                DataExportFormat.JSON -> append("\n]\n".encodeToByteArray())
-                DataExportFormat.YAML -> {
-                    append((if (hasAny) "\n" else "[]\n").encodeToByteArray())
+                when (format) {
+                    DataExportFormat.JSON -> {
+                        val json = if (change == null) serializeRecordToJson(record, requestContext)
+                            else serializeVersionedToJson(change, requestContext)
+                        json.encodeToByteArray()
+                    }
+                    DataExportFormat.YAML -> {
+                        val yaml = if (change == null) serializeRecordToYaml(record, requestContext)
+                            else serializeVersionedToYaml(change, requestContext)
+                        yaml.encodeToByteArray()
+                    }
+                    DataExportFormat.PROTO -> {
+                        if (change == null) serializeRecordToProto(record, requestContext)
+                            else serializeVersionedToProto(change, requestContext)
+                    }
                 }
-                DataExportFormat.PROTO -> Unit
-            }
+            },
+            encodeEvidence = { it },
+            consumeRecord = { bytes ->
+                when (format) {
+                    DataExportFormat.JSON -> if (hasAny) append(",\n".encodeToByteArray())
+                    DataExportFormat.YAML -> append((if (hasAny) "\n---\n" else "---\n").encodeToByteArray())
+                    DataExportFormat.PROTO -> append(bytes.size.toVarBytes())
+                }
+                append(bytes)
+                hasAny = true
+            },
+        )
+
+        when (format) {
+            DataExportFormat.JSON -> append("\n]\n".encodeToByteArray())
+            DataExportFormat.YAML -> append((if (hasAny) "\n" else "[]\n").encodeToByteArray())
+            DataExportFormat.PROTO -> Unit
         }
     }
 }
@@ -350,8 +309,9 @@ private suspend fun loadFullChangesForKey(
     toVersion: ULong? = null,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     val complete = loadCompleteChangesForKey(dataStore, model, key, toVersion) ?: return null
-    return complete.copy(
-        changes = complete.changes.mapNotNull(::sanitizeVersionedChanges),
+    val verified = dataStore.verifyBackupHistoryAtCutoff(model, complete, toVersion)
+    return verified.copy(
+        changes = verified.changes.mapNotNull(::sanitizeVersionedChanges),
     )
 }
 
@@ -361,127 +321,11 @@ internal suspend fun loadCompleteChangesForKey(
     key: Key<IsRootDataModel>,
     toVersion: ULong? = null,
     maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
-): DataObjectVersionedChange<IsRootDataModel>? {
-    require(maxHistoryVersions > 0u) { "Export history limit must be at least 1" }
-    val changesByVersion = mutableMapOf<ULong, VersionedChanges>()
-    var sortingKey: Bytes? = null
-    var upperVersion = toVersion
-    while (true) {
-        val response = try {
-            dataStore.execute(
-                model.getChanges(
-                    key,
-                    toVersion = upperVersion,
-                    maxVersions = HISTORY_PAGE_SIZE,
-                    filterSoftDeleted = false,
-                )
-            )
-        } catch (error: Throwable) {
-            error.rethrowIfFatal()
-            return loadCompleteChangesForwardOneAtATime(dataStore, model, key, toVersion, maxHistoryVersions)
-        }
-        val entry = response.changes.firstOrNull() ?: break
-        if (sortingKey == null) sortingKey = entry.sortingKey
-        if (entry.changes.isEmpty()) break
-        val previousSize = changesByVersion.size
-        entry.changes.forEach {
-            changesByVersion[it.version] = it
-            if (changesByVersion.size.toUInt() > maxHistoryVersions) {
-                throw RequestException(
-                    "Export record history exceeds the configured limit of $maxHistoryVersions versions"
-                )
-            }
-        }
-        val nonCreationChanges = entry.changes.filterNot { ObjectCreate in it.changes }
-        if (nonCreationChanges.size < HISTORY_PAGE_SIZE.toInt()) break
-
-        val oldestVersion = nonCreationChanges.first().version
-        if (upperVersion != null && oldestVersion >= upperVersion && changesByVersion.size == previousSize) break
-        upperVersion = oldestVersion
-    }
-
-    if (changesByVersion.isEmpty()) return null
-    replaceNormalizedCreation(dataStore, model, key, changesByVersion)
-    return DataObjectVersionedChange(
-        key = key,
-        sortingKey = sortingKey,
-        changes = changesByVersion.values.sortedBy { it.version },
-    )
-}
-
-private suspend fun loadCompleteChangesForwardOneAtATime(
-    dataStore: IsDataStore,
-    model: IsRootDataModel,
-    key: Key<IsRootDataModel>,
-    toVersion: ULong?,
-    maxHistoryVersions: UInt,
-): DataObjectVersionedChange<IsRootDataModel>? {
-    val changesByVersion = mutableMapOf<ULong, VersionedChanges>()
-    var sortingKey: Bytes? = null
-    var fromVersion = 0uL
-    while (true) {
-        val response = dataStore.execute(
-            model.getChanges(
-                key,
-                fromVersion = fromVersion,
-                toVersion = toVersion,
-                maxVersions = 1u,
-                filterSoftDeleted = false,
-            )
-        )
-        val entry = response.changes.firstOrNull() ?: break
-        if (sortingKey == null) sortingKey = entry.sortingKey
-        if (entry.changes.isEmpty()) break
-        val previousSize = changesByVersion.size
-        entry.changes.forEach {
-            changesByVersion[it.version] = it
-            if (changesByVersion.size.toUInt() > maxHistoryVersions) {
-                throw RequestException(
-                    "Export record history exceeds the configured limit of $maxHistoryVersions versions"
-                )
-            }
-        }
-        val lastVersion = entry.changes.last().version
-        if (changesByVersion.size == previousSize || lastVersion == ULong.MAX_VALUE) break
-        fromVersion = lastVersion + 1uL
-    }
-    if (changesByVersion.isEmpty()) return null
-    replaceNormalizedCreation(dataStore, model, key, changesByVersion)
-    return DataObjectVersionedChange(
-        key = key,
-        sortingKey = sortingKey,
-        changes = changesByVersion.values.sortedBy { it.version },
-    )
-}
-
-private suspend fun replaceNormalizedCreation(
-    dataStore: IsDataStore,
-    model: IsRootDataModel,
-    key: Key<IsRootDataModel>,
-    changesByVersion: MutableMap<ULong, VersionedChanges>,
-) {
-    val creationVersion = changesByVersion.values
-        .firstOrNull { ObjectCreate in it.changes }
-        ?.version
-        ?: return
-    if (changesByVersion.values.none { ObjectCreate !in it.changes }) return
-    val values = dataStore.execute(
-        model.get(
-            key,
-            toVersion = creationVersion,
-            filterSoftDeleted = false,
-        )
-    ).values.singleOrNull()?.values
-        ?: return
-    changesByVersion[creationVersion] = VersionedChanges(
-        creationVersion,
-        listOf(ObjectCreate, *values.toChanges()),
-    )
-}
-
-private const val HISTORY_PAGE_SIZE = 1000u
+): DataObjectVersionedChange<IsRootDataModel>? =
+    dataStore.readCompleteRecordHistory(model, key, toVersion, maxHistoryVersions, allowSingleVersionFallback = true)
 
 private fun sanitizeVersionedChanges(versionedChanges: VersionedChanges): VersionedChanges? {
+    if (versionedChanges.changes.isEmpty()) return versionedChanges
     val sanitized = versionedChanges.changes.mapNotNull(::sanitizeChange)
     if (sanitized.isEmpty()) return null
     return VersionedChanges(versionedChanges.version, sanitized)

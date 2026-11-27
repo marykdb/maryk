@@ -2,19 +2,50 @@ package io.maryk.app.data
 
 import kotlinx.coroutines.test.runTest
 import maryk.core.exceptions.RequestException
+import maryk.core.models.IsRootDataModel
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
+import maryk.core.query.requests.GetChangesRequest
+import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.memory.InMemoryDataStore
+import maryk.datastore.shared.IsDataStore
 import maryk.datastore.test.assertStatusIs
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class DataExportHistoryLimitTest {
+    @Test
+    fun historySourceWithOneVersionPerRequestKeepsIntermediateEdits() = runTest {
+        val model = SimpleMarykModel
+        val delegate = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val store = object : IsDataStore by delegate {
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    require(request !is GetChangesRequest<*> || request.maxVersions == 1u)
+                    return delegate.execute(request)
+                }
+            }
+            val added = delegate.execute(model.add(model.create { value with "ha initial" })).statuses.single() as AddSuccess
+            val versions = mutableListOf(added.version)
+            repeat(5) { i ->
+                val response = delegate.execute(model.change(added.key.change(Change(model.value.ref() with "ha edit $i"))))
+                versions += (response.statuses.single() as ChangeSuccess).version
+            }
+            val history = loadCompleteChangesForKey(store, model, added.key, versions[4])!!
+            assertEquals(versions.take(5), history.changes.map { it.version })
+        } finally {
+            delegate.close()
+        }
+    }
+
     @Test
     fun versionedExportRejectsRecordHistoryBeyondConfiguredLimit() = runTest {
         val store = InMemoryDataStore.open(

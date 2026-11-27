@@ -131,7 +131,7 @@ class AppStateScanConfigTest {
 
         assertEquals("Imported 3 records.", state.exportToastMessage)
         assertEquals(
-            "Import stopped after 3 imported and 1 failed records: destination unavailable",
+            "Import stopped after 3 confirmed imports and 1 rejected records. destination unavailable",
             state.lastActionMessage,
         )
         assertEquals(refreshGeneration + 1, state.scanGeneration)

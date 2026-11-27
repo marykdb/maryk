@@ -4,6 +4,7 @@ import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.serializers.IsDataModelSerializer
 import maryk.core.properties.IsPropertyContext
+import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
 import maryk.core.yaml.MarykYamlReader
@@ -47,6 +48,7 @@ internal fun readRecordValuesInput(
         IsRootDataModel,
         IsPropertyContext
     >
+    val context = dataModel.createRecordInputContext()
 
     return when (format) {
         SaveFormat.YAML -> {
@@ -54,9 +56,9 @@ internal fun readRecordValuesInput(
             val reader = singleYamlDocumentReader(content, "record")
             val token = if (reader.currentToken == JsonToken.StartDocument) reader.nextToken() else reader.currentToken
             when (token) {
-                is JsonToken.StartArray -> ParsedRecordValues.Multi(readValuesList(reader, serializer))
+                is JsonToken.StartArray -> ParsedRecordValues.Multi(readValuesList(reader, serializer, context))
                 is JsonToken.StartObject -> ParsedRecordValues.Single(
-                    serializer.readJson(reader, null).also { ensureJsonInputEnded(reader) }
+                    serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
                 )
                 else -> throw IllegalArgumentException("Expected object or list at top level.")
             }
@@ -67,9 +69,9 @@ internal fun readRecordValuesInput(
             val reader = JsonReader { if (iterator.hasNext()) iterator.nextChar() else null }
             val token = if (reader.currentToken == JsonToken.StartDocument) reader.nextToken() else reader.currentToken
             when (token) {
-                is JsonToken.StartArray -> ParsedRecordValues.Multi(readValuesList(reader, serializer))
+                is JsonToken.StartArray -> ParsedRecordValues.Multi(readValuesList(reader, serializer, context))
                 is JsonToken.StartObject -> ParsedRecordValues.Single(
-                    serializer.readJson(reader, null).also { ensureJsonInputEnded(reader) }
+                    serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
                 )
                 else -> throw IllegalArgumentException("Expected object or list at top level.")
             }
@@ -90,23 +92,24 @@ private fun readRecordDataValues(
         IsRootDataModel,
         IsPropertyContext
     >
+    val context = dataModel.createRecordInputContext()
 
     return when (format) {
         SaveFormat.YAML -> {
             val content = readTextInput(path)
             val reader = singleYamlDocumentReader(content, "record")
-            serializer.readJson(reader, null).also { ensureJsonInputEnded(reader) }
+            serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.JSON -> {
             val content = readTextInput(path)
             val iterator = content.iterator()
             val reader = JsonReader { if (iterator.hasNext()) iterator.nextChar() else null }
-            serializer.readJson(reader, null).also { ensureJsonInputEnded(reader) }
+            serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.PROTO -> {
             val bytes = readBytesInput(path)
             readProtoInputPayload(bytes, "record") { reader ->
-                serializer.readProtoBuf(bytes.size, reader = reader, context = null)
+                serializer.readProtoBuf(bytes.size, reader = reader, context = context)
             }
         }
         SaveFormat.KOTLIN -> throw IllegalArgumentException("Kotlin input is not supported.")
@@ -119,7 +122,8 @@ private fun readValuesList(
         Values<IsRootDataModel>,
         IsRootDataModel,
         IsPropertyContext
-    >
+    >,
+    context: RequestContext,
 ): List<Values<IsRootDataModel>> {
     if (reader.currentToken == JsonToken.StartDocument) {
         reader.nextToken()
@@ -139,7 +143,7 @@ private fun readValuesList(
                 break
             }
             is JsonToken.StartObject -> {
-                values.add(serializer.readJson(reader, null))
+                values.add(serializer.readJson(reader, context))
                 reader.nextToken()
             }
             is JsonToken.StartArray -> {
@@ -166,18 +170,16 @@ internal fun ensureJsonInputEnded(reader: IsJsonLikeReader) {
 }
 
 private fun singleYamlDocumentReader(content: String, label: String): IsJsonLikeReader {
-    val documents = content.trim()
-        .split(Regex("(?m)^---\\s*$"))
-        .map { document ->
-            ensureYamlDocumentTerminatedAtEnd(document)
-            document.trim()
-        }
-        .filter(String::isNotEmpty)
+    val documents = yamlDocumentStartMarker.split(content).filterNot(String::isBlank)
     if (documents.size != 1) {
         throw IllegalArgumentException("Expected one YAML $label document, found ${documents.size}.")
     }
-    return MarykYamlReader(documents.single())
+    val document = documents.single()
+    ensureYamlDocumentTerminatedAtEnd(document)
+    return MarykYamlReader(document)
 }
+
+private val yamlDocumentStartMarker = Regex("(?m)^---[ \\t]*(?:\\r?\\n|$)")
 
 private fun ensureYamlDocumentTerminatedAtEnd(document: String) {
     val endMarker = yamlDocumentEndMarker.find(document) ?: return
@@ -197,7 +199,7 @@ private fun readRecordMetaValues(
     path: String,
     format: SaveFormat,
 ): LoadedRecordValues {
-    val requestContext = dataModel.createRequestContext()
+    val requestContext = dataModel.createRecordInputContext()
 
     val metaValues = when (format) {
         SaveFormat.YAML -> {
@@ -224,13 +226,12 @@ private fun readRecordMetaValues(
     return LoadedRecordValues(meta.values, meta)
 }
 
-private fun readTextInput(path: String): String {
-    return if (path == "-") {
-        readStdinText()
-    } else {
-        readBytesInput(path).decodeToString()
-    }
+private fun IsRootDataModel.createRecordInputContext() = createRequestContext().also {
+    it.requireKnownJsonFields = true
+    it.rejectUnknownProtoBufFields = true
 }
+
+private fun readTextInput(path: String): String = readBytesInput(path).decodeToString(throwOnInvalidSequence = true)
 
 internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): ByteArray {
     return if (path == "-") {

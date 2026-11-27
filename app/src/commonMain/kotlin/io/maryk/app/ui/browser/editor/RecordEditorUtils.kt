@@ -24,6 +24,7 @@ import maryk.core.properties.definitions.EnumDefinition
 import maryk.core.properties.definitions.FixedBytesDefinition
 import maryk.core.properties.definitions.FlexBytesDefinition
 import maryk.core.properties.definitions.GeoPointDefinition
+import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
 import maryk.core.properties.definitions.IsEmbeddedObjectDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
@@ -330,7 +331,7 @@ internal fun objectValuesWithChange(
 internal fun defaultValueForDefinition(definition: IsSubDefinition<*, *>?): Any? {
     if (definition == null) return null
     if (definition is HasDefaultValueDefinition<*>) {
-        definition.default?.let { return it }
+        definition.copyDefaultValue()?.let { return it }
     }
     return when (definition) {
         is StringDefinition -> ""

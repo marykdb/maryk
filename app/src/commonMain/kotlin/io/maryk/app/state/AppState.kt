@@ -80,7 +80,6 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
-import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.migration.MigrationAdminSnapshot
 import maryk.datastore.shared.rethrowIfFatal
@@ -1430,18 +1429,12 @@ class BrowserState(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatchingNonFatal {
-                    val snapshotVersion = if (connection.dataStore.keepAllVersions) {
-                        connection.dataStore.captureSnapshotVersion()
-                    } else {
-                        null
-                    }
                     exportModelDataToFolder(
                         dataStore = connection.dataStore,
                         model = model,
                         format = format,
                         folder = exportFolder,
                         includeVersionHistory = includeVersionHistory,
-                        snapshotVersion = snapshotVersion,
                     )
                 }
             }
@@ -1466,18 +1459,12 @@ class BrowserState(
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatchingNonFatal {
-                    val snapshotVersion = if (connection.dataStore.keepAllVersions) {
-                        connection.dataStore.captureSnapshotVersion()
-                    } else {
-                        null
-                    }
                     exportAllDataToManagedRevision(
                         dataStore = connection.dataStore,
                         models = connection.dataStore.dataModelsById.values,
                         format = format,
                         folder = exportFolder,
                         includeVersionHistory = includeVersionHistory,
-                        snapshotVersion = snapshotVersion,
                     )
                 }
             }
@@ -1565,7 +1552,9 @@ class BrowserState(
     }
 
     internal fun reportPartialImport(partial: ImportPartialFailure) {
-        exportToastMessage = "Imported ${partial.outcome.imported} records."
+        exportToastMessage = if (partial.outcomeUncertain) {
+            "Confirmed imports: ${partial.outcome.imported}. The last write is unconfirmed."
+        } else "Imported ${partial.outcome.imported} records."
         lastActionMessage = partial.message
         scanFromStart()
     }

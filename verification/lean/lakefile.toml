@@ -1,0 +1,5 @@
+name = "maryk-verification"
+defaultTargets = ["Maryk"]
+
+[[lean_lib]]
+name = "Maryk"

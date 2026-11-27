@@ -30,6 +30,35 @@ jobs:
           bash .github/scripts/verify-publish-provenance.test.sh
           bash .github/scripts/verify-installer-publication.test.sh
 
+  lean-verification:
+    name: Lean verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check Lean proofs
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+        with:
+          lake-package-directory: verification/lean
+          auto-config: 'false'
+          build: 'true'
+          build-args: --wfail
+          use-github-cache: 'false'
+          use-mathlib-cache: 'false'
+
+      - name: Check Lean-to-Kotlin conformance evidence
+        run: python3 verification/lean/scripts/check-conformance.py
+      - name: Verify checked-in Kotlin vectors against Lean
+        working-directory: verification/lean
+        shell: bash
+        run: |
+          lake env lean --run VersionRangeVectors.lean |
+            diff -u ../../store/shared/src/jvmTest/resources/lean/transaction-version-range.tsv -
+          lake env lean --run OrderedReconnectVectors.lean |
+            diff -u ../../store/test/src/commonMain/kotlin/maryk/datastore/test/LeanOrderedReconnectVectors.kt -
+          lake env lean --run HistoricMarkerVectors.lean |
+            diff -u ../../store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LeanHistoricMarkerVectors.kt -
+
   build:
     strategy:
       matrix:
@@ -137,6 +166,10 @@ jobs:
             trap 'kill "$diagnostics_pid" 2>/dev/null || true' EXIT
           fi
           ./gradlew ${{ matrix.gradle_task }} ${{ matrix.gradle_args }} --dependency-verification=strict --stacktrace --build-cache --no-parallel
+
+      - name: Require Lean-linked JVM test results
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 verification/lean/scripts/check-conformance.py --reports jvmTest
 
       - name: Upload build reports
         if: always()
@@ -267,6 +300,9 @@ jobs:
           MOZ_CRASHREPORTER_DATA_DIRECTORY: ${{ runner.temp }}/firefox-crash-reports
         shell: bash
         run: ./gradlew wasmJsTest jsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution --dependency-verification=strict --stacktrace --build-cache --no-parallel
+
+      - name: Require Lean-linked IndexedDB browser test results
+        run: python3 verification/lean/scripts/check-conformance.py --reports jsBrowserTest
 
       - name: Run native WebKit Maryk IndexedDB smoke
         working-directory: store/indexeddb/browser-smoke

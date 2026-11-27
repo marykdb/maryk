@@ -1,0 +1,1150 @@
+{
+  "Maryk.Values.Aggregation": {
+    "failure": "Aggregate narrowing silently wraps a final sum.",
+    "theorem": "narrow_sum_exact_or_rejected",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/aggregations/metric/SumAggregator.kt",
+      "toResponse"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/aggregations/metric/AggregationOverflowTest.kt",
+      "typedSumAndStatsRejectFinalOverflow"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*AggregationOverflowTest.typedSumAndStatsRejectFinalOverflow'",
+    "assumptions": "The test supplies values whose mathematical sum exceeds the result type."
+  },
+  "Maryk.History.AllocationHistory": {
+    "failure": "A history restore reuses a previously allocated incrementing-map key.",
+    "theorem": "restored_history_preserves_next_key",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/DataStoreBackup.kt",
+      "restore"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteStateBackupTest.kt",
+      "historyAllocationMetadataSurvivesRemoteExportAndRestore"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*RemoteStateBackupTest.historyAllocationMetadataSurvivesRemoteExportAndRestore'",
+    "assumptions": "The backup must carry allocation evidence as well as live values."
+  },
+  "Maryk.Recovery.ArchiveSchemaBinding": {
+    "failure": "The same wire word is restored using a definition with a different meaning.",
+    "theorem": "header_only_cannot_certify_meaning",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/StateBackupArchive.kt",
+      "openStateBackupArchive"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/StateBackupArchiveTest.kt",
+      "restoringAnArchiveDecodedWithItsSourceSchemaRejectsSameWireTypeMismatch"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*StateBackupArchiveTest.restoringAnArchiveDecodedWithItsSourceSchemaRejectsSameWireTypeMismatch'",
+    "assumptions": "The archive needs correct source definitions. Remote also binds the negotiated definitions to the serving route and checks the compatibility of source records before sending."
+  },
+  "Maryk.Storage.ChunkedStorage": {
+    "failure": "A chunked receipt is accepted with a missing interior chunk.",
+    "theorem": "missing_chunk_rejects_the_record",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/AtomicReceipts.kt",
+      "readAtomicReceipt"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicReceiptChunksTest.kt",
+      "currentChunksRejectMissingDataAndCannotPublishInvalidLengths"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*AtomicReceiptChunksTest.currentChunksRejectMissingDataAndCannotPublishInvalidLengths'",
+    "assumptions": "The manifest and chunks are read in the same native transaction."
+  },
+  "Maryk.Values.CollectInject": {
+    "failure": "An unresolved dependent property is replaced with the whole collected result.",
+    "theorem": "missing_path_has_no_whole_fallback",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/inject/Inject.kt",
+      "resolve"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "remoteExecuteBatchCollectsAndInjectsResponseValues"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*RemoteDataStoreTest.remoteExecuteBatchCollectsAndInjectsResponseValues'",
+    "assumptions": "The Remote fixture counts server calls and checks the completed prefix and preflight rejection."
+  },
+  "Maryk.Replay.CommitOrderedCursor": {
+    "failure": "A corrupt persisted cursor is treated as a valid resume position.",
+    "theorem": "damaged_cursor_reports_gap_before_reading",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/clusterlog/ClusterUpdateLog.kt",
+      "validateRegionCursor"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/ClusterLogStoredIdentityTest.kt",
+      "malformedPersistedCursorFailsTheActiveStreamAndRemainsUnchanged"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*ClusterLogStoredIdentityTest.malformedPersistedCursorFailsTheActiveStreamAndRemainsUnchanged'",
+    "assumptions": "The fixture modifies the persisted cursor of an active stream."
+  },
+  "Maryk.Storage.CurrentQualifierCodec": {
+    "failure": "A noncanonical property qualifier aliases valid stored data.",
+    "theorem": "accepted_frame_is_unique",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/references/decodeStorageIndex.kt",
+      "decodeStorageIndex"
+    ],
+    "test": [
+      "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/HistoricMalformedQualifierTraversalTest.kt",
+      "overlongPropertyQualifierFailsCurrentAndHistoricalReads"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*HistoricMalformedQualifierTraversalTest.overlongPropertyQualifierFailsCurrentAndHistoricalReads'",
+    "assumptions": "Each reader supplies the field qualifier boundary."
+  },
+  "Maryk.Values.CurrentTimestampStorage": {
+    "failure": "Fractional timestamps sort out of chronological order across the epoch.",
+    "theorem": "chronological_order",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/definitions/DateTimeDefinition.kt",
+      "writeStorageBytes"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/properties/definitions/DateTimeDefinitionTest.kt",
+      "currentStorageOrdersFractionsAcrossTheEpoch"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*DateTimeDefinitionTest.currentStorageOrdersFractionsAcrossTheEpoch'",
+    "assumptions": "The fixture includes all supported precisions and fixed-width timestamp bytes."
+  },
+  "Maryk.Values.DecimalRounding": {
+    "failure": "Decimal division rounds an exact tie in the wrong direction.",
+    "theorem": "half_even_at_every_tie",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/types/Decimal.kt",
+      "divideRounded"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/properties/types/DecimalRoundingTest.kt",
+      "divisionMatchesNearestEvenRationalOracle"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*DecimalRoundingTest.divisionMatchesNearestEvenRationalOracle'",
+    "assumptions": "The reference test uses independently computed rational nearest-even rounding."
+  },
+  "Maryk.History.DeletionIdentity": {
+    "failure": "A delayed deletion can erase a replacement record after key reuse.",
+    "theorem": "keeps_replacement",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/query/responses/updates/processUpdateResponse.kt",
+      "removes"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "hardDeleteHistorySurvivesKeyReuseWithinItsWindow"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*HistoryBoundsRegressionTest.hardDeleteHistorySurvivesKeyReuseWithinItsWindow'",
+    "assumptions": "Historical checks exercise retained deletion windows. Lifetime filtering of actual notices uses the row creation revision."
+  },
+  "Maryk.Storage.EmbeddedSchemaPublication": {
+    "failure": "An embedded retirement never reaches the stored schema bundle.",
+    "theorem": "any_nested_publication_reaches_root",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/models/IsStorableDataModel.kt",
+      "isMigrationNeeded"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
+      "publishedBundleRetainsEmbeddedReservations"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*PendingMigrationSchemaTest.publishedBundleRetainsEmbeddedReservations'",
+    "assumptions": "Reopening must use the actual persisted root and embedded definitions."
+  },
+  "Maryk.Storage.ExplicitKeyMigration": {
+    "failure": "An application key rewrite changes retained ownership or references.",
+    "theorem": "migrated_history_resolves_at_each_cut",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/AbstractDataStore.kt",
+      "processUpdate"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricalOwnershipConformanceTest.kt",
+      "explicitKeyRewritePreservesReferencesHistoryAndUniqueClaims"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*HistoricalOwnershipConformanceTest.explicitKeyRewritePreservesReferencesHistoryAndUniqueClaims'",
+    "assumptions": "The fixture supplies an injective mapping and rewrites every dependent reference before applying updates to a fresh target."
+  },
+  "Maryk.Values.FixedScaleDecimalIdentity": {
+    "failure": "Equivalent decimal spellings create another revision or fail a final-field check.",
+    "theorem": "equivalent_operand_needs_no_revision",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/StoredScalarValueIdentity.kt",
+      "areSameStoredScalarValues"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "equivalentScalarDoesNotAdvanceArchivedHead"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*AtomicRestoreTest.equivalentScalarDoesNotAdvanceArchivedHead'",
+    "assumptions": "The exact comparison uses the declared storage definition. The fixture checks a distinct write too."
+  },
+  "Maryk.Indexes.FloatingOrder": {
+    "failure": "Floating-point keys sort in a different order from the index predicate.",
+    "theorem": "float_index_order",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanRequest.kt",
+      "processScanRequest"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "orderedFloatingIndexBoundaries"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.orderedFloatingIndexBoundaries'",
+    "assumptions": "The fixture checks ordered floating boundaries through the store transport."
+  },
+  "Maryk.Transactions.GeneratedReceiptKeys": {
+    "failure": "Retry loses generated map keys or allocates them again.",
+    "theorem": "accepted_receipt_restores_every_operand_and_preserves_stored_keys",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/TransactionExecution.kt",
+      "hasCompleteGeneratedAllocations"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/AtomicReceiptValuesTest.kt",
+      "currentReceiptRequiresEveryGeneratedAllocationInRequestOrder"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*AtomicReceiptValuesTest.currentReceiptRequiresEveryGeneratedAllocationInRequestOrder'",
+    "assumptions": "Codec, durable RocksDB corruption, and Remote success cases exercise distinct receipt paths."
+  },
+  "Maryk.Indexes.GeoCoverage": {
+    "failure": "A stored point inside the bounding box receives no candidate prefix.",
+    "theorem": "longitude_candidates_cover",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/definitions/index/geoHashCoverage.kt",
+      "coveringPrefixes"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/properties/definitions/index/GeoHashTest.kt",
+      "coverUsesTheSameCellAtTheFloatingPointSplit"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*GeoHashTest.coverUsesTheSameCellAtTheFloatingPointSplit'",
+    "assumptions": "The model assumes the production quantization and the same mapping for indexed points."
+  },
+  "Maryk.Transactions.GuardedPrimaryWrite": {
+    "failure": "Two edits against the same revision both publish.",
+    "theorem": "competing_mutations_publish_only_the_winner",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/processChange.kt",
+      "processChange"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "competingGuardedWritersPublishOnlyTheWinner"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*HistoryBoundsRegressionTest.competingGuardedWritersPublishOnlyTheWinner'",
+    "assumptions": "The primary row and its retained update share the native write boundary."
+  },
+  "Maryk.History.HistoricMarkers": {
+    "failure": "A historical lookup selects the wrong eligible marker.",
+    "theorem": "first_eligible_is_latest",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/helpers/HistoricHelpers.kt",
+      "firstHistoricEntry"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricKeyPackingTest.kt",
+      "newestEligibleHistoricalMarkerMatchesAnIndependentCutoff"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*HistoricKeyPackingTest.newestEligibleHistoricalMarkerMatchesAnIndependentCutoff'",
+    "assumptions": "The native fixture computes newest eligible revision from independently ordered primary inputs and includes a malformed key and an explicitly rejected value."
+  },
+  "Maryk.Recovery.HistoricalExportEvidence": {
+    "failure": "A coherent current image hides a missing intermediate history entry.",
+    "theorem": "accepted_export_matches_all_values_and_allocations",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/DataStoreBackup.kt",
+      "backup"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/RecordInventoryCaptureTest.kt",
+      "historyBackupRejectsAReplacementWithTheSameHeadAndRevisionNumbers"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*RecordInventoryCaptureTest.historyBackupRejectsAReplacementWithTheSameHeadAndRevisionNumbers'",
+    "assumptions": "The fixture replaces history with the same head and revision numbers."
+  },
+  "Maryk.History.HistoryMergeAdmission": {
+    "failure": "A late missing or conflicting revision leaves previously staged archive records partially replayed.",
+    "theorem": "any_conflict_preserves_target_before_replay",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/DataStoreBackup.kt",
+      "verifyHistoryMergeLifetimes"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/DataStoreBackupTest.kt",
+      "historyMergeRejectsLateMissingRevisionBeforeAnyReplay"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*DataStoreBackupTest.historyMergeRejectsLateMissingRevisionBeforeAnyReplay'",
+    "assumptions": "The restore target is isolated from writers as required by the portable restore contract. The fixture checks a clean first chunk and a later conflict with matching heads."
+  },
+  "Maryk.History.HistoryRangeEvidence": {
+    "failure": "An erased unread history page could produce a silently incomplete continuation.",
+    "theorem": "missing_unread_entry_rejects",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanUpdateHistoryRequest.kt",
+      "processScanUpdateHistoryRequest"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBBackupTest.kt",
+      "historyPagingRejectsErasureAfterNativeRestoreWithoutLifetimeMarker"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*RocksDBBackupTest.historyPagingRejectsErasureAfterNativeRestoreWithoutLifetimeMarker'",
+    "assumptions": "The native restore fixture erases retained history after opening a continuation."
+  },
+  "Maryk.Recovery.ImportProgress": {
+    "failure": "Treating a lost reply as a rejected or confirmed batch misstates persisted import progress.",
+    "theorem": "same_report_can_cover_different_persisted_rows",
+    "kotlin": [
+      "app/src/commonMain/kotlin/io/maryk/app/data/DataImport.kt",
+      "importDataFromSnapshot"
+    ],
+    "test": [
+      "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
+      "lostReplyReportsUnconfirmedBatchAndRetryKeepsRecordIdentity"
+    ],
+    "command": "./gradlew :app:jvmTest --tests '*DataImportProtoScopeTest'",
+    "assumptions": "Current-row import uses explicit keys and the datastore rejects an add for an occupied key. The fixture loses the reply after commit."
+  },
+  "Maryk.Transactions.ImportedVersionRange": {
+    "failure": "An exhausted version range partially dispatches or assigns an unsafe revision to a transaction member.",
+    "theorem": "accepts_exactly_safe_ranges",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/TransactionExecution.kt",
+      "applyTransactionMembers"
+    ],
+    "test": [
+      "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/LeanVersionRangeConformanceTest.kt",
+      "transactionDispatcherMatchesLeanVectors"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*LeanVersionRangeConformanceTest'",
+    "assumptions": "Ordered transaction requests fit the public request bound. The vectors exercise dispatch and rejection. Backend tests check receipt replay after revision exhaustion and reopening on RocksDB, FoundationDB and IndexedDB."
+  },
+  "Maryk.Indexes.IndexFraming": {
+    "failure": "An exclusive descending index boundary repeats or skips a row.",
+    "theorem": "reverse_seek_excluding_cursor",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanRequest.kt",
+      "processScanRequest"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "exclusiveDescendingIndexBoundarySurvivesRemoteTransport"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.exclusiveDescendingIndexBoundarySurvivesRemoteTransport'",
+    "assumptions": "The Remote test checks execution uses an exclusive index scan and verifies its output."
+  },
+  "Maryk.Indexes.IndexOrderPlanning": {
+    "failure": "Skipping a pinned index component changes logical order or the key tie-break.",
+    "theorem": "skip_pinned_fields_preserves_tuple_order",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/orderToScanIndex.kt",
+      "orderToScanType"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/OrderToScanIndexKtTest.kt",
+      "fixedMiddleComponentPreservesLogicalPriceAndPhysicalPrimaryTieBreak"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*OrderToScanIndexKtTest.fixedMiddleComponentPreservesLogicalPriceAndPhysicalPrimaryTieBreak'",
+    "assumptions": "The equality filter pins the skipped field for the whole result."
+  },
+  "Maryk.Indexes.IndexPlanEquivalence": {
+    "failure": "A multi-entry index plan chooses the wrong occurrence or page.",
+    "theorem": "indexed_matches_reference",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanRequest.kt",
+      "processScanRequest"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "paginatedMultiEntryPlanMatchesPrimary"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.paginatedMultiEntryPlanMatchesPrimary'",
+    "assumptions": "The fixture compares paginated index results with a primary reference."
+  },
+  "Maryk.Indexes.IndexRepairPublication": {
+    "failure": "A stale owner or an incomplete rebuild publishes an index that silently omits records.",
+    "theorem": "publish_matches_primary",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/FoundationDBDataStore.kt",
+      "rebuildIndexesAndPublish"
+    ],
+    "test": [
+      "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/processors/IndexRebuildBatchingTest.kt",
+      "repairRetriesAfterPeerCommitAndReopensAfterFenceInterruption"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*IndexRebuildBatchingTest'",
+    "assumptions": "The partition scan enumerates the primary snapshot exactly once. FoundationDB enforces schema-owner conflicts, and all partition tasks finish before publication."
+  },
+  "Maryk.Replay.JournalAdditionMetadata": {
+    "failure": "A journal addition changes its creation revision, head or deletion state during encoding.",
+    "theorem": "accepted_addition_retains_its_event",
+    "kotlin": [
+      "store/indexeddb/src/commonMain/kotlin/maryk/datastore/indexeddb/IndexedDbCommitJournal.kt",
+      "encodeCommitJournalEntry"
+    ],
+    "test": [
+      "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StoredHistoryPayloadIntegrityTest.kt",
+      "commitJournalRejectsMismatchedSnapshotsAndExtraPayloadBytes"
+    ],
+    "command": "./gradlew :store:indexeddb:jsBrowserTest --tests '*StoredHistoryPayloadIntegrityTest.commitJournalRejectsMismatchedSnapshotsAndExtraPayloadBytes'",
+    "assumptions": "The integrity fixture supplies inconsistent snapshots and checks a valid replicated snapshot."
+  },
+  "Maryk.Replay.JournalCutoverRecovery": {
+    "failure": "A crash while switching journals loses or repeats a durable cursor range.",
+    "theorem": "crash_on_either_side_of_durable_activation_preserves_remaining_events",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/clusterlog/ClusterUpdateLog.kt",
+      "tailOnce"
+    ],
+    "test": [
+      "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/FoundationDBClientCrashRecoveryTest.kt",
+      "killedClientBeforeAndAfterLegacyCursorActivationRecoversDurablePosition"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*FoundationDBClientCrashRecoveryTest.killedClientBeforeAndAfterLegacyCursorActivationRecoversDurablePosition'",
+    "assumptions": "The fixture interrupts the client before and after the cursor transition under the coordinated cutover contract."
+  },
+  "Maryk.Replay.JournalPageIntegrity": {
+    "failure": "A damaged event is skipped while advancing a durable cursor.",
+    "theorem": "corrupt_row_blocks_cursor_advance",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/clusterlog/ClusterUpdateLog.kt",
+      "tailOnce"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/ClusterLogStoredIdentityTest.kt",
+      "missingChunkCannotAdvanceTheCurrentLogCursorPastALaterCommit"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*ClusterLogStoredIdentityTest.missingChunkCannotAdvanceTheCurrentLogCursorPastALaterCommit'",
+    "assumptions": "The fixture removes a required chunk ahead of a later committed event."
+  },
+  "Maryk.Replay.JournalRetention": {
+    "failure": "Ordinary retention removes updates before an active listener acknowledges any.",
+    "theorem": "no_acknowledgement_prevents_ordinary_pruning",
+    "kotlin": [
+      "store/indexeddb/src/commonMain/kotlin/maryk/datastore/indexeddb/IndexedDbDataStore.kt",
+      "collectCommittedJournalEntriesLocked"
+    ],
+    "test": [
+      "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "activeConsumerWithoutAcknowledgementPreventsOrdinaryPruning"
+    ],
+    "command": "./gradlew :store:indexeddb:jsBrowserTest --tests '*JournalReadOptimizationTest.activeConsumerWithoutAcknowledgementPreventsOrdinaryPruning'",
+    "assumptions": "The native browser test opens a listener with no recorded checkpoint."
+  },
+  "Maryk.Storage.KeyRotation": {
+    "failure": "A lost checkpoint causes re-encryption to rewrite a stored revision or lose its value.",
+    "theorem": "retry_after_persisting_only_a_prefix",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/encryption/ReEncryptionJob.kt",
+      "runReEncryptionBatch"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FieldEncryptionTest.kt",
+      "reEncryptionBatchRotatesPersistedContextualFieldAndResumesAfterLostCheckpoint"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*FieldEncryptionTest.reEncryptionBatchRotatesPersistedContextualFieldAndResumesAfterLostCheckpoint'",
+    "assumptions": "This contract covers only data preservation and retry after storage publication."
+  },
+  "Maryk.Storage.MigrationPublication": {
+    "failure": "A root-compatible schema clears a pending finalization despite different embedded definitions.",
+    "theorem": "clear_requires_the_exact_published_target",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/migration/validatePendingModelMigration.kt",
+      "validatePendingModelMigration"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/PendingModelMigrationTest.kt",
+      "publishedDependenciesMustMatchEvenWhenTheRootIsStorageCompatible"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*PendingModelMigrationTest.publishedDependenciesMustMatchEvenWhenTheRootIsStorageCompatible'",
+    "assumptions": "The fixture supplies both storage-compatible root metadata and conflicting dependencies."
+  },
+  "Maryk.Indexes.NamedSearch": {
+    "failure": "Search index pruning misses a conjunction matched by independent tokens.",
+    "theorem": "candidate_and_residual_exact",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/definitions/index/namedSearchIndex.kt",
+      "matchesNamedSearchIndex"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "namedSearchConjunctionUsesIndependentTokens"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.namedSearchConjunctionUsesIndependentTokens'",
+    "assumptions": "Candidate results require the original predicate as residual evaluation."
+  },
+  "Maryk.Values.NanosFraming": {
+    "failure": "A malformed timestamp consumes bytes belonging to a following field.",
+    "theorem": "following_field_is_untouched",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/definitions/DateTimeDefinition.kt",
+      "readTransportBytes"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/properties/definitions/DateTimeNanosWireTest.kt",
+      "malformedMessageCannotConsumeFollowingField"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*DateTimeNanosWireTest.malformedMessageCannotConsumeFollowingField'",
+    "assumptions": "The containing message supplies the frame boundary."
+  },
+  "Maryk.Storage.NestedMutationProjection": {
+    "failure": "An edit to a nested collection makes replay disagree with projected history or primary reads.",
+    "theorem": "erase_matches_stored_order",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/query/changes/ListValueChanges.kt",
+      "removeFrom"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/SelectionIntegrityTest.kt",
+      "currentHistoricAndLiveSelectionsRespectEveryBranch"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*SelectionIntegrityTest.currentHistoricAndLiveSelectionsRespectEveryBranch'",
+    "assumptions": "The shared fixture covers normalized item identity, branch switches and bounded reads."
+  },
+  "Maryk.Replay.OrderedCatchUp": {
+    "failure": "An opening can fail midway or reconstruct the wrong row order or revision.",
+    "theorem": "full_scan_refresh_matches_primary",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/updates/appendOrderedOpeningSnapshots.kt",
+      "appendOrderedOpeningSnapshots"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*LaggedSnapshotFlowTest.orderedReconnectAppliesEachEventAndMatchesThePrimaryView'",
+    "assumptions": "The shared trace compares actual event prefixes for three cache declarations and an independent final primary query. Other point and handoff shapes have separate fixtures."
+  },
+  "Maryk.Transactions.OrdinaryReceiptCleanup": {
+    "failure": "Closing another connection removes a pending mutation marker.",
+    "theorem": "pending_marker_survives_every_cleanup_prefix",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/FoundationDBDataStore.kt",
+      "cleanupOrdinaryReceiptsOnClose"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBRobustnessTest.kt",
+      "peerCloseDuringAmbiguousCommitKeepsThePendingAllocationReceipt"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*FoundationDBRobustnessTest.peerCloseDuringAmbiguousCommitKeepsThePendingAllocationReceipt'",
+    "assumptions": "The marker and allocation commit in one native transaction."
+  },
+  "Maryk.Indexes.Pagination": {
+    "failure": "A later write alters an already pinned historical page.",
+    "theorem": "pages_equal_reference_prefix",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanRequest.kt",
+      "processScanRequest"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "historicalIndexPagesKeepSnapshotThroughLaterWrites"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*HistoryBoundsRegressionTest.historicalIndexPagesKeepSnapshotThroughLaterWrites'",
+    "assumptions": "The store must retain the requested bounded history. The fixture changes a row before loading another page."
+  },
+  "Maryk.Recovery.PhysicalBackupRetention": {
+    "failure": "Deleting an older backup removes files still required by a retained backup.",
+    "theorem": "collection_preserves_every_retained_manifest",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/RocksDBBackupRepository.kt",
+      "purgeOldBackups"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBBackupTest.kt",
+      "unreadableMetadataDoesNotBlockHealthyRecoveryOrDisplaceRetention"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*RocksDBBackupTest.unreadableMetadataDoesNotBlockHealthyRecoveryOrDisplaceRetention'",
+    "assumptions": "The native engine must collect only unreferenced SSTs."
+  },
+  "Maryk.Recovery.PhysicalRestorePublication": {
+    "failure": "Opening an incomplete physical restore may present an empty or partial store as a valid recovery.",
+    "theorem": "interrupted_destination_remains_blocked",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/RocksDBBackupRepository.kt",
+      "restoreBackup"
+    ],
+    "test": [
+      "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/ProcessCrashRecoveryTest.kt",
+      "physicalRestoreCanOnlyOpenAfterPublicationAcrossProcessDeath"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*ProcessCrashRecoveryTest'",
+    "assumptions": "The JVM fixture covers abrupt process death. Power-loss behavior requires native RocksDB and filesystem durability guarantees."
+  },
+  "Maryk.Indexes.PrefixBounds": {
+    "failure": "A compound prefix scan drops matching suffixes or admits a false positive.",
+    "theorem": "filter_after_prefix_seek",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/processors/datastore/scanRange/createIndexableScanRange.kt",
+      "createScanRange"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "prefixScanKeepsMatchingSuffixesAndResidualPredicates"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*HistoryBoundsRegressionTest.prefixScanKeepsMatchingSuffixesAndResidualPredicates'",
+    "assumptions": "The fixture compares membership and order with primary reads including carry and maximum boundaries."
+  },
+  "Maryk.Transactions.PrimaryChangePublication": {
+    "failure": "A failing check leaves a partially changed row, newer revision, or visible history entry.",
+    "theorem": "rejected_candidate_publishes_nothing",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/processChange.kt",
+      "processChange"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBDataStoreTest.kt",
+      "failedCompoundCheckDoesNotCommitLaterChange"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*failedCompoundCheckDoesNotCommitLaterChange'",
+    "assumptions": "This fixture checks the row and retained history. Other fixtures cover no-op notifications, delayed replicated changes and FoundationDB bulk interruption after native commits."
+  },
+  "Maryk.Storage.ProjectedCollectionCounts": {
+    "failure": "A missing tail is silently accepted for a fully projected collection.",
+    "theorem": "dropped_tail_is_rejected",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/processors/datastore/readStorageToValues.kt",
+      "readStorageToValues"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/SelectedCollectionIntegrityTest.kt",
+      "missingFinalListItemIsRejectedWhenTheListIsSelected"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*SelectedCollectionIntegrityTest.missingFinalListItemIsRejectedWhenTheListIsSelected'",
+    "assumptions": "The backend supplies the stored count and all selected qualifiers."
+  },
+  "Maryk.Replay.ProjectedMapReplay": {
+    "failure": "Applying projected collection edits diverges from freshly read primary values.",
+    "theorem": "projected_edit_agrees_with_stored_edit",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/query/responses/updates/processUpdateResponse.kt",
+      "processUpdateResponse"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "projectedCollectionsReplayUsesStoredQualifierIdentity"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.projectedCollectionsReplayUsesStoredQualifierIdentity'",
+    "assumptions": "The fixture tests normalized qualifier identity through the wire path."
+  },
+  "Maryk.Indexes.QualifierFraming": {
+    "failure": "A revision suffix changes the relative order of two distinct qualifiers.",
+    "theorem": "packed_order_between_distinct_qualifiers",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/helpers/HistoricHelpers.kt",
+      "packHistoricTableKey"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricKeyPackingTest.kt",
+      "packedQualifierOrderIgnoresRevisionBytesAcrossQualifiers"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*HistoricKeyPackingTest.packedQualifierOrderIgnoresRevisionBytesAcrossQualifiers'",
+    "assumptions": "The fixture compares physical byte order with the independent order of the qualifier bytes."
+  },
+  "Maryk.Transactions.ReceiptResponseShape": {
+    "failure": "A partial or misdirected receipt is accepted as success.",
+    "theorem": "accepted_member_has_every_success_slot",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/AtomicDataStore.kt",
+      "replayTransaction"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/AtomicReceiptValuesTest.kt",
+      "matchingRequestFingerprintDoesNotAdmitAnIncompleteOrMisdirectedReceipt"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*AtomicReceiptValuesTest.matchingRequestFingerprintDoesNotAdmitAnIncompleteOrMisdirectedReceipt'",
+    "assumptions": "The fixture supplies a matching request fingerprint to isolate response validation."
+  },
+  "Maryk.History.RecordHistoryPaging": {
+    "failure": "Sparse collection of history pages loses revision contributions.",
+    "theorem": "field_page_keeps_selected_prefix",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/RecordHistory.kt",
+      "readCompleteRecordHistory"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "sparseHistoryPagesPreserveEveryRevisionAndWatermark"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*AtomicRestoreTest.sparseHistoryPagesPreserveEveryRevisionAndWatermark'",
+    "assumptions": "The fixture records a primary revision sequence and checks paging across sparse fields and a watermark."
+  },
+  "Maryk.Recovery.RecordInventory": {
+    "failure": "A capture combines rows from overlapping store revisions.",
+    "theorem": "verified_inventory_matches_one_snapshot",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/RecordInventoryCapture.kt",
+      "withVerifiedRecordInventory"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/RecordInventoryCaptureTest.kt",
+      "currentCaptureRejectsAReplacementAtTheSameRecordRevisions"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*RecordInventoryCaptureTest.currentCaptureRejectsAReplacementAtTheSameRecordRevisions'",
+    "assumptions": "The guarded inventory is checked with a same-revision replacement."
+  },
+  "Maryk.History.RecordRevision": {
+    "failure": "A corrupt current revision marker hides a present record.",
+    "theorem": "corrupt_marker_never_reports_absence",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/readTransactionIntoValuesWithMetaData.kt",
+      "readTransactionIntoValuesWithMetaData"
+    ],
+    "test": [
+      "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/MalformedKeyMetadataFoundationDBTest.kt",
+      "malformedOverlongKeyMetadataIsIgnoredByGetAndScan"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*MalformedKeyMetadataFoundationDBTest.malformedOverlongKeyMetadataIsIgnoredByGetAndScan'",
+    "assumptions": "The native fixture checks Get and opening behavior with damaged metadata."
+  },
+  "Maryk.Replay.ReplicationPrefix": {
+    "failure": "A retried partially applied batch repeats an append or loses a transferred unique claim.",
+    "theorem": "retry_after_any_committed_prefix",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/ReplicationChanges.kt",
+      "replayInVersionOrder"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "partialInitialReplayResumesUniqueTransferWithoutRepeatingAppend"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*HistoryBoundsRegressionTest.partialInitialReplayResumesUniqueTransferWithoutRepeatingAppend'",
+    "assumptions": "Row revisions and derived unique ownership are durable together."
+  },
+  "Maryk.Recovery.RestoreEventPlan": {
+    "failure": "Allocation evidence without a row change disappears from the restore plan.",
+    "theorem": "allocation_only_event_in_complete_group",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/DataStoreBackup.kt",
+      "restore"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "allocationOnlyRevisionIsAdmittedWithItsEntireGroup"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*AtomicRestoreTest.allocationOnlyRevisionIsAdmittedWithItsEntireGroup'",
+    "assumptions": "The fixture builds a complete group containing an allocation-only revision."
+  },
+  "Maryk.Recovery.RestoreGroups": {
+    "failure": "An oversized late revision leaves earlier history partially restored.",
+    "theorem": "late_over_budget_group_blocks_all_replay",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/DataStoreBackup.kt",
+      "restore"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "oversizedLateVersionGroupFailsBeforeAnyReplay"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*AtomicRestoreTest.oversizedLateVersionGroupFailsBeforeAnyReplay'",
+    "assumptions": "Preflight must see every revision group before dispatching writes."
+  },
+  "Maryk.History.RetiredChangeReplay": {
+    "failure": "Skipping a retired assignment removes adjacent live changes or an entire revision.",
+    "theorem": "projection_preserves_revision_order",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/query/changes/StoredChangeDecoding.kt",
+      "decodeStoredChange"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/query/changes/StoredChangeDecodingTest.kt",
+      "replayKeepsBothNeighborsAndAnEmptyRevision"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*StoredChangeDecodingTest.replayKeepsBothNeighborsAndAnEmptyRevision'",
+    "assumptions": "The codec fixture includes live siblings around the retired operation and an empty projected revision."
+  },
+  "Maryk.Storage.RetiredReferencePaths": {
+    "failure": "Retiring one embedded path hides a live sibling at the same index.",
+    "theorem": "retired_ancestor_skips_descendants",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/query/changes/StoredChangeDecoding.kt",
+      "decodeStoredChange"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
+      "publishedBundleRetainsEmbeddedReservations"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*PendingMigrationSchemaTest.publishedBundleRetainsEmbeddedReservations'",
+    "assumptions": "The persisted schema carries retirement by full path, and the fixture exercises a mixed revision."
+  },
+  "Maryk.Transactions.Savepoints": {
+    "failure": "Rolling back a savepoint leaves writes scheduled for commit.",
+    "theorem": "rollback_restores_journal_prefix",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/Transactions.kt",
+      "rollbackTo"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "savepointRestoresWritesAndCanBeUsedAgain"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*TransactionTest.savepointRestoresWritesAndCanBeUsedAgain'",
+    "assumptions": "The ordinary transaction fixture writes, rolls back and reuses the marker."
+  },
+  "Maryk.Indexes.ScanBounds": {
+    "failure": "An exclusive fixed-width scan cursor fails to carry into an earlier byte.",
+    "theorem": "fixed_width_exclusive_cursor",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/processors/datastore/scanRange/ScanRange.kt",
+      "getAscendingStartKey"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/processors/datastore/scanRange/ScanRangeTest.kt",
+      "ascendingContinuationCarriesIntoPreviousByte"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*ScanRangeTest.ascendingContinuationCarriesIntoPreviousByte'",
+    "assumptions": "The engine uses unsigned lexicographic order."
+  },
+  "Maryk.Storage.SchemaMigrationLease": {
+    "failure": "A retried heartbeat uses stale time to renew an already expired migration lease.",
+    "theorem": "retried_heartbeat_cannot_revive_expired_lease",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/model/FoundationDBMigrationLease.kt",
+      "renew"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/model/FoundationDBMigrationLeaseTest.kt",
+      "heartbeatRetryCannotRenewAnExpiredLeaseOrAReplacement"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*FoundationDBMigrationLeaseTest'",
+    "assumptions": "FoundationDB conflict checking reruns the callback. The fixture advances a deterministic clock between real native attempts."
+  },
+  "Maryk.Storage.SchemaReservations": {
+    "failure": "A published retirement allows old bytes to resurface under a reused identifier.",
+    "theorem": "retired_stays_inactive",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/models/IsStorableDataModel.kt",
+      "isMigrationNeeded"
+    ],
+    "test": [
+      "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
+      "retiredSchemaIdentifiersCannotResurfaceStoredValues"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*PendingMigrationSchemaTest.retiredSchemaIdentifiersCannotResurfaceStoredValues'",
+    "assumptions": "The persistent reopen fixture checks current and historical reads and rejects reuse."
+  },
+  "Maryk.Indexes.SecondaryIndex": {
+    "failure": "Derived membership drifts after visibility changes or key reuse.",
+    "theorem": "every_mutation_prefix_matches_primary",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/FoundationDBDataStore.kt",
+      "processSecondaryIndexMaintenance"
+    ],
+    "test": [
+      "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoricIndexIntegrityTest.kt",
+      "secondaryIndexMatchesPrimaryThroughVisibilityAndKeyReuse"
+    ],
+    "command": "./gradlew :store:indexeddb:jsBrowserTest --tests '*HistoricIndexIntegrityTest.secondaryIndexMatchesPrimaryThroughVisibilityAndKeyReuse'",
+    "assumptions": "Fixtures compare actual index results against primary reads after edits and key reuse."
+  },
+  "Maryk.Indexes.SetIndexHistory": {
+    "failure": "Removing a set member changes the membership of an earlier snapshot.",
+    "theorem": "later_change_preserves_historical_membership",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/processChange.kt",
+      "processChange"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "historicalScanTracksTheSetMemberDeletionInterval"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.historicalScanTracksTheSetMemberDeletionInterval'",
+    "assumptions": "The retained deletion marker applies from its own revision."
+  },
+  "Maryk.Replay.SnapshotHandoff": {
+    "failure": "A late notification can reapply a covered append or pruning can silently lose a write.",
+    "theorem": "deliver_or_gap",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/clusterlog/ClusterUpdateLog.kt",
+      "tailOnce"
+    ],
+    "test": [
+      "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ClusterSnapshotBoundaryTest.kt",
+      "listenerIgnoresSnapshotCoveredCommitDeliveredAfterActivation"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*ClusterSnapshotBoundaryTest.listenerIgnoresSnapshotCoveredCommitDeliveredAfterActivation'",
+    "assumptions": "FoundationDB native commit positions must order snapshot coverage. Fixtures exercise delayed delivery and pruning through HTTP."
+  },
+  "Maryk.Sql.SqlBagOperations": {
+    "failure": "SQL set operators lose or overcount repeated rows.",
+    "theorem": "occurrence_count",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlQueryExecutor.kt",
+      "produce"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlRelationalTest.kt",
+      "setOperationMultiplicitiesAgreeWithIndependentCounts"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlRelationalTest.setOperationMultiplicitiesAgreeWithIndependentCounts'",
+    "assumptions": "The reference counts duplicates independently and includes SQL NULL and decimal equality."
+  },
+  "Maryk.Sql.SqlComposedResult": {
+    "failure": "A composed query misorders a page or loses rows with SQL NULL.",
+    "theorem": "composed_left_join_page_equivalent",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlQueryExecutor.kt",
+      "execute"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlRelationalTest.kt",
+      "composedJoinPagesMatchIndependentSqlNullAndOrderingRules"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlRelationalTest.composedJoinPagesMatchIndependentSqlNullAndOrderingRules'",
+    "assumptions": "The fixture compares independently computed join, filter and order semantics."
+  },
+  "Maryk.Sql.SqlJoinCandidates": {
+    "failure": "Hash pruning hides the first predicate error.",
+    "theorem": "pruning_preserves_matches_and_first_error",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlQueryExecutor.kt",
+      "joinRows"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlExecutionRegressionTest.kt",
+      "hashJoinsPreservePredicateErrorOrder"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlExecutionRegressionTest.hashJoinsPreservePredicateErrorOrder'",
+    "assumptions": "Pruning is valid only when discarded candidates cannot match or introduce an earlier error."
+  },
+  "Maryk.Sql.SqlMutationReturning": {
+    "failure": "RETURNING disagrees with the durable row or delete preimage.",
+    "theorem": "planned_projection_matches_durable_image",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlAtomicWrite.kt",
+      "mutate"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlAtomicWriteTest.kt",
+      "returningFollowsDurableNestedValuesAndDeletePreimage"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlAtomicWriteTest.returningFollowsDurableNestedValuesAndDeletePreimage'",
+    "assumptions": "The fixture uses independent reads for optional nested columns and SQL NULL."
+  },
+  "Maryk.Sql.SqlPushdown": {
+    "failure": "Native filter pruning suppresses an observable error after an UNKNOWN conjunct.",
+    "theorem": "candidate_filter_preserves_observations",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlNativeAccess.kt",
+      "nativeAccess"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlExecutionRegressionTest.kt",
+      "nativeFiltersDoNotHideErrorsAfterUnknownConjuncts"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlExecutionRegressionTest.nativeFiltersDoNotHideErrorsAfterUnknownConjuncts'",
+    "assumptions": "The fixture uses nullable operands and a later failing expression."
+  },
+  "Maryk.Sql.SqlUpsert": {
+    "failure": "An upsert accidentally resurrects a soft-deleted record.",
+    "theorem": "upsert_update_keeps_deleted_state",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlAtomicWrite.kt",
+      "insert"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "upsertFindsSoftDeletedPrimaryKeysWithoutRestoringThem"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlMaturityTest.upsertFindsSoftDeletedPrimaryKeysWithoutRestoringThem'",
+    "assumptions": "A primary key remains occupied while soft-deleted."
+  },
+  "Maryk.Sql.SqlWindowFrames": {
+    "failure": "Binary selection skips a row at a fractional SQL RANGE boundary.",
+    "theorem": "binary_boundary_exact",
+    "kotlin": [
+      "sql/src/commonMain/kotlin/maryk/sql/SqlWindows.kt",
+      "calculateWindows"
+    ],
+    "test": [
+      "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "fractionalRangeWindowsMatchIndependentOrderedFilter"
+    ],
+    "command": "./gradlew :sql:jvmTest --tests '*SqlMaturityTest.fractionalRangeWindowsMatchIndependentOrderedFilter'",
+    "assumptions": "The comparator must partition the sorted frame. The fixture has its own ordered filter."
+  },
+  "Maryk.Recovery.StateBackup": {
+    "failure": "An incomplete state stream becomes a published recovery point.",
+    "theorem": "missing_completion_reports_failure_after_valid_batches",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/StateBackupArchive.kt",
+      "openStateBackupArchive"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/StateBackupArchiveTest.kt",
+      "rejectsCorruptionTruncationReorderedFramesAndTrailingBytes"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*StateBackupArchiveTest.rejectsCorruptionTruncationReorderedFramesAndTrailingBytes'",
+    "assumptions": "The remote stream needs a confirmed completion frame."
+  },
+  "Maryk.Storage.StorageUpgrade": {
+    "failure": "A restarted conversion publishes mixed source and target byte layouts.",
+    "theorem": "publish_after_restart",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/FoundationDBStorageFormatUpgrade.kt",
+      "upgradeFoundationDBStorageFormat"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SourceSchemaStorageFormatUpgradeTest.kt",
+      "rewritesRetainedSourceAndDependentDefaultsAndResumesWithTheirCurrentMarker"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*SourceSchemaStorageFormatUpgradeTest.rewritesRetainedSourceAndDependentDefaultsAndResumesWithTheirCurrentMarker'",
+    "assumptions": "The fixture resumes from the durable marker and checks rewritten data and defaults."
+  },
+  "Maryk.Storage.StoredCollectionCount": {
+    "failure": "A noncanonical byte count is accepted as the canonical count for a collection.",
+    "theorem": "present_count_requires_canonical_frame",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/StoredValuePresence.kt",
+      "readStoredCount"
+    ],
+    "test": [
+      "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/SelectedCollectionIntegrityTest.kt",
+      "overlongCountCannotAliasACanonicalCurrentCollectionCount"
+    ],
+    "command": "./gradlew :store:indexeddb:jsBrowserTest --tests '*SelectedCollectionIntegrityTest.overlongCountCannotAliasACanonicalCurrentCollectionCount'",
+    "assumptions": "The browser fixture changes the count bytes on disk and reads through the normal decoder."
+  },
+  "Maryk.Indexes.StringOrder": {
+    "failure": "Unicode primary selection and index order disagree.",
+    "theorem": "string_index_order",
+    "kotlin": [
+      "store/rocksdb/src/commonMain/kotlin/maryk/datastore/rocksdb/processors/processScanRequest.kt",
+      "processScanRequest"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "unicodeIndexOrderAgreesWithPrimaryFilters"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.unicodeIndexOrderAgreesWithPrimaryFilters'",
+    "assumptions": "The fixture compares index and primary filtering and ordering."
+  },
+  "Maryk.Replay.SubscriptionQueryOwnership": {
+    "failure": "Mutating a caller-owned filter changes an accepted subscription.",
+    "theorem": "frozen_query_preserves_live_transition",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/AbstractDataStore.kt",
+      "executeFlow"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "submittedFiltersRemainStableDuringOpeningAndDelivery"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.submittedFiltersRemainStableDuringOpeningAndDelivery'",
+    "assumptions": "The fixture mutates filter operands before opening and during live delivery."
+  },
+  "Maryk.Values.TimeOfDayStorage": {
+    "failure": "An out-of-day stored time wraps to midnight.",
+    "theorem": "day_boundary_never_decodes_to_midnight",
+    "kotlin": [
+      "core/src/commonMain/kotlin/maryk/core/properties/definitions/TimeDefinition.kt",
+      "readStorageBytes"
+    ],
+    "test": [
+      "core/src/commonTest/kotlin/maryk/core/properties/definitions/TimeDefinitionTest.kt",
+      "timeCodecRejectsWordsOutsideOneDay"
+    ],
+    "command": "./gradlew :core:jvmTest --tests '*TimeDefinitionTest.timeCodecRejectsWordsOutsideOneDay'",
+    "assumptions": "The fixture supplies explicit storage and transport words at the day boundary."
+  },
+  "Maryk.Transactions.TransactionComposition": {
+    "failure": "A later rejection commits an earlier transaction member.",
+    "theorem": "failing_write_changes_nothing",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/Transactions.kt",
+      "commit"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "duplicateAfterEarlierWriteAbortsTheCompleteTransaction"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*TransactionTest.duplicateAfterEarlierWriteAbortsTheCompleteTransaction'",
+    "assumptions": "The fixture exercises a staged write followed by a duplicate."
+  },
+  "Maryk.Transactions.TransactionGuardRebinding": {
+    "failure": "A provisional guard can be rebound to a different record or to a superseded revision.",
+    "theorem": "same_key_in_another_model_is_untouched",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/TransactionExecution.kt",
+      "applyTransactionMembers"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/TransactionVersionRangeTest.kt",
+      "guardRebindingStaysWithTheLatestEffectiveWriteForEachRecord"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*TransactionVersionRangeTest.guardRebindingStaysWithTheLatestEffectiveWriteForEachRecord'",
+    "assumptions": "The backend returns the old revision for a no-op and the assigned revision for an effective change. The fixture observes actual dispatcher arguments and models the backend response."
+  },
+  "Maryk.Transactions.TransactionIsolation": {
+    "failure": "A concurrent insert slips past an empty predicate read.",
+    "theorem": "stale_preview_cannot_run",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/Transactions.kt",
+      "commit"
+    ],
+    "test": [
+      "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "concurrentInsertionConflictsWithAnEmptyScan"
+    ],
+    "command": "./gradlew :store:memory:jvmTest --tests '*TransactionTest.concurrentInsertionConflictsWithAnEmptyScan'",
+    "assumptions": "The fixture relies on the store revision conflict guard."
+  },
+  "Maryk.Transactions.TransactionReceipts": {
+    "failure": "A retry after a committed response is lost applies the mutation again.",
+    "theorem": "matching_retry_has_no_second_effect",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/AtomicDataStore.kt",
+      "replayTransaction"
+    ],
+    "test": [
+      "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/ProcessCrashRecoveryTest.kt",
+      "killedAfterCommitReplaysReceiptWithoutRepeatingAllocations"
+    ],
+    "command": "./gradlew :store:rocksdb:jvmTest --tests '*ProcessCrashRecoveryTest.killedAfterCommitReplaysReceiptWithoutRepeatingAllocations'",
+    "assumptions": "The receipt and transaction commit together. The native fixture kills the client just after commit."
+  },
+  "Maryk.Indexes.UniqueClaimRollback": {
+    "failure": "A nested uniqueness failure leaves an earlier claim release, row update, or history marker committed.",
+    "theorem": "late_conflict_preserves_original_row_all_claims_and_history",
+    "kotlin": [
+      "store/foundationdb/src/commonMain/kotlin/maryk/datastore/foundationdb/processors/helpers/createValueWriter.kt",
+      "createValueWriter"
+    ],
+    "test": [
+      "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/UndeleteUniqueOwnershipTest.kt",
+      "lateNestedUniqueConflictRollsBackEarlierClaimsAndHistory"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*UndeleteUniqueOwnershipTest.lateNestedUniqueConflictRollsBackEarlierClaimsAndHistory'",
+    "assumptions": "The adapter must stage primary and unique index writes in the same native transaction and discard that transaction when a subsequent claim conflicts."
+  },
+  "Maryk.Indexes.UniqueIndex": {
+    "failure": "Erasure during a same-revision unique transfer removes the surviving owner.",
+    "theorem": "compacted_erasure_matches_repaired_primary",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/ReplicationChanges.kt",
+      "replayInVersionOrder"
+    ],
+    "test": [
+      "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "sameRevisionUniqueTransferPreservesSurvivingOwnersAfterErasure"
+    ],
+    "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.sameRevisionUniqueTransferPreservesSurvivingOwnersAfterErasure'",
+    "assumptions": "The fixture compares surviving owners after deleting one participant."
+  },
+  "Maryk.Indexes.UniqueReplay": {
+    "failure": "A valid chain of unique claim transfers stalls.",
+    "theorem": "ranked_batch_has_complete_schedule",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/ReplicationChanges.kt",
+      "replayInVersionOrder"
+    ],
+    "test": [
+      "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "sameRevisionInitialReplayReleasesChainedUniqueClaims"
+    ],
+    "command": "./gradlew :store:foundationdb:jvmTest --tests '*HistoryBoundsRegressionTest.sameRevisionInitialReplayReleasesChainedUniqueClaims'",
+    "assumptions": "The fixture represents an acyclic dependency chain with one free claim."
+  }
+}

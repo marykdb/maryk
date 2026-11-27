@@ -96,6 +96,35 @@ class ManagedRevisionPublisherTest {
     }
 
     @Test
+    fun preservesDistinctUnicodeOutputsOrRejectsFilesystemAliases() {
+        val output = Files.createTempDirectory("managed-export-unicode-")
+        try {
+            val composed = "café.txt"
+            val decomposed = "cafe\u0301.txt"
+            Files.writeString(output.resolve(composed), "probe")
+            val aliases = Files.exists(output.resolve(decomposed))
+            publishManagedRevision(output.toString(), "original") { writeText("one.txt", "one") }
+            fun publish() = publishManagedRevision(output.toString(), "unicode") {
+                val first = path(composed)
+                val second = path(decomposed)
+                File.writeText(first, "first")
+                File.writeText(second, "second")
+            }
+            if (aliases) {
+                assertFailsWith<IllegalArgumentException> { publish() }
+                assertEquals("original\n", Files.readString(output.resolve(".maryk-export/current")))
+                assertTrue(Files.notExists(output.resolve(".maryk-export/revisions/unicode")))
+            } else {
+                val revision = publish()
+                assertEquals("first", File.readText("${revision.directory}/$composed"))
+                assertEquals("second", File.readText("${revision.directory}/$decomposed"))
+            }
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun rejectsCaseAliasesWhileStagingStreamingWrites() {
         val output = Files.createTempDirectory("managed-export-")
 

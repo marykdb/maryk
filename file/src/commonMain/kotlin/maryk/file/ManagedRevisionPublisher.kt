@@ -93,6 +93,7 @@ internal fun publishStagedRevision(
     },
 ): ManagedExportRevision {
     require(staging.paths.isNotEmpty()) { "Managed export revision cannot be empty" }
+    staging.checkFilesystemAliases()
     val manifest = staging.paths.sorted().joinToString(separator = "") { relativePath ->
         "${sha256Hex(staging.pathOf(relativePath))}  $relativePath\n"
     }
@@ -142,6 +143,24 @@ class ManagedExportStaging internal constructor(
     internal fun pathOf(relativePath: String): String {
         require(relativePath.isSafeExportPath()) { "Invalid managed export path: $relativePath" }
         return "$directory/$relativePath"
+    }
+
+    /** A normalizing filesystem can map several Unicode spellings to one directory entry. */
+    internal fun checkFilesystemAliases() {
+        if (paths.none { path -> path.any { it.code > 127 } }) return
+        // Probe the same volume. This also covers paths handed to a streaming caller
+        // before it creates either file, without changing that caller's file contents.
+        val names = ManagedExportStaging("$directory.names")
+        try {
+            File.writeText("${names.directory}/manifest.sha256", "")
+            for (name in paths) {
+                val path = names.path(name)
+                require(!pathExists(path)) { "Managed export path aliases another output on this filesystem: $name" }
+                writeBytesExclusively(path, byteArrayOf())
+            }
+        } finally {
+            names.cleanup()
+        }
     }
 
     private fun pathForWrite(relativePath: String): String {

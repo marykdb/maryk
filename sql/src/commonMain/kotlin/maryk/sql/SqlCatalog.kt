@@ -94,6 +94,12 @@ internal data class CatalogColumn(
         return fromNative(value)
     }
 
+    fun roundTrips(value: SqlValue, native: Any): Boolean {
+        // A finite SQL double can overflow when a model property narrows it to Float32.
+        if (column.type == SqlType.FLOAT64 && native is Number && !native.toDouble().isFinite()) return false
+        return sqlCompare(value, fromNative(native)) == 0
+    }
+
     /** Use the declared type: JavaScript does not distinguish all Kotlin numeric types. */
     fun fromNative(value: Any?): SqlValue {
         if (value == null) return SqlValue.Null

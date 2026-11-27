@@ -31,6 +31,28 @@ private object SqlDomainModel : RootDataModel<SqlDomainModel>(
 }
 
 class SqlDomainTest {
+    @Test fun indexedOrderIncludesDeletedRowsWhenRequested() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true, pageSize = 1))
+            val target = SqlTestModel.key(SqlTestModel.create { id with 1uL })
+            for (id in 1..3) {
+                store.execute(SqlDomainModel.add(SqlDomainModel.create {
+                    this.id with id.toULong()
+                    at with LocalTime(15 - id, 0)
+                    kind with Option.V2
+                    this.target with target
+                    approximate with 2.5f
+                    payload with Bytes(byteArrayOf(1, 2))
+                }))
+            }
+            assertEquals(1, sql.execute("DELETE FROM SqlDomainModel WHERE id = 3").affectedRows)
+            val query = "SELECT id FROM SqlDomainModel WHERE at IS NOT NULL ORDER BY at LIMIT 2"
+            assertEquals(listOf(2uL, 1uL), sql.query(query).rows.map { (it[0] as SqlValue.UInt64).value })
+            assertEquals(listOf(3uL, 2uL), sql.query(query, readOptions = SqlReadOptions(filterSoftDeleted = false)).rows.map { (it[0] as SqlValue.UInt64).value })
+        } finally { store.close() }
+    }
+
     @Test fun referenceWritesUseNativeKeysAndEnumNames() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
         try {
@@ -44,6 +66,12 @@ class SqlDomainTest {
             assertEquals(SqlValue.Key("SqlTestModel", target), row[1])
             assertEquals(SqlValue.Enum("Option", 2u, "V2"), row[2])
             assertEquals(SqlValue.Float64(2.5), sql.query("SELECT approximate FROM SqlDomainModel WHERE approximate = 2.5e0").rows.single()[0])
+            assertEquals(SqlValue.Float64(2.5), sql.query("SELECT approximate FROM SqlDomainModel WHERE approximate < 1e100").rows.single()[0])
+            val invalid = assertFailsWith<SqlException> {
+                sql.execute("UPDATE SqlDomainModel SET approximate = 1e100 WHERE __key = ?", listOf(row[0]))
+            }
+            assertEquals(SqlErrorCode.TYPE, invalid.code)
+            assertEquals(SqlValue.Float64(2.5), sql.query("SELECT approximate FROM SqlDomainModel WHERE __key = ?", listOf(row[0])).rows.single()[0])
             assertEquals(1, sql.execute("UPDATE SqlDomainModel SET target = ?, kind = 'V1' WHERE __key = ?", listOf(SqlValue.Text(target.toString()), row[0])).affectedRows)
         } finally { store.close() }
     }

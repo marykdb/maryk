@@ -51,6 +51,16 @@ class SqlParserErrorTest {
     }
 
     @Test
+    fun rejectsMissingSelectProjectionsAtTheFromKeyword() {
+        for (statement in listOf("SELECT FROM users", "SELECT DISTINCT FROM users", "SELECT name, FROM users")) {
+            val error = assertFailsWith<SqlParseException>(statement) { SqlParser(statement).parse() }
+            assertEquals(statement.indexOf("FROM"), error.position)
+        }
+        val quoted = SqlParser("SELECT \"FROM\" FROM users").parse()
+        assertTrue(quoted.select.isNotEmpty())
+    }
+
+    @Test
     fun enforcesTextTokenParameterAndDepthBudgets() {
         assertFailsWith<SqlParseException> { SqlParser("SELECT ${"x".repeat(65 * 1024)}").parse() }
         assertFailsWith<SqlParseException> { SqlParser("SELECT 1 + 2 + 3", maxTokens = 5).parse() }

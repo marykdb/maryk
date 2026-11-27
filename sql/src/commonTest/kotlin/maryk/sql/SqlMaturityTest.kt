@@ -77,6 +77,30 @@ class SqlMaturityTest {
     }
 
     @Test
+    fun upsertFindsSoftDeletedPrimaryKeysWithoutRestoringThem() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            sql.execute("INSERT INTO SqlTestModel (id, category) VALUES (1, 'before')")
+            sql.execute("DELETE FROM SqlTestModel WHERE id = 1")
+            val includeDeleted = SqlReadOptions(filterSoftDeleted = false)
+            val before = sql.query("SELECT __version, category FROM SqlTestModel WHERE id = 1", readOptions = includeDeleted).rows.single()
+            for (target in listOf("id", "__key")) {
+                val skipped = sql.execute("INSERT INTO SqlTestModel (id, category) VALUES (1, 'ignored') ON CONFLICT ($target) DO NOTHING")
+                assertEquals(AtomicStatus.Committed, skipped.response.status)
+                assertEquals(0, skipped.affectedRows)
+                assertEquals(before.values, sql.query("SELECT __version, category FROM SqlTestModel WHERE id = 1", readOptions = includeDeleted).rows.single().values)
+            }
+            val updated = sql.execute("INSERT INTO SqlTestModel (id, category) VALUES (1, 'updated') ON CONFLICT (id) DO UPDATE SET category = excluded.category RETURNING __version, category")
+            assertEquals(AtomicStatus.Committed, updated.response.status)
+            assertEquals(1, updated.affectedRows)
+            assertEquals(updated.returning.single().rows.single().values,
+                sql.query("SELECT __version, category FROM SqlTestModel WHERE id = 1", readOptions = includeDeleted).rows.single().values)
+            assertTrue(sql.query("SELECT id FROM SqlTestModel WHERE id = 1").rows.isEmpty())
+        } finally { store.close() }
+    }
+
+    @Test
     fun windowsRespectPartitionsPeersOffsetsFramesAndFinalPagination() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
         try {
@@ -141,6 +165,53 @@ class SqlMaturityTest {
                 }
             }
         } finally { store.close() }
+    }
+
+    @Test
+    fun fractionalRangeWindowsMatchIndependentOrderedFilter() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            // Integer quarter-units make the oracle independent of SQL decimal arithmetic and rounding.
+            val quarters = listOf(3, null, 0, -4, 3, 8, null, -4, 14)
+            val source = quarters.mapIndexed { index, value -> "($index, ${value?.let { it / 4.0 } ?: "NULL"})" }.joinToString()
+            fun bound(delta: Int) = when {
+                delta < 0 -> "${-delta / 4.0} PRECEDING"
+                delta > 0 -> "${delta / 4.0} FOLLOWING"
+                else -> "CURRENT ROW"
+            }
+            for (ascending in listOf(true, false)) {
+                val direction = if (ascending) 1 else -1
+                for (nullsFirst in listOf(true, false)) {
+                    val order = quarters.indices.sortedWith(
+                        compareBy<Int> { if ((quarters[it] == null) == nullsFirst) 0 else 1 }
+                            .thenBy { (quarters[it] ?: 0) * direction },
+                    )
+                    for ((lower, upper) in listOf(-3 to 4, 2 to 3, 0 to 0)) {
+                        val rows = sql.query(
+                            "SELECT COUNT(*) OVER w, FIRST_VALUE(column1) OVER w, LAST_VALUE(column1) OVER w, " +
+                                "NTH_VALUE(column1, 2) OVER w FROM (VALUES $source) v WINDOW w AS " +
+                                "(ORDER BY column2 ${if (ascending) "ASC" else "DESC"} NULLS ${if (nullsFirst) "FIRST" else "LAST"} " +
+                                "RANGE BETWEEN ${bound(lower)} AND ${bound(upper)}) ORDER BY column1",
+                        ).rows
+                        for ((index, current) in quarters.withIndex()) {
+                            val members = order.filter { candidate ->
+                                val value = quarters[candidate]
+                                if (current == null || value == null) current == value
+                                else (value - current) * direction in lower..upper
+                            }
+                            fun indexValue(value: Int?) = value?.let { SqlValue.Int64(it.toLong()) } ?: SqlValue.Null
+                            assertEquals(listOf(
+                                SqlValue.Int64(members.size.toLong()), indexValue(members.firstOrNull()),
+                                indexValue(members.lastOrNull()), indexValue(members.getOrNull(1)),
+                            ), rows[index].values, "row $index, bounds $lower..$upper, order $direction, nullsFirst $nullsFirst")
+                        }
+                    }
+                }
+            }
+        } finally {
+            store.close()
+        }
     }
 
     @Test

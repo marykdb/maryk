@@ -154,7 +154,9 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
 
     fun explainPlan(): SqlQueryPlan = describeSqlPlan(plan, sql.capabilities.currentReadsAreWeaklyConsistent)
 
-    fun explain(): String = buildString {
+    fun explain(): String = explain(SqlReadOptions())
+
+    private fun explain(options: SqlReadOptions): String = buildString {
         val seen = mutableSetOf<BoundQuery>()
         fun describe(query: BoundQuery, depth: Int) {
             val prefix = "  ".repeat(depth)
@@ -178,7 +180,7 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
             if (query.query.where != null) append(prefix).append("SQL filter (three-valued logic)\n")
             if (query.aggregate) append(prefix).append("Local aggregate; simple projections use incremental state; group keys=${query.query.groupBy.size}\n")
             if (query.query.distinct) append(prefix).append("Local DISTINCT\n")
-            if (nativeSqlOrder(query) != null) append(prefix).append("Native compatible key/index order\n")
+            if (nativeSqlOrder(query, options.filterSoftDeleted) != null) append(prefix).append("Native compatible key/index order\n")
             else if (query.query.orderBy.isNotEmpty()) append(prefix).append("Local sort; finite LIMIT/OFFSET without DISTINCT uses bounded top-N; keys=${query.query.orderBy.size}\n")
             query.children.forEach { describe(it, depth + 1) }
         }
@@ -213,12 +215,12 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
             validateScope?.invoke()
             if (plan.query.explain && !plan.query.analyze) {
                 budget.returned()
-                emit(SqlRow(columns, listOf(SqlValue.Text(explain()))))
+                emit(SqlRow(columns, listOf(SqlValue.Text(explain(options)))))
             } else {
                 SqlRuntime(sql, boundParameters, options, budget).execute(plan) { values ->
                     if (!plan.query.explain) emit(SqlRow(columns, values))
                 }
-                if (plan.query.explain) emit(SqlRow(columns, listOf(SqlValue.Text(explain() + "\nActual: requests=${budget.requests}, fetched=${budget.fetched}, rows=${budget.returned}; accesses=${budget.accesses.values}"))))
+                if (plan.query.explain) emit(SqlRow(columns, listOf(SqlValue.Text(explain(options) + "\nActual: requests=${budget.requests}, fetched=${budget.fetched}, rows=${budget.returned}; accesses=${budget.accesses.values}"))))
             }
             }
             if (scope == null) perform() else scope.withLock { perform() }

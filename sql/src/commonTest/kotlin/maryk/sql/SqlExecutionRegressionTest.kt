@@ -1,6 +1,7 @@
 package maryk.sql
 
 import kotlinx.coroutines.flow.toList
+import maryk.core.properties.types.Decimal
 import maryk.datastore.memory.InMemoryDataStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -63,6 +64,15 @@ class SqlExecutionRegressionTest {
         assertEquals(SqlValue.Float64(1.0), sql.query("SELECT CASE WHEN TRUE THEN 1.0e0 ELSE 1e308 * 1e308 END").rows.single()[0])
     } }
 
+    @Test fun scaledFloatingSumKeepsSubnormalCancellation() = sqlTest { withSql { sql ->
+        val max = Double.MAX_VALUE
+        val result = sql.query(
+            "SELECT SUM(column1), AVG(column1) FROM (VALUES ($max), ($max), (3.5e-323), (-$max), (-$max)) t"
+        ).rows.single()
+        assertEquals(SqlValue.Float64(7 * Double.MIN_VALUE), result[0])
+        assertEquals(SqlValue.Float64(Double.MIN_VALUE), result[1])
+    } }
+
     @Test fun zeroDivisionAndRemainderUseArithmeticErrorsAtEveryScale() = sqlTest { withSql { sql ->
         for (operator in listOf("/", "%")) for (zero in listOf("0", "0.0", "0.00", "-0.00")) {
             assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
@@ -90,6 +100,72 @@ class SqlExecutionRegressionTest {
         }.code)
     } }
 
+    @Test fun nativeFiltersPreserveDynamicallyTypedComparisonErrors() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
+        val parameters = listOf(SqlValue.Int64(1), SqlValue.Text("1"))
+        for (predicate in listOf("? = ? AND id = 99", "category = 'missing' AND ? = ?")) {
+            val error = assertFailsWith<SqlException> {
+                sql.query("SELECT id FROM SqlTestModel WHERE $predicate", parameters)
+            }
+            assertEquals(SqlErrorCode.TYPE, error.code, predicate)
+        }
+        assertEquals(emptyList(), sql.query(
+            "SELECT id FROM SqlTestModel WHERE id = 99 AND ? = ?", parameters,
+        ).rows)
+    } }
+
+    @Test fun nativeCandidatesEvaluateComputedOperandsOnlyForRows() = sqlTest { withSql { sql ->
+        val predicates = listOf("id = 1 / 0", "id = ABS(1 / 0)", "1 / 0 = id")
+        for (predicate in predicates) {
+            assertEquals(emptyList(), sql.query("SELECT id FROM SqlTestModel WHERE $predicate").rows, predicate)
+        }
+        sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
+        for (predicate in predicates) {
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+                sql.query("SELECT id FROM SqlTestModel WHERE $predicate")
+            }.code, predicate)
+            assertEquals(emptyList(), sql.query("SELECT id FROM SqlTestModel WHERE FALSE AND $predicate").rows, predicate)
+        }
+        assertEquals(SqlValue.UInt64(1u), sql.query("SELECT id FROM SqlTestModel WHERE id = ?", listOf(SqlValue.UInt64(1u))).rows.single()[0])
+    } }
+
+    @Test fun rowExpressionsRunOnlyWhenTheQueryReachesThem() = sqlTest { withSql { sql ->
+        val emptyQueries = listOf(
+            "SELECT 1 / 0 FROM SqlTestModel",
+            "SELECT id FROM SqlTestModel WHERE 1 / 0 = 0",
+            "SELECT 1 / 0 FROM SqlTestModel ORDER BY 1 / 0 LIMIT 0",
+            "SELECT * FROM (SELECT 1 / 0) q LIMIT 0",
+        )
+        for (query in emptyQueries) assertEquals(emptyList(), sql.query(query).rows, query)
+        sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
+        for (query in emptyQueries.take(2)) {
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> { sql.query(query) }.code, query)
+        }
+        for (query in emptyQueries.drop(2)) assertEquals(emptyList(), sql.query(query).rows, query)
+        assertEquals(emptyList(), sql.query("SELECT 1 / 0 FROM SqlTestModel WHERE FALSE").rows)
+        assertEquals(SqlValue.Exact(Decimal.parse("1")),
+            sql.query("SELECT 1 UNION ALL SELECT 1 / 0 LIMIT 1").rows.single()[0])
+    } }
+
+    @Test fun nativeFiltersDoNotHideErrorsAfterUnknownConjuncts() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
+        val predicates = listOf(
+            "category = 'missing' AND id / 0 > 0" to emptyList(),
+            "(id > 0 AND category = 'missing') AND id / 0 > 0" to emptyList(),
+            "__key = ? AND id / 0 > 0" to listOf(SqlValue.Null),
+            "__key IN (NULL) AND id / 0 > 0" to emptyList(),
+        )
+        for ((predicate, parameters) in predicates) {
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+                sql.query("SELECT id FROM SqlTestModel WHERE $predicate", parameters)
+            }.code, predicate)
+        }
+        assertEquals(emptyList(), sql.query(
+            "SELECT id FROM SqlTestModel WHERE id > 10 AND category = 'missing' AND id / 0 > 0"
+        ).rows)
+        assertEquals(emptyList(), sql.query("SELECT id FROM SqlTestModel WHERE category = 'missing' AND id > 0").rows)
+    } }
+
     @Test fun hashJoinsPreservePredicateErrorOrder() = sqlTest { withSql { sql ->
         sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
         for (join in listOf("JOIN", "LEFT JOIN")) {
@@ -101,6 +177,41 @@ class SqlExecutionRegressionTest {
         assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
             sql.query("SELECT a.id FROM SqlTestModel a JOIN (VALUES (1)) b ON a.id = b.column1 AND a.id / 0 > 0")
         }.code)
+    } }
+
+    @Test fun hashJoinsDoNotHideErrorsAfterUnknownKeys() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO SqlTestModel (id) VALUES (1)")
+        for (join in listOf("JOIN", "LEFT JOIN")) {
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+                sql.query("SELECT a.id FROM SqlTestModel a $join SqlTestModel b ON a.category = b.category AND a.id / 0 > 0")
+            }.code, join)
+        }
+        assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+            sql.query(
+                "SELECT a.id FROM SqlTestModel a LEFT JOIN SqlTestModel b ON a.id = b.id + 1 " +
+                    "JOIN SqlTestModel c ON b.id = c.id AND a.id / 0 > 0"
+            )
+        }.code)
+    } }
+
+    @Test fun joinAccessPathsAgreeOnDynamicallyTypedComparisons() = sqlTest { withSql { sql ->
+        val equal = "a.column1 = b.column1"
+        val parameters = listOf(SqlValue.Int64(1), SqlValue.Text("1"))
+        for (join in listOf("JOIN", "LEFT JOIN")) {
+            for ((from, predicate) in listOf(
+                "(VALUES (?)) a $join (VALUES (?)) b" to equal,
+                "(VALUES (?, 1)) a $join (VALUES (?, 2)) b" to "$equal AND a.column2 = b.column2",
+            )) {
+                val baseline = assertFailsWith<SqlException> {
+                    sql.query("SELECT a.column1 FROM $from ON CASE WHEN $predicate THEN TRUE ELSE FALSE END", parameters)
+                }
+                assertEquals(SqlErrorCode.TYPE, baseline.code)
+                val optimized = assertFailsWith<SqlException> {
+                    sql.query("SELECT a.column1 FROM $from ON $predicate", parameters)
+                }
+                assertEquals(baseline.code, optimized.code)
+            }
+        }
     } }
 
     @Test fun numericCategoryReachesAggregateParameters() = sqlTest { withSql { sql ->

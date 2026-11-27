@@ -59,6 +59,7 @@ internal suspend fun calculateWindows(
                     }
                     val order = ordered[index].order
                     var threshold = order
+                    var beyondFiniteRange: Int? = null
                     if (offset != null && order.single() != SqlValue.Null) {
                         val value = order.single()
                         val amount = if (value is SqlValue.Float64 && offset !is SqlValue.Float64) {
@@ -67,15 +68,31 @@ internal suspend fun calculateWindows(
                             SqlValue.Float64(floating)
                         } else offset
                         val subtract = (bound.kind == SqlBoundKind.PRECEDING) == window.orderBy.single().ascending
-                        threshold = listOf(try { budget.checkValue(evaluator.arithmetic(if (subtract) "-" else "+", value, amount)) }
-                            catch (error: ArithmeticException) { throw SqlException(SqlErrorCode.ARITHMETIC, error.message ?: "RANGE boundary overflow", window.position, error) })
+                        if (value is SqlValue.Float64 && amount is SqlValue.Float64) {
+                            val boundValue = if (subtract) value.value - amount.value else value.value + amount.value
+                            if (boundValue.isInfinite()) {
+                                // Every finite value precedes +infinity in ascending order.
+                                beyondFiniteRange = if (subtract == window.orderBy.single().ascending) 1 else -1
+                            } else {
+                                threshold = listOf(SqlValue.Float64(boundValue))
+                            }
+                        } else {
+                            threshold = listOf(try {
+                                budget.checkValue(evaluator.arithmetic(if (subtract) "-" else "+", value, amount))
+                            } catch (error: ArithmeticException) {
+                                throw SqlException(SqlErrorCode.ARITHMETIC, error.message ?: "RANGE boundary overflow", window.position, error)
+                            })
+                        }
                     }
                     var low = 0
                     var high = ordered.size
                     while (low < high) {
                         budget.step()
                         val middle = low + (high - low) / 2
-                        val comparison = compareOrderValues(ordered[middle].order, threshold, window.orderBy)
+                        val candidate = ordered[middle].order
+                        val comparison = if (beyondFiniteRange != null && candidate.single() != SqlValue.Null) {
+                            beyondFiniteRange
+                        } else compareOrderValues(candidate, threshold, window.orderBy)
                         if (comparison < 0 || !start && comparison == 0) low = middle + 1 else high = middle
                     }
                     return if (start) low else low - 1

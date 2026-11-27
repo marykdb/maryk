@@ -50,7 +50,11 @@ check(changed.response.status == AtomicStatus.Committed)
 that no longer matches yields zero rows. Multi-row inserts cannot partly succeed.
 RETURNING rows contain durable versions after autocommit. Interactive scopes,
 savepoints and the connection-style control statements are described below.
-`INSERT … ON CONFLICT` is supported through serializable execution; joined UPDATE … FROM and DELETE … USING are supported through the same serializable execution.
+`INSERT … ON CONFLICT` is supported through serializable execution. Primary-key
+conflict targets include soft-deleted rows. `DO NOTHING` leaves the row and its
+revision as they were, and `DO UPDATE` preserves its soft-delete state.
+Secondary unique targets consider only live claims. Joined UPDATE … FROM and
+DELETE … USING use the same serializable execution.
 
 ## SQL transactions
 

@@ -44,7 +44,7 @@ val execution = prepared.execute(
 )
 ```
 
-Snapshot reads require `keepAllVersions` and a store that implements `SnapshotVersionProvider`. The execution captures one authoritative boundary for all its reads. `AtVersion(version)` requires the same support and rejects a future boundary. These are versioned reads, not SQL transactions.
+Snapshot reads require `keepAllVersions` and a store that implements `SnapshotVersionProvider`. The execution captures one exclusive version boundary for all its reads. `AtVersion(version)` requires the same support and rejects versions at or above that boundary. Both modes select committed data from retained history.
 
 | Store | SQL execution platforms | Automatic snapshot provider |
 | --- | --- | --- |
@@ -95,7 +95,9 @@ scan the index without scanning the table; normal fetch/work budgets still apply
 Sparse indexes and incompatible encodings never define SQL row membership.
 
 A single reference-to-record-key equijoin uses page-sized batched Get requests.
-Other joins use bounded local hash or nested-loop execution. No optimizer assumes
+Other joins use bounded local hash or nested-loop execution. Conditions with
+dynamically typed operands use nested loops so a comparison error is evaluated
+even when a later equality would discard the pair. No optimizer assumes
 that filtering a LEFT JOIN input is equivalent to filtering its result. These
 strategies live in common code and use the same public requests on every store.
 

@@ -253,40 +253,13 @@ internal class SqlEvaluator(
     }
 
     private suspend fun aggregate(call: SqlExpr.Call, group: List<InputRow>): SqlValue {
-        val name = call.name.normalized
-        val argument = call.arguments.single()
-        val seen = if (call.distinct) mutableSetOf<Any>() else null
-        val memory = SqlMemory(budget)
-        var count = 0L
-        var value: SqlValue = SqlValue.Null
-        var sum: SqlValue = SqlValue.Null
-        try { for (row in group) {
-            budget.step()
-            if (call.filter != null && eval(call.filter, row).truth() != true) continue
-            val current = if (argument is SqlExpr.Star) SqlValue.Int64(1) else eval(argument, row)
-            if (current == SqlValue.Null) continue
-            if (seen != null && !seen.add(sqlKey(current))) continue
-            if (seen != null) memory.retain(64L + valueBytes(current))
-            count++
-            when (name) {
-                "sum", "avg" -> sum = if (sum == SqlValue.Null) {
-                    if (current is SqlValue.Float64) current else SqlValue.Exact(current.decimal())
-                } else budget.checkValue(arithmetic("+", sum, current))
-                "min" -> if (value == SqlValue.Null || sqlCompare(current, value)!! < 0) value = current
-                "max" -> if (value == SqlValue.Null || sqlCompare(current, value)!! > 0) value = current
-            }
+        val state = SqlAggregateState(call, this, budget)
+        try {
+            for (row in group) state.add(row)
+            return state.result()
+        } finally {
+            state.close()
         }
-        return when (name) {
-            "count" -> SqlValue.Int64(count)
-            "sum" -> sum
-            "avg" -> when (sum) {
-                SqlValue.Null -> SqlValue.Null
-                is SqlValue.Float64 -> SqlValue.Float64(sum.value / count)
-                else -> SqlValue.Exact(sum.decimal().divideRounded(Decimal.parse(count.toString()), maxOf(6u, sum.decimal().scale)))
-            }
-            else -> value
-        }
-        } finally { memory.close() }
     }
 
     private suspend fun function(call: SqlExpr.Call, row: InputRow, group: List<InputRow>?): SqlValue {
@@ -371,8 +344,12 @@ internal class SqlEvaluator(
                 is SqlValue.Text -> when (asciiLower(value.value)) { "true" -> SqlValue.Bool(true); "false" -> SqlValue.Bool(false); else -> throw SqlException(SqlErrorCode.TYPE, "Invalid BOOLEAN text") }
                 else -> throw SqlException(SqlErrorCode.TYPE, "Cannot cast ${value.type} to BOOLEAN")
             }
-            SqlType.INT64 -> SqlValue.Int64(decimalForCast(value).rescaleExact(0u).toString().toLong())
-            SqlType.UINT64 -> SqlValue.UInt64(decimalForCast(value).rescaleExact(0u).toString().toULong())
+            SqlType.INT64 -> SqlValue.Int64(if (value is SqlValue.Float64) {
+                floatingInteger(value.value, Long.MIN_VALUE.toDouble(), -Long.MIN_VALUE.toDouble()).toLong()
+            } else decimalForCast(value).rescaleExact(0u).toString().toLong())
+            SqlType.UINT64 -> SqlValue.UInt64(if (value is SqlValue.Float64) {
+                floatingInteger(value.value, 0.0, ULong.MAX_VALUE.toDouble()).toULong()
+            } else decimalForCast(value).rescaleExact(0u).toString().toULong())
             SqlType.DECIMAL -> {
                 val scale = expression.type.scale ?: if (expression.type.precision != null) 0 else null
                 val decimal = decimalForCast(value).let {
@@ -393,6 +370,12 @@ internal class SqlEvaluator(
             SqlType.BINARY -> if (value is SqlValue.Binary) value else SqlValue.Binary(Bytes(value.text()))
             else -> throw SqlException(SqlErrorCode.TYPE, "Unsupported conversion to $type")
         }
+    }
+
+    private fun floatingInteger(value: Double, minimum: Double, maximumExclusive: Double): Double {
+        if (value < minimum || value >= maximumExclusive) throw ArithmeticException("Integer cast is outside the target range")
+        if (floor(value) != value) throw ArithmeticException("Integer cast would lose the fractional part")
+        return value
     }
 
     private fun decimalForCast(value: SqlValue): Decimal = when {

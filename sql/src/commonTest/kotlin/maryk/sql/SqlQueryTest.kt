@@ -12,6 +12,81 @@ import kotlin.test.assertFailsWith
 
 class SqlQueryTest {
     @Test
+    fun floatingCastsToIntegerPreserveTheStoredBinaryNumber() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val value = SqlValue.Float64(1e18 + 256.0)
+            val result = sql.query("SELECT CAST(? AS BIGINT), CAST(? AS UINT64)", listOf(value, value))
+            assertEquals(
+                listOf(SqlValue.Int64(1_000_000_000_000_000_256L), SqlValue.UInt64(1_000_000_000_000_000_256uL)),
+                result.rows.single().values
+            )
+        } finally { store.close() }
+    }
+
+    @Test
+    fun floatingLongMinimumIsWithinTheSignedIntegerRange() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val result = sql.query("SELECT CAST(? AS BIGINT)", listOf(SqlValue.Float64(Long.MIN_VALUE.toDouble())))
+            assertEquals(SqlValue.Int64(Long.MIN_VALUE), result.rows.single()[0])
+        } finally { store.close() }
+    }
+
+    @Test
+    fun finiteWindowOffsetCanExtendBeyondTheLargestValue() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val result = sql.query(
+                "SELECT COUNT(*) OVER (ORDER BY column1 NULLS LAST RANGE BETWEEN CURRENT ROW AND 1.7976931348623157e308 FOLLOWING) " +
+                    "FROM (VALUES (1e308), (1.7e308), (NULL)) t ORDER BY column1 NULLS LAST"
+            )
+            assertEquals(listOf(2L, 1L, 1L).map { SqlValue.Int64(it) }, result.rows.map { it[0] })
+        } finally { store.close() }
+    }
+
+    @Test
+    fun floatingAverageCanFitWhenTheSumDoesNot() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            for (count in listOf(2, 5)) {
+                val values = List(count) { "(${Double.MAX_VALUE})" }.joinToString()
+                val result = sql.query("SELECT AVG(column1) FROM (VALUES $values) t")
+                assertEquals(SqlValue.Float64(Double.MAX_VALUE), result.rows.single()[0])
+            }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun floatingSumCanRecoverFromIntermediateOverflow() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val max = SqlValue.Float64(Double.MAX_VALUE)
+            val result = sql.query(
+                "SELECT SUM(column1) FROM (VALUES (1.7976931348623157e308), (1.7976931348623157e308), (-1.7976931348623157e308)) t"
+            )
+            assertEquals(max, result.rows.single()[0])
+        } finally { store.close() }
+    }
+
+    @Test
+    fun aFloatingWindowSumKeepsSmallValuesAfterCancellation() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val result = sql.query(
+                "SELECT SUM(column1) OVER () FROM (VALUES (1e16), (1e0), (-1e16)) t"
+            )
+            assertEquals(List(3) { SqlValue.Float64(1.0) }, result.rows.map { it[0] })
+        } finally { store.close() }
+    }
+
+    @Test
     fun expressionsAndNullSemanticsWithoutStoreReads() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
         try {

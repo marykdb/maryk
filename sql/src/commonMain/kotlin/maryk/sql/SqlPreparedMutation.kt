@@ -32,7 +32,7 @@ fun MarykSql.prepareMutation(statement: String): PreparedSqlMutation {
     val table = writer.table(mutation.table)
     val columns = writer.columns(table, mutation.columns)
     writer.columns(table, mutation.assignments.map { it.first })
-    mutation.conflict?.let { writer.conflictColumns(table, it); writer.columns(table, it.assignments.map { pair -> pair.first }) }
+    mutation.conflict?.let { writer.conflictTarget(table, it); writer.columns(table, it.assignments.map { pair -> pair.first }) }
     val source = writer.mutationSource(table, mutation)
     fun query(select: List<SqlSelect>, from: SqlTableSource? = null, where: SqlExpr? = null) = SqlQuery(select, from, where, emptyList(), null, emptyList(), null, null, false, mutation.parameterCount)
     val state = BindingState()

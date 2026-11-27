@@ -4,9 +4,17 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import maryk.core.models.key
+import maryk.core.query.changes.Change
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.requests.get
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.shared.TransactionalDataStore
 
 import maryk.core.query.responses.AtomicStatus
@@ -102,6 +110,53 @@ class SqlTransactionTest {
             assertEquals(SqlValue.Text("staged"), tx.query("SELECT category FROM items").rows.single()[0])
             assertEquals(TransactionStatus.Committed, tx.commit().status)
         } finally { store.close() }
+    }
+
+    @Test
+    fun snapshotReadExcludesWritesAtTheCapturedBoundary() = sqlTest {
+        val model = SqlTestModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        try {
+            val values = model.create { id with 1uL; category with "original" }
+            val key = model.key(values)
+            store.execute(model.add(values))
+            val transport = object : SnapshotVersionProvider, IsDataStore by store {
+                override suspend fun captureSnapshotVersion(): ULong {
+                    val boundary = store.captureSnapshotVersion()
+                    store.processUpdate(UpdateResponse(model, ChangeUpdate(
+                        key, boundary, 0, listOf(Change(model.category.ref() with "after capture")),
+                    )))
+                    assertEquals(boundary, store.execute(model.get(key)).values.single().lastVersion)
+                    return boundary
+                }
+            }
+            val sql = MarykSql.create(transport, SqlCatalog(listOf(SqlTable("items", model))), SqlOptions(allowTableScan = true))
+            val snapshot = sql.query("SELECT category FROM items", readOptions = SqlReadOptions(SqlConsistency.Snapshot))
+            assertEquals(SqlValue.Text("original"), snapshot.rows.single()[0])
+            assertEquals(SqlValue.Text("after capture"), sql.query("SELECT category FROM items").rows.single()[0])
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun atVersionRejectsTheExclusiveBoundary() = sqlTest {
+        val model = SqlTestModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        try {
+            val boundary = store.captureSnapshotVersion()
+            val transport = object : SnapshotVersionProvider, IsDataStore by store {
+                override suspend fun captureSnapshotVersion() = boundary
+            }
+            val sql = MarykSql.create(transport, SqlCatalog(listOf(SqlTable("items", model))), SqlOptions(allowTableScan = true))
+            val error = assertFailsWith<SqlException> {
+                sql.query("SELECT id FROM items", readOptions = SqlReadOptions(SqlConsistency.AtVersion(boundary)))
+            }
+            assertEquals(SqlErrorCode.CONSISTENCY, error.code)
+            assertTrue(sql.query("SELECT id FROM items", readOptions = SqlReadOptions(SqlConsistency.AtVersion(boundary - 1uL))).rows.isEmpty())
+        } finally {
+            store.close()
+        }
     }
 
     @Test

@@ -183,6 +183,7 @@ internal class SqlParser(
         val distinct = matchKeyword("DISTINCT")
         if (!distinct) matchKeyword("ALL")
         val select = parseCommaSeparated("select expression") {
+            if (current.isKeyword("FROM")) fail("Expected select expression", current.position)
             val expression = parseExpression().expression
             val alias = parseOptionalAlias("select alias")
             SqlSelect(expression, alias)

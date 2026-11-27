@@ -1,6 +1,8 @@
 package maryk.sql
 
 import maryk.core.models.RootDataModel
+import maryk.core.models.DataModel
+import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
 import maryk.core.query.responses.AtomicStatus
 import maryk.datastore.memory.InMemoryDataStore
@@ -16,12 +18,68 @@ private object AtomicSqlGeneratedKeyModel : RootDataModel<AtomicSqlGeneratedKeyM
     val value by string(1u)
 }
 
+private object ReturningDetails : DataModel<ReturningDetails>() {
+    val note by string(1u, required = false)
+    val other by string(2u, required = false)
+}
+
+private object ReturningNestedRecord : RootDataModel<ReturningNestedRecord>() {
+    val details by embed(1u, required = false, dataModel = { ReturningDetails })
+}
+
 class SqlAtomicWriteTest {
     private suspend fun withSql(options: SqlOptions = SqlOptions(allowTableScan = true), block: suspend (MarykSql, IsDataStore) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to AtomicSqlGeneratedKeyModel))
         try {
             block(MarykSql.create(store, SqlCatalog(listOf(SqlTable("items", SqlTestModel), SqlTable("generated", AtomicSqlGeneratedKeyModel))), options), store)
         } finally { store.close() }
+    }
+
+    @Test
+    fun returningFollowsDurableNestedValuesAndDeletePreimage() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ReturningNestedRecord))
+        try {
+            val sql = MarykSql.create(store, SqlCatalog(listOf(SqlTable("records", ReturningNestedRecord))), SqlOptions(allowTableScan = true))
+            val inserted = sql.execute("""INSERT INTO records ("details.other") VALUES ('keep') RETURNING __key, "details.note", "details.other", __version""")
+            val select = """SELECT __key, "details.note", "details.other", __version FROM records"""
+            assertEquals(1, inserted.affectedRows)
+            assertEquals(sql.query(select).rows.single().values, inserted.returning.single().rows.single().values)
+            val key = inserted.returning.single().rows.single()[0]
+            for (assignment in listOf("'new'", "NULL")) {
+                val update = sql.executeAtomic("nested-$assignment",
+                    """UPDATE records SET "details.note" = $assignment WHERE __key = ? RETURNING __key, "details.note", "details.other", __version""",
+                    listOf(key))
+                assertEquals(1, update.affectedRows)
+                assertEquals(sql.query(select).rows.single().values, update.returning.single().rows.single().values)
+            }
+            val beforeDelete = sql.query(select).rows.single().values.take(3)
+            val deleted = sql.execute("""DELETE FROM records WHERE __key = ? RETURNING __key, "details.note", "details.other"""", listOf(key))
+            assertEquals(1, deleted.affectedRows)
+            assertEquals(beforeDelete, deleted.returning.single().rows.single().values)
+            assertTrue(sql.query(select).rows.isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun duplicateJoinedTargetLeavesPrimaryRowsUnchanged() = sqlTest {
+        withSql { sql, _ ->
+            sql.execute("INSERT INTO items (id, category) VALUES (1, 'one'), (2, 'two')")
+            val query = "SELECT id, category, __version FROM items ORDER BY id"
+            val before = sql.query(query).rows.map { it.values }
+            val duplicate = assertFailsWith<SqlException> {
+                sql.execute("UPDATE items AS i SET category = s.category FROM items AS s WHERE i.id = 1 RETURNING i.category")
+            }
+            assertEquals(SqlErrorCode.BINDING, duplicate.code)
+            assertEquals(before, sql.query(query).rows.map { it.values })
+            val empty = sql.execute("UPDATE items AS i SET category = s.category FROM items AS s WHERE i.id = 1 AND s.id = 3 RETURNING i.category")
+            assertEquals(0, empty.affectedRows)
+            assertTrue(empty.returning.single().rows.isEmpty())
+            val unique = sql.execute("UPDATE items AS i SET category = s.category FROM items AS s WHERE i.id = 1 AND s.id = 2 RETURNING i.id, i.category, i.__version")
+            assertEquals(1, unique.affectedRows)
+            assertEquals(sql.query(query).rows.first().values, unique.returning.single().rows.single().values)
+        }
     }
 
     @Test

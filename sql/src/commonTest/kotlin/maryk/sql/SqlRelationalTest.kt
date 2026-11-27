@@ -68,6 +68,34 @@ class SqlRelationalTest {
         assertEquals(listOf(SqlValue.Int64(2), SqlValue.Int64(3)), sql.query("(VALUES (2), (1) ORDER BY 1 DESC LIMIT 1) UNION ALL VALUES (3) ORDER BY 1").rows.map { it[0] })
     } }
 
+    @Test fun setOperationMultiplicitiesAgreeWithIndependentCounts() = sqlTest { withSql { sql ->
+        val left = listOf(null, null, 0, 0, 1, 1, 1, 3)
+        val right = listOf(null, 0, 2, 2, 1, 1, 1, 1)
+        fun rows(values: List<Int?>, decimals: String) = values.joinToString {
+            if (it == null) "(NULL)" else "($it$decimals)"
+        }
+        val operands = "VALUES ${rows(left, ".0")}" to "VALUES ${rows(right, ".000")}"
+        val counts = mapOf<String, (Int, Int) -> Int>(
+            "UNION ALL" to { a, b -> a + b },
+            "INTERSECT ALL" to { a, b -> minOf(a, b) },
+            "EXCEPT ALL" to { a, b -> maxOf(0, a - b) },
+            "UNION" to { a, b -> if (a + b > 0) 1 else 0 },
+            "INTERSECT" to { a, b -> if (a > 0 && b > 0) 1 else 0 },
+            "EXCEPT" to { a, b -> if (a > 0 && b == 0) 1 else 0 },
+        )
+        val keys = listOf(0, 1, 2, 3, null)
+        for ((operation, expectedCount) in counts) {
+            val result = sql.query("${operands.first} $operation ${operands.second} ORDER BY 1 NULLS LAST")
+            val expected = keys.flatMap { key ->
+                List(expectedCount(left.count { it == key }, right.count { it == key })) { key }
+            }
+            val actual = result.rows.map { row ->
+                if (row[0] == SqlValue.Null) null else row[0].decimal().rescaleExact(0u).toString().toInt()
+            }
+            assertEquals(expected, actual, operation)
+        }
+    } }
+
     @Test fun subqueryCardinalityAndThreeValuedIn() = sqlTest { withSql { sql ->
         val result = sql.query("SELECT (SELECT id FROM items WHERE id = 9), EXISTS (SELECT COUNT(*) FROM items WHERE id = 9), 2 IN (VALUES (1), (NULL)), 1 NOT IN (VALUES (1), (NULL)), NULL IN (SELECT id FROM items WHERE id = 9)")
         assertEquals(listOf(SqlValue.Null, SqlValue.Bool(true), SqlValue.Null, SqlValue.Bool(false), SqlValue.Bool(false)), result.rows.single().values)
@@ -143,6 +171,64 @@ class SqlRelationalTest {
         assertEquals(4, rows.size)
         assertEquals(listOf(SqlValue.Int64(1), SqlValue.Int64(1), SqlValue.Null, SqlValue.Null), rows.map { it[1] })
         assertEquals(3, sql.query("SELECT a.column1 FROM (VALUES (1), (2)) a JOIN (VALUES (2), (3)) b ON a.column1 < b.column1").rows.size)
+    } }
+
+    @Test fun composedJoinPagesMatchIndependentSqlNullAndOrderingRules() = sqlTest { withSql { sql ->
+        data class Input(val id: Int, val group: Int?, val part: Int?, val score: Int?)
+        val left = listOf(Input(1, 1, 1, 0), Input(2, 1, null, 2), Input(3, 1, 2, 4),
+            Input(4, null, 1, 0), Input(5, 2, 1, 3), Input(6, 1, 1, 5))
+        val right = listOf(Input(10, 1, 1, 4), Input(11, 1, 1, 4), Input(12, 1, 1, 6),
+            Input(13, 1, null, 9), Input(14, 1, 2, null), Input(15, 2, 1, 2))
+        val ranks = listOf(Input(21, 10, 1, 1), Input(22, 10, 1, 1), Input(23, 11, 2, 2),
+            Input(24, 12, 1, null), Input(25, null, 1, 3))
+        fun asValues(inputs: List<Input>) = inputs.joinToString { "(${it.id}, ${it.group}, ${it.part}, ${it.score})" }
+        fun same(a: Int?, b: Int?) = a != null && b != null && a == b
+        val reference = left.flatMap { a ->
+            val matching = right.filter { b -> same(a.group, b.group) && same(a.part, b.part) &&
+                b.score != null && b.score > requireNotNull(a.score) }
+            val first: List<Input?> = if (matching.isEmpty()) listOf(null) else matching
+            first.flatMap { b ->
+                val assigned = ranks.filter { c -> same(b?.id, c.group) && same(a.part, c.part) }
+                val second: List<Input?> = if (assigned.isEmpty()) listOf(null) else assigned
+                second.map { c -> Triple(a, b, c) }
+            }
+        }.filter { (_, b, _) -> b == null || requireNotNull(b.score) >= 4 }
+
+        val first = "a.column2 = b.column2 AND a.column3 = b.column3 AND b.column4 > a.column4"
+        val second = "b.column1 = c.column2 AND a.column3 = c.column3"
+        for (nullsFirst in listOf(false, true)) for (offset in listOf(0, 1, 4, 20)) {
+            val order = if (nullsFirst) "FIRST" else "LAST"
+            val sorted = reference.sortedWith(compareBy<Triple<Input, Input?, Input?>> {
+                it.third?.score ?: if (nullsFirst) Int.MIN_VALUE else Int.MAX_VALUE
+            }.thenByDescending { it.first.id }.thenBy { it.second?.id }.thenBy { it.third?.id })
+            val expected = sorted.drop(offset).take(4).map { (a, b, c) ->
+                listOf(a.id.toString(), b?.id?.toString() ?: "NULL", c?.id?.toString() ?: "NULL")
+            }
+            for (forceLocal in listOf(false, true)) {
+                fun condition(value: String) = if (forceLocal) "CASE WHEN $value THEN TRUE ELSE FALSE END" else value
+                val query = "SELECT a.column1, b.column1, c.column1 FROM (VALUES ${asValues(left)}) a " +
+                    "LEFT JOIN (VALUES ${asValues(right)}) b ON ${condition(first)} " +
+                    "LEFT JOIN (VALUES ${asValues(ranks)}) c ON ${condition(second)} " +
+                    "WHERE b.column1 IS NULL OR b.column4 >= 4 " +
+                    "ORDER BY c.column4 ASC NULLS $order, a.column1 DESC, b.column1, c.column1 LIMIT 4 OFFSET $offset"
+                assertEquals(expected, sql.query(query).rows.map { row -> row.values.map(SqlValue::display) }, query)
+            }
+        }
+    } }
+
+    @Test fun nativeKeyFilterOrderAndLimitAgreeWithLocalEvaluation() = sqlTest { withSql { sql ->
+        for (ascending in listOf(false, true)) for (offset in 0..4) {
+            val direction = if (ascending) "ASC" else "DESC"
+            val expected = (if (ascending) listOf(1, 3) else listOf(3, 1)).drop(offset).take(1)
+            val native = "SELECT id FROM items WHERE id >= 1 AND id <> 2 ORDER BY __key $direction LIMIT 1 OFFSET $offset"
+            val local = "SELECT id FROM items WHERE CASE WHEN id >= 1 AND id <> 2 THEN TRUE ELSE FALSE END " +
+                "ORDER BY id + 0 $direction LIMIT 1 OFFSET $offset"
+            assertTrue(sql.prepare(native).explainPlan().operators.none { it.operation == "TOP_N" })
+            assertTrue(sql.prepare(local).explainPlan().operators.any { it.operation == "TOP_N" })
+            for (query in listOf(native, local)) {
+                assertEquals(expected.map(Int::toString), sql.query(query).rows.map { it[0].display() })
+            }
+        }
     } }
 
     @Test fun ctesAreMaterializedOnceAndUnusedRelationsDoNotRead() = sqlTest { withSql { sql ->

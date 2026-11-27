@@ -16,6 +16,7 @@ import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.LessThan
 import maryk.core.query.filters.LessThanEquals
 import maryk.core.query.pairs.with
+import maryk.sql.syntax.LiteralKind
 import maryk.sql.syntax.SqlExpr
 import maryk.lib.exceptions.ParseException
 
@@ -75,43 +76,72 @@ internal fun isSafeToReorder(expression: SqlExpr): Boolean = when (expression) {
     else -> false
 }
 
+internal fun visitPrunableConjuncts(
+    expression: SqlExpr,
+    canReorder: (SqlExpr) -> Boolean = ::isSafeToReorder,
+    preserveUnknown: Boolean = false,
+    visit: (SqlExpr, Boolean) -> Unit,
+) {
+    if (expression is SqlExpr.Binary && expression.operator == "AND") {
+        // UNKNOWN still evaluates the right side. Pruning it can hide that error.
+        visitPrunableConjuncts(expression.left, canReorder, preserveUnknown || !canReorder(expression.right), visit)
+        // Pruning with the right side must preserve errors on the left.
+        if (canReorder(expression.left)) visitPrunableConjuncts(expression.right, canReorder, preserveUnknown, visit)
+    } else {
+        visit(expression, preserveUnknown)
+    }
+}
+
+internal fun hasDynamicOperand(expression: SqlExpr, plan: BoundQuery): Boolean {
+    val type = when (expression) {
+        is SqlExpr.Column -> plan.references[expression]?.column?.type
+        is SqlExpr.Parameter -> plan.parameters.getOrNull(expression.index)?.type
+        else -> plan.expressionTypes[expression]?.type
+    }
+    return type == SqlType.ANY || type == SqlType.COLLECTION ||
+        children(expression).any { hasDynamicOperand(it, plan) }
+}
+
 /** Only conjunctions imply individual predicates. OR, NOT and nullable tests remain local. */
 internal fun nativeAccess(plan: BoundQuery, source: BoundSource): NativeAccess {
     var keys: List<SqlExpr>? = null
     val filters = mutableListOf<NativePredicate>()
-    fun containsLocalColumn(expression: SqlExpr): Boolean = expression is SqlExpr.Column && plan.references[expression]?.sourceId in plan.sources.map { it.id } || children(expression).any(::containsLocalColumn)
-    fun constant(expression: SqlExpr, conditional: Boolean) =
-        !containsLocalColumn(expression) && !containsSubquery(expression) && !containsAggregate(expression) &&
-            (!conditional || expression is SqlExpr.Literal || expression is SqlExpr.Parameter || expression is SqlExpr.Column)
-    fun visit(expression: SqlExpr, conditional: Boolean = false) {
-        if (expression is SqlExpr.Binary && expression.operator == "AND") {
-            visit(expression.left, conditional)
-            // Computed operands may fail. Keep them in the residual predicate if a
-            // preceding AND branch can skip them; literals and parameters stay indexable.
-            if (isSafeToReorder(expression.left)) visit(expression.right, conditional = true)
-            return
-        }
+    // A row-independent expression may still fail. Candidate construction runs even with no rows.
+    fun candidateOperand(expression: SqlExpr) = when (expression) {
+        is SqlExpr.Literal, is SqlExpr.Parameter -> true
+        is SqlExpr.Column -> plan.sources.none { it.id == plan.references[expression]?.sourceId }
+        else -> false
+    }
+    fun nonNullLiteral(expression: SqlExpr) = expression is SqlExpr.Literal && expression.kind != LiteralKind.NULL
+    fun visit(expression: SqlExpr, preserveUnknown: Boolean) {
         if (expression is SqlExpr.In && !expression.negated) {
             val column = (expression.operand as? SqlExpr.Column)?.let { plan.references[it] }
             // IN stops at its first match, so every later candidate is conditional
             // even when the IN expression itself is the first WHERE predicate.
-            if (column?.sourceId == source.id && column.isKey && column.outputIndex == null && expression.values.all { constant(it, conditional = true) }) keys = expression.values
+            if (column?.sourceId == source.id && column.isKey && column.outputIndex == null &&
+                expression.values.all { candidateOperand(it) && (!preserveUnknown || nonNullLiteral(it)) }
+            ) keys = expression.values
         }
         if (expression !is SqlExpr.Binary || expression.operator !in setOf("=", "<", "<=", ">", ">=")) return
         val left = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
         val right = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
         val (column, value, operator) = when {
-            left?.sourceId == source.id && constant(expression.right, conditional) -> Triple(left, expression.right, expression.operator)
-            right?.sourceId == source.id && constant(expression.left, conditional) -> Triple(right, expression.left, when (expression.operator) { "<" -> ">"; "<=" -> ">="; ">" -> "<"; ">=" -> "<="; else -> "=" })
+            left?.sourceId == source.id && candidateOperand(expression.right) -> Triple(left, expression.right, expression.operator)
+            right?.sourceId == source.id && candidateOperand(expression.left) -> Triple(right, expression.left, when (expression.operator) { "<" -> ">"; "<=" -> ">="; ">" -> "<"; ">=" -> "<="; else -> "=" })
             else -> return
         }
+        if (preserveUnknown && (column.column.nullable || !nonNullLiteral(value))) return
         if (column.isKey && column.outputIndex == null) {
             if (operator == "=") keys = listOf(value)
         } else filters += NativePredicate(column, operator, value)
     }
     // Filtering a nullable right input using WHERE can turn an unmatched LEFT row into a match.
     // Keep such predicates entirely after joins. Single-table access remains maximally useful.
-    if (plan.joins.isEmpty()) plan.query.where?.let { visit(it) }
+    if (plan.joins.isEmpty()) plan.query.where?.let {
+        visitPrunableConjuncts(it, canReorder = { expression ->
+            isSafeToReorder(expression) && !hasDynamicOperand(expression, plan)
+        }, visit = ::visit)
+    }
     return NativeAccess(keys, filters)
 }
 
@@ -136,8 +166,7 @@ internal suspend fun NativeAccess.filter(table: SqlTable, evaluator: SqlEvaluato
                 else -> definition.fromString(value.display())
             }
         } catch (_: IllegalArgumentException) { null } catch (_: ParseException) { null } ?: continue
-        val roundtrip = predicate.column.fromNative(native)
-        if (sqlCompare(value, roundtrip) != 0) continue
+        if (!predicate.column.roundTrips(value, native)) continue
         val reference = table.model.getPropertyReferenceByName(predicate.column.column.name) as IsPropertyReference<Any, IsValueDefinitionWrapper<Any, *, IsPropertyContext, *>, *>
         val pair = reference with native
         pushed += when (predicate.operator) {

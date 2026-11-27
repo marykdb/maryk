@@ -47,6 +47,7 @@ import maryk.datastore.shared.transactionCapabilities
 import maryk.sql.MarykSql
 import maryk.sql.SqlCatalog
 import maryk.sql.SqlConsistency
+import maryk.sql.SqlErrorCode
 import maryk.sql.SqlException
 import maryk.sql.SqlExecutionStatus
 import maryk.sql.SqlOptions
@@ -156,6 +157,12 @@ suspend fun assertSqlConformance(store: IsDataStore) {
     assertEquals(listOf("12.00", "16.00"), grouped.rows.map { (it[2] as SqlValue.Exact).value.toString() })
     assertEquals(listOf("4.000000", "4.000000"), grouped.rows.map { (it[3] as SqlValue.Exact).value.toString() })
     assertEquals(7, sql.query("SELECT note FROM items WHERE note IS NULL").rows.size)
+    assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+        sql.query("SELECT id FROM items WHERE note = 'missing' AND id / 0 > 0")
+    }.code)
+    assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> {
+        sql.query("SELECT a.id FROM items a JOIN items b ON a.note = b.note AND a.id / 0 > 0")
+    }.code)
     assertTrue(sql.query("SELECT id FROM items WHERE id NOT IN (1, NULL)").rows.isEmpty())
     assertEquals(SqlValue.Int64(0), sql.query("SELECT COUNT(*) FROM items WHERE id > 100").rows.single()[0])
     assertEquals(SqlValue.Null, sql.query("SELECT SUM(amount) FROM items WHERE id > 100").rows.single()[0])
@@ -239,6 +246,13 @@ suspend fun assertSqlConformance(store: IsDataStore) {
     for (predicate in listOf("value = 0.0e0", "value >= 0.0e0", "value <= -0.0e0")) {
         assertEquals(listOf(SqlValue.UInt64(1u), SqlValue.UInt64(2u)), floatingSql.query("SELECT id FROM floating_rows WHERE $predicate ORDER BY id").rows.map { it[0] })
     }
+    val maxFloat = Double.MAX_VALUE
+    assertEquals(5, floatingSql.execute(
+        "INSERT INTO floating_rows (id, value) VALUES (3, $maxFloat), (4, $maxFloat), (5, 3.5e-323), (6, -$maxFloat), (7, -$maxFloat)"
+    ).affectedRows)
+    val floatingAggregate = floatingSql.query("SELECT SUM(value), AVG(value) FROM floating_rows WHERE id > 2").rows.single()
+    assertEquals(SqlValue.Float64(7 * Double.MIN_VALUE), floatingAggregate[0])
+    assertEquals(SqlValue.Float64(Double.MIN_VALUE), floatingAggregate[1])
 
     if (sql.supportsAtomicWrites) {
         val atomicSql = MarykSql.create(store, SqlCatalog(listOf(
@@ -421,6 +435,26 @@ private suspend fun assertSqlMaturityConformance(store: IsDataStore) {
     assertEquals(listOf(SqlValue.Int64(1), SqlValue.Int64(2)), windowRows.map { it[3] })
     assertFailsWith<SqlException> { sql.execute("DELETE FROM SqlConformanceStructured AS s USING (VALUES (2), (2)) v WHERE s.id = v.column1") }
     assertEquals(1, sql.execute("DELETE FROM SqlConformanceStructured AS s USING (VALUES (2)) v WHERE s.id = v.column1 RETURNING s.id").affectedRows)
+    val includeDeleted = SqlReadOptions(filterSoftDeleted = false)
+    val tombstone = sql.query("SELECT __version, detail.label FROM SqlConformanceStructured WHERE id = 2", readOptions = includeDeleted).rows.single()
+    for (target in listOf("id", "__key")) {
+        val ignored = sql.execute("INSERT INTO SqlConformanceStructured (id, code) VALUES (2, 'unused') ON CONFLICT ($target) DO NOTHING")
+        assertEquals(AtomicStatus.Committed, ignored.response.status)
+        assertEquals(0, ignored.affectedRows)
+        assertEquals(tombstone.values, sql.query("SELECT __version, detail.label FROM SqlConformanceStructured WHERE id = 2", readOptions = includeDeleted).rows.single().values)
+    }
+    val hiddenUpdate = sql.execute("INSERT INTO SqlConformanceStructured (id, code) VALUES (2, 'unused') ON CONFLICT (id) DO UPDATE SET detail.label = 'hidden' RETURNING __version, detail.label")
+    assertEquals(AtomicStatus.Committed, hiddenUpdate.response.status)
+    assertEquals(1, hiddenUpdate.affectedRows)
+    assertEquals(SqlValue.Text("hidden"), hiddenUpdate.returning.single().rows.single()[1])
+    assertEquals(hiddenUpdate.returning.single().rows.single().values,
+        sql.query("SELECT __version, detail.label FROM SqlConformanceStructured WHERE id = 2", readOptions = includeDeleted).rows.single().values)
+    assertTrue(sql.query("SELECT id FROM SqlConformanceStructured WHERE id = 2").rows.isEmpty())
+
+    val reusesReleasedClaim = sql.execute("INSERT INTO SqlConformanceStructured (id, code) VALUES (3, 'two') ON CONFLICT (code) DO NOTHING RETURNING id")
+    assertEquals(AtomicStatus.Committed, reusesReleasedClaim.response.status)
+    assertEquals(listOf(SqlValue.UInt64(3uL)), reusesReleasedClaim.returning.single().rows.single().values)
+    assertEquals(1, sql.execute("DELETE HARD FROM SqlConformanceStructured WHERE id = 3").affectedRows)
     assertEquals(1, sql.execute("DELETE HARD FROM SqlConformanceStructured AS s USING (VALUES (2)) v WHERE s.id = v.column1 RETURNING s.id").affectedRows)
     assertEquals(listOf(SqlValue.UInt64(1uL)), sql.query("SELECT id FROM SqlConformanceStructured").rows.map { it[0] })
 

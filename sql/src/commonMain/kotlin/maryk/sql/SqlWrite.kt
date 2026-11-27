@@ -26,6 +26,8 @@ import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlName
 import maryk.sql.syntax.SqlQuery
 
+internal data class SqlConflictTarget(val columns: List<CatalogColumn>, val primaryKey: Boolean)
+
 /** Bounded mutations share the query parser, evaluator, and one budget across reads and writes. */
 internal class SqlWriter(private val sql: MarykSql) {
     internal val budget = SqlBudget(sql.options)
@@ -59,16 +61,19 @@ internal class SqlWriter(private val sql: MarykSql) {
         return columns
     }
 
-    internal fun conflictColumns(table: SqlTable, conflict: SqlConflict): List<CatalogColumn> {
-            val bindings = conflict.columns.map { name -> table.bindings.singleOrNull { matches(name, it.column.name) } ?: throw SqlException(SqlErrorCode.BINDING, "Unknown conflict column '${name.text}'") }
-            val keyParts = (table.model.Meta.keyDefinition as? Multiple)?.references ?: listOf(table.model.Meta.keyDefinition)
-            val keyTarget = bindings.size == 1 && bindings.single().isKey || bindings.size == keyParts.size && bindings.zip(keyParts).all { (binding, part) ->
-                (binding.reference as? IsIndexable)?.referenceStorageByteArray == part.referenceStorageByteArray
-            }
-            val uniqueTarget = bindings.size == 1 && (bindings.single().wrapper?.definition as? IsComparableDefinition<*, *>)?.unique == true
-            if (!keyTarget && !uniqueTarget) throw SqlException(SqlErrorCode.UNSUPPORTED, "Conflict target must be the record key, its complete untransformed property key, or one unique property")
-            if (bindings.distinct().size != bindings.size || bindings.any { it.column.type == SqlType.ANY }) throw SqlException(SqlErrorCode.BINDING, "Invalid conflict target")
-            return bindings
+    internal fun conflictTarget(table: SqlTable, conflict: SqlConflict): SqlConflictTarget {
+        val bindings = conflict.columns.map { name ->
+            table.bindings.singleOrNull { matches(name, it.column.name) }
+                ?: throw SqlException(SqlErrorCode.BINDING, "Unknown conflict column '${name.text}'")
+        }
+        val keyParts = (table.model.Meta.keyDefinition as? Multiple)?.references ?: listOf(table.model.Meta.keyDefinition)
+        val keyTarget = bindings.size == 1 && bindings.single().isKey || bindings.size == keyParts.size && bindings.zip(keyParts).all { (binding, part) ->
+            (binding.reference as? IsIndexable)?.referenceStorageByteArray == part.referenceStorageByteArray
+        }
+        val uniqueTarget = bindings.size == 1 && (bindings.single().wrapper?.definition as? IsComparableDefinition<*, *>)?.unique == true
+        if (!keyTarget && !uniqueTarget) throw SqlException(SqlErrorCode.UNSUPPORTED, "Conflict target must be the record key, its complete untransformed property key, or one unique property")
+        if (bindings.distinct().size != bindings.size || bindings.any { it.column.type == SqlType.ANY }) throw SqlException(SqlErrorCode.BINDING, "Invalid conflict target")
+        return SqlConflictTarget(if (keyTarget) listOf(table.bindings.single { it.isKey }) else bindings, keyTarget)
     }
 
     internal fun mutationSource(table: SqlTable, mutation: SqlMutation, joined: Boolean = true): SqlTableSource {
@@ -109,7 +114,7 @@ internal class SqlWriter(private val sql: MarykSql) {
         val native = try { definition.fromString(text) }
         catch (error: IllegalArgumentException) { throw SqlException(SqlErrorCode.TYPE, "Invalid value for column '${column.column.name}'", cause = error) }
         catch (error: ParseException) { throw SqlException(SqlErrorCode.TYPE, "Invalid value for column '${column.column.name}'", cause = error) }
-        if (sqlCompare(value, column.fromNative(native)) != 0) throw SqlException(SqlErrorCode.TYPE, "Value loses precision in column '${column.column.name}'; use CAST explicitly")
+        if (!column.roundTrips(value, native)) throw SqlException(SqlErrorCode.TYPE, "Value loses precision in column '${column.column.name}'; use CAST explicitly")
         return native
     }
 

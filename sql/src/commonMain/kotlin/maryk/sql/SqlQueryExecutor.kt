@@ -35,7 +35,6 @@ internal class SqlRuntime(
     private val cache = mutableMapOf<BoundQuery, List<List<SqlValue>>>()
     private val existenceCache = mutableMapOf<BoundQuery, Boolean>()
     private var snapshotCaptured = false
-    private val preflighted = mutableSetOf<Pair<BoundQuery, QueryOutput>>()
 
     private fun evaluator(plan: BoundQuery, outerRow: InputRow = emptyMap()) = SqlEvaluator(plan, parameters, budget,
         subquery = { child, row -> subqueryRows(child, row) }, exists = { child, row -> exists(child, row) }, outerRow = outerRow)
@@ -51,30 +50,7 @@ internal class SqlRuntime(
     }
 
     suspend fun execute(plan: BoundQuery, emit: suspend (List<SqlValue>) -> Unit) {
-        preflight(plan)
         produce(plan) { values -> budget.returned(); emit(values); true }
-    }
-
-    private suspend fun preflight(current: BoundQuery, output: QueryOutput = QueryOutput.VALUES, outerRow: InputRow = emptyMap()) {
-        if (!preflighted.add(current to output)) return
-        val evaluator = evaluator(current, outerRow)
-        val query = current.query
-        val offset = query.offset?.let { nonNegative(evaluator.eval(it), "OFFSET") } ?: 0L
-        val discardProjection = output != QueryOutput.VALUES && (!query.distinct || output == QueryOutput.EXISTS && offset == 0L)
-        val childOutput = childOutput(output, discardProjection, offset)
-        val roots = expressions(current, discardProjection, output != QueryOutput.VALUES)
-        for (expression in roots) {
-            if (!containsColumn(expression) && !containsSubquery(expression) && !containsAggregate(expression) && !containsWindow(expression)) evaluator.eval(expression)
-        }
-        // Expression subqueries are preflighted by produce only when their branch runs.
-        // Walking them here would evaluate unused CASE/COALESCE/AND/OR branches.
-        current.sources.mapNotNull { it.relation }.forEach { preflight(it) }
-        current.body?.let { preflight(it, childOutput) }
-        current.setOperands?.let { (left, right) ->
-            val operandOutput = if (query.setOperation?.let { it.operator == SqlSetOperator.UNION && it.all } == true) childOutput else QueryOutput.VALUES
-            preflight(left, operandOutput)
-            preflight(right, operandOutput)
-        }
     }
 
     private fun childOutput(output: QueryOutput, discardProjection: Boolean, offset: Long): QueryOutput = when {
@@ -109,10 +85,14 @@ internal class SqlRuntime(
         budget.snapshotVersion = try {
             when (val consistency = readOptions.consistency) {
                 SqlConsistency.Current -> null
-                SqlConsistency.Snapshot -> sql.dataStore.captureSnapshotVersion()
+                SqlConsistency.Snapshot -> {
+                    val boundary = sql.dataStore.captureSnapshotVersion()
+                    if (boundary == 0uL) throw SqlException(SqlErrorCode.CONSISTENCY, "The store snapshot has no inclusive read version")
+                    boundary - 1uL
+                }
                 is SqlConsistency.AtVersion -> {
-                    val watermark = sql.dataStore.captureSnapshotVersion()
-                    if (consistency.version > watermark) throw SqlException(SqlErrorCode.CONSISTENCY, "Requested version is newer than the authoritative store watermark")
+                    val boundary = sql.dataStore.captureSnapshotVersion()
+                    if (consistency.version >= boundary) throw SqlException(SqlErrorCode.CONSISTENCY, "Requested version is outside the authoritative store snapshot")
                     consistency.version
                 }
             }
@@ -143,7 +123,6 @@ internal class SqlRuntime(
     }
 
     private suspend fun produce(plan: BoundQuery, output: QueryOutput = QueryOutput.VALUES, outerRow: InputRow = emptyMap(), emit: suspend (List<SqlValue>) -> Boolean): Boolean {
-        preflight(plan, output, outerRow)
         val query = plan.query
         val evaluator = evaluator(plan, outerRow)
         val limit = query.limit?.let { nonNegative(evaluator.eval(it), "LIMIT") } ?: Long.MAX_VALUE
@@ -152,7 +131,7 @@ internal class SqlRuntime(
         val discardProjection = output != QueryOutput.VALUES && (!query.distinct || output == QueryOutput.EXISTS && offset == 0L)
         val childOutput = childOutput(output, discardProjection, offset)
         val distinct = query.distinct && !discardProjection
-        val orderBy = if (output != QueryOutput.VALUES || nativeSqlOrder(plan) != null) emptyList() else query.orderBy
+        val orderBy = if (output != QueryOutput.VALUES || nativeSqlOrder(plan, readOptions.filterSoftDeleted) != null) emptyList() else query.orderBy
         val inputs = inputs(plan, expressions(plan, discardProjection, output != QueryOutput.VALUES))
         val emptyProjection = if (discardProjection) List(plan.columns.size) { SqlValue.Null } else emptyList()
         val memory = SqlMemory(budget)
@@ -280,8 +259,7 @@ internal class SqlRuntime(
                         }
                         return projected(if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row) }, row)
                     }
-                    val constantFalse = query.where != null && !containsColumn(query.where) && !containsSubquery(query.where) && evaluator.eval(query.where).truth() != true
-                    if (!constantFalse) {
+                    if (!rejectsRowsWithoutEvaluation(query.where)) {
                         if (plan.sources.isEmpty()) consume(emptyMap()) else joinRows(plan, inputs, evaluator, ::consume)
                     }
                     if (windows.isNotEmpty()) {
@@ -398,14 +376,15 @@ internal class SqlRuntime(
                 return true
             } finally { memory.close() }
         }
-        if (!sql.options.allowTableScan && where == null && nativeSqlOrder(plan)?.propertyReference == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This query requires a table scan; enable SqlOptions.allowTableScan with appropriate budgets")
+        val order = nativeSqlOrder(plan, readOptions.filterSoftDeleted)
+        if (!sql.options.allowTableScan && where == null && order?.propertyReference == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This query requires a table scan; enable SqlOptions.allowTableScan with appropriate budgets")
         var cursor: ScanCursor? = null
         do {
             budget.checkpoint()
             snapshot()
             budget.request()
             val page = try {
-                sql.dataStore.execute(table.model.scan(select = select, where = where, order = nativeSqlOrder(plan), limit = sql.options.pageSize.toUInt(), cursor = cursor,
+                sql.dataStore.execute(table.model.scan(select = select, where = where, order = order, limit = sql.options.pageSize.toUInt(), cursor = cursor,
                     toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted, allowTableScan = sql.options.allowTableScan))
             } catch (error: StorageException) {
                 if (!sql.options.allowTableScan && error.message?.contains("minimum key scan bytes") == true) throw SqlException(SqlErrorCode.UNSUPPORTED, "No fitting indexed/key access path; table scans are disabled", cause = error)
@@ -436,7 +415,7 @@ internal class SqlRuntime(
         val rightRows = mutableListOf<List<InputRow>>()
         val keys = mutableListOf<List<Pair<CatalogColumn, CatalogColumn>>>()
         val hashes = mutableListOf<Map<List<Any>, List<InputRow>>?>()
-        for (join in plan.joins) {
+        for ((joinIndex, join) in plan.joins.withIndex()) {
             if (join.source.unnest != null) { rightRows += emptyList<InputRow>(); keys += emptyList<Pair<CatalogColumn, CatalogColumn>>(); hashes += null; continue }
             val rows = mutableListOf<InputRow>()
             sourceRows(plan, join.source, inputs, evaluator) { row ->
@@ -446,22 +425,22 @@ internal class SqlRuntime(
             }
             rightRows += rows
             val pairs = mutableListOf<Pair<CatalogColumn, CatalogColumn>>()
-            fun equi(expression: SqlExpr) {
-                if (expression is SqlExpr.Binary && expression.operator == "AND") {
-                    equi(expression.left)
-                    if (isSafeToReorder(expression.left)) equi(expression.right)
-                    return
-                }
+            val nullExtendedSources = plan.joins.take(joinIndex).filter { it.type == SqlJoinType.LEFT }.map { it.source.id }.toSet()
+            fun equi(expression: SqlExpr, preserveUnknown: Boolean) {
                 if (expression is SqlExpr.Binary && expression.operator == "=") {
                     val l = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
                     val r = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
                     if (l != null && r != null) {
+                        if (preserveUnknown && (l.column.nullable || r.column.nullable ||
+                                    l.sourceId in nullExtendedSources || r.sourceId in nullExtendedSources)) return
                         if (l.sourceId == join.source.id && r.sourceId in plan.sources.map { it.id } && r.sourceId != join.source.id) pairs += r to l
                         if (r.sourceId == join.source.id && l.sourceId in plan.sources.map { it.id } && l.sourceId != join.source.id) pairs += l to r
                     }
                 }
             }
-            join.condition?.let(::equi)
+            join.condition?.takeUnless { hasDynamicOperand(it, plan) }?.let { condition ->
+                visitPrunableConjuncts(condition, visit = ::equi)
+            }
             keys += pairs
             if (pairs.isEmpty()) hashes += null else {
                 val hash = mutableMapOf<List<Any>, MutableList<InputRow>>()
@@ -554,6 +533,13 @@ internal class SqlRuntime(
         return true
     }
 
+}
+
+/** Only skip reads when WHERE rejects every row without evaluating a fallible branch. */
+private tailrec fun rejectsRowsWithoutEvaluation(expression: SqlExpr?): Boolean = when (expression) {
+    is SqlExpr.Literal -> expression.kind == LiteralKind.BOOLEAN && expression.text.equals("false", ignoreCase = true)
+    is SqlExpr.Binary -> if (expression.operator == "AND") rejectsRowsWithoutEvaluation(expression.left) else false
+    else -> false
 }
 
 internal class SqlMemory(private val budget: SqlBudget) {
@@ -683,13 +669,14 @@ internal fun compareOrderValues(left: List<SqlValue>, right: List<SqlValue>, ord
 
 
 /** Only byte-compatible, complete access paths can replace SQL ordering. */
-internal fun nativeSqlOrder(plan: BoundQuery): Order? {
+internal fun nativeSqlOrder(plan: BoundQuery, filterSoftDeleted: Boolean = true): Order? {
     if (plan.query.select.any { containsWindow(it.expression) } || plan.aggregate || plan.query.distinct || plan.joins.isNotEmpty() || plan.sources.size != 1 || plan.sources.single().table == null) return null
     val order = plan.query.orderBy.singleOrNull() ?: return null
     val column = (order.expression as? SqlExpr.Column)?.let { plan.references[it] } ?: return null
     if (nativeAccess(plan, plan.sources.single()).keyExpressions != null) return null
     if (plan.query.select.any { !isSafeToReorder(it.expression) } || plan.query.where?.let { !isSafeToReorder(it) } == true) return null
     if (column.isKey) return if (order.ascending) Order.ascending else Order.descending
+    if (!filterSoftDeleted) return null
     // SQL can use a sparse property index only when its WHERE excludes absent values.
     if ((column.wrapper?.definition as? NumberDefinition<*>)?.reversedStorage == true) return null
     if (column.column.type !in setOf(SqlType.BOOLEAN, SqlType.INT64, SqlType.UINT64, SqlType.DATE, SqlType.TIME, SqlType.TIMESTAMP, SqlType.KEY, SqlType.ENUM)) return null

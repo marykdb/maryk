@@ -178,7 +178,8 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
 
     private suspend fun insert(index: Int, table: SqlTable, mutation: SqlMutation, parameters: List<SqlValue>, projection: AtomicReturning) {
         val columns = writer.columns(table, mutation.columns)
-        val conflictColumns = mutation.conflict?.let { writer.conflictColumns(table, it) }
+        val conflict = mutation.conflict
+        val conflictTarget = conflict?.let { writer.conflictTarget(table, it) }
         val conflicts = mutableSetOf<List<Any>>()
         val values = if (mutation.sourceQuery != null) {
             val source = sql.prepare(mutation.sourceQuery)
@@ -195,25 +196,30 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
             budget.step()
             val record = writer.insertRecord(table, columns, row)
             val key = table.model.key(record)
-            if (conflictColumns != null) {
+            if (conflict != null && conflictTarget != null) {
+                val conflictColumns = conflictTarget.columns
                 val conflictValues = conflictColumns.map { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
                 if (conflictValues.none { it == SqlValue.Null }) {
                     val identity = conflictValues.map(::sqlKey)
                     if (!conflicts.add(identity)) {
-                        if (mutation.conflict.assignments.isEmpty()) continue
+                        if (conflict.assignments.isEmpty()) continue
                         throw SqlException(SqlErrorCode.TYPE, "ON CONFLICT DO UPDATE cannot target one record twice within a statement")
                     }
                     val extra = parameters + conflictValues
                     val predicates = conflictColumns.mapIndexed { i, binding -> SqlExpr.Binary("=", SqlExpr.Column(listOf(SqlName(binding.column.name, true)), 0), SqlExpr.Parameter(parameters.size + i, 0), 0) }
                     val predicate = predicates.reduce { a, b -> SqlExpr.Binary("AND", a, b, 0) }
-                    val match = writer.evaluate(query(listOf(system("__key")), extra.size).copy(from = source(table), where = predicate, limit = SqlExpr.Literal("2", LiteralKind.NUMBER, 0)), extra)
+                    val match = writer.evaluate(
+                        query(listOf(system("__key")), extra.size).copy(from = source(table), where = predicate, limit = SqlExpr.Literal("2", LiteralKind.NUMBER, 0)),
+                        extra,
+                        SqlReadOptions(filterSoftDeleted = !conflictTarget.primaryKey),
+                    )
                     if (match.size > 1) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
                     if (match.isNotEmpty()) {
-                        if (mutation.conflict.assignments.isEmpty()) continue
+                        if (conflict.assignments.isEmpty()) continue
                         val excludedColumns = table.bindings.filter { it.column.type != SqlType.ANY }
                         val excludedValues = excludedColumns.map { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
                         val boundValues = parameters + excludedValues + match.single().single()
-                        val assignments = mutation.conflict.assignments.map { (name, expression) -> name to expression.mapColumns { column ->
+                        val assignments = conflict.assignments.map { (name, expression) -> name to expression.mapColumns { column ->
                             if (column.path.first().normalized != "excluded") column else {
                                 val path = column.path.drop(1).joinToString(".") { it.text }
                                 val input = excludedColumns.indexOfFirst { it.column.name == path || asciiLower(it.column.name) == asciiLower(path) && column.path.drop(1).none { it.quoted } }
@@ -222,7 +228,8 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                             }
                         } }
                         val target = SqlExpr.Binary("=", SqlExpr.Column(listOf(SqlName("__key")), 0), SqlExpr.Parameter(boundValues.lastIndex, 0), 0)
-                        mutate(index, table, mutation.copy(kind = SqlMutationKind.UPDATE, assignments = assignments, where = target, parameterCount = boundValues.size), boundValues, projection)
+                        mutate(index, table, mutation.copy(kind = SqlMutationKind.UPDATE, assignments = assignments, where = target, parameterCount = boundValues.size),
+                            boundValues, projection, includeDeleted = conflictTarget.primaryKey)
                         continue
                     }
                 }
@@ -232,14 +239,21 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         }
     }
 
-    private suspend fun mutate(index: Int, table: SqlTable, mutation: SqlMutation, parameters: List<SqlValue>, projection: AtomicReturning) {
+    private suspend fun mutate(
+        index: Int,
+        table: SqlTable,
+        mutation: SqlMutation,
+        parameters: List<SqlValue>,
+        projection: AtomicReturning,
+        includeDeleted: Boolean = mutation.kind == SqlMutationKind.UNDELETE || mutation.kind == SqlMutationKind.HARD_DELETE,
+    ) {
         val assignments = writer.columns(table, mutation.assignments.map { it.first })
         val qualifier = mutation.alias ?: mutation.table.last()
         fun target(name: String) = SqlSelect(SqlExpr.Column(listOf(qualifier, SqlName(name, true)), 0), null)
         val selection = listOf(target("__key"), target("__version")) + mutation.assignments.map { SqlSelect(it.second, null) } + projection.inputs.map { target(it.column.name) }
         val query = query(selection, mutation.parameterCount).copy(from = writer.mutationSource(table, mutation), where = mutation.where,
             limit = SqlExpr.Literal((remainingMutations() + 1).toString(), LiteralKind.NUMBER, 0))
-        val rows = writer.evaluate(query, parameters, SqlReadOptions(filterSoftDeleted = mutation.kind != SqlMutationKind.UNDELETE && mutation.kind != SqlMutationKind.HARD_DELETE))
+        val rows = writer.evaluate(query, parameters, SqlReadOptions(filterSoftDeleted = !includeDeleted))
         ensureCount(rows.size)
         if (mutation.joinedSource != null && rows.map { it[0] }.distinct().size != rows.size) {
             throw SqlException(SqlErrorCode.BINDING, "Joined mutation matches a target more than once")
@@ -250,7 +264,7 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
             val version = (row[1] as SqlValue.UInt64).value
             val original = if (assignments.any { it.indices.size > 1 }) {
                 budget.checkpoint(); budget.request()
-                val fetched = sql.dataStore.execute(table.model.get(key, filterSoftDeleted = mutation.kind != SqlMutationKind.UNDELETE))
+                val fetched = sql.dataStore.execute(table.model.get(key, filterSoftDeleted = !includeDeleted))
                 budget.fetched(fetched.values.size)
                 fetched.values.singleOrNull()?.values ?: throw SqlException(SqlErrorCode.CONSISTENCY, "Mutation target disappeared")
             } else null

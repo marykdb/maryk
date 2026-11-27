@@ -24,6 +24,8 @@ import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.backupState
 import maryk.datastore.test.SerializedStateBackup
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 import maryk.datastore.test.advancedStateBackupModels
 import maryk.datastore.test.assertAdvancedStateRoundTrip
 import maryk.datastore.test.assertDeletedStateAllocations
@@ -61,6 +63,21 @@ internal fun typedStateBackupView(remote: RemoteDataStore, models: Map<UInt, IsR
     }
 
 class RemoteStateBackupConformanceTest {
+    @Test
+    fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runStateBackupIntegrationTest {
+        val models = mapOf(1u to StateAllocationRecord)
+        for (missingFooter in listOf(false, true)) {
+            val target = InMemoryDataStore.open(dataModelsById = models)
+            try {
+                withRemoteStateStore(target) { remote, _, _ ->
+                    assertInterruptedStateRestoreKeepsCommittedPrefix(typedStateBackupView(remote, models), missingFooter)
+                }
+            } finally {
+                target.close()
+            }
+        }
+    }
+
     @Test
     fun realHttpStateRoundTripPreservesComplexValuesCountersAndAtomicity() = runStateBackupIntegrationTest {
         val source = InMemoryDataStore.open(dataModelsById = advancedStateBackupModels)

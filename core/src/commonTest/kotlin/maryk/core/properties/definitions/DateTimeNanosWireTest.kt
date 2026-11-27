@@ -38,6 +38,17 @@ private object NanosMapModel : RootDataModel<NanosMapModel>() {
 
 class DateTimeNanosWireTest {
     @Test
+    fun strictTimestampDecoderRejectsDuplicateSecondsAndFractions() {
+        val strict = RequestContext(DefinitionsContext()).also { it.rejectUnknownProtoBufFields = true }
+        val definition = DateTimeDefinition(precision = NANOS)
+        for (tag in listOf(0x08.toByte(), 0x10.toByte())) {
+            val bytes = byteArrayOf(tag, 1, tag, 2)
+            var offset = 0
+            assertFailsWith<ParseException> { definition.readTransportBytes(bytes.size, { bytes[offset++] }, strict) }
+        }
+    }
+
+    @Test
     fun legacyStoredCollectionDefaultsUseTheirDefinitionsContext() {
         // Field 5 declares NANOS DateTime; field 6 is a released packed default.
         val legacy = byteArrayOf(42, 4, 26, 2, 32, 4, 50, 2, 8, 1)
@@ -178,6 +189,27 @@ class DateTimeNanosWireTest {
             NanosWireModel.Serializer.readProtoBuf(bytes.size, { bytes[index++] })
         }
         assertEquals(4, index)
+    }
+
+    @Test
+    fun framedTimestampKeepsItsBoundaryInLegacyContext() {
+        val context = RequestContext(DefinitionsContext())
+        val truncated = byteArrayOf(10, 1, 8, 16, 42)
+        var index = 0
+        assertFailsWith<ParseException> {
+            context.readLegacyTransportStorage {
+                NanosWireModel.Serializer.readProtoBuf(truncated.size, { truncated[index++] }, context)
+            }
+        }
+        assertEquals(3, index)
+
+        val framed = byteArrayOf(10, 4, 8, 0, 16, 42, 16, 7)
+        index = 0
+        val values = context.readLegacyTransportStorage {
+            NanosWireModel.Serializer.readProtoBuf(framed.size, { framed[index++] }, context)
+        }
+        assertEquals(LocalDateTime(1970, 1, 1, 0, 0, 0, 42), values { stamp })
+        assertEquals(7u, values { tail })
     }
 
     @Test

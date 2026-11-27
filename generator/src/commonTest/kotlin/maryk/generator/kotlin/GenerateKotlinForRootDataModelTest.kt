@@ -132,6 +132,8 @@ private object NonFiniteFloatingPointValues : RootDataModel<NonFiniteFloatingPoi
     val doubleNaN by number(index = 4u, type = Float64, default = Double.NaN)
     val doublePositiveInfinity by number(index = 5u, type = Float64, minValue = Double.POSITIVE_INFINITY)
     val doubleNegativeInfinity by number(index = 6u, type = Float64, maxValue = Double.NEGATIVE_INFINITY)
+    val floatPayload by number(index = 7u, type = Float32, default = Float.fromBits(0x7fc00019))
+    val doublePayload by number(index = 8u, type = Float64, default = Double.fromBits(0x7ff8000000000019L))
 }
 
 private object SharedInlineEnum : RootDataModel<SharedInlineEnum>() {
@@ -380,7 +382,7 @@ object CompleteMarykModel : RootDataModel<CompleteMarykModel>(
         unique = true,
         precision = TimePrecision.MILLIS,
         minValue = LocalTime(0, 0),
-        maxValue = LocalTime(23, 59, 59, 999),
+        maxValue = LocalTime(23, 59, 59),
         default = LocalTime(10, 11, 12)
     )
     val fixedBytes by fixedBytes(
@@ -798,6 +800,8 @@ class GenerateKotlinForRootDataModelTest {
         assertTrue(output.contains("Double.NaN"))
         assertTrue(output.contains("Double.POSITIVE_INFINITY"))
         assertTrue(output.contains("Double.NEGATIVE_INFINITY"))
+        assertTrue(output.contains("Float.fromBits(2143289369)"))
+        assertTrue(output.contains("Double.fromBits(9221120237041090585L)"))
     }
 
     @Test

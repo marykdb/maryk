@@ -10,9 +10,15 @@ import maryk.datastore.test.assertGeoParentFilterChanges
 import maryk.datastore.test.LiveSearchFilter
 import maryk.datastore.test.assertNamedFilterChanges
 import maryk.datastore.test.assertReferencedFilterAddition
+import maryk.datastore.test.assertSubmittedFilterMembership
 import kotlin.test.Test
 
 class LiveFilterMembershipTest {
+    @Test
+    fun submittedFiltersRemainStableDuringOpeningAndDelivery() = runTest {
+        for (getQuery in listOf(false, true)) withStore { assertSubmittedFilterMembership(it, getQuery) }
+    }
+
     private suspend fun withStore(block: suspend (IsDataStore) -> Unit) {
         val folder = createTestDBFolder("live-filter-membership")
         val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to LiveReferencedRecord))

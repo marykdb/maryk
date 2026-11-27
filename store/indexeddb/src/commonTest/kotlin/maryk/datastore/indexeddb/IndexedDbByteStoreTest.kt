@@ -11,8 +11,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
+import maryk.datastore.indexeddb.processors.createChangeLogRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
 import maryk.datastore.indexeddb.processors.readHistoricUniqueKey
+import maryk.datastore.indexeddb.processors.scanChangeLogRows
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -245,17 +247,22 @@ class IndexedDbByteStoreTest {
     }
 
     @Test
-    fun historicUniqueLookupSkipsPrefixSiblingBeforeExactOlderRow() = runTest {
+    fun historicUniqueLookupSkipsMalformedRowsButHonorsRelease() = runTest {
         installIndexedDbForTests()
 
         val databaseName = "maryk-indexeddb-historic-unique-prefix-${Random.nextInt()}"
         val store = openIndexedDbByteStore(databaseName, setOf("historic-unique"))
         val uniqueKey = byteArrayOf(1)
-        val requestedVersion = 1uL
+        val requestedVersion = 2uL
         val expectedObjectKey = byteArrayOf(10)
         try {
             store.writeBatch(
                 listOf(
+                    IndexedDbWriteOperation.Put(
+                        "historic-unique",
+                        createHistoricVersionedRowKey(uniqueKey, 1uL),
+                        byteArrayOf(98, 99),
+                    ),
                     IndexedDbWriteOperation.Put(
                         "historic-unique",
                         createHistoricVersionedRowKey(uniqueKey, 0uL),
@@ -274,8 +281,10 @@ class IndexedDbByteStoreTest {
 
             assertContentEquals(
                 expectedObjectKey,
-                store.readHistoricUniqueKey("historic-unique", uniqueKey, requestedVersion),
+                store.readHistoricUniqueKey("historic-unique", uniqueKey, requestedVersion, expectedObjectKey.size),
             )
+            store.put("historic-unique", createHistoricVersionedRowKey(uniqueKey, 1uL), byteArrayOf())
+            assertEquals(null, store.readHistoricUniqueKey("historic-unique", uniqueKey, requestedVersion, expectedObjectKey.size))
         } finally {
             store.close()
         }
@@ -571,6 +580,40 @@ class IndexedDbByteStoreTest {
                 first.close()
                 second.close()
             }
+        }
+    }
+
+    @Test
+    fun changeLogCursorReadsOnlyTheRequestedKeyAndVersionBounds() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("change-window-${Random.nextInt()}", setOf("rows"))
+        try {
+            val key = byteArrayOf(1)
+            store.writeBatch(
+                (0..128).map { version ->
+                    IndexedDbWriteOperation.Put("rows", createChangeLogRowKey(key, version.toULong()), byteArrayOf(version.toByte()))
+                } + IndexedDbWriteOperation.Put("rows", createChangeLogRowKey(byteArrayOf(2), 126uL), byteArrayOf(42)),
+            )
+            var scans = 0
+            val observed = object : IndexedDbByteStore by store {
+                override suspend fun scan(
+                    storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+                    includeEnd: Boolean, reverse: Boolean, limit: UInt,
+                ): List<Pair<ByteArray, ByteArray>> {
+                    scans++
+                    assertContentEquals(createChangeLogRowKey(key, 125uL), startKey)
+                    assertContentEquals(createChangeLogRowKey(key, 127uL), endKey)
+                    assertTrue(includeStart)
+                    assertTrue(includeEnd)
+                    return store.scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
+                }
+            }
+            assertEquals(listOf(125, 126, 127), observed.scanChangeLogRows("rows", key, 125uL, 127uL)
+                .map { it.second.single().toInt() })
+            assertTrue(observed.scanChangeLogRows("rows", key, 128uL, 127uL).isEmpty())
+            assertEquals(1, scans)
+        } finally {
+            store.close()
         }
     }
 

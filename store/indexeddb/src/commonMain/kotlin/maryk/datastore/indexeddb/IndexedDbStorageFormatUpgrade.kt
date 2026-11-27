@@ -1,5 +1,7 @@
 package maryk.datastore.indexeddb
 
+import kotlinx.atomicfu.atomic
+
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.initUInt
 import maryk.core.extensions.bytes.writeVarBytes
@@ -23,9 +25,12 @@ import maryk.datastore.shared.migration.LegacyIncrementingMapRecovery
 import maryk.core.clock.HLC
 import maryk.datastore.shared.migration.StorageFormatRow
 import maryk.datastore.indexeddb.processors.decodeVersionedChange
+import maryk.datastore.indexeddb.processors.changeLogContext
+import maryk.core.models.migration.readLegacyTransportStorage
 import maryk.datastore.indexeddb.processors.encodeVersionedChange
 import maryk.datastore.indexeddb.processors.isUnserializableChangeLogMarker
 import maryk.datastore.indexeddb.processors.isHardDeleteTombstone
+import maryk.datastore.indexeddb.processors.checkSnapshotRevision
 import maryk.datastore.indexeddb.processors.isUpdateHistoryRowKey
 import maryk.datastore.indexeddb.processors.readInvertedVersion
 import maryk.datastore.indexeddb.processors.readTrailingVersion
@@ -38,6 +43,8 @@ import maryk.datastore.shared.migration.upgradeStorageFormat
 import maryk.datastore.shared.tagReleasedTransactionReceipt
 import maryk.lib.extensions.compare.nextByteInSameLength
 
+internal val afterIndexedDbStorageFormatCheckpointForTests = atomic<(() -> Unit)?>(null)
+
 private const val ReceiptNamespace = "receipts"
 private val ReceiptPrefix = "maryk.transaction/".encodeToByteArray()
 
@@ -46,7 +53,7 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
     keepAllVersions: Boolean,
     keepUpdateHistoryIndex: Boolean,
     fieldEncryptionProvider: FieldEncryptionProvider?,
-    preparePublication: suspend () -> Unit,
+    preparePublication: suspend (Map<UInt, IsRootDataModel>) -> Unit,
 ) {
     if (decodeStorageFormat(get("meta", StorageFormatMetadataKey), get("meta", StorageFormatUpgradeStateKey)) == StorageFormat.CURRENT) return
     val options = get("meta", OptionsMetadataKey)?.decodeToString()
@@ -64,7 +71,7 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
         if (get("meta", migrationStateMetadataKey(id)) != null) {
             throw MigrationException("Finish the pending schema migration for model $id with its source-format version before upgrading storage")
         }
-        val model = readStoredModelDefinition(id, context)
+        val model = readStoredModelDefinition(id, context, storeFormat = StorageFormat.LEGACY)
             ?: throw MigrationException("Missing source schema for model $id")
         models[id] = model
         model
@@ -122,9 +129,13 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
                 operations += IndexedDbWriteOperation.Put("meta", OptionsMetadataKey, expected.encodeToByteArray())
             }
             writeBatch(operations)
+            val observe = afterIndexedDbStorageFormatCheckpointForTests.value
+            if (observe != null && writes.any { it.namespace != 0 && it.value == null } &&
+                writes.any { it.namespace == 0 && it.key.contentEquals(StorageFormatUpgradeStateKey) && it.value != null }
+            ) observe()
         }
         override suspend fun preparePublication() {
-            preparePublication.invoke()
+            preparePublication(models)
             for ((id, model) in models) {
                 if (decodeStorageFormat(this@upgradeIndexedDbStorageFormat.get("meta", sourceSchemaFormatMetadataKey(id))) != StorageFormat.CURRENT) {
                     // Publish each source schema and its codec marker together so reopening can decode either side of an interrupted rewrite.
@@ -150,13 +161,17 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
                 if (row.value.isUnserializableChangeLogMarker() ||
                     updateHistory && (row.value.isHardDeleteTombstone() || !row.key.isUpdateHistoryRowKey(model.Meta.keyByteSize))) return row
                 val record = if (updateHistory) row.key.copyOfRange(ULong.SIZE_BYTES, row.key.size)
-                    else objectKeyBytesFromScopedRowKey(row.key)
+                    else recordKeyFromVersionedRow(row.key, model.Meta.keyByteSize) ?: return row
                 val version = if (updateHistory) row.key.readInvertedVersion() else row.key.readTrailingVersion()
                 val sensitiveFields = logEncryption.getOrPut(id) {
                     IndexedDbSensitiveFieldSupport(mapOf(id to model), fieldEncryptionProvider)
                 }
                 val plain = sensitiveFields.decryptChangeLogPayloadIfNeeded(id, record, version, row.value)
-                val converted = encodeVersionedChange(model, decodeVersionedChange(model, plain, legacyValueStorage = true))
+                val context = changeLogContext(model)
+                val change = context.readLegacyTransportStorage {
+                    decodeVersionedChange<IsRootDataModel>(plain, context)
+                }
+                val converted = encodeVersionedChange(model, change)
                 if (plain.contentEquals(converted)) return row
                 return StorageFormatRow(row.key, sensitiveFields.encryptChangeLogPayload(id, record, version, converted))
             }
@@ -171,7 +186,8 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
             }
             if (name.startsWith("k:") || name.startsWith("ht:")) {
                 val current = name.startsWith("k:")
-                val record = if (current) row.key else objectKeyBytesFromScopedRowKey(row.key)
+                val record = if (current) row.key.takeIf { it.size == model.Meta.keyByteSize } ?: return row
+                    else recordKeyFromVersionedRow(row.key, model.Meta.keyByteSize) ?: return row
                 if (current) {
                     val meta = decodeRecordMeta(row.value)
                     allocations.getValue(id).verify(record, HLC.toStorageBytes(HLC(meta.firstVersion)), HLC.toStorageBytes(HLC(meta.lastVersion)),
@@ -186,7 +202,7 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
                                     endKey = scope.nextByteInSameLength(), includeStart = after == null, includeEnd = false, limit = 64u)
                                 if (batch.isEmpty()) break
                                 for ((key, value) in batch) {
-                                    if (key.size != scope.size + 8) return@history false
+                                    if (key.size != scope.size + ULong.SIZE_BYTES) return@history false
                                     var inverted = 0uL
                                     for (index in key.size - 8 until key.size) inverted = (inverted shl 8) or key[index].toUByte().toULong()
                                     val version = ULong.MAX_VALUE - inverted
@@ -203,6 +219,7 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
                         })
                     if (row.value.size == 17) return row // metadata-only current rows have no snapshot
                 }
+                if (!current) checkSnapshotRevision(row.key, row.value)
                 val (meta, rows) = decodeHistoricSnapshot(row.value)
                 val converted = rows.map { (qualifier, value) ->
                     allocations.getValue(id).observe(record, qualifier)

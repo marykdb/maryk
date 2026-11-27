@@ -8,7 +8,6 @@ import maryk.core.models.migration.MigrationRuntimeState
 import maryk.core.models.migration.MigrationRuntimeStatus
 import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.MigrationStateStatus
-import maryk.core.models.migration.normalizedRuntimePhase
 import maryk.core.models.migration.remainingRuntimePhaseCount
 
 data class MigrationRuntimeDetails(
@@ -72,7 +71,7 @@ fun updatedMigrationRuntimeDetails(
         stepDurationMs == null -> previous.averageStepMs
         else -> ((previous.averageStepMs * 3L) + stepDurationMs) / 4L
     }
-    val phase = state.phase.normalizedRuntimePhase()
+    val phase = state.phase
     return current + (
         modelId to MigrationRuntimeDetails(
             migrationId = state.migrationId,
@@ -106,7 +105,7 @@ fun createMigrationAuditEvent(
     modelId = modelId,
     migrationId = migrationId,
     type = type,
-    phase = phase?.normalizedRuntimePhase(),
+    phase = phase,
     attempt = attempt,
     message = message,
 )

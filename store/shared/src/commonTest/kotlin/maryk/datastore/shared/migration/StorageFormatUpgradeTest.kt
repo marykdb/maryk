@@ -209,7 +209,14 @@ class StorageFormatUpgradeTest {
     fun resumesCrossBatchMovesAcrossModelsAndHistoryBeforeAndAfterEveryCommit() = runTest {
         val completed = MultiNamespaceStore()
         completed.upgradeStorageFormat()
-        val expected = completed.snapshot()
+        val expected = listOf(mapOf(StorageFormatMetadataKey.toHexString() to CurrentStorageFormatStamp.toHexString())) +
+            (1..completed.namespaceCount).map { namespace ->
+                (0 until 145).associate { target ->
+                    val source = if (target < 128) (target + 61) % 128 else target
+                    byteArrayOf(target.toByte()).toHexString() to byteArrayOf(namespace.toByte(), source.toByte()).toHexString()
+                }
+            }
+        assertEquals(expected, completed.snapshot())
         for (before in listOf(false, true)) {
             for (boundary in 1..completed.commits) {
                 val store = MultiNamespaceStore().apply {
@@ -217,6 +224,9 @@ class StorageFormatUpgradeTest {
                     failBeforeCommit = before
                 }
                 assertFailsWith<Interrupted> { store.upgradeStorageFormat() }
+                if (store.readStorageFormat() == StorageFormat.CURRENT) {
+                    assertEquals(expected, store.snapshot(), "Published at commit $boundary, before=$before")
+                }
                 store.failAtCommit = Int.MAX_VALUE
                 store.upgradeStorageFormat()
                 assertEquals(expected, store.snapshot(), "Commit $boundary, before=$before")

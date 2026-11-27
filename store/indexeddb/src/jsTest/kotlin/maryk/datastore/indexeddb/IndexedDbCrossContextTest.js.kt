@@ -31,5 +31,13 @@ class IndexedDbCrossContextTest {
     fun retentionGapRequiresFreshSnapshot() = retentionGapFailsListenerExplicitly()
 
     @Test
+    fun interruptedLocalJournalPublicationRequiresFreshSnapshot() =
+        interruptedJournalPublicationRequiresFreshSnapshot(local = true)
+
+    @Test
+    fun interruptedPeerJournalPublicationRequiresFreshSnapshot() =
+        interruptedJournalPublicationRequiresFreshSnapshot(local = false)
+
+    @Test
     fun lockModesCoordinate() = webLockAndFallbackLeaseShareOneFence()
 }

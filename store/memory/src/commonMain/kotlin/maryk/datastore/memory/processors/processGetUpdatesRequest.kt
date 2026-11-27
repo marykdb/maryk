@@ -1,20 +1,28 @@
 package maryk.datastore.memory.processors
 
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.requests.GetUpdatesRequest
 import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.memory.IsStoreFetcher
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.checkToVersion
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.updates.appendPointOpening
 
 internal typealias GetUpdatesStoreAction<DM> = StoreAction<DM, GetUpdatesRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyGetUpdatesStoreAction = GetUpdatesStoreAction<IsRootDataModel>
@@ -36,12 +44,24 @@ internal fun <DM : IsRootDataModel> processGetUpdatesRequest(
     val expectedSize = getRequest.keys.size.coerceAtLeast(4)
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
+    val viewRows = ArrayList<ValuesWithMetaData<DM>>(expectedSize)
     var lastResponseVersion = 0uL
     var insertionIndex = -1
+    val includeHardDeletes = getRequest.where == null && getRequest.fromVersion > 0uL
 
-    for (key in getRequest.keys) {
+    for (key in getRequest.keys.distinct()) {
         val records = dataStore.getRecordHistoryByKey(key.bytes, toVersion)
-        val record = records.lastOrNull() ?: continue
+        val record = records.lastOrNull()
+        var pointDeletion: ULong? = null
+        if (includeHardDeletes && (record == null || record.firstVersion.timestamp > getRequest.fromVersion)) {
+            val upper = minOf(getRequest.toVersion ?: ULong.MAX_VALUE, record?.firstVersion?.timestamp?.minus(1uL) ?: ULong.MAX_VALUE)
+            dataStore.retainedHardDelete(key, getRequest.fromVersion, upper)?.let { version ->
+                pointDeletion = version
+                updates += RemovalUpdate(key, version, HardDelete)
+                lastResponseVersion = maxOf(lastResponseVersion, version)
+            }
+        }
+        if (record == null) continue
 
         if (getRequest.shouldBeFiltered(record, toVersion, recordFetcher)) {
             continue
@@ -50,7 +70,15 @@ internal fun <DM : IsRootDataModel> processGetUpdatesRequest(
         insertionIndex++
 
         matchingKeys.add(record.key)
-        lastResponseVersion = maxOf(lastResponseVersion, records.maxOf { it.lastVersion.timestamp })
+        for (version in dataStore.deletionsBetweenLifetimes(records, getRequest.fromVersion, getRequest.toVersion)) {
+            if (version != pointDeletion) updates += RemovalUpdate(key, version, HardDelete)
+        }
+
+        val snapshot = getRequest.dataModel.recordToValueWithMeta(getRequest.select, toVersion, record)
+            ?: throw StorageException("Missing primary record $key during point update read")
+        viewRows += snapshot
+        lastResponseVersion = maxOf(lastResponseVersion, snapshot.lastVersion)
+        if (storeAction.isFlowSnapshotRead) continue
 
         getRequest.dataModel.recordHistoryToVersionedChanges(
             select = getRequest.select,
@@ -89,10 +117,10 @@ internal fun <DM : IsRootDataModel> processGetUpdatesRequest(
         }
     }
 
-    // Sort all updates on version, they are before sorted on data object order and then version
-    updates.sortBy { it.version }
+    updates.sortChronologicalUpdates()
 
-    lastResponseVersion = minOf(getRequest.toVersion ?: ULong.MAX_VALUE, lastResponseVersion)
+    lastResponseVersion = getRequest.responseCheckpoint(lastResponseVersion)
+    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, lastResponseVersion)
 
     updates.add(0,
         OrderedKeysUpdate(
@@ -106,6 +134,7 @@ internal fun <DM : IsRootDataModel> processGetUpdatesRequest(
             dataModel = getRequest.dataModel,
             updates = updates,
             dataFetchType = FetchByKey,
+            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(lastResponseVersion, viewRows),
         )
     )
 }

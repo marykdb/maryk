@@ -9,12 +9,15 @@ import maryk.core.query.filters.GreaterThan
 import maryk.core.query.filters.Matches
 import maryk.core.query.filters.MatchesPrefix
 import maryk.core.query.filters.MatchesRegEx
+import maryk.core.query.filters.Or
 import maryk.core.query.filters.Prefix
 import maryk.core.query.filters.RegEx
 import maryk.core.query.orders.Direction
+import maryk.core.query.orders.Order
 import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
+import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
@@ -33,6 +36,7 @@ import maryk.datastore.shared.IsDataStore
 import maryk.test.models.CaseInsensitivePerson
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.expect
 
 class DataStoreScanOnNormalizeIndexTest(
@@ -49,6 +53,10 @@ class DataStoreScanOnNormalizeIndexTest(
         "executeIndexGreaterThanScanRequestOnNormalizeIndex" to ::executeIndexGreaterThanScanRequestOnNormalizeIndex,
         "executeHistoricIndexGreaterThanScanRequestOnNormalizeIndex" to ::executeHistoricIndexGreaterThanScanRequestOnNormalizeIndex,
         "executeIndexOnlyNormalizesConfiguredPart" to ::executeIndexOnlyNormalizesConfiguredPart,
+        "namedSearchPreservesExplicitPrimaryOrder" to ::namedSearchPreservesExplicitPrimaryOrder,
+        "mixedSearchIncludesUnindexedRecords" to ::mixedSearchIncludesUnindexedRecords,
+        "namedSearchConjunctionUsesIndependentTokens" to ::namedSearchConjunctionUsesIndependentTokens,
+        "namedSearchUsesAllNestedSplitBoundaries" to ::namedSearchUsesAllNestedSplitBoundaries,
         "executeNamedAnyOfMatchesWithoutOrder" to ::executeNamedAnyOfMatchesWithoutOrder,
         "executeGetFlowTracksNamedMatchMembership" to ::executeGetFlowTracksNamedMatchMembership,
         "executeScanFlowTracksNamedMatchMembership" to ::executeScanFlowTracksNamedMatchMembership,
@@ -323,6 +331,80 @@ class DataStoreScanOnNormalizeIndexTest(
         )
 
         expect(0) { wrongFirstNameNormalization.values.size }
+    }
+
+    private suspend fun namedSearchPreservesExplicitPrimaryOrder() {
+        fun page(cursor: ScanCursor? = null) = CaseInsensitivePerson.scan(
+            cursor = cursor,
+            where = MatchesRegEx("name" with Regex(".*")),
+            order = Order.descending,
+            allowTableScan = true,
+            limit = 2u,
+        )
+        val sorted = keys.sortedDescending()
+        val first = dataStore.execute(page())
+        assertIs<FetchByTableScan>(first.dataFetchType)
+        assertEquals(sorted.take(2), first.values.map { it.key })
+        val next = dataStore.execute(page(assertNotNull(first.nextCursor)))
+        assertEquals(sorted.drop(2).take(2), next.values.map { it.key })
+    }
+
+    private suspend fun mixedSearchIncludesUnindexedRecords() {
+        val tokenless = CaseInsensitivePerson.create {
+            firstName with "-"
+            surname with "-"
+        }
+        val added = assertStatusIs<AddSuccess<CaseInsensitivePerson>>(dataStore.execute(CaseInsensitivePerson.add(tokenless)).statuses.single())
+        keys.add(added.key)
+        val result = dataStore.execute(CaseInsensitivePerson.scan(
+            where = Or(Matches("name" with "garcia"), Equals(CaseInsensitivePerson.firstName.ref() with "-")),
+            allowTableScan = true,
+        ))
+        assertEquals(setOf(keys[4], added.key), result.values.map { it.key }.toSet())
+    }
+
+    private suspend fun namedSearchConjunctionUsesIndependentTokens() {
+        val exact = Matches("name" with "garcia")
+        val prefix = MatchesPrefix("name" with "lop")
+        val regex = MatchesRegEx("name" with Regex("jos[e]"))
+        for (where in listOf(And(exact, regex), And(regex, prefix), And(prefix, exact, regex))) {
+            val expected = dataStore.execute(CaseInsensitivePerson.get(*keys.toTypedArray(), where = where))
+            assertEquals(listOf(keys[4]), expected.values.map { it.key })
+
+            val indexed = dataStore.execute(CaseInsensitivePerson.scan(where = where))
+            assertIs<FetchByIndexScan>(indexed.dataFetchType)
+            assertEquals(expected.values, indexed.values)
+        }
+        val rejected = dataStore.execute(CaseInsensitivePerson.scan(
+            where = And(exact, MatchesRegEx("name" with Regex("mil[a]"))),
+        ))
+        assertEquals(emptyList(), rejected.values)
+    }
+
+    private suspend fun namedSearchUsesAllNestedSplitBoundaries() {
+        val rows = listOf("Jean-Luc", "Jean Luc", "Jean-Pierre").map { name ->
+            CaseInsensitivePerson.create {
+                firstName with name
+                surname with "Example"
+            }
+        }
+        val added = dataStore.execute(CaseInsensitivePerson.add(*rows.toTypedArray())).statuses.map {
+            assertStatusIs<AddSuccess<CaseInsensitivePerson>>(it).key
+        }
+        keys.addAll(added)
+
+        for (where in listOf(
+            Matches("nestedName" with "Jean-Luc"),
+            MatchesPrefix("nestedName" with "jean-lu"),
+            MatchesRegEx("nestedName" with Regex("lu[c]")),
+        )) {
+            val primary = dataStore.execute(CaseInsensitivePerson.get(*added.toTypedArray(), where = where))
+            assertEquals(added.take(2), primary.values.map { it.key })
+
+            val indexed = dataStore.execute(CaseInsensitivePerson.scan(where = where))
+            assertIs<FetchByIndexScan>(indexed.dataFetchType)
+            assertEquals(primary.values.toSet(), indexed.values.toSet())
+        }
     }
 
     private suspend fun executeNamedAnyOfMatchesWithoutOrder() {

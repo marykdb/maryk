@@ -54,7 +54,7 @@ fun <DM : IsRootDataModel> DM.scanUpdates(
         maxVersions,
         select,
         filterSoftDeleted,
-        orderedKeys
+        orderedKeys?.toList()
     )
 
 /**

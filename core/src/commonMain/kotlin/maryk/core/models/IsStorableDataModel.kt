@@ -32,16 +32,28 @@ interface IsStorableDataModel<DO: Any>: IsTypedDataModel<DO> {
                 MigrationStatus.NeedsMigration(storedDataModel, migrationReasons, null)
             }
         }
-        checkedDataModelNames?.add(this.Meta.name)
+        val checks = when (checkedDataModelNames) {
+            null -> null
+            is MigrationModelChecks -> checkedDataModelNames
+            else -> MigrationModelChecks(checkedDataModelNames)
+        }
+        checks?.add(this.Meta.name)
 
-        val hasNewProperties = this.checkProperties(storedDataModel, checkedDataModelNames) {
+        val publicationCount = checks?.publicationCount
+        val changedLocally = this.checkProperties(storedDataModel, checks) {
             migrationReasons += it
         }
+        if (changedLocally && checks != null) checks.publicationCount++
 
         return when {
             migrationReasons.isNotEmpty() -> MigrationStatus.NeedsMigration(storedDataModel, migrationReasons, null)
-            hasNewProperties -> MigrationStatus.OnlySafeAdds(storedDataModel)
+            changedLocally || checks?.publicationCount != publicationCount -> MigrationStatus.OnlySafeAdds(storedDataModel)
             else -> MigrationStatus.UpToDate
         }
     }
+}
+
+/** Carry publication evidence through the same traversal used for compatibility checks. */
+private class MigrationModelChecks(visited: MutableList<String>) : MutableList<String> by visited {
+    var publicationCount = 0
 }

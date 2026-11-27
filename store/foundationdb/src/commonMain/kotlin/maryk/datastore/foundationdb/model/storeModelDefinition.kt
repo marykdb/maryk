@@ -2,16 +2,11 @@ package maryk.datastore.foundationdb.model
 
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Transaction
-import maryk.core.definitions.Definitions
-import maryk.core.definitions.MarykPrimitive
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.RootDataModel
 import maryk.core.models.migration.StorageFormat
-import maryk.core.protobuf.WriteCache
-import maryk.core.query.StorageDefinitionsConversionContext
 import maryk.datastore.foundationdb.metadata.ensureModelNameMapping
-import maryk.datastore.foundationdb.metadata.toMetadataBytes
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.shared.encodeStoredModelDefinition
 
 fun storeModelDefinition(
     tc: TransactionContext,
@@ -34,33 +29,13 @@ internal data class EncodedModelDefinition(
 )
 
 internal fun encodeModelDefinition(dataModel: IsRootDataModel): EncodedModelDefinition {
-    val nameBytes = dataModel.Meta.name.encodeToByteArray()
-    val versionBytes = dataModel.Meta.version.toByteArray()
-
-    val context = StorageDefinitionsConversionContext()
-
-    val modelCache = WriteCache()
-    val modelSize = RootDataModel.Model.Serializer
-        .calculateObjectProtoBufLength(dataModel as RootDataModel<*>, modelCache, context)
-    val modelBytes = ByteArray(modelSize).also { arr ->
-        var i = 0
-        RootDataModel.Model.Serializer.writeObjectProtoBuf(dataModel, modelCache, { b -> arr[i++] = b }, context)
-    }
-
-    val dependencies = mutableListOf<MarykPrimitive>()
-    dataModel.getAllDependencies(dependencies)
-
-    val dependentsBytes: ByteArray? = if (dependencies.isNotEmpty()) {
-        val dependents = Definitions(dependencies)
-        val depCache = WriteCache()
-        val sz = Definitions.Serializer.calculateObjectProtoBufLength(dependents, depCache, context)
-        ByteArray(sz).also { arr ->
-            var i = 0
-            Definitions.Serializer.writeObjectProtoBuf(dependents, depCache, { b -> arr[i++] = b }, context)
-        }
-    } else null
-
-    return EncodedModelDefinition(nameBytes, versionBytes, modelBytes, dependentsBytes)
+    val (model, dependents) = encodeStoredModelDefinition(dataModel)
+    return EncodedModelDefinition(
+        dataModel.Meta.name.encodeToByteArray(),
+        dataModel.Meta.version.toByteArray(),
+        model,
+        dependents,
+    )
 }
 
 internal fun storeModelDefinition(
@@ -71,11 +46,11 @@ internal fun storeModelDefinition(
     modelName: String,
     definition: EncodedModelDefinition,
 ) {
-    val modelIdMetadataKey = packKey(metadataPrefix, modelId.toMetadataBytes())
-    ensureModelNameMapping(transaction, modelIdMetadataKey, modelName)
+    ensureModelNameMapping(transaction, metadataPrefix, modelId, modelName)
     transaction.set(packKey(model, modelNameKey), definition.name)
     transaction.set(packKey(model, modelVersionKey), definition.version)
     transaction.set(packKey(model, modelDefinitionKey), definition.model)
+    transaction.clear(packKey(model, modelInitializationSchemaKey))
     if (definition.dependents != null) {
         transaction.set(packKey(model, modelDependentsDefinitionKey), definition.dependents)
     } else {

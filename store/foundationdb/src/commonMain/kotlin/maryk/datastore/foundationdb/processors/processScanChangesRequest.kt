@@ -10,7 +10,7 @@ import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.prepareRecordRead
-import maryk.datastore.foundationdb.processors.helpers.prepareRecordSelection
+import maryk.datastore.foundationdb.processors.helpers.prepareChangeSelection
 import maryk.foundationdb.Transaction
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
@@ -33,54 +33,51 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanChangesRequ
     scanRequest.checkMaxVersions(keepAllVersions)
 
     val pending = ArrayList<PendingScanRecord<DM>>(8)
+    val changeReadVersion = tableDirs.changeReadVersion(scanRequest.fromVersion, scanRequest.toVersion)
     val selection = if (scanRequest.maxVersions == 1u) {
-        scanRequest.dataModel.prepareRecordSelection(scanRequest.select, scanRequest.toVersion)
+        scanRequest.dataModel.prepareChangeSelection(scanRequest.select, changeReadVersion)
     } else null
 
-    fun materialize(tr: Transaction, record: PendingScanRecord<DM>) {
-            val (key, creationVersion, sortingKey, preparedRead) = record
-            val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
-                cache.readValue(dbIndex, key, reference, version, valueReader)
-            }
+    fun materialize(tr: Transaction, record: PendingScanRecord<DM>): Boolean {
+        val (key, creationVersion, sortingKey, preparedRead) = record
+        val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
+            cache.readValue(dbIndex, key, reference, version, valueReader)
+        }
 
-            val change = scanRequest.dataModel.readTransactionIntoObjectChanges(
+        val change = scanRequest.dataModel.readTransactionIntoObjectChanges(
+            tr = tr,
+            creationVersion = creationVersion,
+            tableDirs = tableDirs,
+            key = key,
+            select = scanRequest.select,
+            fromVersion = scanRequest.fromVersion,
+            toVersion = scanRequest.toVersion,
+            maxVersions = scanRequest.maxVersions,
+            sortingKey = sortingKey,
+            cachedRead = cacheReader,
+            decryptValue = valueDecryptor,
+            readBudget = readContext.readBudget,
+            preparedRead = preparedRead,
+        )
+        val updated = if (scanRequest.needsSoftDeleteFallback() && tableDirs is HistoricTableDirectories) {
+            addSoftDeleteChangeIfMissing(
                 tr = tr,
-                creationVersion = creationVersion,
                 tableDirs = tableDirs,
                 key = key,
-                select = scanRequest.select,
                 fromVersion = scanRequest.fromVersion,
+                objectChange = change,
+                sortingKey = sortingKey,
                 toVersion = scanRequest.toVersion,
                 maxVersions = scanRequest.maxVersions,
-                sortingKey = sortingKey,
-                cachedRead = cacheReader,
-                decryptValue = valueDecryptor,
-                readBudget = readContext.readBudget,
-                preparedRead = preparedRead,
             )
-            val updated = if (scanRequest.needsSoftDeleteFallback() && tableDirs is HistoricTableDirectories) {
-                addSoftDeleteChangeIfMissing(
-                    tr = tr,
-                    tableDirs = tableDirs,
-                    key = key,
-                    fromVersion = scanRequest.fromVersion,
-                    objectChange = change,
-                    sortingKey = sortingKey,
-                    toVersion = scanRequest.toVersion,
-                    maxVersions = scanRequest.maxVersions,
-                )
-            } else {
-                change
-            }
-            if (updated != null) {
-                objectChanges += updated
-            } else if (storeAction.isFlowSnapshotRead) {
-                objectChanges += DataObjectVersionedChange(
-                    key = key,
-                    sortingKey = sortingKey?.let(::Bytes),
-                    changes = emptyList()
-                )
-            }
+        } else {
+            change
+        }
+        return when {
+            updated != null -> objectChanges.add(updated)
+            storeAction.isFlowSnapshotRead -> objectChanges.add(DataObjectVersionedChange(key, sortingKey?.let(::Bytes), emptyList()))
+            else -> false
+        }
     }
     fun drain(tr: Transaction) {
         for (record in pending) {
@@ -101,10 +98,20 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanChangesRequ
                 materialize(tr, PendingScanRecord(key, creationVersion, sortingKey, null))
             } else {
                 val read = scanRequest.dataModel.prepareRecordRead(
-                    tr, tableDirs, key.bytes, selection, scanRequest.toVersion, readContext.readBudget,
+                    tr, tableDirs, key.bytes, selection, changeReadVersion, readContext.readBudget,
                 )
-                pending += PendingScanRecord(key, creationVersion, sortingKey, read)
-                if (pending.size == 8) drain(tr)
+                val record = PendingScanRecord(key, creationVersion, sortingKey, read)
+                if (storeAction.isFlowSnapshotRead) {
+                    pending += record
+                    if (pending.size == 8) drain(tr)
+                    true
+                } else {
+                    try {
+                        materialize(tr, record)
+                    } finally {
+                        read.release()
+                    }
+                }
             }
         }
     } finally {

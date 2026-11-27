@@ -26,7 +26,8 @@ internal const val JournalPollIntervalMillis = 250L
 internal const val JournalConsumerTimeoutMillis = 120_000uL
 internal var indexedDbMaxRetainedJournalEntries = 4096
 internal var indexedDbJournalPollingPausedForTests = false
-internal val CommitJournalStartCursor = ByteArray(ULong.SIZE_BYTES + UInt.SIZE_BYTES)
+private const val CommitJournalKeySize = ULong.SIZE_BYTES + UInt.SIZE_BYTES
+internal val CommitJournalStartCursor = ByteArray(CommitJournalKeySize)
 
 internal data class JournalConsumer(
     val heartbeatMillis: ULong,
@@ -37,7 +38,9 @@ internal fun encodeJournalConsumer(heartbeatMillis: ULong, cursor: ByteArray?): 
     heartbeatMillis.toBigEndianBytes() + (cursor ?: byteArrayOf())
 
 internal fun decodeJournalConsumer(bytes: ByteArray): JournalConsumer {
-    require(bytes.size >= ULong.SIZE_BYTES) { "Invalid IndexedDB journal consumer" }
+    require(bytes.size == ULong.SIZE_BYTES || bytes.size == ULong.SIZE_BYTES + CommitJournalKeySize) {
+        "Invalid IndexedDB journal consumer"
+    }
     return JournalConsumer(
         heartbeatMillis = bytes.readBigEndianULong(),
         cursor = bytes.copyOfRange(ULong.SIZE_BYTES, bytes.size).takeUnless { it.isEmpty() },
@@ -99,17 +102,22 @@ private suspend fun decodeChangeJournalPayload(
     version: ULong,
     payload: ByteArray,
 ): List<IsChange> {
-    var offset = 0
-    fun readSize(): UInt = payload.readBigEndianUInt(offset).also { offset += UInt.SIZE_BYTES }
-    fun readBytes(): ByteArray {
-        val size = readSize().toInt()
-        return payload.copyOfRange(offset, offset + size).also { offset += size }
+    var offset = 1
+    fun readSize(): UInt {
+        if (payload.size - offset < UInt.SIZE_BYTES) throw StorageException("Truncated IndexedDB journal change payload")
+        return payload.readBigEndianUInt(offset).also { offset += UInt.SIZE_BYTES }
     }
-    if (payload[offset++] == UnavailableChangePayload) {
-        throw StorageException(
+    fun readBytes(size: UInt = readSize()): ByteArray {
+        if (size > (payload.size - offset).toUInt()) throw StorageException("Invalid IndexedDB journal change payload length")
+        return payload.copyOfRange(offset, offset + size.toInt()).also { offset += size.toInt() }
+    }
+    when (payload.firstOrNull()) {
+        ReplayableChangePayload -> Unit
+        UnavailableChangePayload -> throw StorageException(
             "IndexedDB committed changes could not be serialized for cross-context replay; " +
                 "resubscribe to obtain a fresh snapshot"
         )
+        else -> throw StorageException("Invalid IndexedDB journal change payload type")
     }
     val ordinary = readBytes()
     val changes = decodeStoredVersionedChange(
@@ -119,7 +127,12 @@ private suspend fun decodeChangeJournalPayload(
         version,
     ).changes.single().changes.toMutableList()
     val indexUpdates = buildList {
-        repeat(readSize().toInt()) {
+        val count = readSize()
+        if (count > ((payload.size - offset) / (1 + 2 * UInt.SIZE_BYTES)).toUInt()) {
+            throw StorageException("Invalid IndexedDB journal index change count")
+        }
+        repeat(count.toInt()) {
+            if (offset == payload.size) throw StorageException("Truncated IndexedDB journal index change")
             val type = payload[offset++]
             val index = Bytes(readBytes())
             when (type.toInt()) {
@@ -127,15 +140,16 @@ private suspend fun decodeChangeJournalPayload(
                     val indexKey = Bytes(readBytes())
                     val previousSize = readSize()
                     val previous = if (previousSize == UInt.MAX_VALUE) null else {
-                        Bytes(payload.copyOfRange(offset, offset + previousSize.toInt())).also { offset += previousSize.toInt() }
+                        Bytes(readBytes(previousSize))
                     }
                     add(IndexUpdate(index, indexKey, previous))
                 }
                 2 -> add(IndexDelete(index, Bytes(readBytes())))
-                else -> error("Unknown IndexedDB journal index update type $type")
+                else -> throw StorageException("Unknown IndexedDB journal index update type $type")
             }
         }
     }
+    if (offset != payload.size) throw StorageException("Extra bytes in IndexedDB journal change payload")
     if (indexUpdates.isNotEmpty()) changes += IndexChange(indexUpdates)
     return changes
 }
@@ -160,6 +174,15 @@ internal fun encodeCommitJournalEntry(
     val type: Byte
     when (update) {
         is Update.Addition -> {
+            if (payload == null || payload.size < JournalRecordMetaSize) {
+                throw StorageException("Missing IndexedDB journal addition snapshot")
+            }
+            val snapshot = decodeRecordMeta(payload)
+            if (snapshot.firstVersion != update.firstVersion || snapshot.lastVersion != update.version ||
+                snapshot.isDeleted != update.isDeleted
+            ) {
+                throw StorageException("IndexedDB journal addition snapshot does not match its event metadata")
+            }
             type = AdditionJournalEntry
         }
         is Update.Change -> {
@@ -217,7 +240,7 @@ internal suspend fun decodeCommitJournalEntry(
     key: ByteArray,
     value: ByteArray,
 ): Update<out IsRootDataModel>? {
-    if (key.size != ULong.SIZE_BYTES + UInt.SIZE_BYTES || value.size < JournalHeaderSize) {
+    if (key.size != CommitJournalKeySize || value.size < JournalHeaderSize) {
         throw StorageException("Invalid IndexedDB commit journal identity or header")
     }
     val version = value.readBigEndianULong(1 + UInt.SIZE_BYTES)
@@ -245,7 +268,10 @@ internal suspend fun decodeCommitJournalEntry(
                     },
                 )
             ) { "Invalid IndexedDB addition journal snapshot" }
-            Update.Addition(dataModel, objectKey, version, snapshot.values, snapshot.isDeleted)
+            if (snapshot.firstVersion > version || snapshot.lastVersion != version) {
+                throw StorageException("IndexedDB journal addition snapshot does not match its event version")
+            }
+            Update.Addition(dataModel, objectKey, version, snapshot.values, snapshot.isDeleted, snapshot.firstVersion)
         }
         ChangeJournalEntry -> Update.Change(
             dataModel,
@@ -253,13 +279,11 @@ internal suspend fun decodeCommitJournalEntry(
             version,
             decodeChangeJournalPayload(dataModel, modelId, sensitiveFields, objectKey.bytes, version, payload),
         )
-        SoftDeleteJournalEntry, HardDeleteJournalEntry -> Update.Deletion(
-            dataModel,
-            objectKey,
-            version,
-            type == HardDeleteJournalEntry,
-        )
-        else -> error("Unknown IndexedDB commit journal entry type $type")
+        SoftDeleteJournalEntry, HardDeleteJournalEntry -> {
+            if (payload.isNotEmpty()) throw StorageException("Extra bytes in IndexedDB journal deletion")
+            Update.Deletion(dataModel, objectKey, version, type == HardDeleteJournalEntry)
+        }
+        else -> throw StorageException("Unknown IndexedDB commit journal entry type $type")
     }
 }
 
@@ -284,3 +308,4 @@ private fun ByteArray.readBigEndianUInt(offset: Int): UInt {
 }
 
 private const val JournalHeaderSize = 1 + UInt.SIZE_BYTES + ULong.SIZE_BYTES
+private const val JournalRecordMetaSize = 2 * ULong.SIZE_BYTES + 1

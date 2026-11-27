@@ -155,7 +155,7 @@ internal class ObjectDataModelAsValuesTest {
             list: [34, 2352, 3423, 766]
             set: [2017-12-05, 2016-03-02, 1981-12-05]
             map:
-              12:55: yes
+              12:55: 'yes'
               10:03: ahum
             valueObject:
               int: 6

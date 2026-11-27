@@ -486,7 +486,8 @@ class UpdateListenerForScanTest {
                     return UpdatesResponse(
                         dataModel = AnyValueMapIndexModel,
                         updates = listOf(OrderedKeysUpdate(emptyList(), version = 51uL)),
-                        dataFetchType = FetchByUpdateHistoryIndex()
+                        dataFetchType = FetchByUpdateHistoryIndex(),
+                        orderedView = InitialValuesUpdate(51uL, emptyList()),
                     ) as RP
                 }
 

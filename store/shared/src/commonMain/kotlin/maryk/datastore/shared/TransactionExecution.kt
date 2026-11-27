@@ -1,6 +1,7 @@
 package maryk.datastore.shared
 
 import maryk.core.clock.HLC
+import maryk.core.exceptions.RequestException
 import maryk.core.models.RootDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Bytes
@@ -29,6 +30,7 @@ import maryk.core.query.changes.Check
 import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.IncMapAddition
 import maryk.core.query.changes.IncMapKeyAdditions
+import maryk.core.query.changes.IsChange
 import maryk.core.query.requests.MAX_ATOMIC_OPERATIONS
 import maryk.core.query.requests.MAX_TRANSACTION_READ_ROWS
 import maryk.core.query.responses.statuses.AddSuccess
@@ -36,6 +38,7 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.StatusType
+import maryk.core.values.copyWithOwnedValues
 
 internal object EmptyTransactionAnchor : RootDataModel<EmptyTransactionAnchor>()
 
@@ -79,9 +82,10 @@ suspend fun applyTransactionMembers(
     apply: suspend (IsStoreRequest<IsRootDataModel, IsResponse>, HLC) -> IsDataModelResponse<*>,
 ): TransactionResponse {
     checkTransactionRevision(request, revision)
-    if (!request.initialStateChecks && version.timestamp > ULong.MAX_VALUE - request.requests.size.toULong()) {
+    val versionOffset = if (request.initialStateChecks) 0uL else request.requests.size.toULong()
+    if (version.timestamp >= FIRST_UNSAFE_UPDATE_VERSION - versionOffset) {
         throw TransactionAbort(TransactionResponse(TransactionStatus.Aborted,
-            message = "Transaction operation versions would overflow the store clock",
+            message = "Transaction operation versions leave insufficient room to advance the store clock",
             failure = AtomicFailure(AtomicFailureCode.InvalidState)))
     }
     val count = request.requests.sumOf {
@@ -194,6 +198,25 @@ fun TransactionRequest.mutationKeys(): Map<IsRootDataModel, Set<Bytes>> = reques
     } }.toSet()
 }
 
+/** Each nonempty map input must have exactly one result in the same order. */
+internal fun ChangeSuccess<*>.hasCompleteGeneratedAllocations(inputs: List<IsChange>): Boolean {
+    val expected = inputs.generatedAllocationInputs()
+    val allocations = changes.orEmpty().filterIsInstance<IncMapAddition>().flatMap { it.additions }
+    val latestByAddress = mutableMapOf<Bytes, Comparable<Any>>()
+    return allocations.size == expected.size && expected.zip(allocations).all { (input, allocation) ->
+        val keys = allocation.addedKeys ?: return@all false
+        val address = Bytes(allocation.reference.toStorageByteArray())
+        if (Bytes(input.reference.toStorageByteArray()) != address || keys.size != input.addValues?.size ||
+            keys.zipWithNext().any { (first, second) -> first >= second }
+        ) return@all false
+        val first = keys.first()
+        latestByAddress.put(address, keys.last())?.let { first > it } ?: true
+    }
+}
+
+private fun List<IsChange>.generatedAllocationInputs() = filterIsInstance<IncMapChange>()
+    .flatMap { it.valueChanges }.filter { !it.addValues.isNullOrEmpty() }
+
 /** Generated values are echoed from their exact operation, without persisting request values in receipts. */
 fun restoreTransactionGeneratedValues(response: TransactionResponse, request: TransactionRequest): TransactionResponse {
     if (response.status != TransactionStatus.Staged && response.status != TransactionStatus.Committed) return response
@@ -208,19 +231,27 @@ fun restoreTransactionGeneratedValues(response: TransactionResponse, request: Tr
         val typed = memberResponse as ChangeResponse<IsRootDataModel>
         typed.copy(statuses = typed.statuses.mapIndexed statusMap@{ objectIndex, status ->
             if (status !is ChangeSuccess<*> || status.changes == null) return@statusMap status
-            val inputs = member.objects[objectIndex].changes.filterIsInstance<IncMapChange>()
-                .flatMap { it.valueChanges }.filter { !it.addValues.isNullOrEmpty() }.groupBy { it.reference.completeName }
-            val occurrences = mutableMapOf<String, Int>()
+            val inputs = member.objects[objectIndex].changes.generatedAllocationInputs()
+                .groupBy { Bytes(it.reference.toStorageByteArray()) }
+            val occurrences = mutableMapOf<Bytes, Int>()
             ChangeSuccess<IsRootDataModel>(status.version, status.changes!!.map { change ->
-                if (change !is IncMapAddition) change else change.copy(additions = change.additions.map { addition ->
-                    val name = addition.reference.completeName
-                    val ordinal = occurrences[name] ?: 0
-                    occurrences[name] = ordinal + 1
-                    @Suppress("UNCHECKED_CAST")
-                    val typedAddition = addition as IncMapKeyAdditions<Comparable<Any>, Any>
-                    val values = inputs[name]?.getOrNull(ordinal)?.addValues
-                    typedAddition.copy(addedValues = values?.toMutableList())
-                })
+                if (change !is IncMapAddition) change else {
+                    val restored = change.additions.map { addition ->
+                        val name = addition.reference.completeName
+                        val address = Bytes(addition.reference.toStorageByteArray())
+                        val ordinal = occurrences[address] ?: 0
+                        occurrences[address] = ordinal + 1
+                        if (addition.addedValues != null) return@map addition
+                        val values = inputs[address]?.getOrNull(ordinal)?.addValues
+                            ?: throw RequestException("Missing transaction input for generated keys at $name")
+                        if (addition.addedKeys?.size != values.size) {
+                            throw RequestException("Generated key count does not match transaction input at $name")
+                        }
+                        @Suppress("UNCHECKED_CAST")
+                        (addition as IncMapKeyAdditions<Comparable<Any>, Any>).copy(addedValues = values)
+                    }
+                    change.copy(additions = restored).copyWithOwnedValues()
+                }
             })
         })
     })

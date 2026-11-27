@@ -4,7 +4,6 @@ import maryk.core.exceptions.DefNotFoundException
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.initUInt
-import maryk.core.extensions.bytes.initUIntByVarWithExtraInfo
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.processors.datastore.StorageTypeEnum.Embed
@@ -26,6 +25,7 @@ import maryk.core.properties.enum.IndexedEnum
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.graph.IsPropRefGraph
 import maryk.core.properties.graph.RootPropRefGraph
+import maryk.core.properties.graph.matchesSelection
 import maryk.core.properties.references.CanContainListItemReference
 import maryk.core.properties.references.CanContainMapItemReference
 import maryk.core.properties.references.CanContainSetItemReference
@@ -46,7 +46,7 @@ import maryk.core.properties.references.ReferenceType.TYPE
 import maryk.core.properties.references.toIntOrNull
 import maryk.core.properties.references.ReferenceType.VALUE
 import maryk.core.properties.references.TypedValueReference
-import maryk.core.properties.references.referenceStorageTypeOf
+import maryk.core.properties.references.decodeStorageIndex
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ValueItem
@@ -75,13 +75,40 @@ fun <DM : IsRootDataModel> DM.readStorageToValues(
         mutableValuesItems += ValueItem(index, value)
     }
 
+    var counts: MutableList<Pair<IsPropertyReference<*, *, *>, Int>>? = null
+    val readValue: ValueReader = if (select?.properties?.isEmpty() == true) processValue else { type, reference ->
+        processValue(type, reference).also { value ->
+            if (value is Int && (type == ListSize || type == SetSize || type == MapSize)) {
+                val collection = reference as IsPropertyReference<*, *, *>
+                if (select == null || matchesSelection(select.properties, collection.unwrap(), wholeValue = true)) {
+                    val expected = counts ?: mutableListOf<Pair<IsPropertyReference<*, *, *>, Int>>().also { counts = it }
+                    expected += collection to value
+                }
+            }
+        }
+    }
     processQualifiers(getQualifier) { qualifierReader, qualifierLength, addToCache ->
         // Otherwise, try to get a new qualifier processor from DataModel
-        this.readQualifier(qualifierReader, qualifierLength, 0, select, null, valueAdder, processValue, addToCache)
+        this.readQualifier(qualifierReader, qualifierLength, 0, select, null, valueAdder, readValue, addToCache)
     }
 
-    // Create Values
-    return Values(this, mutableValuesItems)
+    return Values(this, mutableValuesItems).also { values ->
+        counts?.forEach { (reference, expected) ->
+            val actual = when (val collection = values[reference]) {
+                is Collection<*> -> collection.size
+                is Map<*, *> -> collection.size
+                else -> null
+            }
+            if (actual != expected) {
+                throw StorageException("Stored collection ${reference.completeName} has $actual members, expected $expected")
+            }
+        }
+    }
+}
+
+private fun Int.collectionCapacity(): Int {
+    if (this < 0) throw StorageException("Stored collection has a negative count")
+    return minOf(this, 1024)
 }
 
 /** Preserve the original root-list overload for existing binary callers. */
@@ -146,14 +173,15 @@ private fun <DM : IsValuesDataModel> DM.readQualifier(
 ) {
     var currentOffset = offset
 
-    initUIntByVarWithExtraInfo({ qualifierReader(currentOffset++) }) { index, type ->
-        when (val refStoreType = referenceStorageTypeOf(type)) {
+    decodeStorageIndex({ qualifierReader(currentOffset++) }) { index, refStoreType ->
+        when (refStoreType) {
             DELETE -> {
                 if (qualifierLength == 1) {
                     readValueFromStorage(ObjectDelete, ObjectDeleteReference)
                 } else Unit
             }
             else -> {
+                if (index in Meta.reservedIndices.orEmpty()) return@decodeStorageIndex
                 val definition = this[index]
                     ?: throw DefNotFoundException("No definition for $index in $this at $index")
 
@@ -195,10 +223,18 @@ private fun readQualifierOfType(
     reference: IsPropertyReference<*, *, *>,
     addValueToOutput: AddToValues,
     readValueFromStorage: ValueReader,
-    addToCache: CacheProcessor
+    addToCache: CacheProcessor,
+    hasCollectionParent: Boolean = false,
 ): Unit? {
     var offset = currentOffset
     val isAtEnd = qualifierLength <= offset
+
+    fun addCollectionItem(itemIndex: UInt, value: Any) {
+        if (!hasCollectionParent) {
+            throw StorageException("Stored collection ${reference.completeName} has an item without its count")
+        }
+        addValueToOutput(itemIndex, value)
+    }
 
     return when (refStoreType) {
         DELETE -> {
@@ -256,26 +292,12 @@ private fun readQualifierOfType(
                     val embeddedDefinition = definition as? IsEmbeddedValuesDefinition<*, *>
                         ?: throw TypeException("Only embedded definitions can have an existence qualifier. Not $definition")
                     readEmbeddedValues(
-                        qualifierReader, qualifierLength, offset, readValueFromStorage,
+                        offset, readValueFromStorage,
                         embeddedDefinition, reference, select, addToCache, valueAdder,
                     )
                 }
             } else {
-                // Only embedded types can be encoded as complex EMBED qualifier
-                if (definition !is IsEmbeddedValuesDefinition<*, *>) {
-                    throw TypeException("Only Embeds types are allowed to be encoded as EMBED type with complex qualifiers. Not $definition")
-                }
-                readEmbeddedValues(
-                    qualifierReader,
-                    qualifierLength,
-                    offset,
-                    readValueFromStorage,
-                    definition,
-                    reference,
-                    select,
-                    addToCache,
-                    valueAdder
-                )
+                throw missingEmbeddedMarker(reference)
             }
         }
         LIST -> {
@@ -285,16 +307,19 @@ private fun readQualifierOfType(
 
                 if (listSize != null) {
                     // If not null we can create an empty list of listSize
-                    val list = ArrayList<Any>(listSize)
+                    val list = ArrayList<Any>(listSize.collectionCapacity())
                     val listValueAdder: AddToValues = { i, value ->
                         val listIndex = i.toIntOrNull()
                             ?: throw StorageException("List index $i is outside supported range")
-                        if (listIndex < list.size) list[listIndex] = value else list.add(listIndex, value)
+                        if (listIndex >= listSize || listIndex > list.size) {
+                            throw StorageException("Stored list ${reference.completeName} has an invalid item index $listIndex")
+                        }
+                        if (listIndex < list.size) list[listIndex] = value else list.add(value)
                     }
 
                     // Add value processor to cache starting after list item
                     addToCache(currentOffset - 1) { qr, l ->
-                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, listValueAdder, readValueFromStorage, addToCache)
+                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, listValueAdder, readValueFromStorage, addToCache, hasCollectionParent = true)
                     }
 
                     addValueToOutput(index, list)
@@ -313,7 +338,7 @@ private fun readQualifierOfType(
                 val itemReference = listDefinition.itemRef(listIndex, listReference)
 
                 val valueDefinition = listDefinition.valueDefinition
-                val itemAdder: AddValue = { addValueToOutput(listIndex, it) }
+                val itemAdder: AddValue = { addCollectionItem(listIndex, it) }
                 when {
                     valueDefinition is IsMultiTypeDefinition<*, *, *> || qualifierLength > offset ->
                         readComplexWithSubDefinition(
@@ -325,7 +350,7 @@ private fun readQualifierOfType(
                         when {
                             value == null -> addToCache(offset - 1) { _, _ -> }
                             valueDefinition is IsEmbeddedValuesDefinition<*, *> -> readEmbeddedValues(
-                                qualifierReader, qualifierLength, offset, readValueFromStorage,
+                                offset, readValueFromStorage,
                                 valueDefinition, itemReference, select, addToCache, itemAdder,
                             )
                             else -> itemAdder(value)
@@ -341,11 +366,11 @@ private fun readQualifierOfType(
 
                 if (setSize != null) {
                     // If not null we can create a set of setSize
-                    val set = LinkedHashSet<Any>(setSize)
+                    val set = LinkedHashSet<Any>(setSize.collectionCapacity())
                     val setValueAdder: AddToValues = { _, value -> set += value }
 
                     addToCache(currentOffset - 1) { qr, l ->
-                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, setValueAdder, readValueFromStorage, addToCache)
+                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, setValueAdder, readValueFromStorage, addToCache, hasCollectionParent = true)
                     }
 
                     addValueToOutput(index, set)
@@ -376,7 +401,7 @@ private fun readQualifierOfType(
 
                 readValueFromStorage(Value, setItemReference)?.let {
                     // Only add to output if value read from storage is not null
-                    addValueToOutput(index, key)
+                    addCollectionItem(index, key)
                 }
             }
         }
@@ -387,7 +412,7 @@ private fun readQualifierOfType(
 
                 if (mapSize != null) {
                     // If not null we can create a map of mapSize
-                    val map = LinkedHashMap<Any, Any>(mapSize)
+                    val map = LinkedHashMap<Any, Any>(mapSize.collectionCapacity())
 
                     @Suppress("UNCHECKED_CAST")
                     val mapValueAdder: AddToValues = { _, value ->
@@ -397,7 +422,7 @@ private fun readQualifierOfType(
 
                     // For later map items the above map value adder will be used
                     addToCache(currentOffset - 1) { qr, l ->
-                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, mapValueAdder, readValueFromStorage, addToCache)
+                        readQualifierOfType(qr, l, currentOffset, partOffset, definition, index, refStoreType, select, reference, mapValueAdder, readValueFromStorage, addToCache, hasCollectionParent = true)
                     }
 
                     addValueToOutput(index, map)
@@ -425,7 +450,7 @@ private fun readQualifierOfType(
 
                 // Create map Item adder
                 val mapItemAdder: AddValue = { value ->
-                    addValueToOutput(index, Pair(key, value))
+                    addCollectionItem(index, Pair(key, value))
                 }
 
                 val valueReference = mapDefinition.valueRef(key, mapReference)
@@ -452,7 +477,7 @@ private fun readQualifierOfType(
                                 // Ignore reading and return
                             }
                         valueDefinition is IsEmbeddedValuesDefinition<*, *> -> readEmbeddedValues(
-                            qualifierReader, qualifierLength, offset, readValueFromStorage,
+                            offset, readValueFromStorage,
                             valueDefinition, valueReference, select, addToCache, mapItemAdder,
                         )
                         value != Unit -> mapItemAdder(value)
@@ -495,8 +520,6 @@ private fun readQualifierOfType(
 
 /** Read embedded values into Values object */
 private fun <DM : IsRootDataModel> readEmbeddedValues(
-    qualifierReader: (Int) -> Byte,
-    qualifierLength: Int,
     offset: Int,
     readValueFromStorage: ValueReader,
     definition: IsEmbeddedValuesDefinition<*, *>,
@@ -532,20 +555,10 @@ private fun <DM : IsRootDataModel> readEmbeddedValues(
             addToCache
         )
     }
-
-    if (qualifierLength > offset) {
-        dataModel.readQualifier(
-            qualifierReader,
-            qualifierLength,
-            offset,
-            specificSelect,
-            parentReference,
-            valuesItemAdder,
-            readValueFromStorage,
-            addToCache
-        )
-    }
 }
+
+private fun missingEmbeddedMarker(reference: IsPropertyReference<*, *, *>) =
+    StorageException("Stored embedded value ${reference.completeName} has a child without its existence marker")
 
 /** Read a typed value */
 private fun readTypedValue(
@@ -586,11 +599,11 @@ private fun readTypedValue(
         }
     } else {
         var qIndex = offset
-        initUIntByVarWithExtraInfo({ qualifierReader(qIndex++) }) { typeIndex, _ ->
+        decodeStorageIndex({ qualifierReader(qIndex++) }) { typeIndex, _ ->
             typeToCheck?.let {
                 // Skip values if type does not check out
                 if (typeToCheck.index != typeIndex) {
-                    return@initUIntByVarWithExtraInfo
+                    return@decodeStorageIndex
                 }
             }
 
@@ -637,7 +650,7 @@ private fun IsMultiTypeDefinition<TypeEnum<Any>, Any, IsPropertyContext>.readCom
             addToCache(offset - 1) { _, _ -> }
         } else {
             readEmbeddedValues(
-                qualifierReader, qualifierLength, offset, readValueFromStorage,
+                offset, readValueFromStorage,
                 definition, typedValueReference, select, addToCache, addMultiTypeToOutput,
             )
         }
@@ -686,19 +699,7 @@ private fun readComplexWithSubDefinition(
             valueAdder
         )
     }
-    is IsEmbeddedValuesDefinition<*, *> -> {
-        readEmbeddedValues(
-            qualifierReader,
-            qualifierLength,
-            offset,
-            readValueFromStorage,
-            valueDefinition,
-            reference,
-            select,
-            addToCache,
-            valueAdder
-        )
-    }
+    is IsEmbeddedValuesDefinition<*, *> -> throw missingEmbeddedMarker(reference)
     is IsListDefinition<*, *> -> {
         readQualifierOfType(
             qualifierReader = qualifierReader,

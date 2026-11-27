@@ -1,5 +1,6 @@
 package maryk.core.models
 
+import kotlinx.collections.immutable.persistentListOf
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.exceptions.DefNotFoundException
 import maryk.core.extensions.bytes.initUIntByVar
@@ -9,6 +10,7 @@ import maryk.core.properties.references.splitReferenceName
 import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsUsableInMultiType
+import maryk.core.properties.definitions.wrapper.AnyTypedDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.references.AnyPropertyReference
@@ -16,7 +18,10 @@ import maryk.core.properties.references.HasEmbeddedPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.ListAnyItemReference
 import maryk.core.properties.references.ListAnyValuePropertyReference
+import maryk.core.properties.references.ObjectReferencePropertyReference
+import maryk.core.properties.references.requireNamedStorageType
 import maryk.core.properties.references.decodeStorageIndex
+import maryk.core.properties.references.missingPropertyReference
 import maryk.lib.exceptions.ParseException
 
 /**
@@ -24,7 +29,13 @@ import maryk.lib.exceptions.ParseException
  * Contains all property definitions and ways to retrieve them by plain or byte encoded name or index.
  */
 abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
-    override fun iterator() = _allProperties.iterator()
+    override fun iterator(): MutableIterator<AnyTypedDefinitionWrapper<DO>> {
+        // Removing from the list alone would leave the property addressable by name and index.
+        val properties = _allProperties.iterator()
+        return object : MutableIterator<AnyTypedDefinitionWrapper<DO>> by properties {
+            override fun remove(): Nothing = throw UnsupportedOperationException("Model properties cannot be removed through an iterator")
+        }
+    }
 
     private val _allProperties: MutableList<IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>> =
         mutableListOf()
@@ -33,12 +44,9 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
     protected val nameToDefinition =
         mutableMapOf<String, IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>>()
 
-    override val allWithDefaults by lazy {
-        _allProperties.filter {
-            val def = it.definition
-            def is HasDefaultValueDefinition<*> && def.default != null
-        }
-    }
+    private var defaultProperties = persistentListOf<IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>>()
+    override val allWithDefaults: List<IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>>
+        get() = defaultProperties
 
     // Implementation of Collection
     override val size get() = _allProperties.size
@@ -63,25 +71,21 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
     override fun addSingle(propertyDefinitionWrapper: IsDefinitionWrapper<out Any, *, *, DO>) {
         @Suppress("UNCHECKED_CAST")
         val wrapper = propertyDefinitionWrapper as IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>
+        require(wrapper.index <= Short.MAX_VALUE.toUInt()) { "${wrapper.index} for ${wrapper.name} is outside the supported property index range" }
+        require(wrapper.index !in indexToDefinition) { "Duplicate index ${wrapper.index} for ${wrapper.name} and ${indexToDefinition[wrapper.index]?.name}" }
+        val aliases = wrapper.alternativeNames.orEmpty()
+        if (wrapper.name in aliases) throw ParseException("Model already has a definition for ${wrapper.name}")
+        for (name in aliases + wrapper.name) {
+            if (name in nameToDefinition) throw ParseException("Model already has a definition for $name")
+        }
+        val default = (wrapper.definition as? HasDefaultValueDefinition<*>)?.default
+        if (default != null) wrapper.validate(newValue = default)
+
         _allProperties.add(wrapper)
-
-        require(propertyDefinitionWrapper.index <= Short.MAX_VALUE.toUInt()) { "${propertyDefinitionWrapper.index} for ${propertyDefinitionWrapper.name} is outside range $(0..Short.MAX_VALUE)" }
-        require(indexToDefinition[propertyDefinitionWrapper.index] == null) { "Duplicate index ${propertyDefinitionWrapper.index} for ${propertyDefinitionWrapper.name} and ${indexToDefinition[propertyDefinitionWrapper.index]?.name}" }
-        indexToDefinition[propertyDefinitionWrapper.index] = propertyDefinitionWrapper
-
-        val addName = { name: String ->
-            if (nameToDefinition.containsKey(name)) {
-                throw ParseException("Model already has a definition for $name")
-            }
-            nameToDefinition[name] = propertyDefinitionWrapper
-        }
-
-        propertyDefinitionWrapper.name.let(addName)
-        propertyDefinitionWrapper.alternativeNames?.forEach(addName)
-
-        (wrapper.definition as? HasDefaultValueDefinition<*>)?.default?.let {
-            wrapper.validate(newValue = it)
-        }
+        indexToDefinition[wrapper.index] = wrapper
+        nameToDefinition[wrapper.name] = wrapper
+        for (name in aliases) nameToDefinition[name] = wrapper
+        if (default != null) defaultProperties = defaultProperties.adding(wrapper)
     }
 
     /** Get PropertyReference by [referenceName] */
@@ -98,6 +102,7 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
             }
             propertyReference = when (propertyReference) {
                 null -> this[name]?.ref(propertyReference)
+                is ObjectReferencePropertyReference<*, *, *, *> -> propertyReference.propertyDefinition.dataModel[name]?.ref(propertyReference)
                 is HasEmbeddedPropertyReference<*> -> propertyReference.getEmbedded(name, context)
                 else -> throw DefNotFoundException("Illegal $referenceName, ${propertyReference.completeName} does not contain embedded property definitions for $name")
             } ?: throw DefNotFoundException("Property reference «$referenceName» does not exist")
@@ -129,11 +134,16 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
             propertyReference = when (propertyReference) {
                 null -> {
                     val index = initUIntByVar(lengthReader)
-                    this[index]?.ref()
+                    this[index]?.ref() ?: missingPropertyReference(index, "Property reference does not exist")
+                }
+                is ObjectReferencePropertyReference<*, *, *, *> -> {
+                    val model = propertyReference.propertyDefinition.dataModel
+                    val index = initUIntByVar(lengthReader)
+                    model[index]?.ref(propertyReference) ?: model.missingPropertyReference(index, "Property reference does not exist")
                 }
                 is HasEmbeddedPropertyReference<*> -> propertyReference.getEmbeddedRef(lengthReader, context)
                 else -> throw DefNotFoundException("More property references found on property that cannot have any ")
-            } ?: throw DefNotFoundException("Property reference does not exist")
+            }
         }
 
         val resolved = propertyReference ?: throw DefNotFoundException("Property reference does not exist")
@@ -158,7 +168,8 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
 
         val resolved = decodeStorageIndex(lengthReader) { index, referenceType ->
             var propertyReference: AnyPropertyReference = this[index]?.ref()
-                ?: throw DefNotFoundException("Property reference does not exist")
+                ?: missingPropertyReference(index, "Property reference does not exist")
+            propertyReference.requireNamedStorageType(referenceType)
             while (readLength < length) {
                 val start = readLength
                 propertyReference = if (propertyReference is HasEmbeddedPropertyReference<*>) {

@@ -1,11 +1,61 @@
 package maryk.datastore.indexeddb
 
+import maryk.core.extensions.bytes.toVarBytes
+import maryk.datastore.indexeddb.processors.readInvertedVersion
+import maryk.datastore.indexeddb.processors.checkSnapshotRevision
+import maryk.datastore.indexeddb.processors.createHistoricSnapshotRowKey
+import maryk.datastore.indexeddb.processors.createChangeLogRowKey
+import maryk.datastore.indexeddb.processors.unserializableChangeLogMarker
+import maryk.datastore.indexeddb.processors.createUpdateHistoryRowKey
+import maryk.datastore.indexeddb.processors.decodeStoredVersionedChange
+import maryk.datastore.shared.checkRecordDirectory
+import maryk.datastore.shared.fromReplicationChanges
+import maryk.datastore.shared.hasSameHistoryBackupValues
+import maryk.datastore.shared.normalizeReplicationChanges
+import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.IsChange
+import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.ValuesWithMetaData
+import maryk.datastore.indexeddb.processors.createHistoricCleanupRowKey
+import maryk.datastore.indexeddb.processors.isHistoricIndexMarker
+import maryk.datastore.indexeddb.processors.matchesIndexEntry
+import maryk.datastore.indexeddb.processors.readHistoricRecordDecrypted
+import maryk.datastore.indexeddb.processors.requiredIndexReadSelection
+import maryk.datastore.indexeddb.processors.resolveIndexValueSize
+import maryk.datastore.indexeddb.processors.isUpdateHistoryRowKey
+import maryk.datastore.indexeddb.processors.isUnserializableChangeLogMarker
+import maryk.datastore.indexeddb.processors.isHardDeleteTombstone
+import maryk.datastore.indexeddb.processors.createHardDeleteHistoryRowKey
+import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
+import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.indexeddb.processors.prepareIncrementingMapWatermarks
+import maryk.datastore.shared.IncrementingMapMaximum
+import maryk.datastore.shared.decodeIncrementingMapMaximum
+import maryk.datastore.shared.forEachHistoryAllocation
+import maryk.core.properties.types.Key
+import maryk.datastore.shared.HistoryAllocationCollector
+import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryAllocationsResponse
+import maryk.datastore.shared.HistoryBackupAllocationSource
+import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.datastore.shared.HistoryBackupCoverageRequest
+import maryk.datastore.shared.HistoryBackupCoverageResponse
+import maryk.datastore.shared.HistoryBackupAllocations
+import maryk.datastore.shared.ALLOCATION_COVERAGE_VERSION
+import maryk.datastore.shared.allocationVersionBytes
+import maryk.datastore.shared.allocationHistoryUpperBound
+import maryk.datastore.shared.incrementingMapHistoryPrefix
+import maryk.datastore.shared.requireAllocationHistoryCoverage
 import maryk.datastore.shared.StateBackupAllocationCollector
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
-import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.indexeddb.processors.keyPrefixUpperBound
 
 import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.RestoreCreationContext
+import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.checkRestoreCreationVersion
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceRequest
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceResponse
 import maryk.datastore.shared.applyRestoreVersion
 import maryk.datastore.indexeddb.processors.createUniqueRowKey
 import maryk.datastore.indexeddb.processors.addHistoricUniqueRows
@@ -23,6 +73,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -32,9 +83,11 @@ import maryk.core.clock.HLC
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.TypeException
 import maryk.core.exceptions.StorageException
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.VersionUpdateHandler
+import maryk.core.models.migration.requireCurrentIndexFormats
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.ChangeRequest
@@ -63,9 +116,9 @@ import maryk.datastore.indexeddb.processors.ScanUpdateHistoryStoreAction
 import maryk.datastore.indexeddb.processors.ScanUpdatesStoreAction
 import maryk.datastore.indexeddb.processors.addHistoricIndexRows
 import maryk.datastore.indexeddb.processors.createIndexKeyPrefix
-import maryk.datastore.indexeddb.processors.createHardDeleteHistoryRowKey
 import maryk.datastore.indexeddb.processors.createStoragePlan
 import maryk.datastore.indexeddb.processors.decodeCurrentSnapshotRecord
+import maryk.datastore.indexeddb.processors.readRecordDecrypted
 import maryk.datastore.indexeddb.processors.decodeHistoricSnapshot
 import maryk.datastore.indexeddb.processors.processAddRequest
 import maryk.datastore.indexeddb.processors.processChangeRequest
@@ -83,10 +136,8 @@ import maryk.datastore.indexeddb.processors.processScanRequest
 import maryk.datastore.indexeddb.processors.processScanUpdateHistoryRequest
 import maryk.datastore.indexeddb.processors.processScanUpdatesRequest
 import maryk.datastore.indexeddb.processors.processUpdateResponse
-import maryk.datastore.indexeddb.processors.isHardDeleteTombstone
-import maryk.datastore.indexeddb.processors.isUnserializableChangeLogMarker
-import maryk.datastore.indexeddb.processors.isUpdateHistoryRowKey
-import maryk.datastore.indexeddb.processors.readInvertedVersion
+import maryk.datastore.indexeddb.processors.readTombstoneVersion
+import maryk.datastore.indexeddb.processors.readHistoricSnapshotBytes
 import maryk.datastore.indexeddb.processors.readTrailingVersion
 import maryk.datastore.indexeddb.processors.readTrailingInvertedVersion
 import maryk.datastore.indexeddb.processors.toBigEndianBytes
@@ -115,18 +166,28 @@ import maryk.datastore.shared.MAX_ATOMIC_SCAN_ROWS
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
+import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.AbstractDataStore
 import maryk.datastore.shared.DISPATCHER
 import maryk.datastore.shared.RequestExecutionKind
+import maryk.datastore.shared.SecondaryIndexCheck
+import maryk.datastore.shared.SecondaryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryScanIntegrity
+import maryk.datastore.shared.VerifiedUpdateHistoryRequest
+import maryk.datastore.indexeddb.processors.updateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryVerificationScope
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionProvider
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
+import maryk.lib.extensions.compare.nextByteInSameLength
 
 internal var hardDeleteTombstoneMigrationBeforeWrite: (suspend (UInt, ByteArray, ULong) -> Unit)? = null
 internal var replicationTombstoneCompactionAfterScan: (suspend (UInt) -> Unit)? = null
@@ -137,7 +198,7 @@ class IndexedDbDataStore private constructor(
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
     internal val sensitiveFields: IndexedDbSensitiveFieldSupport,
-) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor {
+) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
 
     private val nativeByteStore = byteStore
     internal val supportsBatchedIndexReads: Boolean get() = nativeByteStore is IndexedDbBatchReadStore
@@ -146,6 +207,44 @@ class IndexedDbDataStore private constructor(
     private var schemaSnapshot: IndexedDbSchemaSnapshot? = null
 
     private suspend fun isSchemaCurrent(): Boolean = schemaSnapshot?.matches(nativeByteStore) != false
+
+    private suspend fun <T> readAtStableRevision(startingSchemaRevision: ByteArray?, read: suspend () -> T): T {
+        val coReadSchema = nativeByteStore is IndexedDbSchemaReadStore
+        val revisionKeys = listOf(SchemaRevisionMetadataKey, TransactionRevisionKey)
+        var schemaRevision = startingSchemaRevision
+        if (!coReadSchema) {
+            if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
+            if (schemaRevision == null) schemaRevision = schemaSnapshot?.validatedReadRevision
+        }
+        // Browser reads can span several native transactions even in one Kotlin request.
+        // Pin the schema across retries and retry data changes before materialization.
+        repeat(3) {
+            val initial = if (coReadSchema) nativeByteStore.getBatch("meta", revisionKeys) else null
+            if (initial != null) {
+                val observed = initial[0]
+                if (schemaRevision == null) {
+                    if (schemaSnapshot?.matches(nativeByteStore, observed) == false) throw RequestException(StaleSchemaMessage)
+                    schemaRevision = schemaSnapshot?.validatedReadRevision
+                } else if (!schemaRevision.contentEquals(observed)) throw RequestException(StaleSchemaMessage)
+            }
+            val before = if (initial == null) nativeByteStore.get("meta", TransactionRevisionKey) else initial[1]
+            val result = runCatching {
+                read().also {
+                    if (!coReadSchema && schemaSnapshot?.matchesReadRevision(nativeByteStore, schemaRevision) == false) {
+                        throw RequestException(StaleSchemaMessage)
+                    }
+                }
+            }
+            result.exceptionOrNull()?.rethrowIfFatal()
+            val final = if (coReadSchema) nativeByteStore.getBatch("meta", revisionKeys) else null
+            if (final != null && schemaRevision != null && !schemaRevision.contentEquals(final[0])) {
+                throw RequestException(StaleSchemaMessage)
+            }
+            val after = if (final == null) nativeByteStore.get("meta", TransactionRevisionKey) else final[1]
+            if (before.contentEquals(after)) return result.getOrThrow()
+        }
+        throw RequestException("IndexedDB changed during the read; retry the request")
+    }
 
     override val atomicCapabilities: AtomicCapabilities? = if (nativeByteStore is AtomicIndexedDbByteStore)
         AtomicCapabilities(maxWorkBytes = MAX_ATOMIC_WORK_BYTES.toUInt(), maxScanRows = MAX_ATOMIC_SCAN_ROWS.toUInt()) else null
@@ -156,9 +255,238 @@ class IndexedDbDataStore private constructor(
     override val supportsStateBackup get() = supportsAtomicRequests
 
     override suspend fun withStateBackupReadLock(block: suspend () -> Unit) =
-        nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { block() }
+        nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
+            if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
+            for ((modelId, model) in dataModelsById) {
+                verifyPrimaryDirectoryOwners(store, modelId, model.Meta.keyByteSize)
+            }
+            block()
+        }
+
+    private suspend fun verifyPrimaryDirectoryOwners(
+        store: IndexedDbByteStore, modelId: UInt, keySize: Int, historyCutoff: ULong? = null,
+    ) {
+        val lengthPrefix = keySize.toVarBytes()
+        val ownerEnd = lengthPrefix.size + keySize
+        val owners = ArrayList<ByteArray>(32)
+        val context = currentCoroutineContext()
+
+        suspend fun verifyOwners() {
+            val snapshots = store.getBatch("k:$modelId", owners)
+            for ((index, snapshot) in snapshots.withIndex()) {
+                val metadata = snapshot?.takeIf { it.size >= 2 * ULong.SIZE_BYTES + 1 }?.let(::decodeRecordMeta)
+                if (metadata == null || metadata.firstVersion > metadata.lastVersion) {
+                    throw StorageException("Primary table has missing or inconsistent creation metadata for ${Bytes(owners[index])}")
+                }
+            }
+            owners.clear()
+        }
+
+        suspend fun verifyRows(
+            storeName: String,
+            isScopedRow: (ByteArray) -> Boolean,
+            verifyRow: suspend (ByteArray) -> Unit,
+        ) {
+            var previousOwner: ByteArray? = null
+            store.scanInBatches(
+                storeName, startKey = lengthPrefix, endKey = keyPrefixUpperBound(lengthPrefix),
+                includeEnd = false, targetLimit = UInt.MAX_VALUE,
+            ) { row, _ ->
+                context.ensureActive()
+                if (!isScopedRow(row) || !row.matchesRangePart(0, lengthPrefix)) return@scanInBatches true
+                verifyRow(row)
+                val previous = previousOwner
+                if (previous == null || !row.matchesRangePart(lengthPrefix.size, previous)) {
+                    val owner = row.copyOfRange(lengthPrefix.size, ownerEnd)
+                    previousOwner = owner
+                    owners += owner
+                    if (owners.size == 32) verifyOwners()
+                }
+                true
+            }
+            verifyOwners()
+        }
+
+        val snapshotKeys = ArrayList<ByteArray>(32)
+        verifyRows("t:$modelId", { it.size > ownerEnd }) {}
+        // A fieldless record has a creation event but no qualifier rows.
+        verifyRows("c:$modelId", { it.size == ownerEnd + ULong.SIZE_BYTES }) { row ->
+            if (historyCutoff != null) {
+                val version = row.readBigEndianULong(ownerEnd)
+                if (version <= historyCutoff) {
+                    snapshotKeys += createHistoricSnapshotRowKey(row.copyOfRange(lengthPrefix.size, ownerEnd), version)
+                    if (snapshotKeys.size == 32) verifyRetainedChangeSnapshotBatch(store, modelId, keySize, snapshotKeys)
+                }
+            }
+        }
+        verifyRetainedChangeSnapshotBatch(store, modelId, keySize, snapshotKeys)
+    }
+
+    private suspend fun verifyRetainedChangeSnapshotBatch(
+        store: IndexedDbByteStore, modelId: UInt, keySize: Int, snapshotKeys: MutableList<ByteArray>,
+    ) {
+        if (snapshotKeys.isEmpty()) return
+        val snapshots = store.getBatch("ht:$modelId", snapshotKeys)
+        for ((index, snapshot) in snapshots.withIndex()) {
+            if (snapshot == null) {
+                val row = snapshotKeys[index]
+                val key = Bytes(requireNotNull(recordKeyFromVersionedRow(row, keySize)))
+                throw StorageException("Retained IndexedDB change for $key has no snapshot at revision ${row.readTrailingInvertedVersion()}")
+            }
+        }
+        snapshotKeys.clear()
+    }
+
+    private suspend fun verifyScopedChangeSnapshots(
+        store: IndexedDbByteStore, modelId: UInt, keySize: Int, scope: UpdateHistoryVerificationScope,
+    ) {
+        val prefix = scope.key?.let(::createObjectRowKeyPrefix) ?: keySize.toVarBytes()
+        val snapshotKeys = ArrayList<ByteArray>(32)
+        val context = currentCoroutineContext()
+        store.scanInBatches("c:$modelId", startKey = prefix, endKey = keyPrefixUpperBound(prefix),
+            includeEnd = false, targetLimit = UInt.MAX_VALUE,
+        ) { row, _ ->
+            context.ensureActive()
+            val key = recordKeyFromVersionedRow(row, keySize) ?: return@scanInBatches true
+            val version = row.readTrailingVersion()
+            if (scope.includes(key, version)) {
+                snapshotKeys += createHistoricSnapshotRowKey(key, version)
+                if (snapshotKeys.size == 32) verifyRetainedChangeSnapshotBatch(store, modelId, keySize, snapshotKeys)
+            }
+            true
+        }
+        verifyRetainedChangeSnapshotBatch(store, modelId, keySize, snapshotKeys)
+    }
+
+    private suspend fun verifyRetainedCreationSnapshots(
+        store: IndexedDbByteStore, modelId: UInt, keySize: Int, toVersion: ULong,
+        scope: UpdateHistoryVerificationScope? = null,
+    ) {
+        val expected = ArrayList<Pair<ByteArray, ULong>>(32)
+        val historicStore = "ht:$modelId"
+        val context = currentCoroutineContext()
+        suspend fun verifyCreationBatch() {
+            val rowKeys = expected.map { (key, version) -> createHistoricSnapshotRowKey(key, version) }
+            val snapshots = store.getBatch(historicStore, rowKeys)
+            for ((index, snapshot) in snapshots.withIndex()) {
+                val (key, creation) = expected[index]
+                if (snapshot == null) throw StorageException("Primary table is missing its retained creation snapshot for ${Bytes(key)}")
+                checkSnapshotRevision(rowKeys[index], snapshot)
+                if (decodeRecordMeta(snapshot).firstVersion != creation) {
+                    throw StorageException("Primary table has inconsistent retained creation metadata for ${Bytes(key)}")
+                }
+            }
+            expected.clear()
+        }
+        store.scanInBatches("k:$modelId", startKey = scope?.key, endKey = scope?.key, targetLimit = UInt.MAX_VALUE) { key, snapshot ->
+            context.ensureActive()
+            if (key.size != keySize) return@scanInBatches true
+            if (scope != null && snapshot.size < 2 * ULong.SIZE_BYTES + 1) return@scanInBatches true
+            val creation = decodeRecordMeta(snapshot).firstVersion
+            if (creation <= toVersion && scope?.includes(key, creation) != false) {
+                expected += key to creation
+                if (expected.size == 32) verifyCreationBatch()
+            }
+            true
+        }
+        verifyCreationBatch()
+    }
+
+    private suspend fun verifyRetainedBackupTransitions(
+        store: IndexedDbByteStore, modelId: UInt, model: IsRootDataModel, toVersion: ULong,
+    ) {
+        data class RetainedSnapshot(val key: ByteArray, val version: ULong, val bytes: ByteArray, val meta: IndexedDbRecordMeta)
+
+        val context = currentCoroutineContext()
+        val batch = ArrayList<RetainedSnapshot>(16)
+        var previous: ValuesWithMetaData<IsRootDataModel>? = null
+        val changeStore = "c:$modelId"
+        val keyStore = "k:$modelId"
+        suspend fun verifyBatch() {
+            val (creations, transitions) = batch.partition { it.meta.firstVersion == it.version }
+            val payloads = store.getBatch(changeStore, transitions.map { createChangeLogRowKey(it.key, it.version) })
+            val creationVersions = if (store is IndexedDbBatchReadStore) {
+                store.mapBatchValues(keyStore, creations.map(RetainedSnapshot::key)) { _, snapshot ->
+                    snapshot?.let(::decodeRecordMeta)?.firstVersion
+                }
+            } else {
+                creations.map { store.get(keyStore, it.key)?.let(::decodeRecordMeta)?.firstVersion }
+            }
+            var creationIndex = 0
+            var payloadIndex = 0
+            for ((key, version, snapshot, meta) in batch) {
+                context.ensureActive()
+                val current = decodeCurrentSnapshotRecord(model, key, snapshot, select = null, allowEmptyDeletedSnapshot = true) { qualifier, value ->
+                    sensitiveFields.decryptValueIfNeeded(modelId, key, qualifier, value)
+                } ?: throw StorageException("Invalid retained IndexedDB snapshot for ${Bytes(key)}")
+                val last = previous?.takeIf { it.key == current.key }
+                if (meta.firstVersion == version) {
+                    val creationVersion = creationVersions[creationIndex++]
+                    if (last != null || creationVersion != version) {
+                        throw StorageException("Retained creation snapshot does not match the directory for ${current.key}")
+                    }
+                } else {
+                    val stored = payloads[payloadIndex++]
+                        ?: throw RequestException("Backup is missing the IndexedDB change for ${current.key} at revision $version")
+                    val changes = normalizeReplicationChanges(decodeStoredVersionedChange(
+                        model, sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key, version, stored), key, version,
+                    ).changes.single().changes)
+                    if (last == null || last.firstVersion != meta.firstVersion || ObjectCreate in changes) {
+                        throw RequestException("Backup history has an incomplete record lifetime for ${current.key}")
+                    }
+                    if (!changeReproducesSnapshot(model, last, current, changes)) {
+                        throw RequestException("Backup change does not reproduce the IndexedDB snapshot for ${current.key} at revision $version")
+                    }
+                }
+                previous = current
+            }
+            batch.clear()
+        }
+
+        // Snapshot rows sort by key and inverted revision. Reversing keeps each
+        // record's snapshots together and visits its revisions from oldest to newest.
+        store.scanInBatches("ht:$modelId", reverse = true, targetLimit = UInt.MAX_VALUE, batchSize = 16u) { row, snapshot ->
+            context.ensureActive()
+            val key = recordKeyFromVersionedRow(row, model.Meta.keyByteSize) ?: return@scanInBatches true
+            val version = row.readTrailingInvertedVersion()
+            if (version <= toVersion) {
+                checkSnapshotRevision(row, snapshot)
+                batch += RetainedSnapshot(key, version, snapshot, decodeRecordMeta(snapshot))
+                if (batch.size == 16) verifyBatch()
+            }
+            true
+        }
+        verifyBatch()
+    }
+
+    override suspend fun readHistoryAllocations(
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        creationVersion: ULong,
+        toVersion: ULong,
+        maxVersions: UInt,
+    ): HistoryBackupAllocations = execute(HistoryAllocationsRequest(model, key, creationVersion, toVersion, maxVersions)).allocations
 
     override val supportsVersionedRestore get() = supportsAtomicRequests
+
+    internal suspend fun hasPrimaryRecordRows(store: IndexedDbByteStore, modelId: UInt, key: ByteArray): Boolean {
+        val start = createObjectRowKeyPrefix(key)
+        val end = keyPrefixUpperBound(start)
+        val tables = if (keepAllVersions) listOf("t:$modelId", "ht:$modelId", "c:$modelId") else listOf("t:$modelId", "c:$modelId")
+        return store.hasAnyKeyInRange(tables, start, end)
+    }
+
+    internal suspend fun requireAbsentRecord(store: IndexedDbByteStore, modelId: UInt, key: ByteArray) {
+        checkRecordDirectory(key, directoryPresent = false, { hasPrimaryRecordRows(store, modelId, key) })
+    }
+
+    private suspend fun verifyAbsentRestoreKeys(modelId: UInt, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
+        for (key in keys) {
+            val deletion = byteStore.get("hd:$modelId", key.bytes)?.readTombstoneVersion()
+            checkRestoreCreationVersion(key, creations[key], deletion)
+            requireAbsentRecord(byteStore, modelId, key.bytes)
+        }
+    }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) {
         nativeByteStore.transaction(setOf("meta", CommitJournalStoreName), IndexedDbTransactionMode.READWRITE) {
@@ -171,12 +499,14 @@ class IndexedDbDataStore private constructor(
                 journalSequence = 0u
                 val staged = StagedIndexedDbByteStore(nativeByteStore)
                 val atomic = AtomicMutationContext(this@IndexedDbDataStore, staged)
-                withContext(atomic) {
+                withContext(atomic + RestoreCreationContext(request)) {
                     applyRestoreVersion(request,
                         read = { model, key ->
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                             processGetRequest(StoreAction(model.get(key, filterSoftDeleted = false), response))
-                            response.await().values.singleOrNull()
+                            response.await().values.singleOrNull().also { current ->
+                                if (current == null) verifyAbsentRestoreKeys(getDataModelId(model), listOf(key))
+                            }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
                             val id = getDataModelId(claim.model)
@@ -205,6 +535,14 @@ class IndexedDbDataStore private constructor(
                                 byteStore.writeBatch(operations)
                             }
                         } },
+                        installHistoryAllocations = { allocations ->
+                            allocations.forEachHistoryAllocation { model, key, reference, maximum ->
+                                val id = getDataModelId(model)
+                                val decoded = IncrementingMapMaximum(reference, decodeIncrementingMapMaximum(reference, maximum.bytes))
+                                val writes = prepareIncrementingMapWatermarks(staged, id, key.bytes, listOf(decoded), request.version, fromArchive = true)
+                                staged.writeBatch(writes.operations)
+                            }
+                        },
                     )
                 }
                 for ((key, firstVersion) in request.stateCreationVersions) {
@@ -257,7 +595,7 @@ class IndexedDbDataStore private constructor(
                 validateJournalConsumersLocked()
                 val persistedClock = nativeByteStore.get("meta", CommitClockMetadataKey)?.readBigEndianULong() ?: 0uL
                 val revision = Bytes(nativeByteStore.get("meta", TransactionRevisionKey) ?: byteArrayOf(0))
-                val atomicVersion = if (request.commit) nextMutationClock(version, persistedClock) else HLC(request.stagingVersion ?: nextMutationClock(version, persistedClock).timestamp)
+                val atomicVersion = if (request.commit) nextTransactionClock(version, persistedClock) else HLC(request.stagingVersion ?: nextTransactionClock(version, persistedClock).timestamp)
                 mutationClock = atomicVersion
                 journalSequence = 0u
                 val staged = StagedIndexedDbByteStore(nativeByteStore)
@@ -319,6 +657,10 @@ class IndexedDbDataStore private constructor(
     }
 
     private var activeUpdateListeners = 0
+    internal var beforeFlowSnapshotRead: (suspend () -> Unit)? = null
+    internal var beforeJournalUpdateEmission: (suspend () -> Unit)? = null
+    internal var afterSecondaryIndexRepairFence: (() -> Unit)? = null
+    override val capturesFlowBoundaryDuringRead = true
 
     override fun onUpdateListenerAdded(dataModelId: UInt) { activeUpdateListeners++ }
     override fun onUpdateListenerRemoved(dataModelId: UInt) { activeUpdateListeners-- }
@@ -424,7 +766,7 @@ class IndexedDbDataStore private constructor(
                 byteStore.writeBatch(operations)
                 lastJournalKey = journalKey
                 observeCommittedVersion(persistedVersion)
-                emitFlowUpdate(update)
+                emitJournalUpdate(update)
                 val journalEmpty = pruneWithCommit || collectCommittedJournalEntriesLocked()
                 lastDrainedJournalClock = JournalClockSnapshot(clockBytes, journalEmpty, acknowledgedAt)
                 byteStore.signalCommittedUpdate()
@@ -463,7 +805,7 @@ class IndexedDbDataStore private constructor(
         if (floor != null && cursor != null && floor.compareTo(cursor) > 0) {
             val latest = byteStore.scan(CommitJournalStoreName, reverse = true, limit = 1u).firstOrNull()?.first
             lastJournalKey = latest ?: floor
-            val gap = StorageException(
+            val gap = UpdateStreamGapException(
                 "IndexedDB update journal retention was exceeded; resubscribe to obtain a fresh snapshot"
             )
             failAllListeners(gap)
@@ -480,7 +822,7 @@ class IndexedDbDataStore private constructor(
             } catch (exception: Throwable) {
                 exception.rethrowIfFatal()
                 lastJournalKey = key
-                val error = exception as? StorageException ?: StorageException(
+                val error = UpdateStreamGapException(
                     "IndexedDB update journal contains an invalid entry; resubscribe to obtain a fresh snapshot",
                     exception,
                 )
@@ -493,9 +835,16 @@ class IndexedDbDataStore private constructor(
                 return@scanInBatches true
             }
             observeCommittedVersion(update.version)
-            emitFlowUpdate(update)
+            emitJournalUpdate(update)
             true
         }
+    }
+
+    // Callers have already advanced the journal cursor. Invalidate the stream
+    // on failure so a fresh opening comes from primary records.
+    private suspend fun emitJournalUpdate(update: Update<*>) = publishCommittedTransactionUpdates {
+        beforeJournalUpdateEmission?.invoke()
+        emitFlowUpdate(update)
     }
 
     private fun journalConsumerOperation(
@@ -534,7 +883,7 @@ class IndexedDbDataStore private constructor(
             if (now >= consumer.heartbeatMillis && now - consumer.heartbeatMillis > JournalConsumerTimeoutMillis) {
                 operations += IndexedDbWriteOperation.Delete(CommitConsumerStoreName, consumerKey)
             } else {
-                consumer.cursor?.let(activeCursors::add)
+                activeCursors += consumer.cursor ?: CommitJournalStartCursor
             }
         }
 
@@ -623,27 +972,33 @@ class IndexedDbDataStore private constructor(
         }
     }
 
-    private suspend fun migrateHardDeleteTombstones() {
+    private suspend fun migrateHardDeleteTombstones(sourceModels: Map<UInt, IsRootDataModel>) {
         if (!keepUpdateHistoryIndex) return
-        for (modelId in dataModelsById.keys) {
+        for ((modelId, sourceModel) in sourceModels) {
             val markerKey = "hard-delete-history:$modelId".encodeToByteArray()
             if (byteStore.get("meta", markerKey) != null) continue
 
+            val keySize = sourceModel.Meta.keyByteSize
             byteStore.scanInBatches("uh:$modelId", targetLimit = UInt.MAX_VALUE) { rowKey, rowValue ->
-                if (!rowKey.isUpdateHistoryRowKey(indexedDbModelsById.getValue(modelId).Meta.keyByteSize) ||
-                    !rowValue.isHardDeleteTombstone()) return@scanInBatches true
+                if (!rowKey.isUpdateHistoryRowKey(keySize) || !rowValue.isHardDeleteTombstone()) return@scanInBatches true
                 val version = rowKey.readInvertedVersion()
-                val keyBytes = rowKey.copyOfRange(rowKey.size - indexedDbModelsById.getValue(modelId).Meta.keyByteSize, rowKey.size)
+                val keyBytes = rowKey.copyOfRange(rowKey.size - keySize, rowKey.size)
                 hardDeleteTombstoneMigrationBeforeWrite?.invoke(modelId, keyBytes, version)
                 byteStore.transaction(
-                    setOf("hd:$modelId", "hdk:$modelId"),
+                    setOf("k:$modelId", "t:$modelId", "c:$modelId", "hd:$modelId", "hdk:$modelId") +
+                        if (keepAllVersions) setOf("ht:$modelId") else emptySet(),
                     IndexedDbTransactionMode.READWRITE,
                 ) { store ->
+                    val creation = store.get("k:$modelId", keyBytes)?.let(::decodeRecordMeta)?.firstVersion
+                    if (creation != null && version >= creation) return@transaction
+                    if (creation == null) requireAbsentRecord(store, modelId, keyBytes)
                     val operations = mutableListOf<IndexedDbWriteOperation>()
                     operations += IndexedDbWriteOperation.Put("hdk:$modelId", createHardDeleteHistoryRowKey(keyBytes, version), byteArrayOf(1))
-                    val current = store.get("hd:$modelId", keyBytes)?.readTrailingVersion()
-                    if (current == null || version > current) {
-                        operations += IndexedDbWriteOperation.Put("hd:$modelId", keyBytes, version.toBigEndianBytes())
+                    if (creation == null) {
+                        val current = store.get("hd:$modelId", keyBytes)?.readTombstoneVersion()
+                        if (current == null || version > current) {
+                            operations += IndexedDbWriteOperation.Put("hd:$modelId", keyBytes, version.toBigEndianBytes())
+                        }
                     }
                     store.writeBatch(operations)
                 }
@@ -653,9 +1008,13 @@ class IndexedDbDataStore private constructor(
         }
     }
 
-    private suspend fun migrateSensitiveChangeLogs() {
-        for ((modelId, dataModel) in indexedDbModelsById) {
-            if (!sensitiveFields.hasSensitiveFields(modelId)) continue
+    private suspend fun migrateSensitiveChangeLogs(
+        sourceModels: Map<UInt, IsRootDataModel>,
+        sourceEncryptionProvider: FieldEncryptionProvider?,
+    ) {
+        val sourceSensitiveFields = IndexedDbSensitiveFieldSupport(sourceModels, sourceEncryptionProvider)
+        for ((modelId, dataModel) in sourceModels) {
+            if (!sourceSensitiveFields.hasSensitiveFields(modelId)) continue
 
             suspend fun migrateRows(
                 storeName: String,
@@ -664,12 +1023,12 @@ class IndexedDbDataStore private constructor(
             ) {
                 val operations = mutableListOf<IndexedDbWriteOperation>()
                 byteStore.scanInBatches(storeName, targetLimit = UInt.MAX_VALUE) { rowKey, rowValue ->
-                    if (!isMarker(rowValue) && !sensitiveFields.isEncryptedChangeLogPayload(rowValue)) {
+                    if (!isMarker(rowValue) && !sourceSensitiveFields.isEncryptedChangeLogPayload(rowValue)) {
                         val (recordKey, version) = identity(rowKey) ?: return@scanInBatches true
                         operations += IndexedDbWriteOperation.Put(
                             storeName,
                             rowKey,
-                            sensitiveFields.encryptChangeLogPayload(modelId, recordKey, version, rowValue),
+                            sourceSensitiveFields.encryptChangeLogPayload(modelId, recordKey, version, rowValue),
                         )
                     }
                     if (operations.size >= SensitiveChangeLogMigrationBatchSize) {
@@ -685,15 +1044,15 @@ class IndexedDbDataStore private constructor(
             if (byteStore.get("meta", baseMarkerKey) == null) {
                 migrateRows(
                     storeName = "c:$modelId",
-                    identity = { rowKey -> objectKeyBytesFromScopedRowKey(rowKey) to rowKey.readTrailingVersion() },
+                    identity = { rowKey -> recordKeyFromVersionedRow(rowKey, dataModel.Meta.keyByteSize)?.let { it to rowKey.readTrailingVersion() } },
                     isMarker = { it.isUnserializableChangeLogMarker() },
                 )
 
                 val journalOperations = mutableListOf<IndexedDbWriteOperation>()
                 byteStore.scanInBatches(CommitJournalStoreName, targetLimit = UInt.MAX_VALUE) { rowKey, rowValue ->
                     migrateLegacyCommitJournalEntry(
-                        indexedDbModelsById,
-                        sensitiveFields,
+                        sourceModels,
+                        sourceSensitiveFields,
                         modelId,
                         rowValue,
                     )?.let { migrated ->
@@ -757,6 +1116,7 @@ class IndexedDbDataStore private constructor(
                 }) { storeAction ->
                     try {
                         var needsFinalSchemaCheck = true
+                        var publishHistoryCursorProof: (suspend () -> Unit)? = null
                         suspend fun process(
                             action: StoreAction<*, *, *> = storeAction,
                             prefetchedSnapshots: List<ByteArray?>? = null,
@@ -767,6 +1127,78 @@ class IndexedDbDataStore private constructor(
                                 is AddRequest<*> -> processAddRequest(clock, action as AddStoreAction<IsRootDataModel>)
                                 is ChangeRequest<*> -> processChangeRequest(clock, action as ChangeStoreAction<IsRootDataModel>)
                                 is DeleteRequest<*> -> processDeleteRequest(clock, action as DeleteStoreAction<IsRootDataModel>)
+                                is HistoryAllocationsRequest -> {
+                                    val request = action.request as HistoryAllocationsRequest
+                                    val id = getDataModelId(request.dataModel)
+                                    val keyStore = "k:$id"
+                                    val key = request.key.bytes
+                                    val result = nativeByteStore.transaction(setOf("meta", keyStore), IndexedDbTransactionMode.READONLY) {
+                                        val meta = byteStore.get(keyStore, key)?.let(::decodeRecordMeta)
+                                        if (meta == null || meta.firstVersion != request.creationVersion) {
+                                            throw RequestException("Record lifetime changed during history backup")
+                                        }
+                                        val currentMaxima = if (meta.lastVersion <= request.toVersion) {
+                                            StateBackupAllocationCollector(request.dataModel)
+                                        } else null
+                                        val current = incrementingMapWatermarkPrefix(id, key)
+                                        val history = incrementingMapHistoryPrefix(id, key)
+                                        val coverage = history + allocationVersionBytes(ALLOCATION_COVERAGE_VERSION)
+                                        suspend fun scanHistoryRange(prefix: ByteArray, limit: ByteArray, process: suspend (ByteArray, ByteArray) -> Unit) {
+                                            var cursor = prefix
+                                            var inclusive = true
+                                            while (true) {
+                                                val rows = byteStore.scan("meta", startKey = cursor, includeStart = inclusive,
+                                                    endKey = limit, includeEnd = false, limit = 128u)
+                                                if (rows.isEmpty()) break
+                                                for ((row, value) in rows) process(row, value)
+                                                cursor = rows.last().first
+                                                inclusive = false
+                                            }
+                                        }
+                                        scanHistoryRange(current, requireNotNull(keyPrefixUpperBound(current))) { row, value ->
+                                            val reference = row.copyOfRange(current.size, row.size)
+                                            requireAllocationHistoryCoverage(byteStore.get("meta", coverage + reference) != null)
+                                            currentMaxima?.add(reference, value)
+                                        }
+                                        val collector = HistoryAllocationCollector(request.dataModel, meta.firstVersion, request.toVersion, request.maxVersions)
+                                        scanHistoryRange(history, allocationHistoryUpperBound(history, request.toVersion)) { row, value ->
+                                            collector.addRow(row, history.size, value)
+                                        }
+                                        // The browser may commit a later revision between these separate native reads.
+                                        val stableMaxima = currentMaxima?.takeIf {
+                                            byteStore.get(keyStore, key)?.let(::decodeRecordMeta) == meta
+                                        }
+                                        collector.snapshot(stableMaxima?.snapshot())
+                                    }
+                                    (action.response as CompletableDeferred<HistoryAllocationsResponse>).complete(HistoryAllocationsResponse(result))
+                                }
+                                is HistoryBackupCoverageRequest -> {
+                                    val request = action.request as HistoryBackupCoverageRequest
+                                    val id = getDataModelId(request.dataModel)
+                                    val keySize = request.dataModel.Meta.keyByteSize
+                                    request.checkCoverage {
+                                        nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
+                                            if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
+                                            val cutoff = request.historyCutoff
+                                            verifyPrimaryDirectoryOwners(store, id, keySize, cutoff)
+                                            if (cutoff != null) {
+                                                verifyRetainedCreationSnapshots(store, id, keySize, cutoff)
+                                                verifyRetainedBackupTransitions(store, id, request.dataModel, cutoff)
+                                                if (keepUpdateHistoryIndex) {
+                                                    checkUpdateHistoryIndexEvidence(store, id, keySize, cutoff) { key, version ->
+                                                        throw missingIndexedHistorySnapshot(key, version)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    (action.response as CompletableDeferred<HistoryBackupCoverageResponse>).complete(HistoryBackupCoverageResponse)
+                                }
+                                is VerifyRestoreTargetAbsenceRequest -> {
+                                    val request = action.request as VerifyRestoreTargetAbsenceRequest
+                                    verifyAbsentRestoreKeys(getDataModelId(request.dataModel), request.keys, request.creations)
+                                    (action.response as CompletableDeferred<VerifyRestoreTargetAbsenceResponse>).complete(VerifyRestoreTargetAbsenceResponse)
+                                }
                                 is GetRequest<*> -> {
                                     needsFinalSchemaCheck = !processGetRequest(action as GetStoreAction<IsRootDataModel>, prefetchedSnapshots, preparedSnapshots)
                                 }
@@ -774,7 +1206,11 @@ class IndexedDbDataStore private constructor(
                                 is GetUpdatesRequest<*> -> processGetUpdatesRequest(action as GetUpdatesStoreAction<IsRootDataModel>)
                                 is ScanRequest<*> -> processScanRequest(action as ScanStoreAction<IsRootDataModel>)
                                 is ScanChangesRequest<*> -> processScanChangesRequest(action as ScanChangesStoreAction<IsRootDataModel>)
-                                is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*> -> processScanUpdateHistoryRequest(action as ScanUpdateHistoryStoreAction<IsRootDataModel>)
+                                is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*>, is VerifiedUpdateHistoryRequest<*> -> {
+                                    processScanUpdateHistoryRequest(action as ScanUpdateHistoryStoreAction<IsRootDataModel>) {
+                                        publishHistoryCursorProof = it
+                                    }
+                                }
                                 is ScanUpdatesRequest<*> -> processScanUpdatesRequest(action as ScanUpdatesStoreAction<IsRootDataModel>)
                                 is UpdateResponse<*> -> processUpdateResponse(action as ProcessUpdateResponseStoreAction<IsRootDataModel>)
                                 else -> throw TypeException("Unknown request type ${action.request}")
@@ -789,13 +1225,10 @@ class IndexedDbDataStore private constructor(
                                 if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
                                 val persistedClockBytes = byteStore.get("meta", CommitClockMetadataKey)
                                 val persistedClock = persistedClockBytes?.readBigEndianULong()
-                                clock = nextMutationClock(
-                                    clock,
-                                    maxOf(
-                                        persistedClock ?: 0uL,
-                                        (storeAction.request as? UpdateResponse<*>)?.update?.version ?: 0uL,
-                                    ),
-                                )
+                                val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
+                                val next = nextMutationClock(clock, maxOf(persistedClock ?: 0uL, sourceVersion ?: 0uL))
+                                if (sourceVersion == null) requireSafeUpdateVersion(next.timestamp)
+                                clock = next
                                 mutationClock = clock
                                 journalSequence = 0u
                                 val knownJournal = lastDrainedJournalClock?.takeIf { it.bytes.contentEquals(persistedClockBytes) }
@@ -819,7 +1252,7 @@ class IndexedDbDataStore private constructor(
                             val prepareProjection = getRequest != null && getRequest.keys.size in 2..256 && isNarrowSnapshotSelection(getRequest.dataModel, projection)
                             var preparedRows: MutableMap<Int, DecodedIndexedDbSnapshot>? = null
                             val guardedHeads = if (nativeByteStore is IndexedDbSchemaReadStore && getRequest != null &&
-                                getRequest.toVersion == null && getRequest.keys.size in 1..256
+                                getRequest.toVersion == null && getRequest.keys.size in 1..256 && !storeAction.isFlowSnapshotRead
                             ) {
                                 val keys = getRequest.keys.map { it.bytes }
                                 if (prepareProjection) {
@@ -839,26 +1272,55 @@ class IndexedDbDataStore private constructor(
                                     }
                                 } else nativeByteStore.getRecordsWithSchemaRevision("k:${getDataModelId(getRequest.dataModel)}", keys)
                             } else null
-                            val schemaCurrent = if (guardedHeads != null) {
-                                schemaSnapshot?.matches(nativeByteStore, guardedHeads[0]) != false
-                            } else isSchemaCurrent()
-                            if (!schemaCurrent) throw RequestException(StaleSchemaMessage)
-                            val startingSchemaRevision = schemaSnapshot?.validatedReadRevision
-                            val response = CompletableDeferred<IsResponse>()
-                            @Suppress("UNCHECKED_CAST")
-                            val readAction = StoreAction(
-                                storeAction.request as IsStoreRequest<IsRootDataModel, IsResponse>, response,
-                                storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary,
-                                storeAction.executionContext,
-                            )
-                            process(readAction, guardedHeads?.subList(1, guardedHeads.size), preparedRows)
-                            val result = response.await()
-                            // Complete heads and their schema came from one native snapshot.
-                            // Legacy table fallbacks and other multi-read paths still need a
-                            // final guard because their bytes can span schema generations.
-                            if (needsFinalSchemaCheck &&
-                                schemaSnapshot?.matchesReadRevision(nativeByteStore, startingSchemaRevision) == false
-                            ) throw RequestException(StaleSchemaMessage)
+                            val startingSchemaRevision = guardedHeads?.let { rows ->
+                                if (schemaSnapshot?.matches(nativeByteStore, rows[0]) == false) {
+                                    throw RequestException(StaleSchemaMessage)
+                                }
+                                schemaSnapshot?.validatedReadRevision
+                            }
+                            suspend fun readAttempt(
+                                prefetched: List<ByteArray?>? = null,
+                                prepared: MutableMap<Int, DecodedIndexedDbSnapshot>? = null,
+                            ): IsResponse {
+                                publishHistoryCursorProof = null
+                                val response = CompletableDeferred<IsResponse>()
+                                @Suppress("UNCHECKED_CAST")
+                                val readAction = StoreAction(
+                                    storeAction.request as IsStoreRequest<IsRootDataModel, IsResponse>, response,
+                                    storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary,
+                                    storeAction.executionContext,
+                                )
+                                process(readAction, prefetched, prepared)
+                                val result = response.await()
+                                // Complete heads and their schema came from one native snapshot.
+                                // Legacy table fallbacks and other multi-read paths still need a final schema guard.
+                                if (prefetched != null && needsFinalSchemaCheck &&
+                                    schemaSnapshot?.matchesReadRevision(nativeByteStore, startingSchemaRevision) == false
+                                ) throw RequestException(StaleSchemaMessage)
+                                return result
+                            }
+                            val fromNativeSnapshot = guardedHeads?.let { rows ->
+                                val result = readAttempt(rows.subList(1, rows.size), preparedRows)
+                                result.takeUnless { needsFinalSchemaCheck }
+                            }
+                            val result = if (storeAction.isFlowSnapshotRead) {
+                                // The journal and response must describe the same accepted
+                                // revision; a peer can commit between their native reads.
+                                val (boundary, snapshot) = readAtStableRevision(startingSchemaRevision) {
+                                    pollExternalCommits()
+                                    val boundary = createFlowSnapshotBoundary()
+                                    beforeFlowSnapshotRead?.invoke()
+                                    boundary to readAttempt()
+                                }
+                                checkNotNull(storeAction.onFlowSnapshotBoundary)(boundary)
+                                snapshot
+                            } else fromNativeSnapshot ?: readAtStableRevision(startingSchemaRevision) {
+                                // Acquire all records again when a legacy fallback or referenced
+                                // filter needed reads outside the co-read snapshot.
+                                readAttempt()
+                            }
+                            // A discarded read must not replace evidence for a previously issued cursor.
+                            publishHistoryCursorProof?.invoke()
                             @Suppress("UNCHECKED_CAST")
                             (storeAction.response as CompletableDeferred<IsResponse>).complete(result)
                         }
@@ -883,19 +1345,496 @@ class IndexedDbDataStore private constructor(
         }
     }
 
+    internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
+    internal var beforeUpdateHistoryPageVerification: (suspend () -> Unit)? = null
+
+    override suspend fun verifyUpdateHistoryIndex(dataModelId: UInt): Boolean =
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = false) }
+
+    override suspend fun repairUpdateHistoryIndex(dataModelId: UInt) {
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = true) }
+    }
+
+    private suspend fun hasRetainedLifetimeAt(
+        store: IndexedDbByteStore, modelId: UInt, key: ByteArray, version: ULong,
+    ): Boolean {
+        val creation = store.get("k:$modelId", key)?.let(::decodeRecordMeta)?.firstVersion
+        return hasRetainedLifetimeAt(store, modelId, key, version, creation)
+    }
+
+    private suspend fun hasRetainedLifetimeAt(
+        store: IndexedDbByteStore, modelId: UInt, key: ByteArray, version: ULong, creation: ULong?,
+    ): Boolean {
+        return creation?.let { it <= version } == true || keepAllVersions &&
+            store.readHistoricSnapshotBytes("ht:$modelId", key, version) != null
+    }
+
+    internal suspend fun sameHistoryPayload(
+        modelId: UInt, key: ByteArray, version: ULong, indexed: ByteArray, retained: ByteArray,
+    ): Boolean {
+        if (indexed.contentEquals(retained)) return true
+        // Legacy sensitive-field migrations encrypted the two copies independently.
+        if (!sensitiveFields.isEncryptedChangeLogPayload(indexed) && !sensitiveFields.isEncryptedChangeLogPayload(retained)) {
+            return false
+        }
+        return try {
+            val first = sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key, version, indexed)
+            val second = sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key, version, retained)
+            first.contentEquals(second)
+        } catch (failure: Throwable) {
+            failure.rethrowIfFatal()
+            false
+        }
+    }
+
+    private fun changeReproducesSnapshot(
+        model: IsRootDataModel,
+        previous: ValuesWithMetaData<IsRootDataModel>?,
+        current: ValuesWithMetaData<IsRootDataModel>,
+        changes: List<IsChange>,
+    ): Boolean {
+        val isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: (previous?.isDeleted == true)
+        val values = model.fromReplicationChanges(null, previous?.values?.toChanges().orEmpty().toList() + changes)
+        return isDeleted == current.isDeleted && values.hasSameHistoryBackupValues(current.values)
+    }
+
+    internal suspend fun validateHistoryPayloadAgainstSnapshots(
+        store: IndexedDbByteStore, modelId: UInt, key: ByteArray, version: ULong, payload: ByteArray,
+        requireSnapshot: Boolean = true,
+    ) {
+        val model = dataModelsById.getValue(modelId)
+        val snapshotStore = "ht:$modelId"
+        val message = "IndexedDB change payload does not reproduce the retained snapshot for ${Bytes(key)} at version $version"
+        try {
+            val current = readHistoricRecordDecrypted(store, model, snapshotStore, key, version, null, requireExactVersion = true)
+            if (current == null) {
+                if (requireSnapshot) throw StorageException(message)
+                return
+            }
+            val previous = if (current.firstVersion == version) null else {
+                readHistoricRecordDecrypted(store, model, snapshotStore, key, version - 1uL, null)
+            }
+            validateHistoryPayload(modelId, model, key, current, previous, payload)
+        } catch (failure: Throwable) {
+            failure.rethrowIfFatal()
+            if (failure is StorageException) throw failure
+            throw StorageException(message, failure)
+        }
+    }
+
+    private suspend fun validateHistoryPayload(
+        modelId: UInt, model: IsRootDataModel, key: ByteArray,
+        current: ValuesWithMetaData<IsRootDataModel>, previous: ValuesWithMetaData<IsRootDataModel>?, payload: ByteArray,
+    ) {
+        val version = current.lastVersion
+        val creating = current.firstVersion == version
+        if (creating && payload.isUnserializableChangeLogMarker()) return
+        val message = "IndexedDB change payload does not reproduce the retained snapshot for ${Bytes(key)} at version $version"
+        try {
+            val plain = sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key, version, payload)
+            val changes = normalizeReplicationChanges(decodeStoredVersionedChange(model, plain, key, version).changes.single().changes)
+            if ((ObjectCreate in changes) != creating || !creating && previous?.firstVersion != current.firstVersion ||
+                !changeReproducesSnapshot(model, previous, current, changes)
+            ) {
+                throw StorageException(message)
+            }
+        } catch (failure: Throwable) {
+            failure.rethrowIfFatal()
+            if (failure is StorageException) throw failure
+            throw StorageException(message, failure)
+        }
+    }
+
+    internal suspend fun hardDeleteIndexRepairs(
+        store: IndexedDbByteStore, modelId: UInt, key: ByteArray, version: ULong, includeKeyIndex: Boolean = true,
+    ): List<IndexedDbWriteOperation> = buildList {
+        val versionRow = createUpdateHistoryRowKey(version, key)
+        if (store.get("uh:$modelId", versionRow)?.isHardDeleteTombstone() != true) {
+            add(IndexedDbWriteOperation.Put("uh:$modelId", versionRow, byteArrayOf(1)))
+        }
+        if (includeKeyIndex) {
+            val keyRow = createHardDeleteHistoryRowKey(key, version)
+            if (store.get("hdk:$modelId", keyRow)?.isHardDeleteTombstone() != true) {
+                add(IndexedDbWriteOperation.Put("hdk:$modelId", keyRow, byteArrayOf(1)))
+            }
+        }
+    }
+
+    private fun missingIndexedHistorySnapshot(key: ByteArray, version: ULong) =
+        StorageException("IndexedDB update-history revision $version for ${Bytes(key)} has no retained snapshot")
+
+    private suspend fun checkUpdateHistoryIndexEvidence(
+        store: IndexedDbByteStore,
+        modelId: UInt,
+        keySize: Int,
+        toVersion: ULong = ULong.MAX_VALUE,
+        checkHardDelete: (suspend (ByteArray, ULong, ByteArray) -> Unit)? = null,
+        missingSnapshot: (ByteArray, ULong) -> Unit,
+    ) {
+        val context = currentCoroutineContext()
+        val revisions = ArrayList<Pair<ByteArray, ULong>>(32)
+        suspend fun checkSnapshots() {
+            if (revisions.isEmpty()) return
+            val rows = revisions.map { (key, version) -> createHistoricSnapshotRowKey(key, version) }
+            val snapshots = store.getBatch("ht:$modelId", rows)
+            for ((index, snapshot) in snapshots.withIndex()) {
+                if (snapshot != null) continue
+                val (key, version) = revisions[index]
+                if (hasRetainedLifetimeAt(store, modelId, key, version)) missingSnapshot(key, version)
+            }
+            revisions.clear()
+        }
+        store.scanInBatches(
+            "uh:$modelId", startKey = (ULong.MAX_VALUE - toVersion).toBigEndianBytes(), targetLimit = UInt.MAX_VALUE,
+        ) { row, marker ->
+            context.ensureActive()
+            if (!row.isUpdateHistoryRowKey(keySize)) return@scanInBatches true
+            val version = row.readInvertedVersion()
+            val key = row.copyOfRange(ULong.SIZE_BYTES, row.size)
+            if (marker.isHardDeleteTombstone()) {
+                checkHardDelete?.invoke(key, version, marker)
+            } else if (keepAllVersions) {
+                revisions.add(key to version)
+                if (revisions.size == 32) checkSnapshots()
+            }
+            true
+        }
+        checkSnapshots()
+    }
+
+    internal suspend fun checkUpdateHistoryIndex(
+        modelId: UInt, repair: Boolean, scope: UpdateHistoryVerificationScope? = null,
+    ): Boolean =
+        nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
+            if (schemaSnapshot == null || !keepUpdateHistoryIndex) {
+                throw RequestException("Index maintenance requires a ready update-history index")
+            }
+            if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
+            val model = dataModelsById.getValue(modelId)
+            val keySize = model.Meta.keyByteSize
+            val context = currentCoroutineContext()
+            val historyStore = "uh:$modelId"
+            val hardDeleteStore = "hdk:$modelId"
+            var complete = true
+            suspend fun writeRepairs(operations: List<IndexedDbWriteOperation>) {
+                store.writeBatch(operations + listOf(
+                    IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, Uuid.random().toByteArray()),
+                    IndexedDbWriteOperation.Put("meta", updateHistoryErasureRevisionKey(modelId), Uuid.random().toByteArray()),
+                ))
+            }
+            data class ExpectedEvent(val key: ByteArray, val version: ULong, val fallbackPayload: ByteArray?, val snapshot: ByteArray? = null) {
+                val row = createUpdateHistoryRowKey(version, key)
+            }
+            val entries = ArrayList<ExpectedEvent>(32)
+            var previousSnapshot: ValuesWithMetaData<IsRootDataModel>? = null
+            suspend fun checkBatch() {
+                if (entries.isEmpty()) return
+                val existing = store.getBatch(historyStore, entries.map { it.row })
+                val retainedChanges = if (scope == null || repair) {
+                    store.getBatch("c:$modelId", entries.map { createChangeLogRowKey(it.key, it.version) })
+                } else emptyList()
+                val inserts = mutableListOf<IndexedDbWriteOperation>()
+                for ((index, event) in entries.withIndex()) {
+                    val actual = existing[index]
+                    val retained = retainedChanges.getOrNull(index)
+                    val isDeletion = event.fallbackPayload?.isHardDeleteTombstone() == true
+                    val creationFallback = event.fallbackPayload?.isUnserializableChangeLogMarker() == true &&
+                        (actual?.isUnserializableChangeLogMarker() == true || retained?.isUnserializableChangeLogMarker() == true)
+                    val differs = !isDeletion && !creationFallback && actual != null && retained != null &&
+                        !sameHistoryPayload(modelId, event.key, event.version, actual, retained)
+                    val needsRepair = actual == null || isDeletion && !actual.isHardDeleteTombstone() || differs
+                    val payload = if (needsRepair) retained ?: event.fallbackPayload else actual
+                    if (event.snapshot != null) {
+                        val current = decodeCurrentSnapshotRecord(model, event.key, event.snapshot, select = null, allowEmptyDeletedSnapshot = true) { qualifier, value ->
+                            sensitiveFields.decryptValueIfNeeded(modelId, event.key, qualifier, value)
+                        } ?: throw StorageException("Invalid retained IndexedDB snapshot for ${Bytes(event.key)}")
+                        val previous = previousSnapshot?.takeIf { it.key == current.key }
+                        previousSnapshot = current
+                        if (payload != null && (!needsRepair || repair)) {
+                            try {
+                                validateHistoryPayload(modelId, model, event.key, current, previous, payload)
+                            } catch (failure: StorageException) {
+                                complete = false
+                                if (repair) throw failure
+                                continue
+                            }
+                        }
+                    }
+                    if (!needsRepair) continue
+                    complete = false
+                    if (!repair) continue
+                    if (retained != null && isDeletion) {
+                        throw StorageException("IndexedDB change conflicts with a hard delete at version ${event.version}")
+                    }
+                    if (payload == null) throw StorageException("Missing IndexedDB change for ${Bytes(event.key)} at version ${event.version}")
+                    inserts += IndexedDbWriteOperation.Put(historyStore, event.row, payload)
+                }
+                entries.clear()
+                if (inserts.isNotEmpty()) {
+                    writeRepairs(inserts)
+                }
+            }
+
+            if (scope == null) {
+                verifyPrimaryDirectoryOwners(store, modelId, keySize, ULong.MAX_VALUE.takeIf { keepAllVersions })
+            }
+            // Only finite history queries rely on the version index for ordinary live records.
+            if (keepAllVersions) {
+                if (scope != null) {
+                    verifyScopedChangeSnapshots(store, modelId, keySize, scope)
+                }
+                verifyRetainedCreationSnapshots(store, modelId, keySize, scope?.toVersion ?: ULong.MAX_VALUE, scope)
+                var previousKey: ByteArray? = null
+                var creation: ULong? = null
+                val recordPrefix = scope?.key?.let(::createObjectRowKeyPrefix)
+                store.scanInBatches(
+                    "ht:$modelId", startKey = recordPrefix, endKey = recordPrefix?.let(::keyPrefixUpperBound),
+                    includeEnd = false, reverse = scope == null, targetLimit = UInt.MAX_VALUE,
+                ) { row, snapshot ->
+                    context.ensureActive()
+                    val key = recordKeyFromVersionedRow(row, keySize) ?: return@scanInBatches true
+                    val version = row.readTrailingInvertedVersion()
+                    if (scope?.includes(key, version) == false) return@scanInBatches true
+                    checkSnapshotRevision(row, snapshot)
+                    if (scope == null && !previousKey.contentEquals(key)) {
+                        creation = store.get("k:$modelId", key)?.let(::decodeRecordMeta)?.firstVersion
+                        previousKey = key
+                    }
+                    val storedCreation = decodeRecordMeta(snapshot).firstVersion
+                    if (scope == null && storedCreation != creation) {
+                        throw StorageException("Retained IndexedDB snapshot does not match the directory for ${Bytes(key)}")
+                    }
+                    val fallback = unserializableChangeLogMarker.takeIf { storedCreation == version }
+                    entries += ExpectedEvent(key, version, fallback, snapshot.takeIf { scope == null })
+                    if (entries.size == 32) checkBatch()
+                    true
+                }
+            }
+            val scopedKey = scope?.key
+            store.scanInBatches(
+                hardDeleteStore, startKey = scopedKey, endKey = scopedKey?.let(::keyPrefixUpperBound),
+                includeEnd = false, targetLimit = UInt.MAX_VALUE,
+            ) { row, marker ->
+                context.ensureActive()
+                if (row.size != keySize + ULong.SIZE_BYTES || !marker.isHardDeleteTombstone()) return@scanInBatches true
+                val key = row.copyOf(keySize)
+                val version = row.readTrailingInvertedVersion()
+                if (scope?.includes(key, version) != false && !hasRetainedLifetimeAt(store, modelId, key, version)) {
+                    entries += ExpectedEvent(key, version, marker)
+                    if (entries.size == 32) checkBatch()
+                }
+                true
+            }
+            checkBatch()
+
+            // Catch-up scans depend on the per-key deletion index. The replication
+            // tombstone independently identifies the latest retained deletion.
+            store.scanInBatches("hd:$modelId", startKey = scopedKey, endKey = scopedKey, targetLimit = UInt.MAX_VALUE) { key, value ->
+                context.ensureActive()
+                if (key.size != keySize) return@scanInBatches true
+                if (value.size != ULong.SIZE_BYTES) {
+                    if (scope == null) {
+                        if (repair) throw StorageException("Invalid IndexedDB replication tombstone version for ${Bytes(key)}")
+                        complete = false
+                    }
+                    return@scanInBatches true
+                }
+                val version = value.readTombstoneVersion()
+                if (scope?.includes(key, version) == false || hasRetainedLifetimeAt(store, modelId, key, version)) return@scanInBatches true
+                val repairs = hardDeleteIndexRepairs(store, modelId, key, version, includeKeyIndex = scope == null)
+                if (repairs.isNotEmpty()) {
+                    complete = false
+                    if (repair) {
+                        if (store.get("c:$modelId", createChangeLogRowKey(key, version)) != null) {
+                            throw StorageException("IndexedDB change conflicts with a hard delete at version $version")
+                        }
+                        writeRepairs(repairs)
+                    }
+                }
+                true
+            }
+            if (scope == null) {
+                // After tombstone compaction the two indexes are the remaining evidence.
+                // Audit both directions so key-ordered catch-up can recover too.
+                checkUpdateHistoryIndexEvidence(store, modelId, keySize, checkHardDelete = { key, version, marker ->
+                    val keyRow = createHardDeleteHistoryRowKey(key, version)
+                    if (store.get(hardDeleteStore, keyRow)?.isHardDeleteTombstone() != true &&
+                        !hasRetainedLifetimeAt(store, modelId, key, version)
+                    ) {
+                        complete = false
+                        if (repair) {
+                            if (store.get("c:$modelId", createChangeLogRowKey(key, version)) != null) {
+                                throw StorageException("IndexedDB change conflicts with a hard delete at version $version")
+                            }
+                            writeRepairs(listOf(IndexedDbWriteOperation.Put(hardDeleteStore, keyRow, marker)))
+                        }
+                    }
+                }) { key, version ->
+                    complete = false
+                    if (repair) throw missingIndexedHistorySnapshot(key, version)
+                }
+            }
+            complete
+        }
+
+    override suspend fun verifySecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = false)
+
+    override suspend fun repairSecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = true)
+
+    override suspend fun processSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck =
+        nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) {
+            val schema = schemaSnapshot ?: throw RequestException("Index maintenance requires an open IndexedDB datastore")
+            if (!schema.matches(nativeByteStore)) throw RequestException(StaleSchemaMessage)
+            val model = dataModelsById.getValue(dataModelId)
+            val indexes = model.Meta.indexes.orEmpty()
+            val currentIndex = "i:$dataModelId"
+            var missingCurrent = 0L
+            var missingHistoric = 0L
+            var expectedEntriesPresent = 0L
+            backfillIndexRows(model, indexes, emptyList(), replaceAll = false, verifyBatch = { batch ->
+                val current = batch.filterIsInstance<IndexedDbWriteOperation.Put>().filter { it.storeName == currentIndex }
+                val owners = byteStore.getBatch(currentIndex, current.map { it.key })
+                current.forEachIndexed { index, entry ->
+                    val owner = owners[index]
+                    if (owner != null) expectedEntriesPresent++
+                    if (!owner.contentEquals(entry.value)) missingCurrent++
+                }
+                for (entry in batch.filterIsInstance<IndexedDbWriteOperation.Put>()) {
+                    if (entry.storeName != "hi:$dataModelId") continue
+                    val base = entry.key.copyOf(entry.key.size - ULong.SIZE_BYTES)
+                    val existing = byteStore.firstRowOfSize(entry.storeName, entry.key.size, entry.key, keyPrefixUpperBound(base),
+                        acceptValue = ByteArray::isHistoricIndexMarker)
+                    if ((existing?.second?.singleOrNull() == 1.toByte()) != (entry.value.single() == 1.toByte())) missingHistoric++
+                }
+            })
+            val unexpectedHistoric = if (keepAllVersions) {
+                val (missingCleanup, unexpected) = verifyStoredHistoricalIndexRows(dataModelId, model)
+                missingHistoric += missingCleanup
+                unexpected
+            } else 0L
+            var currentEntries = 0L
+            byteStore.scanInBatches(currentIndex, targetLimit = UInt.MAX_VALUE) { _, _ ->
+                currentEntries++
+                true
+            }
+            val result = SecondaryIndexCheck(missingCurrent, missingHistoric, currentEntries - expectedEntriesPresent, unexpectedHistoric)
+            if (repair && !result.isComplete) {
+                // Invalidate coverage and fence readers together, before clearing any index rows.
+                byteStore.writeBatch(listOf(
+                    IndexedDbWriteOperation.Put("meta", indexRebuildMetadataKey(dataModelId), migrationTargetIdentity(model)),
+                    IndexedDbWriteOperation.Delete("meta", secondaryIndexCoverageKey(dataModelId)),
+                ))
+                afterSecondaryIndexRepairFence?.invoke()
+                backfillIndexRows(model, indexes, emptyList(), replaceAll = true)
+                byteStore.writeBatch(indexPublicationOperations(dataModelId))
+                schemaSnapshot = nativeByteStore.captureSchemaSnapshot(dataModelsById.keys)
+            }
+            result
+        }
+
+    private suspend fun verifyStoredHistoricalIndexRows(modelId: UInt, model: IsRootDataModel): Pair<Long, Long> {
+        val keySize = model.Meta.keyByteSize
+        val indexes = model.Meta.indexes.orEmpty().map { index ->
+            Triple(createIndexKeyPrefix(index.referenceStorageByteArray.bytes), index, model.requiredIndexReadSelection(index))
+        }
+        val cleanupKeys = ArrayList<ByteArray>(128)
+        var missing = 0L
+        var unexpected = 0L
+        suspend fun countBatch() {
+            missing += byteStore.getBatch("hik:$modelId", cleanupKeys).count { it == null }
+            cleanupKeys.clear()
+        }
+        byteStore.scanInBatches("hi:$modelId", targetLimit = UInt.MAX_VALUE) { row, marker ->
+            val ownerOffset = row.size - ULong.SIZE_BYTES - keySize
+            val scope = indexes.firstOrNull { (prefix, _, _) ->
+                ownerOffset > prefix.size && row.matchesRangePart(0, prefix)
+            }
+            if (scope == null || !marker.isHistoricIndexMarker()) {
+                unexpected++
+                return@scanInBatches true
+            }
+            val (prefix, index, select) = scope
+            val indexedValue = row.copyOfRange(prefix.size, ownerOffset + keySize)
+            if (resolveIndexValueSize(indexedValue, keySize, index.indexPartCount) == null) {
+                unexpected++
+                return@scanInBatches true
+            }
+            val owner = row.copyOfRange(ownerOffset, ownerOffset + keySize)
+            cleanupKeys += createHistoricCleanupRowKey(owner, row)
+            if (cleanupKeys.size == 128) countBatch()
+            val snapshot = readHistoricRecordDecrypted(byteStore, model, "ht:$modelId", owner, row.readTrailingInvertedVersion(), select)
+            val active = marker[0] == 1.toByte()
+            if (snapshot == null || ((active || !snapshot.isDeleted) &&
+                index.matchesIndexEntry(snapshot.values, owner, indexedValue) != active)) {
+                unexpected++
+            }
+            true
+        }
+        countBatch()
+        return missing to unexpected
+    }
+
     internal suspend fun backfillIndexRows(
         dataModel: IsRootDataModel,
         indexesToIndex: List<IsIndexable>,
+        retiredIndexes: List<IsIndexable>,
+        replaceAll: Boolean,
+        verifyBatch: (suspend (List<IndexedDbWriteOperation>) -> Unit)? = null,
     ) {
-        if (indexesToIndex.isEmpty()) return
-
         val modelId = getDataModelId(dataModel)
+        val keyStoreName = "k:$modelId"
         val indexStoreName = "i:$modelId"
         val historicIndexStoreName = "hi:$modelId"
         val historicIndexCleanupStoreName = "hik:$modelId"
         val indexReferences = indexesToIndex.map { it.referenceStorageByteArray.bytes }
         val indexPrefixes = indexReferences.map(::createIndexKeyPrefix)
         val operations = mutableListOf<IndexedDbWriteOperation>()
+
+        suspend fun flush() {
+            if (operations.isEmpty()) return
+            val batch = operations.toList()
+            if (verifyBatch == null) byteStore.writeBatch(batch) else verifyBatch(batch)
+            operations.clear()
+        }
+
+        suspend fun deleteRows(store: String, start: ByteArray? = null, end: ByteArray? = null, matches: (ByteArray) -> Boolean) {
+            byteStore.scanInBatches(store, startKey = start, endKey = end, includeEnd = false, targetLimit = UInt.MAX_VALUE) { key, _ ->
+                if (matches(key)) operations += IndexedDbWriteOperation.Delete(store, key)
+                if (operations.size >= 500) flush()
+                true
+            }
+            flush()
+        }
+
+        if (verifyBatch != null) {
+            check(!replaceAll && retiredIndexes.isEmpty())
+        } else if (replaceAll) {
+            deleteRows(indexStoreName) { true }
+            if (keepAllVersions) {
+                deleteRows(historicIndexStoreName) { true }
+                deleteRows(historicIndexCleanupStoreName) { true }
+            }
+        } else {
+            val affectedPrefixes = indexPrefixes + retiredIndexes.map { createIndexKeyPrefix(it.referenceStorageByteArray.bytes) }
+            for (prefix in affectedPrefixes) {
+                val end = prefix.nextByteInSameLength()
+                deleteRows(indexStoreName, prefix, end) { true }
+                if (keepAllVersions) deleteRows(historicIndexStoreName, prefix, end) { true }
+            }
+            if (keepAllVersions) {
+                val keyLength = dataModel.Meta.keyByteSize
+                val lengthPrefix = keyLength.toVarBytes()
+                val scopeSize = lengthPrefix.size + keyLength
+                deleteRows(historicIndexCleanupStoreName) { cleanupKey ->
+                    // The scoped key identifies the target. The duplicated value may be stale.
+                    cleanupKey.matchesRangePart(0, lengthPrefix) && affectedPrefixes.any { prefix ->
+                        cleanupKey.size >= scopeSize + prefix.size + keyLength + ULong.SIZE_BYTES &&
+                            cleanupKey.matchesRangePart(scopeSize, prefix)
+                    }
+                }
+            }
+        }
+        if (indexesToIndex.isEmpty()) return
 
         fun CurrentStateStoragePlan.filteredIndexRows(): List<ByteArray> =
             indexRows.filter { rowKey ->
@@ -904,24 +1843,24 @@ class IndexedDbDataStore private constructor(
                 }
             }
 
-        byteStore.scanInBatches(storeName = "k:$modelId", targetLimit = UInt.MAX_VALUE) { keyBytes, snapshot ->
+        byteStore.scanInBatches(storeName = keyStoreName, targetLimit = UInt.MAX_VALUE) { keyBytes, snapshot ->
+            if (keyBytes.size != dataModel.Meta.keyByteSize) return@scanInBatches true
             val current = decodeCurrentSnapshotRecord(
                 dataModel = dataModel,
                 keyBytes = keyBytes,
                 snapshot = snapshot,
                 select = null,
                 decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value) },
-            ) ?: return@scanInBatches true
+            ) ?: readRecordDecrypted(byteStore, dataModel, keyStoreName, "t:$modelId", keyBytes, null)
+                ?: return@scanInBatches true
             if (current.isDeleted) return@scanInBatches true
 
             val plan = createStoragePlan(dataModel, modelId, keyBytes, current.values, sensitiveFields)
-            for (indexRow in plan.filteredIndexRows()) {
+            val rows = plan.filteredIndexRows()
+            for (indexRow in if (verifyBatch == null) rows else rows.distinctBy(::Bytes)) {
                 operations.put(indexStoreName, indexRow, keyBytes)
             }
-            if (operations.size >= 500) {
-                byteStore.writeBatch(operations.toList())
-                operations.clear()
-            }
+            if (operations.size >= 500) flush()
             true
         }
 
@@ -929,14 +1868,13 @@ class IndexedDbDataStore private constructor(
             var currentHistoricKey: ByteArray? = null
             val snapshotsForKey = mutableListOf<Pair<ByteArray, ByteArray>>()
 
-            suspend fun replayHistoricSnapshotsForKey(snapshots: List<Pair<ByteArray, ByteArray>>) {
+            suspend fun replayHistoricSnapshotsForKey(keyBytes: ByteArray, snapshots: List<Pair<ByteArray, ByteArray>>) {
                 var previousRowsByKey = emptyMap<Bytes, ByteArray>()
                 val chronologicalSnapshots = snapshots.sortedWith { first, second ->
                     first.first.readTrailingInvertedVersion().compareTo(second.first.readTrailingInvertedVersion())
                 }
 
                 for ((rowKey, snapshot) in chronologicalSnapshots) {
-                    val keyBytes = objectKeyBytesFromScopedRowKey(rowKey)
                     val version = rowKey.readTrailingInvertedVersion()
                     val currentRowsByKey = mutableMapOf<Bytes, ByteArray>()
                     val (meta, storageRows) = decodeHistoricSnapshot(snapshot)
@@ -960,7 +1898,7 @@ class IndexedDbDataStore private constructor(
                         .filterKeys { it !in currentRowsByKey }
                         .values
                         .toList()
-                    if (removedRows.isNotEmpty()) {
+                    if (removedRows.isNotEmpty() && (verifyBatch == null || !meta.isDeleted)) {
                         operations.addHistoricIndexRows(
                             historicIndexStoreName,
                             historicIndexCleanupStoreName,
@@ -982,18 +1920,16 @@ class IndexedDbDataStore private constructor(
                     }
                     previousRowsByKey = currentRowsByKey
 
-                    if (operations.size >= 500) {
-                        byteStore.writeBatch(operations.toList())
-                        operations.clear()
-                    }
+                    if (operations.size >= 500) flush()
                 }
             }
 
             byteStore.scanInBatches(storeName = "ht:$modelId", targetLimit = UInt.MAX_VALUE) { rowKey, snapshot ->
-                val keyBytes = objectKeyBytesFromScopedRowKey(rowKey)
+                val keyBytes = recordKeyFromVersionedRow(rowKey, dataModel.Meta.keyByteSize) ?: return@scanInBatches true
+                checkSnapshotRevision(rowKey, snapshot)
                 val activeKey = currentHistoricKey
                 if (activeKey != null && !activeKey.contentEquals(keyBytes)) {
-                    replayHistoricSnapshotsForKey(snapshotsForKey)
+                    replayHistoricSnapshotsForKey(activeKey, snapshotsForKey)
                     snapshotsForKey.clear()
                 }
                 currentHistoricKey = keyBytes
@@ -1001,21 +1937,18 @@ class IndexedDbDataStore private constructor(
                 true
             }
 
-            if (snapshotsForKey.isNotEmpty()) {
-                replayHistoricSnapshotsForKey(snapshotsForKey)
-            }
+            currentHistoricKey?.let { replayHistoricSnapshotsForKey(it, snapshotsForKey) }
         }
 
-        if (operations.isNotEmpty()) {
-            byteStore.writeBatch(operations)
-        }
+        flush()
     }
 
     override suspend fun compactReplicationTombstones(upToVersionInclusive: ULong) {
+        check(currentTransaction(this) == null) { "Tombstone compaction cannot run inside a transaction" }
         byteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) {
             if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
         }
-        for (modelId in dataModelsById.keys) {
+        for ((modelId, model) in dataModelsById) {
             val storeName = "hd:$modelId"
             var nextStart: ByteArray? = null
             while (true) {
@@ -1031,12 +1964,25 @@ class IndexedDbDataStore private constructor(
                     if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
                     val operations = mutableListOf<IndexedDbWriteOperation>()
                     for ((key, _) in rows) {
+                        if (key.size != model.Meta.keyByteSize) continue
                         val currentValue = store.get(storeName, key) ?: continue
-                        if (currentValue.readTrailingVersion() <= upToVersionInclusive) {
-                            operations += IndexedDbWriteOperation.Delete(storeName, key)
+                        val version = currentValue.readTombstoneVersion()
+                        if (version > upToVersionInclusive) continue
+                        val creation = store.get("k:$modelId", key)?.let(::decodeRecordMeta)?.firstVersion
+                        if (creation == null) requireAbsentRecord(store, modelId, key)
+                        if (keepUpdateHistoryIndex && !hasRetainedLifetimeAt(store, modelId, key, version, creation)) {
+                            val repairs = hardDeleteIndexRepairs(store, modelId, key, version)
+                            if (repairs.isNotEmpty() && store.get("c:$modelId", createChangeLogRowKey(key, version)) != null) {
+                                throw StorageException("IndexedDB change conflicts with a hard delete at version $version")
+                            }
+                            operations += repairs
                         }
+                        operations += IndexedDbWriteOperation.Delete(storeName, key)
                     }
-                    if (operations.isNotEmpty()) store.writeBatch(operations)
+                    if (operations.isNotEmpty()) {
+                        operations += IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, Uuid.random().toByteArray())
+                        store.writeBatch(operations)
+                    }
                 }
                 nextStart = rows.last().first
             }
@@ -1091,6 +2037,8 @@ class IndexedDbDataStore private constructor(
             migrationConfiguration: MigrationConfiguration<IndexedDbDataStore> = MigrationConfiguration(),
             versionUpdateHandler: VersionUpdateHandler<IndexedDbDataStore>? = null,
         ): IndexedDbDataStore {
+            // A native open can already create object stores, so reject legacy targets first.
+            dataModelsById.values.forEach { it.requireCurrentIndexFormats() }
             val sensitiveFields = IndexedDbSensitiveFieldSupport(dataModelsById, fieldEncryptionProvider)
             val objectStoreNames = buildSet {
                 add("meta")
@@ -1122,24 +2070,39 @@ class IndexedDbDataStore private constructor(
                 objectStoreNames = objectStoreNames,
             )
 
-            val dataStore = IndexedDbDataStore(
-                byteStore = byteStore,
-                keepAllVersions = keepAllVersions,
-                keepUpdateHistoryIndex = keepUpdateHistoryIndex,
-                dataModelsById = dataModelsById,
-                sensitiveFields = sensitiveFields,
-            )
+            val dataStore = try {
+                IndexedDbDataStore(
+                    byteStore = byteStore,
+                    keepAllVersions = keepAllVersions,
+                    keepUpdateHistoryIndex = keepUpdateHistoryIndex,
+                    dataModelsById = dataModelsById,
+                    sensitiveFields = sensitiveFields,
+                )
+            } catch (error: Throwable) {
+                byteStore.close()
+                throw error
+            }
 
             return try {
                 byteStore.withStartupWriteLock {
                     try {
+                        val prepareLegacyPublication: suspend (Map<UInt, IsRootDataModel>) -> Unit = { sourceModels ->
+                            dataStore.migrateHardDeleteTombstones(sourceModels)
+                            dataStore.migrateSensitiveChangeLogs(sourceModels, fieldEncryptionProvider)
+                        }
+                        byteStore.checkLegacyModelInventory()
                         byteStore.upgradeIndexedDbStorageFormat(
                             keepAllVersions,
                             keepUpdateHistoryIndex,
                             fieldEncryptionProvider,
-                            preparePublication = {
-                                dataStore.migrateHardDeleteTombstones()
-                                dataStore.migrateSensitiveChangeLogs()
+                            preparePublication = { storedModels ->
+                                prepareLegacyPublication(storedModels.filterKeys(dataModelsById::containsKey))
+                                val omitted = storedModels.keys - dataModelsById.keys
+                                if (omitted.isNotEmpty()) {
+                                    byteStore.writeBatch(omitted.map {
+                                        IndexedDbWriteOperation.Put("meta", deferredLegacyPublicationKey(it), byteArrayOf(1))
+                                    })
+                                }
                             },
                         )
                         dataStore.initializeJournalCursor()
@@ -1150,6 +2113,7 @@ class IndexedDbDataStore private constructor(
                             dataModelsById = dataModelsById,
                             migrationConfiguration = migrationConfiguration,
                             versionUpdateHandler = versionUpdateHandler,
+                            resumeLegacyPublication = prepareLegacyPublication,
                         )
                         dataStore.schemaSnapshot = byteStore.captureSchemaSnapshot(dataModelsById.keys)
                     } catch (error: Throwable) {
@@ -1172,10 +2136,12 @@ class IndexedDbDataStore private constructor(
     }
 }
 
-private const val SensitiveChangeLogMigrationBatchSize = 256
 private const val StaleSchemaMessage = "IndexedDB schema changed or a migration is pending; reopen this datastore with the current models before writing"
 
 private class StaleIndexedDbSchemaException : RequestException(StaleSchemaMessage)
+
+private const val SensitiveChangeLogMigrationBatchSize = 256
+
 private val SensitiveChangeLogMigrationMetadataPrefix = "sensitive-change-log-v1:".encodeToByteArray()
 
 private fun sensitiveChangeLogMigrationMarker(modelId: UInt, storeGroup: String): ByteArray =

@@ -6,6 +6,9 @@ import maryk.checkYamlConversion
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.RequestContext
 import maryk.core.query.pairs.with
+import maryk.test.models.AnyValueIncMapIndexModel
+import maryk.test.models.AnyValueMapIndexModel
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertNotNull
@@ -24,6 +27,26 @@ class EqualsTest {
         ),
         dataModel = TestMarykModel
     )
+
+    @Test
+    fun wildcardFiltersRoundTripScalarOperands() {
+        val wildcardFilters = listOf(
+            AnyValueSetIndexModel to Equals(AnyValueSetIndexModel.ref { setValues.any() } with "member"),
+            AnyValueMapIndexModel to Equals(
+                AnyValueMapIndexModel.ref { mapValues.anyKey() } with "key",
+                AnyValueMapIndexModel.ref { mapValues.anyValue() } with "value",
+            ),
+            AnyValueIncMapIndexModel to Equals(AnyValueIncMapIndexModel.ref { incMapValues.anyKey() } with 2u),
+        )
+        for ((model, filter) in wildcardFilters) {
+            val newContext = {
+                RequestContext(mapOf(model.Meta.name to DataModelReference(model)), dataModel = model)
+            }
+            checkProtoBufConversion(filter, Equals, newContext)
+            checkJsonConversion(filter, Equals, newContext)
+            checkYamlConversion(filter, Equals, newContext)
+        }
+    }
 
     @Test
     fun singleReference() {

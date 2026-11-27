@@ -1,6 +1,9 @@
 package maryk.datastore.memory
 
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.assertGeneratedSetHistoryMatchesPrimary
+import maryk.datastore.test.assertSetMemberDeletionInterval
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.datastore.test.assertMultiEntryIndexFlowRefill
 import maryk.datastore.test.assertScanUpdatesOldRecordRefill
 import maryk.datastore.test.assertFrozenIndexFlowBoundary
@@ -11,6 +14,26 @@ import maryk.test.models.AnyValueMapIndexModel
 import kotlin.test.Test
 
 class MultiEntryIndexFlowTest {
+    @Test
+    fun generatedSetHistoryMatchesPrimary() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to AnyValueSetIndexModel), keepAllVersions = true)
+        try {
+            assertGeneratedSetHistoryMatchesPrimary(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun historicalScanTracksTheSetMemberDeletionInterval() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to AnyValueSetIndexModel), keepAllVersions = true)
+        try {
+            assertSetMemberDeletionInterval(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun incrementalChangesRetainCursorMembership() = runTest {
         for (descending in listOf(false, true)) for (scenario in IndexCursorFlowChange.entries) {

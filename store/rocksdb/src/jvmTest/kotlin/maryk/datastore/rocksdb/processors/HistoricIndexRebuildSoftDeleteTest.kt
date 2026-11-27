@@ -12,6 +12,7 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.processors.helpers.createIndexKey
 import maryk.datastore.rocksdb.Transaction
 import maryk.datastore.rocksdb.walkDataRecordsAndFillIndex
 import maryk.deleteFolder
@@ -20,6 +21,7 @@ import maryk.test.models.TestMarykModel
 import kotlinx.datetime.LocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertIs
 
 class HistoricIndexRebuildSoftDeleteTest {
@@ -50,17 +52,27 @@ class HistoricIndexRebuildSoftDeleteTest {
             )
 
             val indexable = TestMarykModel.ref { int }
+            val invalidKey = addStatus.key.bytes + byteArrayOf(99)
+            val valueReference = indexable.toStorageByteArray()
+            val invalidIndexEntry = indexable.toStorageByteArraysForIndex(TestMarykModel.create { int with 5 }, invalidKey).single()
+
             val columnFamilies = assertIs<HistoricTableColumnFamilies>(
                 store.getColumnFamilies(TestMarykModel)
             )
             val currentKeyRow = store.db.get(columnFamilies.keys, addStatus.key.bytes)!!
             store.db.put(columnFamilies.keys, addStatus.key.bytes, currentKeyRow + byteArrayOf(1))
+            store.db.put(columnFamilies.keys, invalidKey, currentKeyRow)
+            store.db.put(columnFamilies.table, invalidKey + valueReference,
+                store.db.get(columnFamilies.table, addStatus.key.bytes + valueReference)!!)
+
 
             Transaction(store).use { transaction ->
                 deleteCompleteIndexContents(transaction, columnFamilies, indexable)
                 transaction.commit()
             }
             walkDataRecordsAndFillIndex(store, columnFamilies, listOf(indexable))
+            assertNull(store.db.get(columnFamilies.index, createIndexKey(indexable.referenceStorageByteArray.bytes, invalidIndexEntry)))
+
 
             val currentScan = store.execute(
                 TestMarykModel.scan(

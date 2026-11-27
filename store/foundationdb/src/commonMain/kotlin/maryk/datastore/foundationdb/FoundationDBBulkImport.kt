@@ -14,6 +14,7 @@ import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.AddResponse
 import maryk.datastore.foundationdb.processors.processAdd
 import maryk.datastore.shared.currentTransaction
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -28,6 +29,12 @@ internal class FoundationDBBulkAddRequest<DM : IsRootDataModel>(
     val concurrency: Int,
 ) : IsStoreRequest<DM, AddResponse<DM>> {
     override val dataModel: DM get() = request.dataModel
+
+    fun lastVersion(version: HLC): HLC {
+        val size = request.objects.size.toULong()
+        require(version.timestamp <= ULong.MAX_VALUE - size)
+        return HLC((version.timestamp + size).also(::requireSafeUpdateVersion))
+    }
 }
 
 /**
@@ -49,7 +56,6 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processBulkAdd
     request: FoundationDBBulkAddRequest<DM>,
     version: HLC,
 ): AddResponse<DM> = coroutineScope {
-    require(version.timestamp <= ULong.MAX_VALUE - request.request.objects.size.toULong())
     val model = request.dataModel
     val directories = getTableDirs(model)
     val statuses = mutableListOf<IsAddResponseStatus<DM>>()
@@ -62,6 +68,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processBulkAdd
             }
             status to pending.updates
         } }.awaitAll()
+        beforeBulkUpdatePublication.value?.invoke()
         // Bound retained notification payloads to one concurrency window.
         for ((status, updates) in completed) {
             statuses += status

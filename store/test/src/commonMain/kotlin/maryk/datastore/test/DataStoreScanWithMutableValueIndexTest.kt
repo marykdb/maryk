@@ -31,6 +31,7 @@ class DataStoreScanWithMutableValueIndexTest(
         "executeScanChangesOnDescendingIndexRequest" to ::executeScanOnDescendingIndexRequest,
         "executeScanOnDescendingIndexNoStartKeyRequest" to ::executeScanOnDescendingIndexNoStartKeyRequest,
         "resumeCursorAfterBoundaryIndexValueChanges" to ::resumeCursorAfterBoundaryIndexValueChanges,
+        "historicStartKeyUsesIndexValueAtRequestedVersion" to ::historicStartKeyUsesIndexValueAtRequestedVersion,
     )
 
     private val objects = arrayOf(
@@ -168,6 +169,25 @@ class DataStoreScanWithMutableValueIndexTest(
         }
         scanResponse.values[3].apply {
             expect(keys[3]) { key }
+        }
+    }
+
+    private suspend fun historicStartKeyUsesIndexValueAtRequestedVersion() {
+        if (!dataStore.keepAllVersions) return
+        val model = ModelV2ExtraIndex
+        val index = model.ref { newNumber }
+        val changed = assertStatusIs<ChangeSuccess<ModelV2ExtraIndex>>(dataStore.execute(model.change(
+            keys[1].change(Change(index with 100)),
+        )).statuses.single())
+
+        for ((order, expected) in listOf(
+            index.ascending() to listOf(keys[0], keys[2]),
+            index.descending() to listOf(keys[3]),
+        )) {
+            val response = dataStore.execute(model.scan(
+                startKey = keys[1], includeStart = false, toVersion = changed.version - 1uL, order = order,
+            ))
+            expect(expected) { response.values.map { it.key } }
         }
     }
 

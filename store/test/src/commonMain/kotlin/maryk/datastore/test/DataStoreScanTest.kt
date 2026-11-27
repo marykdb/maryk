@@ -13,6 +13,7 @@ import maryk.core.models.key
 import maryk.core.properties.types.Key
 import maryk.core.query.filters.Equals
 import maryk.core.query.orders.Direction
+import maryk.core.query.orders.Order.Companion.ascending
 import maryk.core.query.orders.Order.Companion.descending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
@@ -45,6 +46,7 @@ class DataStoreScanTest(
         "executeScanRequestWithToVersion" to ::executeScanRequestWithToVersion,
         "executeScanRequestWithSelect" to ::executeScanRequestWithSelect,
         "executeSimpleScanFilterRequest" to ::executeSimpleScanFilterRequest,
+        "executeBoundedScansInPrimaryKeyOrder" to ::executeBoundedScansInPrimaryKeyOrder,
         "executeSimpleScanFilterExactMatchRequest" to ::executeSimpleScanFilterExactMatchRequest,
         "executeSimpleScanFilterExactWrongMatchRequest" to ::executeSimpleScanFilterExactWrongMatchRequest
     )
@@ -290,6 +292,29 @@ class DataStoreScanTest(
         scanResponse.values[0].let {
             expect(logs[0]) { it.values }
             expect(keys[0]) { it.key }
+        }
+    }
+
+    private suspend fun executeBoundedScansInPrimaryKeyOrder() {
+        val info = Equals(Log.severity.ref() with INFO)
+        val exact = Equals(Log.severity.ref() with INFO, Log.timestamp.ref() with LocalDateTime(2018, 11, 14, 12, 33, 22, 111000000))
+        val ordered = dataStore.execute(Log.scan(where = info, order = descending, limit = 1u))
+        expect(listOf(keys[0])) { ordered.values.map { it.key } }
+        // Both boundaries sort between the two INFO records. The first is DEBUG, the second is absent.
+        val absent = Log.key(keys[1].bytes.also { it[it.lastIndex] = (it.last() + 1).toByte() })
+        for (boundary in listOf(keys[1], absent)) {
+            expect(listOf(keys[0])) {
+                dataStore.execute(Log.scan(where = info, order = ascending, startKey = boundary)).values.map { it.key }
+            }
+            expect(listOf(keys[2])) {
+                dataStore.execute(Log.scan(where = info, order = descending, startKey = boundary)).values.map { it.key }
+            }
+        }
+        expect(listOf(keys[2])) {
+            dataStore.execute(Log.scan(where = exact, order = descending, startKey = keys[0])).values.map { it.key }
+        }
+        expect(emptyList()) {
+            dataStore.execute(Log.scan(where = exact, order = descending, startKey = keys[2], includeStart = false)).values
         }
     }
 

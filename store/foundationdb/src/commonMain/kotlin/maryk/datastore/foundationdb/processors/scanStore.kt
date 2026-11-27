@@ -12,7 +12,7 @@ import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.responses.DataFetchType
-import maryk.core.query.responses.FetchByTableScan
+import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.datastore.foundationdb.processors.helpers.AdaptiveRangeBatch
@@ -35,7 +35,7 @@ internal fun <DM : IsRootDataModel> scanStore(
     direction: Direction,
     scanRange: KeyScanRanges,
     decryptValue: DecryptValue? = null,
-    processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Unit
+    processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val batches = AdaptiveRangeBatch(scanRequest.limit)
     val prefix = tableDirs.keysPrefix
@@ -44,17 +44,6 @@ internal fun <DM : IsRootDataModel> scanStore(
     val filterQualifiers = if (scanRequest.toVersion == null) {
         filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
     } else emptyList()
-
-    var responseStartKey: ByteArray?
-    var responseStopKey: ByteArray?
-
-    if (direction == ASC) {
-        responseStartKey = scanRange.ranges.first().getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
-        responseStopKey = scanRange.ranges.last().getDescendingStartKey()
-    } else {
-        responseStartKey = scanRange.ranges.first().getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
-        responseStopKey = scanRange.ranges.last().getAscendingStartKey()
-    }
 
     val limit = scanRequest.limit
 
@@ -121,8 +110,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                                 return@forEachTableBatch true
                             }
 
-                            processStoreValue(tr, key, creationVersion, null)
-                            streamed++
+                            if (processStoreValue(tr, key, creationVersion, null)) streamed++
                             streamed < limit
                         }
                     }
@@ -206,8 +194,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                                 return@forEachTableBatch true
                             }
 
-                            processStoreValue(tr, key, creationVersion, null)
-                            emitted++
+                            if (processStoreValue(tr, key, creationVersion, null)) emitted++
                             emitted < limit
                         }
                     }
@@ -219,11 +206,7 @@ internal fun <DM : IsRootDataModel> scanStore(
         }
     }
 
-    return FetchByTableScan(
-        direction = direction,
-        startKey = responseStartKey,
-        stopKey = responseStopKey,
-    )
+    return scanRange.tableScanFetchType(direction)
 }
 
 /** Start at most eight candidates' current filter reads, retaining table order. */
@@ -237,7 +220,10 @@ private fun Transaction.forEachTableBatch(
     qualifiers: List<ByteArray>,
     process: (KeyValue, PreparedFilterRead?) -> Boolean,
 ): RangeBatchResult {
-    if (qualifiers.isEmpty()) return forEachInRangeBatch(range, reverse, batchSize) { process(it, null) }
+    fun processKey(row: KeyValue, filter: PreparedFilterRead?) =
+        row.key.size != prefixSize + keySize || process(row, filter)
+
+    if (qualifiers.isEmpty()) return forEachInRangeBatch(range, reverse, batchSize) { processKey(it, null) }
     val filters = ArrayList<PreparedFilterRead?>(8)
     var batch: List<KeyValue> = emptyList()
     var position = 0
@@ -253,7 +239,7 @@ private fun Transaction.forEachTableBatch(
                     } else null
                 }
             }
-            process(row, filters[position++ % 8])
+            processKey(row, filters[position++ % 8])
         }
     } finally {
         filters.forEach { it?.cancel() }

@@ -1,9 +1,9 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.emptyValues
 import maryk.core.processors.datastore.StorageTypeEnum.Embed
 import maryk.core.processors.datastore.StorageTypeEnum.ListSize
 import maryk.core.processors.datastore.StorageTypeEnum.MapSize
@@ -32,6 +32,7 @@ import maryk.datastore.rocksdb.processors.helpers.nonHistoricQualifierRetriever
 import maryk.datastore.rocksdb.processors.helpers.prepareProjectedQualifiers
 import maryk.datastore.rocksdb.processors.helpers.projectedQualifierRetriever
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
+import maryk.datastore.rocksdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.shared.readStoredValue
 import maryk.datastore.shared.readStoredCount
 import maryk.datastore.shared.hasStoredValuePayload
@@ -70,16 +71,14 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
     var maxVersion = creationVersion
     var isDeleted = false
 
-    val values: Values<DM> = if (select != null && select.properties.isEmpty()) {
-        // Don't read the values if no values are selected
-        this.emptyValues()
-    } else if (toVersion == null) {
+    val values: Values<DM> = if (toVersion == null) {
         checkExistence(iterator, key)
 
         // Will start by going to next key so will miss the creation timestamp
         val getQualifier = projectedQualifierRetriever(iterator, key, projectionQualifiers)
             ?: iterator.nonHistoricQualifierRetriever(key)
 
+        var foundLatestVersion = false
         var index: Int
         this.readStorageToValues(
             getQualifier = getQualifier,
@@ -88,17 +87,17 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                 val currentVersion: ULong
                 when (storageType) {
                     ObjectDelete -> {
-                        if (select == null && iterator.key().last() == LAST_VERSION_INDICATOR) {
-                            val value = iterator.value()
-                            if (value.size != VERSION_BYTE_SIZE) throw StorageException("Invalid stored latest version: ${value.size} bytes")
-                            currentVersion = value.readVersionBytes()
+                        val storedKey = iterator.key()
+                        if (storedKey.size == key.size + 1 && storedKey.last() == LAST_VERSION_INDICATOR) {
+                            currentVersion = iterator.value().requireStoredLatestVersion(key, creationVersion)
+                            foundLatestVersion = true
                             false
-                        } else if (iterator.key().last() == 0.toByte()) {
+                        } else if (storedKey.size == key.size + 1 && storedKey.last() == SOFT_DELETE_INDICATOR) {
                             val value = iterator.value()
                             if (value.size == VERSION_BYTE_SIZE + 1) {
                                 currentVersion = maxOf(value.readVersionBytes(), maxVersion)
                                 index = VERSION_BYTE_SIZE
-                                isDeleted = value[index] == TRUE
+                                isDeleted = decodeStoredSoftDeleteFlag(value[index])
                                 true
                             } else {
                                 currentVersion = 0uL
@@ -167,7 +166,9 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                     maxVersion = maxOf(currentVersion, maxVersion)
                 }
             }
-        )
+        ).also {
+            if (!foundLatestVersion) throw StorageException("Latest version is missing for $key")
+        }
     } else {
         if (columnFamilies !is HistoricTableColumnFamilies) {
             throw RequestException("No historic table present so cannot use `toVersion` on get")
@@ -176,7 +177,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
         checkExistence(iterator, key)
 
         var currentVersion = 0uL
-        // Will start by going to next key so will miss the creation timestamp
+        // Walk every visible qualifier for the row revision, including with an empty projection.
         val getQualifier = iterator.historicQualifierRetriever(key, toVersion, 1u, canSkipQualifier = { bytes, offset, length ->
             if (length == 1 && bytes[offset] == SOFT_DELETE_INDICATOR) {
                 true
@@ -205,7 +206,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                     val cached = cachedRead(reference, currentVersion) {
                         if (iterator.key()[key.size] == 0.toByte()) {
                             val value = iterator.value()
-                            if (value.isNotEmpty()) value[0] == TRUE else true
+                            if (value.isNotEmpty()) decodeStoredSoftDeleteFlag(value[0]) else true
                         } else null
                     }
                     if (cached is Boolean) {

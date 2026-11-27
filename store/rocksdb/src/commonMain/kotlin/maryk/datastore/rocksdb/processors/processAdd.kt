@@ -1,9 +1,11 @@
 package maryk.datastore.rocksdb.processors
 
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.extensions.bytes.invert
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
 import maryk.core.processors.datastore.StorageTypeEnum.Embed
 import maryk.core.processors.datastore.StorageTypeEnum.ListSize
 import maryk.core.processors.datastore.StorageTypeEnum.MapSize
@@ -30,6 +32,7 @@ import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.Transaction
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.getLastVersion
+import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
 import maryk.datastore.rocksdb.processors.helpers.setCreatedVersion
 import maryk.datastore.rocksdb.processors.helpers.setIndexValue
@@ -38,12 +41,14 @@ import maryk.datastore.rocksdb.processors.helpers.setTypedValue
 import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setValue
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.Update.Addition
-import maryk.lib.recyclableByteArray
+import kotlin.uuid.Uuid
+import maryk.datastore.shared.updateHistoryLifetimeKey
 
 internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
     dataModel: DM,
@@ -68,18 +73,24 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
 
     return try {
         objectToAdd.validate()
+        dataModel.validateRecordIdentity(key, objectToAdd)
 
         val exists = transaction.keyExists(columnFamilies.keys, defaultReadOptions, keyBytes)
         val tombstoneVersion = transaction.getForUpdate(
             defaultReadOptions,
             columnFamilies.replicationTombstones,
             keyBytes,
-        )?.readVersionBytesIfExact()
+        )?.readReplicationTombstoneVersion()
+        checkRecordDirectory(keyBytes, exists, { hasPrimaryRecordRows(transaction, columnFamilies, keyBytes) }) {
+            return ServerFail(it)
+        }
         if (ignoreIfVersionNotNewer) {
             val currentVersion = if (exists) {
-                getLastVersion(transaction, columnFamilies, defaultReadOptions, key)
+                val creationVersion = transaction.get(columnFamilies.keys, defaultReadOptions, keyBytes)?.readVersionBytesIfExact()
+                    ?: throw StorageException("Invalid stored creation version for $key")
+                getLastVersion(transaction, columnFamilies, defaultReadOptions, key, creationVersion)
             } else null
-            val lastAppliedVersion = listOfNotNull(currentVersion, tombstoneVersion).maxOrNull()
+            val lastAppliedVersion = currentVersion ?: tombstoneVersion
             if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
                 return AddSuccess(key, version.timestamp, emptyList())
             }
@@ -95,11 +106,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
             savePointSet = true
 
             if (tombstoneVersion != null) {
+                transaction.recordHardDelete(columnFamilies, tombstoneVersion, keyBytes, repair = true)
                 transaction.delete(columnFamilies.replicationTombstones, keyBytes)
             }
 
             // Store first and last version
             setCreatedVersion(transaction, columnFamilies, key, versionBytes)
+            if (keepAllVersions) {
+                transaction.put(columnFamilies.model, updateHistoryLifetimeKey(keyBytes), Uuid.random().toByteArray())
+            }
             setLatestVersion(transaction, columnFamilies, key, versionBytes)
             columnFamilies.updateHistory?.let {
                 transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
@@ -130,19 +145,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
 
                             val checkUnique = {
                                 for (candidateReference in uniqueReferences) {
-                                    val uniqueCount =
-                                        if (transaction.atomicOwner) transaction.get(columnFamilies.unique, defaultReadOptions, candidateReference, recyclableByteArray)
-                                        else db.get(columnFamilies.unique, candidateReference, recyclableByteArray)
-                                    if (uniqueCount == VERSION_BYTE_SIZE + key.size) {
-                                        throw UniqueException(
-                                            reference,
-                                            Key<DM>(
-                                                recyclableByteArray.copyOfRange(
-                                                    fromIndex = uniqueCount - key.size,
-                                                    toIndex = uniqueCount
-                                                )
-                                            )
-                                        )
+                                    val owner = if (transaction.atomicOwner) {
+                                        transaction.get(columnFamilies.unique, defaultReadOptions, candidateReference)
+                                    } else {
+                                        db.get(columnFamilies.unique, candidateReference)
+                                    }
+                                    if (owner != null && owner.size == VERSION_BYTE_SIZE + key.size) {
+                                        throw UniqueException(reference, Key<DM>(owner.copyOfRange(VERSION_BYTE_SIZE, owner.size)))
                                     }
                                 }
                             }
@@ -153,7 +162,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
                             // Creates index reference on the table if it not exists so delete can find
                             // what values to delete from the unique indexes.
                             createUniqueIndexIfNotExists(dbIndex, columnFamilies.unique, reference, transaction)
-                            setUniqueIndexValue(columnFamilies, transaction, uniqueReference, versionBytes, key)
+                            setUniqueIndexValue(columnFamilies, transaction, uniqueReference, reference.size, versionBytes, key)
                         }
 
                         val encryptedValue = encryptValueIfSensitive(dbIndex, keyBytes, reference, valueBytes)

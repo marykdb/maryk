@@ -53,6 +53,7 @@ class UniqueIndexValuesTest {
         expect(dataRecord) { uniqueIndex[value] }
         uniqueIndex.removeFromIndex(dataRecord, value, timestamp2, false)
         expect(null) { uniqueIndex[value] }
+        expect(0) { uniqueIndex.indexValues.size }
         uniqueIndex.addToIndex(dataRecord2, value, timestamp3)
         expect(dataRecord2) { uniqueIndex[value] }
     }

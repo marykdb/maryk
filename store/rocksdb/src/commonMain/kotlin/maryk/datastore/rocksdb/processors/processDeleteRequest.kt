@@ -5,7 +5,6 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.query.requests.DeleteRequest
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
-import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
@@ -27,8 +26,8 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDeleteReques
         val columnFamilies = getColumnFamilies(dbIndex)
 
         // Delete it from history if it is a hard deletion
-        val historicStoreIndexValuesWalker = if (deleteRequest.hardDelete && columnFamilies is HistoricTableColumnFamilies) {
-            HistoricStoreIndexValuesWalker(columnFamilies, defaultReadOptions)
+        val historicStoreIndexValuesWalker = if (deleteRequest.hardDelete) {
+            historyForHardDelete(columnFamilies)?.let { HistoricStoreIndexValuesWalker(it, defaultReadOptions) }
         } else null
 
         try {

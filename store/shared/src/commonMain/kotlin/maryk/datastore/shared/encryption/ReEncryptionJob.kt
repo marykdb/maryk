@@ -43,6 +43,7 @@ data class ReEncryptionBatch(
  * supplies bounded reads, idempotent writes, and durable state persistence. MKE1
  * payloads are upgraded and MKE2 payloads are decrypted/re-encrypted with their
  * authenticated field identity. Writes contain a complete MKE2 field payload.
+ * Already-current payloads are authenticated before advancing the checkpoint.
  *
  * This helper does not make those operations atomic; a crash before [persistState]
  * may replay the current batch.
@@ -68,20 +69,20 @@ suspend fun runReEncryptionBatch(
         }
         val payloadOffset = envelope.magic.size
         val payloadLength = record.payload.size - payloadOffset
+        val context = FieldEncryptionContext(record.modelId, record.recordKey, record.reference)
+        val plain = when (envelope) {
+            FieldEncryptionEnvelope.Legacy -> provider.decrypt(record.payload, payloadOffset, payloadLength)
+            FieldEncryptionEnvelope.Contextual -> provider.decrypt(
+                context,
+                record.payload,
+                payloadOffset,
+                payloadLength,
+            )
+        }
         if (
             envelope == FieldEncryptionEnvelope.Legacy ||
             provider.needsReEncryption(record.payload, payloadOffset, payloadLength)
         ) {
-            val context = FieldEncryptionContext(record.modelId, record.recordKey, record.reference)
-            val plain = when (envelope) {
-                FieldEncryptionEnvelope.Legacy -> provider.decrypt(record.payload, payloadOffset, payloadLength)
-                FieldEncryptionEnvelope.Contextual -> provider.decrypt(
-                    context,
-                    record.payload,
-                    payloadOffset,
-                    payloadLength,
-                )
-            }
             write(
                 record.id,
                 FieldEncryptionEnvelope.Contextual.magic + provider.encrypt(context, plain),

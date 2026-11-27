@@ -31,6 +31,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
@@ -83,6 +84,7 @@ class ReplicationNormalizationTest {
             val listener = launch { source.executeFlow(ReplicationNormalizedModel.getUpdates(added.key)).collect(updates::send) }
             try {
                 assertIs<OrderedKeysUpdate<*>>(updates.receive())
+                assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(updates.receive()).values)
                 assertIs<AdditionUpdate<*>>(updates.receive())
                 source.execute(ReplicationNormalizedModel.change(added.key.change(Change(ReplicationNormalizedModel.ref { name } with "after"))))
                 val emitted = assertIs<ChangeUpdate<ReplicationNormalizedModel>>(updates.receive())

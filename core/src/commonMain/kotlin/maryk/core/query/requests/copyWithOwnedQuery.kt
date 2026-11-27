@@ -1,0 +1,83 @@
+package maryk.core.query.requests
+
+import maryk.core.models.IsDataModel
+import maryk.core.models.IsRootDataModel
+import maryk.core.models.IsValuesDataModel
+import maryk.core.properties.graph.GraphMapItem
+import maryk.core.properties.graph.IsPropRefGraphNode
+import maryk.core.properties.graph.PropRefGraph
+import maryk.core.properties.graph.RootPropRefGraph
+import maryk.core.properties.graph.TypePropRefGraph
+import maryk.core.properties.enum.TypeEnum
+import maryk.core.query.filters.copyWithOwnedValues
+import maryk.core.query.orders.IsOrder
+import maryk.core.query.orders.Orders
+import maryk.core.values.Values
+
+/** Snapshot subscription keys, order, built-in filters and projection at submission. */
+fun <RQ : IsFlowRequest<*, *>> RQ.copyWithOwnedQuery(): RQ = copyWithOwnedFetch()
+
+/** Snapshot built-in fetch inputs before the request is queued. */
+@Suppress("UNCHECKED_CAST")
+fun <RQ : IsFetchRequest<*, *>> RQ.copyWithOwnedFetch(): RQ = when (this) {
+    is GetRequest<*> -> copyGet()
+    is GetChangesRequest<*> -> copyGetChanges()
+    is GetUpdatesRequest<*> -> copyGetUpdates()
+    is ScanRequest<*> -> copyScan()
+    is ScanChangesRequest<*> -> copyScanChanges()
+    is ScanUpdatesRequest<*> -> copyScanUpdates()
+    is GetUpdateHistoryRequest<*> -> copyHistoryGet()
+    is ScanUpdateHistoryRequest<*> -> copyHistoryScan()
+    else -> this
+} as RQ
+
+private fun <DM : IsRootDataModel> GetRequest<DM>.copyGet() =
+    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> GetChangesRequest<DM>.copyGetChanges() =
+    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> GetUpdatesRequest<DM>.copyGetUpdates() =
+    copy(keys = keys.distinct(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> ScanRequest<DM>.copyScan() =
+    copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> ScanChangesRequest<DM>.copyScanChanges() =
+    copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> ScanUpdatesRequest<DM>.copyScanUpdates() =
+    copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), orderedKeys = orderedKeys?.toList(),
+        select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> GetUpdateHistoryRequest<DM>.copyHistoryGet() =
+    copy(where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+
+private fun <DM : IsRootDataModel> ScanUpdateHistoryRequest<DM>.copyHistoryScan() =
+    copy(where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+
+private fun IsOrder.copyOrder(): IsOrder = if (this is Orders) copy(orders = orders.toList()) else this
+
+private fun <DM : IsRootDataModel> RootPropRefGraph<DM>.copyProjection() =
+    copy(properties = properties.copyNodes())
+
+@Suppress("UNCHECKED_CAST")
+private fun <DM : IsDataModel> List<IsPropRefGraphNode<DM>>.copyNodes(): List<IsPropRefGraphNode<DM>> =
+    map { node ->
+        // Each copy keeps the original parent model and replaces only the child list.
+        when (node) {
+            is PropRefGraph<*, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
+            is TypePropRefGraph<*, *, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
+            is GraphMapItem<*, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
+            else -> node
+        }
+    }
+
+private fun <DM : IsValuesDataModel, DMS : IsValuesDataModel> PropRefGraph<DM, DMS>.copyChildren() =
+    copy(properties = properties.copyNodes())
+
+private fun <DM : IsValuesDataModel, DMS : IsValuesDataModel, E : TypeEnum<Values<DMS>>>
+    TypePropRefGraph<DM, DMS, E>.copyChildren() = copy(properties = properties.copyNodes())
+
+private fun <K : Any, DM : IsDataModel> GraphMapItem<K, DM>.copyChildren() =
+    copy(properties = properties.copyNodes())

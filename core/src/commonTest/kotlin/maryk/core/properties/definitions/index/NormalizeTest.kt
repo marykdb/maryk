@@ -11,11 +11,13 @@ import maryk.core.properties.definitions.index.SplitOn.Whitespace
 import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.yaml.MarykYamlReader
 import maryk.test.ByteCollector
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.expect
 
 internal class NormalizeTest {
@@ -194,6 +196,28 @@ internal class NormalizeTest {
             index.toStorageByteArraysForIndex(values).map { it.toHexString() },
             entries.map { it.toHexString() },
         )
+    }
+
+    @Test
+    fun standaloneSplitEmitsEachDistinctToken() {
+        val index = TokenModel.family.ref().normalize().split(Whitespace)
+        val values = TokenModel.create { family with "Alpha beta alpha" }
+        val entries = index.toStorageByteArraysForIndex(values)
+        assertEquals(listOf("alpha", "beta"), entries.map { decodeIndexString(it, 0, it.size - 1) })
+        val streamed = buildList<ByteArray> { index.forEachStorageByteArrayForIndex(values, emit = ::add) }
+        assertEquals(entries.map { it.toHexString() }, streamed.map { it.toHexString() })
+        assertEquals(emptyList(), index.toStorageByteArraysForIndex(TokenModel.create { family with " " }))
+    }
+
+    @Test
+    fun standaloneSplitHasASeparateDescriptorFromLegacyRows() {
+        val complete = Split(MarykModel.value.ref(), Whitespace)
+        val yaml = checkYamlConversion(complete, Split.Model, context = { context })
+        val legacyYaml = yaml.lines().filterNot { it.trimStart().startsWith("rowFormat:") }.joinToString("\n")
+        val legacy = Split.Model.Serializer.readJson(MarykYamlReader(legacyYaml), context).toDataObject()
+        assertEquals(complete.on, legacy.on)
+        assertEquals(complete.reference, legacy.reference)
+        assertNotEquals(complete.referenceStorageByteArray, legacy.referenceStorageByteArray)
     }
 
     @Test

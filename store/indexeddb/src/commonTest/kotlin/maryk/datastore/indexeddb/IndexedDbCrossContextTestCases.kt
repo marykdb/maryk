@@ -2,6 +2,7 @@ package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -11,9 +12,11 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+import maryk.core.exceptions.StorageException
 import maryk.core.models.key
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.Check
+import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.orders.Orders
@@ -21,6 +24,7 @@ import maryk.core.query.orders.ascending
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
@@ -32,14 +36,17 @@ import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
-import maryk.core.exceptions.StorageException
+import maryk.core.query.responses.updates.processUpdateResponse
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.datastore.test.assertStatusIs
+import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.shared.updates.Update
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.Person
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -101,6 +108,7 @@ internal fun flowObservesDurableCrossContextAddChangeDeleteOnce() = runTest {
         suspend fun next() = responses.receiveResponse()
         try {
             assertIs<OrderedKeysUpdate<*>>(next())
+            assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(next()).values)
 
             val initialValues = SimpleMarykModel.create { value with "ha cross-context add" }
             val add = writer.execute(SimpleMarykModel.add(key to initialValues))
@@ -195,7 +203,8 @@ internal fun pollingDeliversWithoutBroadcastChannel() = runTest {
             reader.executeFlow(SimpleMarykModel.getUpdates(key)).collect(responses::send)
         }
         try {
-            responses.receiveResponse()
+            assertIs<OrderedKeysUpdate<*>>(responses.receiveResponse())
+            assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(responses.receiveResponse()).values)
             writer.execute(
                 SimpleMarykModel.add(key to SimpleMarykModel.create { value with "ha polling" })
             )
@@ -225,6 +234,7 @@ internal fun unknownModelJournalEntriesDoNotStopPolling() = runTest {
 
         try {
             assertIs<OrderedKeysUpdate<*>>(responses.receiveResponse())
+            assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(responses.receiveResponse()).values)
             writer.byteStore.put(
                 CommitJournalStoreName,
                 createCommitJournalKey(1uL, 0u),
@@ -264,7 +274,8 @@ internal fun localCommitCannotSkipPendingExternalCommit() = runTest {
             readerAndWriter.executeFlow(SimpleMarykModel.getUpdates(externalKey, localKey)).collect(responses::send)
         }
         try {
-            responses.receiveResponse()
+            assertIs<OrderedKeysUpdate<*>>(responses.receiveResponse())
+            assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(responses.receiveResponse()).values)
             externalWriter.execute(
                 SimpleMarykModel.add(externalKey to SimpleMarykModel.create { value with "ha external" })
             )
@@ -344,41 +355,129 @@ internal fun retentionGapFailsListenerExplicitly() = runTest {
     installIndexedDbForTests()
     withoutBroadcastChannelForTests {
         val originalLimit = indexedDbMaxRetainedJournalEntries
+        val wasPaused = indexedDbJournalPollingPausedForTests
         indexedDbMaxRetainedJournalEntries = 2
         indexedDbJournalPollingPausedForTests = true
+        val model = LaggedSnapshotRecord
         val databaseName = "maryk-indexeddb-journal-gap-${Random.nextInt()}"
-        val reader = IndexedDbDataStore.open(databaseName, mapOf(1u to SimpleMarykModel))
-        val writer = IndexedDbDataStore.open(databaseName, mapOf(1u to SimpleMarykModel))
-        val observedKey = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 42 })
-        val listenerStopped = CompletableDeferred<Unit>()
-        val initial = CompletableDeferred<Unit>()
-        val listener = launch {
+        suspend fun open() = IndexedDbDataStore.open(databaseName, mapOf(1u to model))
+        val first = open()
+        val second = open()
+        val key = model.key(ByteArray(model.Meta.keyByteSize) { 42 })
+        val items = model.ref { items }
+        val request = model.get(key)
+        val events = Channel<Any>(8)
+        var listener: Job? = null
+        val reader = open()
+        fun listen() = launch {
             try {
-                reader.executeFlow(SimpleMarykModel.getUpdates(observedKey)).collect { initial.complete(Unit) }
-            } catch (_: StorageException) {
-                // Retention gap explicitly requires the collector to resubscribe for a fresh snapshot.
-            } finally {
-                listenerStopped.complete(Unit)
+                reader.executeFlow(request).collect { events.send(it) }
+            } catch (gap: UpdateStreamGapException) {
+                events.send(gap)
             }
         }
+        suspend fun append(writer: IndexedDbDataStore, item: String) =
+            assertStatusIs<ChangeSuccess<LaggedSnapshotRecord>>(writer.execute(
+                model.change(key.change(ListChange(items.change(addValuesToEnd = listOf(item))))),
+            ).statuses.single())
         try {
-            withContext(listenerTestDispatcher) { withTimeout(5_000.milliseconds) { initial.await() } }
-            repeat(4) { index ->
-                val key = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize) { (index + 9).toByte() })
-                writer.execute(SimpleMarykModel.add(key to SimpleMarykModel.create { value with "ha $index" }))
-            }
-            assertTrue(writer.byteStore.scan(CommitJournalStoreName).size <= 2)
-            assertTrue(writer.byteStore.get("meta", CommitJournalFloorMetadataKey) != null)
+            assertStatusIs<AddSuccess<LaggedSnapshotRecord>>(first.execute(model.add(key to model.create {
+                enabled with "yes"
+                rank with "one"
+                this.items with listOf("seed")
+            })).statuses.single())
+            listener = listen()
+            assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receiveResponse())
+
+            append(first, "first")
+            append(second, "second")
+            append(first, "third")
+            append(second, "fourth")
+            assertTrue(first.byteStore.scan(CommitJournalStoreName).size <= 2)
+            assertTrue(first.byteStore.get("meta", CommitJournalFloorMetadataKey) != null)
             indexedDbJournalPollingPausedForTests = false
-            assertIs<StorageException>(runCatching { reader.execute(SimpleMarykModel.getUpdates(observedKey)) }.exceptionOrNull())
-            withContext(listenerTestDispatcher) { withTimeout(5_000.milliseconds) { listenerStopped.await() } }
+            assertIs<UpdateStreamGapException>(events.receiveResponse())
+            listener.join()
+
+            listener = listen()
+            val fresh = assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receiveResponse()).values
+            assertEquals(listOf("seed", "first", "second", "third", "fourth"), fresh.single().values[items])
+            assertEquals(first.execute(request).values, fresh)
+
+            val later = append(second, "after reconnect")
+            val change = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(events.receiveResponse())
+            assertEquals(later.version, change.version)
+            assertEquals(first.execute(request).values, processUpdateResponse(change, fresh))
+            assertEquals(null, events.receiveQuietly(250))
         } finally {
-            indexedDbJournalPollingPausedForTests = false
-            indexedDbMaxRetainedJournalEntries = originalLimit
-            reader.closeAllListeners()
-            listener.cancelAndJoin()
+            listener?.cancelAndJoin()
             reader.close()
-            writer.close()
+            second.close()
+            first.close()
+            events.cancel()
+            indexedDbJournalPollingPausedForTests = wasPaused
+            indexedDbMaxRetainedJournalEntries = originalLimit
+        }
+    }
+}
+
+internal fun interruptedJournalPublicationRequiresFreshSnapshot(local: Boolean) = runTest {
+    installIndexedDbForTests()
+    withoutBroadcastChannelForTests {
+        val wasPaused = indexedDbJournalPollingPausedForTests
+        indexedDbJournalPollingPausedForTests = true
+        val model = LaggedSnapshotRecord
+        val databaseName = "maryk-indexeddb-publication-gap-$local-${Random.nextInt()}"
+        val reader = IndexedDbDataStore.open(databaseName, mapOf(1u to model))
+        val writer = if (local) reader else IndexedDbDataStore.open(databaseName, mapOf(1u to model))
+        val key = model.key(ByteArray(model.Meta.keyByteSize))
+        val itemsRef = model.ref { items }
+        val request = model.get(key)
+        fun append(item: String) = model.change(key.change(ListChange(itemsRef.change(addValuesToEnd = listOf(item)))))
+        val events = Channel<Any>(Channel.UNLIMITED)
+        fun listen() = launch {
+            try {
+                reader.executeFlow(request).collect { events.send(it) }
+            } catch (gap: UpdateStreamGapException) {
+                events.send(gap)
+            }
+        }
+        var listener: Job? = null
+        try {
+            val seed = model.create { enabled with "yes"; items with listOf("initial"); rank with "rank" }
+            assertStatusIs<AddSuccess<LaggedSnapshotRecord>>(writer.execute(model.add(key to seed)).statuses.single())
+            listener = listen()
+            assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receiveResponse())
+            reader.beforeJournalUpdateEmission = {
+                reader.beforeJournalUpdateEmission = null
+                throw StorageException("Injected interruption before journal notification")
+            }
+            if (local) {
+                assertFailsWith<StorageException> { writer.execute(append("committed")) }
+            } else {
+                val write = writer.execute(append("committed"))
+                assertStatusIs<ChangeSuccess<LaggedSnapshotRecord>>(write.statuses.single())
+                assertFailsWith<StorageException> { reader.execute(request) }
+            }
+            val primary = writer.execute(request).values
+            assertEquals(listOf("initial", "committed"), primary.single().values[itemsRef])
+            assertIs<UpdateStreamGapException>(events.receiveQuietly(1_000))
+            listener.join()
+
+            listener = listen()
+            val fresh = assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receiveResponse())
+            assertEquals(primary, fresh.values)
+            val next = assertStatusIs<ChangeSuccess<LaggedSnapshotRecord>>(writer.execute(append("next")).statuses.single())
+            if (!local) reader.execute(request)
+            val live = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(events.receiveResponse())
+            assertEquals(next.version, live.version)
+            assertEquals(writer.execute(request).values, processUpdateResponse(live, fresh.values))
+        } finally {
+            reader.beforeJournalUpdateEmission = null
+            listener?.cancelAndJoin()
+            reader.close()
+            if (!local) writer.close()
+            indexedDbJournalPollingPausedForTests = wasPaused
         }
     }
 }

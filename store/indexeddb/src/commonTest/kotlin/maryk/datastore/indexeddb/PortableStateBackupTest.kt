@@ -1,6 +1,8 @@
 package maryk.datastore.indexeddb
 
 import maryk.datastore.test.assertDeletedStateAllocations
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,21 @@ import kotlin.test.assertFalse
 import kotlin.time.Duration.Companion.minutes
 
 class PortableStateBackupTest {
+    @Test
+    fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runTest {
+        installIndexedDbForTests()
+        for (missingFooter in listOf(false, true)) {
+            val target = IndexedDbDataStore.open(
+                "maryk-state-restore-prefix-${Random.nextInt()}", mapOf(1u to StateAllocationRecord),
+            )
+            try {
+                assertInterruptedStateRestoreKeepsCommittedPrefix(target, missingFooter)
+            } finally {
+                target.close()
+            }
+        }
+    }
+
     @Test
     fun closeCancelsCapturesWithAndWithoutRegisteredModels() = runTest(timeout = 3.minutes) {
         installIndexedDbForTests()

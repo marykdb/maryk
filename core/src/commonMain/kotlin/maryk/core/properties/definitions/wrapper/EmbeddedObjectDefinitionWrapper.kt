@@ -67,11 +67,8 @@ data class EmbeddedObjectDefinitionWrapper<
     /** Shorthand for inline embedded values: property += { ... } */
     operator fun plusAssign(block: DM.() -> Unit) {
         val dm = this.definition.dataModel
-        val items = ValuesCollectorContext.push(ValuesCollectorContext.currentSetDefaults())
-        try {
+        val items = ValuesCollectorContext.collect(ValuesCollectorContext.currentSetDefaults()) {
             dm.block()
-        } finally {
-            ValuesCollectorContext.pop()
         }
         items.fillWithPairs(dm, emptyArray(), ValuesCollectorContext.currentSetDefaults())
         ValuesCollectorContext.add(ValueItem(this.index, ObjectValues(dm, items)))

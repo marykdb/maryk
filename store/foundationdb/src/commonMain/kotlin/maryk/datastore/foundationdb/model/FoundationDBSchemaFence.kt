@@ -36,17 +36,9 @@ internal fun modelSchemaTarget(dataModel: IsRootDataModel): String {
     return "${dataModel.Meta.name}@${dataModel.Meta.version}#$rootFingerprint:$dependentsFingerprint"
 }
 
-/** Target format written before dependent definitions became part of the identity. */
-private fun legacyModelSchemaTarget(dataModel: IsRootDataModel): String {
-    val definition = encodeModelDefinition(dataModel)
-    return "${dataModel.Meta.name}@${dataModel.Meta.version}#${definition.model.schemaFingerprint()}"
-}
-
-private fun isCompatibleRebuildTarget(current: String, dataModel: IsRootDataModel, target: String): Boolean =
-    current == target || (
-        encodeModelDefinition(dataModel).dependents == null &&
-            current == legacyModelSchemaTarget(dataModel)
-        )
+/** A root-only checkpoint proves the complete target when the model has no dependencies. */
+private fun isCompatibleRebuildTarget(current: String, target: String): Boolean =
+    current == target || (target.endsWith(":none") && current == target.removeSuffix(":none"))
 
 internal fun readModelSchemaState(
     transaction: Transaction,
@@ -74,7 +66,7 @@ internal fun beginModelSchemaRebuild(
         val current = readModelSchemaState(transaction, modelPrefix)
         val fence = when (current) {
             is FoundationDBSchemaState.Rebuilding -> {
-                if (!isCompatibleRebuildTarget(current.target, dataModel, target)) {
+                if (!isCompatibleRebuildTarget(current.target, target)) {
                     throw StorageException(
                         "Model ${dataModel.Meta.name} is rebuilding for ${current.target}; cannot take over $target"
                     )

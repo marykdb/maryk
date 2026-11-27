@@ -9,6 +9,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.SetReference
 import maryk.core.values.IsValuesGetter
 import maryk.datastore.rocksdb.DBAccessor
+import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
@@ -17,6 +18,9 @@ import maryk.datastore.rocksdb.processors.helpers.getValue
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.requireVersionedValue
 import maryk.datastore.shared.isSkippableDataError
+import maryk.datastore.shared.hasStoredValuePayload
+import maryk.datastore.rocksdb.processors.helpers.readFilterStructure
+import maryk.datastore.shared.requiresStoredStructure
 import maryk.datastore.shared.readValue
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.helpers.convertToValue
@@ -63,14 +67,20 @@ internal class DBAccessorStoreValuesGetter(
             return cache[propertyReference] as T?
         }
 
-        val value = when (toVersion) {
+        val value = if (propertyReference is IsMapReference<*, *, *, *> &&
+            (toVersion != null || propertyReference.propertyDefinition.definition.valueDefinition.requiresStoredStructure())
+        ) {
+            dbAccessor.readFilterStructure(columnFamilies, readOptions, key, propertyReference, toVersion, historicalReader)
+        } else when (toVersion) {
             null if propertyReference is IsMapReference<*, *, *, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 readMapValue(propertyReference as IsMapReference<Any, Any, IsPropertyContext, *>?) as T?
             }
             null if propertyReference is SetReference<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
-                readSetValue(propertyReference as SetReference<Any, IsPropertyContext>?) as T?
+                dbAccessor.getIterator(readOptions, columnFamilies.table).use { iterator ->
+                    iterator.readCurrentSet(key, propertyReference as SetReference<Any, IsPropertyContext>)
+                } as T?
             }
             else -> {
                 dbAccessor.getValue(
@@ -93,7 +103,8 @@ internal class DBAccessorStoreValuesGetter(
         }
 
         cache[propertyReference] = value
-        return value
+        @Suppress("UNCHECKED_CAST")
+        return value as T?
     }
 
     override fun close() {
@@ -166,46 +177,51 @@ internal class DBAccessorStoreValuesGetter(
 
         return map.takeIf { it.isNotEmpty() }
     }
+}
 
-    private fun readSetValue(
-        propertyReference: SetReference<Any, IsPropertyContext>?
-    ): Set<Any>? {
-        if (propertyReference == null) return null
-        val setDefinition = propertyReference.propertyDefinition.definition
-        val setPrefix = key + propertyReference.toStorageByteArray()
-        val set = linkedSetOf<Any>()
+/** Decode set members from current qualifiers, including the stored presence check. */
+internal fun DBIterator.readCurrentSet(
+    recordKey: ByteArray,
+    reference: SetReference<Any, IsPropertyContext>,
+): Set<Any>? {
+    val setDefinition = reference.propertyDefinition.definition
+    val setPrefix = recordKey + reference.toStorageByteArray()
+    val set = linkedSetOf<Any>()
 
-        dbAccessor.getIterator(readOptions, columnFamilies.table).use { iterator ->
-            iterator.seek(setPrefix)
-            while (iterator.isValid()) {
-                val qualifier = iterator.key()
-                if (!qualifier.matchesRangePart(0, setPrefix)) break
+    seek(setPrefix)
+    while (isValid()) {
+        val qualifier = key()
+        if (!qualifier.matchesRangePart(0, setPrefix)) break
 
-                val setItem = try {
-                    var readIndex = setPrefix.size
-                    val setItemLength = initIntByVar { qualifier[readIndex++] }
-                    @Suppress("UNCHECKED_CAST")
-                    val valueDefinition = setDefinition.valueDefinition as IsStorageBytesEncodable<Any>
-                    val itemValue = valueDefinition.readStorageBytes(setItemLength) { qualifier[readIndex++] }
-                    if (readIndex != qualifier.size) {
-                        iterator.next()
-                        continue
-                    }
-                    itemValue
-                } catch (error: Throwable) {
-                    error.rethrowIfFatal()
-                    if (!error.isSkippableDataError()) {
-                        throw error
-                    }
-                    iterator.next()
-                    continue
-                }
-
-                set += setItem
-                iterator.next()
+        val setItem = try {
+            val storedValue = value()
+            requireVersionedValue(storedValue)
+            val payloadSize = storedValue.size - VERSION_BYTE_SIZE
+            if (!hasStoredValuePayload(setDefinition.valueDefinition, storedValue, VERSION_BYTE_SIZE, payloadSize)) {
+                next()
+                continue
             }
+            var readIndex = setPrefix.size
+            val setItemLength = initIntByVar { qualifier[readIndex++] }
+            @Suppress("UNCHECKED_CAST")
+            val valueDefinition = setDefinition.valueDefinition as IsStorageBytesEncodable<Any>
+            val itemValue = valueDefinition.readStorageBytes(setItemLength) { qualifier[readIndex++] }
+            if (readIndex != qualifier.size) {
+                next()
+                continue
+            }
+            itemValue
+        } catch (error: Throwable) {
+            error.rethrowIfFatal()
+            if (!error.isSkippableDataError()) {
+                throw error
+            }
+            next()
+            continue
         }
 
-        return set.takeIf { it.isNotEmpty() }
+        set += setItem
+        next()
     }
+    return set.takeIf { it.isNotEmpty() }
 }

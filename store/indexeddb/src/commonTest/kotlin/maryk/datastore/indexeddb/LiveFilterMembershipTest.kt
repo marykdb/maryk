@@ -8,10 +8,16 @@ import maryk.datastore.test.assertGeoParentFilterChanges
 import maryk.datastore.test.LiveSearchFilter
 import maryk.datastore.test.assertNamedFilterChanges
 import maryk.datastore.test.assertReferencedFilterAddition
+import maryk.datastore.test.assertSubmittedFilterMembership
 import kotlin.random.Random
 import kotlin.test.Test
 
 class LiveFilterMembershipTest {
+    @Test
+    fun submittedFiltersRemainStableDuringOpeningAndDelivery() = runTest {
+        for (getQuery in listOf(false, true)) withStore { assertSubmittedFilterMembership(it, getQuery) }
+    }
+
     private suspend fun withStore(block: suspend (IsDataStore) -> Unit) {
         installIndexedDbForTests()
         val store = IndexedDbDataStore.open(

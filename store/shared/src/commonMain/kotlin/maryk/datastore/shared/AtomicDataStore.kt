@@ -24,6 +24,7 @@ import maryk.core.query.changes.IndexUpdate
 import maryk.core.query.changes.IndexDelete
 import maryk.core.query.changes.change
 import maryk.core.query.requests.change
+import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.TransactionRequest
@@ -41,6 +42,7 @@ import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.IsDataModelResponse
 import maryk.core.query.responses.IsResponse
+import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.StatusType
@@ -227,10 +229,19 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
     }
 
     /** Own the submitted values, keys and predicates independently of caller-owned collections. */
-    internal fun snapshotTransactionRequest(request: TransactionRequest): TransactionRequest {
-        val bytes = encode(TransactionRequest, request, "requestBytes")
+    internal fun snapshotTransactionRequest(request: TransactionRequest): TransactionRequest =
+        snapshotRequest(TransactionRequest, request)
+
+    internal fun snapshotAtomicRequest(request: AtomicRequest): AtomicRequest =
+        snapshotRequest(AtomicRequest, request)
+
+    private fun <T : Any> snapshotRequest(
+        model: IsTypedObjectDataModel<T, *, RequestContext, RequestContext>,
+        request: T,
+    ): T {
+        val bytes = encode(model, request, "requestBytes")
         var offset = 0
-        return TransactionRequest.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, context()).toDataObject()
+        return model.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, context()).toDataObject()
     }
 
     fun transactionReceipt(fingerprint: ByteArray, response: TransactionResponse): ByteArray =
@@ -286,7 +297,35 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         val context = context()
         fun read() = TransactionResponse.Serializer.readProtoBuf(receipt.size - offset, { receipt[offset++] }, context).toDataObject()
         val response = if (version == ReleasedReceiptVersion) convertReleasedIndexMetadata(context.readLegacyTransportStorage(::read)) else read()
+        if (version == CurrentReceiptVersion) validateCommittedReceipt(response, request)
         return restoreTransactionGeneratedValues(response, request)
+    }
+
+    /** A matching request fingerprint does not show that the stored result is complete. */
+    private fun validateCommittedReceipt(response: TransactionResponse, request: TransactionRequest) {
+        val mutations = request.requests.filter { it is AddRequest<*> || it is ChangeRequest<*> || it is DeleteRequest<*> }
+        if (response.status != TransactionStatus.Committed || response.responses.size != mutations.size) {
+            throw RequestException("Stored transaction receipt has an incomplete or invalid committed response")
+        }
+        for ((index, mutation) in mutations.withIndex()) {
+            val reply = response.responses[index]
+            val valid = when (mutation) {
+                is AddRequest<*> -> reply is AddResponse<*> && reply.statuses.size == mutation.objects.size &&
+                    reply.statuses.withIndex().all { (position, status) ->
+                        status is AddSuccess<*> && (mutation.keysForObjects?.get(position)?.let { it == status.key } ?: true)
+                    }
+                is ChangeRequest<*> -> reply is ChangeResponse<*> && reply.statuses.size == mutation.objects.size &&
+                    mutation.objects.zip(reply.statuses).all { (record, status) ->
+                        status is ChangeSuccess<*> && status.hasCompleteGeneratedAllocations(record.changes)
+                    }
+                is DeleteRequest<*> -> reply is DeleteResponse<*> && reply.statuses.size == mutation.keys.size &&
+                    reply.statuses.all { it.statusType == StatusType.DELETE_SUCCESS }
+                else -> false
+            }
+            if (!valid || reply.dataModel.Meta.name != mutation.dataModel.Meta.name) {
+                throw RequestException("Stored transaction receipt does not match mutation response at position $index")
+            }
+        }
     }
 
     private fun convertReleasedIndexMetadata(response: TransactionResponse) = response.copy(

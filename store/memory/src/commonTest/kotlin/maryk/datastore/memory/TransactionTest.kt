@@ -1,5 +1,11 @@
 package maryk.datastore.memory
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.key
 import maryk.core.query.changes.Change
@@ -36,6 +42,50 @@ class TransactionTest {
     private suspend fun withStore(block: suspend (InMemoryDataStore) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel), keepAllVersions = false)
         try { block(store) } finally { store.close() }
+    }
+
+    @Test
+    fun incompletePreviewCannotBeCommitted() = runTest {
+        withStore { store ->
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val result = store.executeTransaction(request)
+                    return if (request.commit) result else result.copy(responses = emptyList())
+                }
+            }
+            val tx = backend.beginTransaction()
+            val values = SimpleMarykModel.create { value with "haha-missing-preview" }
+            assertFailsWith<IllegalStateException> { tx.executeBatch(listOf(SimpleMarykModel.add(values))) }
+            assertFailsWith<TransactionException> { tx.commit() }
+            assertTrue(store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+        }
+    }
+
+    @Test
+    fun waitingBatchCommitsTheSubmittedMembers() = runTest {
+        withStore { store ->
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    if (request.requests.isNotEmpty() && entered.complete(Unit)) release.await()
+                    return store.executeTransaction(request)
+                }
+            }
+            val tx = backend.beginTransaction()
+            val blocker = async { tx.execute(SimpleMarykModel.scan(allowTableScan = true)) }
+            entered.await()
+            val values = SimpleMarykModel.create { value with "haha-submitted" }
+            val key = SimpleMarykModel.key(values)
+            val members = mutableListOf(SimpleMarykModel.add(key to values))
+            val queued = async(start = CoroutineStart.UNDISPATCHED) { tx.executeBatch(members) }
+            members.clear()
+            release.complete(Unit)
+            blocker.await()
+            assertEquals(1, queued.await().responses.size)
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals("haha-submitted", store.execute(SimpleMarykModel.get(key)).values.single().values[ref])
+        }
     }
 
     @Test
@@ -76,6 +126,49 @@ class TransactionTest {
             tx.release(point)
             assertEquals(TransactionStatus.Committed, tx.commit().status)
             assertEquals("haha-base", store.execute(SimpleMarykModel.get(key)).values.single().values[ref])
+        }
+    }
+
+    @Test
+    fun cancellingASavepointScopeDiscardsItsWritesEvenWhenTheJournalLockIsBusy() = runTest {
+        withStore { store ->
+            val staged = CompletableDeferred<Unit>()
+            val readStarted = CompletableDeferred<Unit>()
+            val releaseRead = CompletableDeferred<Unit>()
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    if (!request.commit && request.requests.size == 3) {
+                        readStarted.complete(Unit)
+                        releaseRead.await()
+                    }
+                    return store.executeTransaction(request)
+                }
+            }
+            val model = SimpleMarykModel
+            val keeping = model.create { value with "haha keep before savepoint" }
+            val discarding = model.create { value with "haha discard in savepoint" }
+            val keptKey = model.key(keeping)
+            val discardedKey = model.key(discarding)
+            val tx = backend.beginTransaction()
+            tx.execute(model.add(keptKey to keeping))
+            val cancelled = launch {
+                tx.savepoint {
+                    it.execute(model.add(discardedKey to discarding))
+                    staged.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            staged.await()
+            val read = async { tx.execute(model.get(keptKey)) }
+            readStarted.await()
+            cancelled.cancel()
+            yield()
+            releaseRead.complete(Unit)
+            read.await()
+            cancelled.join()
+
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(listOf(keptKey), store.execute(model.get(keptKey, discardedKey)).values.map { it.key })
         }
     }
 

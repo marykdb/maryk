@@ -34,7 +34,28 @@ private data class ConversionObject(val value: ConvertedValue) {
     }
 }
 
+private data class ConvertedDefault(val value: ConvertedValue) {
+    companion object : SimpleObjectModel<ConvertedDefault, Companion>() {
+        val value by string(
+            index = 1u,
+            getter = ConvertedDefault::value,
+            default = "default",
+            toSerializable = { value: ConvertedValue?, _: IsPropertyContext? -> value?.raw },
+            fromSerializable = { it?.let(::ConvertedValue) },
+        )
+
+        override fun invoke(values: ObjectValues<ConvertedDefault, Companion>) = ConvertedDefault(values(1u))
+    }
+}
+
 class PropertyConversionTest {
+    @Test
+    fun missingFieldAndMaterializedDefaultUseTheSameConversion() {
+        val expected = ConvertedDefault(ConvertedValue("default"))
+        assertEquals(expected, ConvertedDefault.create(setDefaults = false) {}.toDataObject())
+        assertEquals(expected, ConvertedDefault.create(setDefaults = true) {}.toDataObject())
+    }
+
     @Test
     fun reportsToSerializableFailureWithPropertyContext() {
         val exception = assertFailsWith<PropertyConversionException> {

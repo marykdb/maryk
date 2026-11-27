@@ -14,6 +14,7 @@ import maryk.datastore.memory.records.DataRecordHistoricValues
 import maryk.datastore.memory.records.DataRecordValue
 import maryk.datastore.memory.records.DeletedValue
 import maryk.datastore.memory.records.lastVersionIndex
+import maryk.datastore.shared.withReplayWatermarks
 
 /** Processes [record] values to a DataObjectWithChanges object */
 internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
@@ -124,13 +125,20 @@ internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
         }
     )
 
-    if (changes.isEmpty()) {
+    val retainedChanges = if (select != null) changes else changes.withReplayWatermarks(
+        record.replayWatermarks.asReversed().asSequence()
+            .dropWhile { toVersion != null && it > toVersion }
+            .takeWhile { it >= fromVersion }
+            .take(minOf(maxVersions, Int.MAX_VALUE.toUInt()).toInt())
+            .toList()
+    )
+    if (retainedChanges.isEmpty()) {
         // Return null if no ValueItems were found
         return null
     }
     return DataObjectVersionedChange(
         key = record.key,
         sortingKey = sortingKey?.let(::Bytes),
-        changes = changes
+        changes = retainedChanges
     )
 }

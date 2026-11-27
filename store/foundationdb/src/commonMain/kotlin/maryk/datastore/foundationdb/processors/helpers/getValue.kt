@@ -1,14 +1,11 @@
 package maryk.datastore.foundationdb.processors.helpers
 
-import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.FdbFuture
 import maryk.core.exceptions.RequestException
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.shared.isStoredPropertyDeleteMarker
-import maryk.datastore.foundationdb.processors.helpers.nextBlocking
-import maryk.lib.extensions.compare.compareToRange
 
 /**
  * Get a value for a [keyAndReference] from [tableDirs].
@@ -38,37 +35,25 @@ internal fun <T : Any> Transaction.getValue(
         val historicDirs = tableDirs as? HistoricTableDirectories
             ?: throw RequestException("Cannot use toVersion on a non historic table")
 
-        val toVersionBytes = toVersion.toReversedVersionBytes()
-
         val encodedRef = if (keyLength != null && keyAndReference.size > keyLength) {
             encodeZeroFreeSuffixUsing01(keyAndReference, keyLength)
         } else keyAndReference
 
         val prefixForKey = packKey(historicDirs.historicTablePrefix, encodedRef)
 
-        val it = this.getRange(Range.startsWith(prefixForKey)).iterator()
-        while (it.hasNext()) {
-            val kv = it.nextBlocking()
-            val key = kv.key
-            val versionOffset = prefixForKey.size + 1
-            if (key.size != versionOffset + VERSION_BYTE_SIZE || key[prefixForKey.size] != 0.toByte()) continue
-            if (toVersionBytes.compareToRange(key, versionOffset) <= 0) {
-                val result = kv.value
-                if (result.isHistoricDeleteMarker()) return null
-                return if (decryptValue == null) {
-                    handleResult(result, 0, result.size)
-                } else {
-                    val decrypted = decryptValue(
-                        tableDirs.modelId,
-                        result, 0, result.size,
-                        keyAndReference.copyOfRange(0, keyLength ?: keyAndReference.size),
-                        keyAndReference.copyOfRange(keyLength ?: keyAndReference.size, keyAndReference.size)
-                    )
-                    handleResult(decrypted, 0, decrypted.size)
-                }
-            }
+        val result = firstHistoricEntry(prefixForKey, toVersion)?.value ?: return null
+        if (result.isHistoricDeleteMarker()) return null
+        if (decryptValue == null) {
+            handleResult(result, 0, result.size)
+        } else {
+            val decrypted = decryptValue(
+                tableDirs.modelId,
+                result, 0, result.size,
+                keyAndReference.copyOfRange(0, keyLength ?: keyAndReference.size),
+                keyAndReference.copyOfRange(keyLength ?: keyAndReference.size, keyAndReference.size)
+            )
+            handleResult(decrypted, 0, decrypted.size)
         }
-        null
     }
 }
 
@@ -91,26 +76,15 @@ internal fun <T : Any> Transaction.getValue(
             historicDirs.historicTablePrefix,
             encodeZeroFreeSuffixUsing01(keyBytes, referenceBytes)
         )
-        val toVersionBytes = toVersion.toReversedVersionBytes()
 
-        val it = this.getRange(Range.startsWith(prefixForKey)).iterator()
-        while (it.hasNext()) {
-            val kv = it.nextBlocking()
-            val key = kv.key
-            val versionOffset = prefixForKey.size + 1
-            if (key.size != versionOffset + VERSION_BYTE_SIZE || key[prefixForKey.size] != 0.toByte()) continue
-            if (toVersionBytes.compareToRange(key, versionOffset) <= 0) {
-                val result = kv.value
-                if (result.isHistoricDeleteMarker()) return null
-                return if (decryptValue == null) {
-                    handleResult(result, 0, result.size)
-                } else {
-                    val decrypted = decryptValue(tableDirs.modelId, result, 0, result.size, keyBytes, referenceBytes)
-                    handleResult(decrypted, 0, decrypted.size)
-                }
-            }
+        val result = firstHistoricEntry(prefixForKey, toVersion)?.value ?: return null
+        if (result.isHistoricDeleteMarker()) return null
+        if (decryptValue == null) {
+            handleResult(result, 0, result.size)
+        } else {
+            val decrypted = decryptValue(tableDirs.modelId, result, 0, result.size, keyBytes, referenceBytes)
+            handleResult(decrypted, 0, decrypted.size)
         }
-        null
     }
 }
 

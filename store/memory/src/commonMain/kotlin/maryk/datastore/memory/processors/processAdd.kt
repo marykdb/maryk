@@ -2,6 +2,7 @@ package maryk.datastore.memory.processors
 
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
 import maryk.core.processors.datastore.writeToStorage
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.exceptions.AlreadyExistsException
@@ -35,6 +36,7 @@ internal suspend fun <DM : IsRootDataModel> processAdd(
     isDeleted: Boolean = false,
 ): IsAddResponseStatus<DM> = try {
     objectToAdd.validate()
+    dataModel.validateRecordIdentity(key, objectToAdd)
 
     val index = dataStore.records.binarySearch { it.key compareTo key }
 
@@ -45,6 +47,7 @@ internal suspend fun <DM : IsRootDataModel> processAdd(
         val dataRecord = DataRecord(
             key = key,
             values = recordValues,
+            dataModel = dataModel,
             firstVersion = version,
             lastVersion = version
         )

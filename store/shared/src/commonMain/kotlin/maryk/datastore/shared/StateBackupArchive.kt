@@ -13,6 +13,11 @@ private const val ManifestFrame = 1
 private const val RecordsFrame = 2
 private const val CompleteFrame = 3
 
+private fun archiveModelsByName(dataModelsById: Map<UInt, IsRootDataModel>): Map<String, IsRootDataModel> =
+    dataModelsById.values.associateBy { it.Meta.name }.also {
+        if (it.size != dataModelsById.size) throw RequestException("State archive model names must be unique")
+    }
+
 /**
  * Bounded binary state archive with chained SHA-256 checksums and a required completion frame.
  * [writeBytes] appends to private output. [publish] must durably finish and atomically publish it.
@@ -24,13 +29,13 @@ class StateBackupArchiveWriter(
     private val writeBytes: suspend (ByteArray) -> Unit,
     private val publish: suspend () -> Unit,
 ) : DataStoreStateBackupWriter {
-    private val models = dataModelsById.values.associateBy { it.Meta.name }
+    private val models = archiveModelsByName(dataModelsById)
     private val codec = StateBackupCodec(models)
     private var started = false
     private var finished = false
     private var failed = false
     private var checksum = ByteArray(32)
-    private var declaredModels = emptySet<String>()
+    private lateinit var order: StateBackupOrder
 
     private suspend fun frame(type: Int, payload: ByteArray) {
         if (payload.size > MaximumArchiveFrameBytes) throw RequestException("State archive frame exceeds byte limit")
@@ -57,10 +62,10 @@ class StateBackupArchiveWriter(
                 manifest.modelNames.distinct().size != manifest.modelNames.size ||
                 manifest.modelMajorVersions.keys != manifest.modelNames.toSet()
             ) throw RequestException("Invalid state archive manifest")
-            declaredModels = manifest.modelNames.toSet()
+            order = StateBackupOrder(manifest.modelNames)
             val fields = mutableListOf(archiveInt(manifest.formatVersion.toInt()), archiveInt(manifest.modelNames.size))
             for (name in manifest.modelNames) {
-                if (models[name]?.Meta?.version?.major != manifest.modelMajorVersions.getValue(name)) throw RequestException("State archive model `$name` is not registered at its required version")
+                if (name.isEmpty() || models[name]?.Meta?.version?.major != manifest.modelMajorVersions.getValue(name)) throw RequestException("State archive model `$name` is not registered at its required version")
                 fields += archiveBytes(name.encodeToByteArray())
                 fields += archiveInt(manifest.modelMajorVersions.getValue(name).toInt())
             }
@@ -81,7 +86,8 @@ class StateBackupArchiveWriter(
     private suspend fun writeChunk(chunk: DataStoreStateBackupChunk, encoded: List<ByteArray>?) {
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
-            if (chunk.modelName !in declaredModels || chunk.records.size > 1000) throw RequestException("Invalid state archive chunk")
+            order.startChunk(chunk.modelName)
+            if (chunk.records.size > 1000) throw RequestException("Invalid state archive chunk")
             val fields = mutableListOf(archiveBytes(chunk.modelName.encodeToByteArray()), archiveInt(chunk.records.size))
             if (encoded != null && encoded.size != chunk.records.size) throw RequestException("Invalid encoded state record count")
             if (chunk.allocations.isNotEmpty()) {
@@ -90,7 +96,8 @@ class StateBackupArchiveWriter(
             }
             var remaining = MAX_ATOMIC_BYTES
             for ((index, record) in chunk.records.withIndex()) {
-                validateStateRecord(record)
+                order.acceptKey(record.key)
+                if (encoded == null) validateStateRecord(record)
                 val allocations = snapshotStateAllocations(models.getValue(chunk.modelName), chunk.allocations[record.key].orEmpty())
                 remaining -= stateAllocationBytes(allocations)
                 val bytes = encoded?.get(index) ?: codec.encode(chunk.modelName, record, remaining)
@@ -126,6 +133,7 @@ suspend fun openStateBackupArchive(
     dataModelsById: Map<UInt, IsRootDataModel>,
     readBytes: suspend (Int) -> ByteArray,
 ): DataStoreStateBackupReader {
+    val models = archiveModelsByName(dataModelsById)
     val input = StateArchiveInput(readBytes)
     val magic = input.exact(StateArchiveMagic.size)
     if (!magic.contentEquals(StateArchiveMagic)) throw RequestException("Invalid state archive signature")
@@ -148,7 +156,6 @@ suspend fun openStateBackupArchive(
     }
     fields.end()
     val manifest = DataStoreStateBackupManifest(names, versions, version.toUInt())
-    val models = dataModelsById.values.associateBy { it.Meta.name }
     for (name in names) {
         val model = models[name] ?: throw RequestException("State archive model `$name` is not registered")
         if (model.Meta.version.major != versions.getValue(name)) {
@@ -162,6 +169,7 @@ suspend fun openStateBackupArchive(
         override suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit) {
             check(!consumed) { "State archive reader is single-use" }
             consumed = true
+            val order = StateBackupOrder(manifest.modelNames)
             while (true) {
                 val (frameType, bytes) = input.frame()
                 if (frameType == CompleteFrame) {
@@ -171,7 +179,7 @@ suspend fun openStateBackupArchive(
                 if (frameType != RecordsFrame) throw RequestException("Unexpected state archive frame $frameType")
                 val recordFields = ArchiveFields(bytes)
                 val name = recordFields.bytes().decodeToString(throwOnInvalidSequence = true)
-                if (name !in versions) throw RequestException("Undeclared state archive model `$name`")
+                order.startChunk(name)
                 val records = recordFields.int()
                 if (records !in 0..1000) throw RequestException("Invalid state archive record count")
                 var remaining = MAX_ATOMIC_BYTES
@@ -181,6 +189,7 @@ suspend fun openStateBackupArchive(
                     if (record.size > remaining) throw RequestException("State archive chunk exceeds byte limit")
                     remaining -= record.size
                     val value = codec.decode(name, record)
+                    order.acceptKey(value.key)
                     val count = recordFields.int()
                     if (count < 0 || count > remaining / 8) throw RequestException("Invalid state allocation count")
                     val collector = StateBackupAllocationCollector(models.getValue(name))

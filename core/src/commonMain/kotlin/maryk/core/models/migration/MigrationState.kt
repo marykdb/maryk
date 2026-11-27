@@ -16,6 +16,7 @@ enum class MigrationPhase {
     Contract,
 }
 
+@Deprecated("Migration phases are already in runtime form", ReplaceWith("this"))
 fun MigrationPhase.normalizedRuntimePhase(): MigrationPhase = this
 
 fun MigrationPhase.nextRuntimePhaseOrNull(): MigrationPhase? = when (this) {

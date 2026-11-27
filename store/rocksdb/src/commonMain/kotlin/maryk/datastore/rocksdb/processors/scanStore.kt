@@ -9,7 +9,7 @@ import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.responses.DataFetchType
-import maryk.core.query.responses.FetchByTableScan
+import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
@@ -25,18 +25,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
     scanRange: KeyScanRanges,
     defaultReadOptions: ReadOptions,
     historicalReader: HistoricalTableReader? = null,
-    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Unit
+    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
-    var overallStartKey: ByteArray?
-    var overallEndKey: ByteArray?
     var currentSize = 0u
 
     dbAccessor.getIterator(defaultReadOptions, columnFamilies.keys).use { iterator ->
         when (direction) {
             ASC -> {
-                overallStartKey = scanRange.ranges.first().getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
-                overallEndKey = scanRange.ranges.last().getDescendingStartKey()
-
                 for (range in scanRange.ranges) {
                     val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
 
@@ -48,7 +43,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                     }
 
                     while (iterator.isValid()) {
-                        val key = scanRequest.dataModel.key(iterator.key())
+                        val keyBytes = iterator.key()
+                        if (keyBytes.size != scanRange.keySize) {
+                            iterator.next()
+                            continue
+                        }
+                        val key = scanRequest.dataModel.key(keyBytes)
 
                         if (range.keyOutOfRange(key.bytes)) {
                             break
@@ -75,10 +75,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        processStoreValue(key, creationVersion, null)
-
-                        // Break when limit is found
-                        if (++currentSize == scanRequest.limit) break
+                        if (processStoreValue(key, creationVersion, null) && ++currentSize == scanRequest.limit) break
 
                         iterator.next()
                     }
@@ -86,9 +83,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                 }
             }
             DESC -> {
-                overallStartKey = scanRange.ranges.first().getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
-                overallEndKey = scanRange.ranges.last().getAscendingStartKey()
-
                 for (range in scanRange.ranges.reversed()) {
                     // Keep the cursor bound intact; the row check applies exclusivity even at the minimum key.
                     val lastKey = range.getDescendingStartKey(scanRange.startKey)
@@ -103,7 +97,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                     }
 
                     while (iterator.isValid()) {
-                        val key = scanRequest.dataModel.key(iterator.key())
+                        val keyBytes = iterator.key()
+                        if (keyBytes.size != scanRange.keySize) {
+                            iterator.prev()
+                            continue
+                        }
+                        val key = scanRequest.dataModel.key(keyBytes)
 
                         if (range.keyBeforeStart(key.bytes)) {
                             break
@@ -130,10 +129,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        processStoreValue(key, creationVersion, null)
-
-                        // Break when limit is found
-                        if (++currentSize == scanRequest.limit) break
+                        if (processStoreValue(key, creationVersion, null) && ++currentSize == scanRequest.limit) break
 
                         iterator.prev()
                     }
@@ -143,9 +139,5 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
         }
     }
 
-    return FetchByTableScan(
-        direction = direction,
-        startKey = overallStartKey,
-        stopKey = overallEndKey,
-    )
+    return scanRange.tableScanFetchType(direction)
 }

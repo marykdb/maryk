@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
@@ -12,15 +13,19 @@ import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.get
+import maryk.core.query.requests.GetRequest
+import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.UpdatesResponse
+import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.datastore.shared.IsDataStore
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
@@ -53,7 +58,8 @@ class UpdateListenerForGetTest {
                 assertEquals(listOf(0, 2), changes.map { it.index })
                 listener.process(Update.Deletion(model, key, 3uL, true), ProcessUpdateActorTest.TestDataStore)
                 assertEquals(listOf(other), listener.matchingKeys.value)
-                listener.process(Update.Addition(model, key, 4uL, values), ProcessUpdateActorTest.TestDataStore)
+                listener.process(Update.Addition(model, key, 4uL, values),
+                    pointSnapshot(ValuesWithMetaData(key, values, 4uL, 4uL, false)))
                 assertEquals(keys, listener.matchingKeys.value)
                 val additions = listener.getFlow().take(4).toList().filterIsInstance<AdditionUpdate<SimpleMarykModel>>()
                 assertEquals(listOf(0, 2), additions.map { it.insertionIndex })
@@ -135,9 +141,19 @@ class UpdateListenerForGetTest {
         )
         assertEquals(emptyList(), listener.matchingKeys.value)
 
-        listener.process(Update.Addition(SimpleMarykModel, key, 3uL, values), ProcessUpdateActorTest.TestDataStore)
+        listener.process(Update.Addition(SimpleMarykModel, key, 3uL, values),
+            pointSnapshot(ValuesWithMetaData(key, values, 3uL, 3uL, false)))
         assertEquals(listOf(key), listener.matchingKeys.value)
     }
+
+    private fun pointSnapshot(row: ValuesWithMetaData<SimpleMarykModel>): IsDataStore =
+        object : IsDataStore by ProcessUpdateActorTest.TestDataStore {
+            override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                assertEquals(listOf(row.key), assertIs<GetRequest<*>>(request).keys)
+                @Suppress("UNCHECKED_CAST")
+                return ValuesResponse(SimpleMarykModel, listOf(row)) as RP
+            }
+        }
 
     @Test
     fun addValuesRespectsRequestKeyOrderWhenUnsorted() {

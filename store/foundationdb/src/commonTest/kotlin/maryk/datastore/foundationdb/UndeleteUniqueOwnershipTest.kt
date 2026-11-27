@@ -5,6 +5,10 @@ import kotlinx.coroutines.test.runTest
 import maryk.core.models.RootDataModel
 import maryk.core.models.DataModel
 import maryk.core.properties.definitions.string
+import maryk.core.properties.exceptions.AlreadyExistsException
+import maryk.core.query.requests.getUpdateHistory
+import maryk.datastore.foundationdb.processors.helpers.awaitResult
+import maryk.foundationdb.Range
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.embed
@@ -43,7 +47,59 @@ private object UndeleteCurrentUniqueRecord : RootDataModel<UndeleteCurrentUnique
     val nested by map(5u, keyDefinition = StringDefinition(), valueDefinition = EmbeddedValuesDefinition(dataModel = { UndeleteUniqueDetail }), required = false)
 }
 
+private object LateUniqueConflictRecord : RootDataModel<LateUniqueConflictRecord>() {
+    val email by string(1u, unique = true)
+    val detail by embed(2u, dataModel = { UndeleteUniqueDetail })
+}
+
 class UndeleteUniqueOwnershipTest {
+    @Test
+    fun lateNestedUniqueConflictRollsBackEarlierClaimsAndHistory() = runTest {
+        val model = LateUniqueConflictRecord
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "late-unique-conflict-${Random.nextInt()}"),
+            dataModelsById = mapOf(1u to model),
+            keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
+        )
+        try {
+            val added = store.execute(model.add(
+                model.create {
+                    email with "before"
+                    detail with UndeleteUniqueDetail.create { email with "old nested" }
+                },
+                model.create {
+                    email with "other top level"
+                    detail with UndeleteUniqueDetail.create { email with "other owner" }
+                },
+            )).statuses.map { assertIs<AddSuccess<LateUniqueConflictRecord>>(it) }
+            val (first, other) = added.map { it.key }
+            val directories = assertIs<HistoricTableDirectories>(store.getTableDirs(1u))
+            fun uniqueRows() = store.tc.run { transaction ->
+                listOf(directories.uniquePrefix, directories.historicUniquePrefix).map { prefix ->
+                    transaction.getRange(Range.startsWith(prefix)).asList().awaitResult()
+                        .map { row -> row.key.toHexString() to row.value.toHexString() }
+                }
+            }
+            val original = store.execute(model.get(first, other)).values
+            val history = store.execute(model.getUpdateHistory(first)).updates
+            val claims = uniqueRows()
+            val failed = assertIs<ValidationFail<LateUniqueConflictRecord>>(store.execute(model.change(
+                first.change(Change(
+                    model.email.ref() with "new and free",
+                    model.detail.ref() with UndeleteUniqueDetail.create { email with "other owner" },
+                )),
+            )).statuses.single())
+            assertEquals(other, assertIs<AlreadyExistsException>(failed.exceptions.single()).key)
+            assertEquals(original, store.execute(model.get(first, other)).values)
+            assertEquals(history, store.execute(model.getUpdateHistory(first)).updates)
+            assertEquals(claims, uniqueRows())
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun undeleteClaimsCurrentPlaintextAndEncryptedValuesWithAndWithoutHistory() = runTest {
         for (history in listOf(false, true)) {

@@ -32,14 +32,17 @@ class RequestContext(
     override var dataModel: IsDataModel? = null,
     var reference: IsPropertyReference<*, IsSerializablePropertyDefinition<*, *>, *>? = null
 ) : ContainsDataModelContext<IsDataModel>, ContainsDefinitionsContext by definitionsContext {
-    /** Reject unknown protobuf fields when silently dropping data is unacceptable, such as archives. */
+    /** Reject unknown protobuf fields and conflicting scalar assignments in lossless decoding paths. */
     var rejectUnknownProtoBufFields: Boolean = false
+
+    /** Reject unknown and duplicate fields in JSON or YAML data imports. */
+    var requireKnownJsonFields: Boolean = false
 
     internal var filterNestingDepth = 0
     internal var legacyValueStorage = false
     internal var legacyNanosDateTime = false
     internal var releasedTransportForFingerprint = false
-
+    internal var readingRetainedChangeReferences = false
     /** For test use */
     internal constructor(
         dataModels: Map<String, IsDataModelReference<*>>,

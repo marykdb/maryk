@@ -11,7 +11,8 @@ class SelectionIntegrityTest {
     private suspend fun withStore(block: suspend (IsDataStore) -> Unit) {
         installIndexedDbForTests()
         val store = IndexedDbDataStore.open(
-            "selection-integrity-${Random.nextInt()}", mapOf(1u to SelectionIntegrityModel), keepAllVersions = true,
+            "selection-integrity-${Random.nextInt()}", mapOf(1u to SelectionIntegrityModel),
+            keepAllVersions = true, keepUpdateHistoryIndex = true,
         )
         try {
             block(store)
@@ -22,6 +23,6 @@ class SelectionIntegrityTest {
 
     @Test
     fun currentHistoricAndLiveSelectionsRespectEveryBranch() = runTest {
-        withStore { assertSelectionIntegrity(it) }
+        withStore { assertSelectionIntegrity(it, indexedHistory = true) }
     }
 }

@@ -6,7 +6,6 @@ import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.responses.AddOrChangeResponse
 import maryk.core.query.responses.UpdateResponse
-import maryk.core.query.responses.statuses.IsAddOrChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.ProcessResponse
@@ -15,6 +14,7 @@ import maryk.datastore.rocksdb.withTransaction
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.fromReplicationChanges
 import maryk.datastore.shared.normalizeReplicationChanges
+import maryk.datastore.shared.replayInVersionOrder
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.updates.Update
 
@@ -31,62 +31,58 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processInitialChang
     val dbIndex = getDataModelId(changeRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
 
-    val changeStatuses = mutableListOf<IsAddOrChangeResponseStatus<DM>>()
+    val changeStatuses = withTransaction { transaction ->
+        update.replayInVersionOrder { key, versionedChange ->
+            val changes = normalizeReplicationChanges(versionedChange.changes)
+            if (changes.contains(ObjectCreate)) {
+                val addedValues = dataModel.fromReplicationChanges(null, changes)
 
-    withTransaction { transaction ->
-        for (change in update.changes) {
-            for (versionedChange in change.changes) {
-                val changes = normalizeReplicationChanges(versionedChange.changes)
-                if (changes.contains(ObjectCreate)) {
-                    val addedValues = dataModel.fromReplicationChanges(null, changes)
+                try {
+                    var updateToEmit: Update<DM>? = null
+                    val response = processAdd(
+                        dataModel = dataModel,
+                        transaction = transaction,
+                        columnFamilies = columnFamilies,
+                        dbIndex = dbIndex,
+                        key = key,
+                        version = HLC(versionedChange.version),
+                        objectToAdd = addedValues,
+                        isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
+                        ignoreIfVersionNotNewer = true,
+                    ) { updateToEmit = it }
+                    transaction.commit()
 
-                    changeStatuses += try {
-                        var updateToEmit: Update<DM>? = null
-                        val response = processAdd(
-                            dataModel = dataModel,
-                            transaction = transaction,
-                            columnFamilies = columnFamilies,
-                            dbIndex = dbIndex,
-                            key = change.key,
-                            version = HLC(versionedChange.version),
-                            objectToAdd = addedValues,
-                            isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
-                            ignoreIfVersionNotNewer = true,
-                        ) { updateToEmit = it }
-                        transaction.commit()
+                    emitUpdate(updateToEmit)
 
-                        emitUpdate(updateToEmit)
-
-                        response
-                    } catch (e: Throwable) {
-                        e.rethrowIfFatal()
-                        ServerFail(e.message ?: e.toString(), e)
+                    response
+                } catch (e: Throwable) {
+                    e.rethrowIfFatal()
+                    ServerFail(e.message ?: e.toString(), e)
+                }
+            } else {
+                try {
+                    var updateToEmit: Update<DM>? = null
+                    val response = processChange(
+                        dataModel,
+                        columnFamilies,
+                        key,
+                        null,
+                        changes,
+                        transaction,
+                        dbIndex,
+                        HLC(versionedChange.version),
+                        ignoreIfVersionNotNewer = true,
+                    ){
+                        updateToEmit = it
                     }
-                } else {
-                    changeStatuses += try {
-                        var updateToEmit: Update<DM>? = null
-                        val response = processChange(
-                            dataModel,
-                            columnFamilies,
-                            change.key,
-                            null,
-                            changes,
-                            transaction,
-                            dbIndex,
-                            HLC(versionedChange.version),
-                            ignoreIfVersionNotNewer = true,
-                        ){
-                            updateToEmit = it
-                        }
-                        transaction.commit()
+                    transaction.commit()
 
-                        emitUpdate(updateToEmit)
+                    emitUpdate(updateToEmit)
 
-                        response
-                    } catch (e: Throwable) {
-                        e.rethrowIfFatal()
-                        ServerFail(e.message ?: e.toString(), e)
-                    }
+                    response
+                } catch (e: Throwable) {
+                    e.rethrowIfFatal()
+                    ServerFail(e.message ?: e.toString(), e)
                 }
             }
         }

@@ -1,6 +1,5 @@
 package maryk.datastore.rocksdb.processors.helpers
 
-import maryk.core.extensions.bytes.invert
 import maryk.core.properties.types.Key
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
@@ -11,20 +10,23 @@ internal fun setUniqueIndexValue(
     columnFamilies: TableColumnFamilies,
     transaction: Transaction,
     uniqueReferenceWithValue: ByteArray,
+    referenceSize: Int,
     version: ByteArray,
-    key: Key<*>
+    key: Key<*>,
+    retainOwnershipHistory: Boolean = true,
 ) {
     transaction.put(columnFamilies.unique, uniqueReferenceWithValue, version + key.bytes)
 
-    if (columnFamilies is HistoricTableColumnFamilies) {
-        val historicReference = uniqueReferenceWithValue + version
-        // Invert so the time is sorted in reverse order with newest on top
-        historicReference.invert(historicReference.size - version.size)
+    if (retainOwnershipHistory && columnFamilies is HistoricTableColumnFamilies) {
+        val prefix = historicUniquePrefix(
+            uniqueReferenceWithValue.copyOfRange(0, referenceSize),
+            uniqueReferenceWithValue.copyOfRange(referenceSize, uniqueReferenceWithValue.size),
+        )
 
         transaction.put(
             columnFamilies.historic.unique,
-            historicReference,
-            key.bytes
+            historicUniqueKey(prefix, version),
+            historicUniqueOwner(key.bytes)
         )
     }
 }

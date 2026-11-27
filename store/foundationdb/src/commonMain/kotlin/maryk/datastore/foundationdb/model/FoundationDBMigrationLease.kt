@@ -10,10 +10,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Transaction
+import maryk.core.exceptions.StorageException
 import maryk.core.models.migration.MigrationLease
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import kotlin.random.Random
+import kotlin.text.CharacterCodingException
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -24,6 +26,7 @@ internal class FoundationDBMigrationLease(
     private val leaseTimeoutMs: Long = 30_000L,
     private val heartbeatIntervalMs: Long = 10_000L,
     private val isStoreClosing: () -> Boolean = { false },
+    private val clockMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) : MigrationLease {
     private val ownerToken = Random.nextLong().toString()
     private val heartbeatJobs = atomic<Map<UInt, Job>>(emptyMap())
@@ -35,7 +38,7 @@ internal class FoundationDBMigrationLease(
         val key = modelPrefixesById[modelId]?.let { packKey(it, modelMigrationLeaseKey) } ?: return false
 
         val acquired = tc.run { tr ->
-            val nowMs = Clock.System.now().toEpochMilliseconds()
+            val nowMs = clockMillis()
             val expiresAtMs = nowMs.plusSaturating(leaseTimeoutMs)
             val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
             if (existing != null && existing.expiresAtMs > nowMs && existing.ownerToken != ownerToken) {
@@ -52,7 +55,7 @@ internal class FoundationDBMigrationLease(
             lossReasons.update { it - modelId }
             fencingTokens.update { it + (modelId to acquired.fencingToken) }
             bindOwner(modelId, migrationId)
-            startHeartbeat(modelId, migrationId, key)
+            startHeartbeat(modelId, migrationId, acquired.fencingToken)
         }
         return acquired != null
     }
@@ -82,7 +85,7 @@ internal class FoundationDBMigrationLease(
             ?: throw leaseLost(modelId, migrationId, "model lease key is unavailable")
         val existing = transaction.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
         val expectedFencingToken = fencingTokens.value[modelId]
-        val nowMs = Clock.System.now().toEpochMilliseconds()
+        val nowMs = clockMillis()
         if (
             existing?.ownerToken != ownerToken ||
             existing.migrationId != migrationId ||
@@ -121,36 +124,22 @@ internal class FoundationDBMigrationLease(
         }
     }
 
-    private fun startHeartbeat(modelId: UInt, migrationId: String, key: ByteArray) {
+    private fun startHeartbeat(modelId: UInt, migrationId: String, fencingToken: ULong) {
         heartbeatJobs.value[modelId]?.cancel()
         val job = scope.launch {
             while (true) {
                 delay(heartbeatIntervalMs.milliseconds)
                 val shouldContinue = try {
-                    val nowMs = Clock.System.now().toEpochMilliseconds()
-                    val nextExpiry = nowMs.plusSaturating(leaseTimeoutMs)
-                    tc.run { tr ->
-                        val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
-                        if (
-                            existing?.ownerToken == ownerToken &&
-                            existing.migrationId == migrationId &&
-                            existing.fencingToken == fencingTokens.value[modelId] &&
-                            existing.expiresAtMs > nowMs
-                        ) {
-                            tr.set(key, existing.copy(expiresAtMs = nextExpiry).toPersistedBytes())
-                            true
-                        } else {
-                            false
-                        }
-                    }
+                    renew(modelId, migrationId, fencingToken)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
-                    if (isStoreClosing()) return@launch
+                    if (isStoreClosing() || fencingTokens.value[modelId] != fencingToken) return@launch
                     cancelOwner(modelId, migrationId, "heartbeat failed: ${error.message ?: "unknown error"}")
                     return@launch
                 }
                 if (!shouldContinue) {
+                    if (fencingTokens.value[modelId] != fencingToken) return@launch
                     cancelOwner(modelId, migrationId, "persisted ownership changed or expired")
                     return@launch
                 }
@@ -159,13 +148,30 @@ internal class FoundationDBMigrationLease(
         heartbeatJobs.update { it + (modelId to job) }
     }
 
+    internal fun renew(modelId: UInt, migrationId: String, fencingToken: ULong): Boolean {
+        val key = modelPrefixesById[modelId]?.let { packKey(it, modelMigrationLeaseKey) } ?: return false
+        return tc.run { transaction ->
+            val existing = transaction.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
+            val nowMs = clockMillis()
+            if (
+                existing?.ownerToken == ownerToken &&
+                existing.migrationId == migrationId &&
+                existing.fencingToken == fencingToken &&
+                existing.expiresAtMs > nowMs
+            ) {
+                transaction.set(key, existing.copy(expiresAtMs = nowMs.plusSaturating(leaseTimeoutMs)).toPersistedBytes())
+                true
+            } else false
+        }
+    }
+
     private suspend fun assertPersistedOwnership(modelId: UInt, migrationId: String) {
         val key = modelPrefixesById[modelId]?.let { packKey(it, modelMigrationLeaseKey) }
             ?: throw leaseLost(modelId, migrationId, "model lease key is unavailable")
-        val nowMs = Clock.System.now().toEpochMilliseconds()
         val ownsLease = try {
             tc.run { tr ->
                 val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
+                val nowMs = clockMillis()
                 existing?.ownerToken == ownerToken &&
                     existing.migrationId == migrationId &&
                     existing.fencingToken == fencingTokens.value[modelId] &&
@@ -229,26 +235,35 @@ internal class FoundationDBMigrationLease(
         }.encodeToByteArray()
 
         companion object {
-            fun fromPersistedBytes(bytes: ByteArray): LeaseRecord? {
-                val entries = bytes.decodeToString()
-                    .lineSequence()
-                    .mapNotNull { line ->
-                        val split = line.indexOf('=')
-                        if (split <= 0) null else line.substring(0, split) to line.substring(split + 1)
-                    }
-                    .toMap()
-
-                val version = entries["v"]
-                if (version != "1" && version != "2") return null
-                val owner = entries["owner"] ?: return null
-                val migration = entries["migration"] ?: return null
-                val expires = entries["expires"]?.toLongOrNull() ?: return null
-                val fencingToken = when (version) {
-                    "1" -> entries["fence"]?.toULongOrNull() ?: 0uL
-                    else -> entries["fence"]?.toULongOrNull() ?: return null
+            fun fromPersistedBytes(bytes: ByteArray): LeaseRecord {
+                val text = try {
+                    bytes.decodeToString(throwOnInvalidSequence = true)
+                } catch (error: CharacterCodingException) {
+                    throw StorageException("Malformed persisted FoundationDB migration lease", error)
                 }
+                val entries = mutableMapOf<String, String>()
+                for (line in text.lineSequence()) {
+                    if (line.isEmpty()) continue
+                    val split = line.indexOf('=')
+                    if (split <= 0 || entries.put(line.substring(0, split), line.substring(split + 1)) != null) malformed()
+                }
+                val version = entries["v"]
+                if (version != "1" && version != "2") {
+                    throw StorageException("Unsupported persisted FoundationDB migration lease version")
+                }
+                val owner = entries["owner"]?.takeIf(String::isNotEmpty) ?: malformed()
+                val migration = entries["migration"] ?: malformed()
+                val expires = entries["expires"]?.toLongOrNull() ?: malformed()
+                val fence = entries["fence"]
+                // A v1 row without a fence predates fencing. An explicitly invalid fence
+                // in a present row cannot establish which generation may write.
+                val fencingToken = if (fence == null && version == "1") 0uL
+                    else fence?.toULongOrNull() ?: malformed()
                 return LeaseRecord(owner, migration, expires, fencingToken)
             }
+
+            private fun malformed(): Nothing =
+                throw StorageException("Malformed persisted FoundationDB migration lease")
         }
     }
 }

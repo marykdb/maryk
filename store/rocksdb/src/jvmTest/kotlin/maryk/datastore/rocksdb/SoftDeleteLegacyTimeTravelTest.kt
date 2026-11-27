@@ -5,9 +5,13 @@ import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
+import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.changes.change
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
@@ -18,8 +22,10 @@ import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.core.extensions.bytes.invert
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.test.dataModelsForTests
@@ -50,6 +56,9 @@ class SoftDeleteLegacyTimeTravelTest {
             Log.add(key to values)
         )
         assertIs<AddSuccess<*>>(addResponse.statuses.first())
+        val editVersion = assertIs<ChangeSuccess<*>>(dataStore.execute(
+            Log.change(key.change(Change(Log.message.ref() with "legacy-log edited")))
+        ).statuses.single()).version
 
         val deleteResponse = dataStore.execute(
             Log.delete(key, hardDelete = false)
@@ -72,6 +81,7 @@ class SoftDeleteLegacyTimeTravelTest {
         )
         assertEquals(1, getAtDelete.values.size)
         assertTrue(getAtDelete.values.first().isDeleted)
+        assertEquals(deleteStatus.version, getAtDelete.values.single().lastVersion)
 
         val getBeforeDelete = dataStore.execute(
             Log.get(
@@ -82,6 +92,7 @@ class SoftDeleteLegacyTimeTravelTest {
         )
         assertEquals(1, getBeforeDelete.values.size)
         assertTrue(!getBeforeDelete.values.first().isDeleted)
+        assertEquals(editVersion, getBeforeDelete.values.single().lastVersion)
 
         val scanAtDelete = dataStore.execute(
             Log.scan(
@@ -92,6 +103,7 @@ class SoftDeleteLegacyTimeTravelTest {
         )
         assertTrue(scanAtDelete.values.any { it.key == key })
         assertTrue(scanAtDelete.values.first { it.key == key }.isDeleted)
+        assertEquals(getAtDelete.values, scanAtDelete.values)
 
         val scanBeforeDelete = dataStore.execute(
             Log.scan(
@@ -102,6 +114,29 @@ class SoftDeleteLegacyTimeTravelTest {
         )
         assertTrue(scanBeforeDelete.values.any { it.key == key })
         assertTrue(!scanBeforeDelete.values.first { it.key == key }.isDeleted)
+
+        val boundedUpdates = dataStore.execute(
+            Log.getUpdates(key, toVersion = deleteStatus.version, filterSoftDeleted = false)
+        )
+        assertEquals(getAtDelete.values, processUpdateResponse(boundedUpdates, getBeforeDelete.values))
+        val metadataOnly = Log.graph { emptyList() }
+        for ((cutoff, isDeleted) in listOf(editVersion to false, deleteStatus.version to true)) {
+            val metadataOnlyUpdates = dataStore.execute(Log.getUpdates(
+                key, select = metadataOnly, toVersion = cutoff, filterSoftDeleted = false,
+            ))
+            val row = processUpdateResponse(metadataOnlyUpdates, emptyList()).single()
+            assertEquals(isDeleted, row.isDeleted)
+            assertEquals(cutoff, row.lastVersion)
+            assertEquals(null, row.values[Log.message.ref()])
+        }
+        val boundedScanUpdates = dataStore.execute(
+            Log.scanUpdates(
+                toVersion = deleteStatus.version,
+                filterSoftDeleted = false,
+                orderedKeys = listOf(key),
+            )
+        )
+        assertEquals(getAtDelete.values, processUpdateResponse(boundedScanUpdates, getBeforeDelete.values))
 
         val changesResponse = dataStore.execute(
             Log.getChanges(
@@ -149,6 +184,9 @@ class SoftDeleteLegacyTimeTravelTest {
             Log.getUpdates(key, maxVersions = 100u, filterSoftDeleted = false)
         )
         assertTrue(hasSoftDeleteUpdate(getUpdatesResponse.updates))
+        val current = dataStore.execute(Log.get(key, filterSoftDeleted = false)).values
+        assertEquals(deleteStatus.version, current.single().lastVersion)
+        assertEquals(current, processUpdateResponse(getUpdatesResponse, getBeforeDelete.values))
 
         val scanUpdatesResponse = dataStore.execute(
             Log.scanUpdates(

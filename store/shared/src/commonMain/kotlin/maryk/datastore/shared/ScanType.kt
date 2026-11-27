@@ -3,6 +3,7 @@ package maryk.datastore.shared
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
+import maryk.core.query.requests.ScanUpdatesRequest
 
 /** Type of scan to perform. On Table or one of the indexes */
 sealed class ScanType {
@@ -24,3 +25,7 @@ sealed class ScanType {
         override val direction: Direction
     ) : ScanType()
 }
+
+/** Only the default current update window uses newest-first order. Bounded catch-up uses the query's scan order. */
+fun ScanUpdatesRequest<*>.canUseUpdateHistoryIndex() =
+    order == null && startKey == null && includeStart && fromVersion == 0uL && toVersion == null && maxVersions == 1u

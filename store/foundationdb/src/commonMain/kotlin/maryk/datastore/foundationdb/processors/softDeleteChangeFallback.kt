@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Bytes
@@ -46,7 +47,7 @@ internal fun <DM : IsRootDataModel> addSoftDeleteChangeIfMissing(
         .take(maxVersions.coerceAtMost(Int.MAX_VALUE.toUInt()).toInt())
     val nonDeleteChanges = existingChanges.mapNotNull { versioned ->
         val remaining = versioned.changes.filterNot { it is ObjectSoftDeleteChange }
-        if (remaining.isEmpty()) null else versioned.copy(changes = remaining)
+        if (remaining.isEmpty() && versioned.changes.isNotEmpty()) null else versioned.copy(changes = remaining)
     }
     val updatedChanges = selectedStates.fold(nonDeleteChanges) { changes, (version, isDeleted) ->
         addChangeVersion(changes, version, ObjectSoftDeleteChange(isDeleted))
@@ -80,7 +81,7 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
             if (value != null) {
                 if (value.size != 1) throw StorageException("Invalid historic soft-delete marker size: ${value.size}")
                 // A current legacy marker cannot add a second state at this exact version.
-                return listOf(fromVersion to (value[0] == TRUE))
+                return listOf(fromVersion to decodeStoredSoftDeleteFlag(value[0]))
             }
         } else {
             val iterator = getRange(Range(
@@ -96,7 +97,7 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
                     if (entry.value.size != 1) throw StorageException("Invalid historic soft-delete marker size: ${entry.value.size}")
                     val version = entry.key.readReversedVersionBytes(versionOffset)
                     if (version < fromVersion) break
-                    states += version to (entry.value.last() == TRUE)
+                    states += version to decodeStoredSoftDeleteFlag(entry.value.last())
                     if (states.size.toUInt() >= maxVersions) break
                 }
             } finally {
@@ -117,6 +118,11 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
     return states
 }
 
+internal fun <DM : IsRootDataModel> Transaction.softDeletionRevision(
+    directories: IsTableDirectories, key: Key<DM>, fromVersion: ULong, toVersion: ULong?,
+): ULong? = readSoftDeleteStates(directories, key, fromVersion, toVersion, 1u, currentStateCache = null)
+    .maxByOrNull { it.first }?.takeIf { it.second }?.first
+
 /** A pinned history query retains at most eight keys for each kind of record metadata. */
 internal class HistoryReadMetadataCache(private val tableDirs: HistoricTableDirectories) {
     private val states = mutableMapOf<Bytes, Pair<ULong, Boolean>?>()
@@ -126,9 +132,9 @@ internal class HistoryReadMetadataCache(private val tableDirs: HistoricTableDire
     fun creationVersion(transaction: Transaction, key: Key<*>, eventVersion: ULong): ULong? {
         if (!creations.containsKey(key)) {
             if (creations.size == 8) creations.clear()
-            creations[key] = transaction.readCreationVersion(tableDirs, key.bytes, eventVersion)
+            creations[key] = transaction.readCreationVersion(tableDirs, key.bytes, ULong.MAX_VALUE)
         }
-        return creations[key]
+        return creations[key]?.takeIf { it <= eventVersion }
     }
 
     fun currentDeletionState(transaction: Transaction, key: Key<*>): Pair<ULong, Boolean>? {
@@ -143,7 +149,7 @@ internal class HistoryReadMetadataCache(private val tableDirs: HistoricTableDire
 private fun Transaction.readCurrentSoftDeleteState(tableDirs: IsTableDirectories, key: Key<*>): Pair<ULong, Boolean>? {
     val current = get(packKey(tableDirs.tablePrefix, key.bytes + SOFT_DELETE_INDICATOR)).awaitResult()
     return if (current != null && current.size == VERSION_BYTE_SIZE + 1) {
-        current.readVersionBytes() to (current.last() == TRUE)
+        current.readVersionBytes() to decodeStoredSoftDeleteFlag(current.last())
     } else null
 }
 

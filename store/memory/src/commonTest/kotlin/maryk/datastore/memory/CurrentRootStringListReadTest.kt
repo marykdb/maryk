@@ -1,6 +1,7 @@
 package maryk.datastore.memory
 
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
 import maryk.core.processors.datastore.writeToStorage
 import maryk.core.properties.definitions.StringDefinition
@@ -97,7 +98,7 @@ class CurrentRootStringListReadTest {
         val missing = CurrentListModel.ref { entries.at(8u) }.toStorageByteArray()
         (record.values as MutableList<DataRecordNode>).removeAll { it.reference.contentEquals(missing) }
         assertNull(CurrentListModel.readCurrentRootStringCollections(record))
-        assertFailsWith<IndexOutOfBoundsException> { CurrentListModel.recordToValueWithMeta(null, null, record) }
+        assertFailsWith<StorageException> { CurrentListModel.recordToValueWithMeta(null, null, record) }
     }
 
     @Test

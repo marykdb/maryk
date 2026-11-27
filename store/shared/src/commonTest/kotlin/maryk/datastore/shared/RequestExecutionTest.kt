@@ -22,6 +22,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import maryk.core.models.key
 import maryk.core.exceptions.StorageException
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.filters.IsFilter
+import maryk.core.query.filters.ValueIn
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.ScanRequest
@@ -34,6 +37,10 @@ import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
+import maryk.core.query.responses.updates.RemovalReason.NotInRange
+import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.core.query.responses.updates.processUpdateResponse
+import maryk.datastore.shared.updates.UpdateListenerForGet
 import maryk.core.values.Values
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.FlowUpdate
@@ -55,10 +62,51 @@ import kotlin.time.Duration.Companion.seconds
 
 class RequestExecutionTest {
     @Test
+    fun departureTrackingFallsBackToSnapshotReadsAtCapacity() {
+        val model = SimpleMarykModel
+        fun key(id: Int) = model.key(ByteArray(model.Meta.keyByteSize).also {
+            it[0] = id.toByte()
+            it[1] = (id ushr 8).toByte()
+        })
+        val requested = key(2_000)
+        val listener = UpdateListenerForGet(model.get(requested), ValuesResponse(model, emptyList()))
+        assertEquals(false, listener.needsAdditionSnapshot(requested))
+        listener.rememberDeparture(requested)
+        assertTrue(listener.needsAdditionSnapshot(requested))
+        listener.rememberCreation(requested, 20uL)
+        assertEquals(false, listener.needsAdditionSnapshot(requested))
+        repeat(1_024) { listener.rememberDeparture(key(it)) }
+        assertTrue(listener.needsAdditionSnapshot(requested))
+        listener.rememberCreation(requested, 21uL)
+        assertTrue(listener.needsAdditionSnapshot(requested))
+    }
+
+    @Test
     fun getUpdateHistoryIsARead() {
         val key = SimpleMarykModel.key(SimpleMarykModel.create { value with "haha" })
         assertEquals(RequestExecutionKind.Read, SimpleMarykModel.getUpdateHistory(key).requestExecutionKind)
     }
+
+    @Test
+    fun submittedFiniteReadOwnsItsFilterBeforeTheWorkerUsesIt() = runTest { withContext(Dispatchers.Default) {
+        val store = BoundedReadTestStore()
+        try {
+            val original = mutableSetOf("haha-original")
+            val field = SimpleMarykModel.value.ref()
+            val read = async {
+                store.execute(SimpleMarykModel.scan(where = ValueIn(field with original), allowTableScan = true))
+            }
+            withTimeout(2.seconds) { store.readStarted.receive() }
+            original.clear()
+            original += "haha-replacement"
+            store.releaseReads.complete(Unit)
+            assertEquals(ValueIn(field with setOf("haha-original")), withTimeout(2.seconds) { store.readFilters.receive() })
+            read.await()
+        } finally {
+            store.releaseReads.complete(Unit)
+            store.close()
+        }
+    } }
 
     @Test
     fun fastReadCanCompleteWhileEarlierReadIsSuspended() {
@@ -310,7 +358,7 @@ class RequestExecutionTest {
                 try {
                     val flow = store.executeFlow(SimpleMarykModel.scan(allowTableScan = true))
                     val responses = async {
-                        flow.take(2).toList()
+                        flow.take(3).toList()
                     }
                     store.initialReadStarted.await()
                     store.releaseInitialRead.complete(Unit)
@@ -322,10 +370,17 @@ class RequestExecutionTest {
                     assertIs<InitialValuesUpdate<SimpleMarykModel>>(updates[0]).also {
                         assertEquals("already in snapshot", it.values.single().values { value })
                     }
-                    assertIs<AdditionUpdate<SimpleMarykModel>>(updates[1]).also {
+                    val removal = assertIs<RemovalUpdate<SimpleMarykModel>>(updates[1])
+                    assertEquals(NotInRange, removal.reason)
+                    assertIs<AdditionUpdate<SimpleMarykModel>>(updates[2]).also {
                         assertEquals(2uL, it.version)
+                        assertEquals(removal.key, it.key)
                         assertEquals("after snapshot", it.values { value })
                     }
+                    val rows = updates.fold(emptyList<ValuesWithMetaData<SimpleMarykModel>>()) { cache, event ->
+                        processUpdateResponse(event, cache)
+                    }
+                    assertEquals("after snapshot", rows.single().values { value })
                 } finally {
                     store.releaseInitialRead.complete(Unit)
                     store.close()
@@ -849,6 +904,7 @@ private class BoundedReadTestStore : AbstractDataStore(
     override val supportsSubReferenceFiltering = true
 
     val readStarted = Channel<Unit>(Channel.UNLIMITED)
+    val readFilters = Channel<IsFilter?>(Channel.UNLIMITED)
     val releaseReads = CompletableDeferred<Unit>()
 
     init {
@@ -862,6 +918,7 @@ private class BoundedReadTestStore : AbstractDataStore(
             processStoreActions { action ->
                 readStarted.send(Unit)
                 releaseReads.await()
+                readFilters.send((action.request as? ScanRequest<*>)?.where)
                 @Suppress("UNCHECKED_CAST")
                 (action.response as CompletableDeferred<IsResponse>).complete(
                     ValuesResponse(SimpleMarykModel, emptyList())

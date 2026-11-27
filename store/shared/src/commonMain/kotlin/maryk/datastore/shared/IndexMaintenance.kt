@@ -57,3 +57,14 @@ private fun IsIndexable.isIndependentOf(references: Collection<AnyPropertyRefere
             references.none { it == this }
     else -> false
 }
+
+// The first generation missed collection-valued map members. Track the reader generation
+// independently of whether the rebuild covered retained history or just current values.
+private const val SECONDARY_INDEX_GENERATION: Byte = 2
+
+fun secondaryIndexCoverageStamp(keepAllVersions: Boolean): ByteArray =
+    byteArrayOf(SECONDARY_INDEX_GENERATION, if (keepAllVersions) 2 else 1)
+
+fun hasSecondaryIndexCoverage(stamp: ByteArray?, keepAllVersions: Boolean): Boolean =
+    stamp != null && stamp.size == 2 && stamp[0] == SECONDARY_INDEX_GENERATION &&
+        (stamp[1] == 2.toByte() || (!keepAllVersions && stamp[1] == 1.toByte()))

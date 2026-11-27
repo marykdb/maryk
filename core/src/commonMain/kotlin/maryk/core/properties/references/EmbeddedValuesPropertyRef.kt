@@ -41,11 +41,12 @@ class EmbeddedValuesPropertyRef<
 
     override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?): AnyPropertyReference {
         val index = initUIntByVar(reader)
-        return if (this.propertyDefinition.definition is ContextualEmbeddedValuesDefinition<*> && context is ContainsDataModelContext<*>) {
-            context.dataModel?.get(index)?.ref(this)
+        val model = if (this.propertyDefinition.definition is ContextualEmbeddedValuesDefinition<*> && context is ContainsDataModelContext<*>) {
+            context.dataModel
         } else {
-            this.propertyDefinition.definition.dataModel[index]?.ref(this)
-        } ?: throw DefNotFoundException("Embedded Definition with $index not found")
+            this.propertyDefinition.definition.dataModel
+        }
+        return model?.get(index)?.ref(this) ?: model.missingPropertyReference(index, "Embedded Definition with $index not found")
     }
 
     override fun getEmbeddedStorageRef(
@@ -55,13 +56,15 @@ class EmbeddedValuesPropertyRef<
         isDoneReading: () -> Boolean
     ): AnyPropertyReference {
         return decodeStorageIndex(reader) { index, type ->
-            val propertyReference =
-                if (this.propertyDefinition.definition is ContextualEmbeddedValuesDefinition<*> && context is ContainsDataModelContext<*>) {
-                    context.dataModel?.get(index)?.ref(this)
-                } else {
-                    this.propertyDefinition.definition.dataModel[index]?.ref(this)
-                } ?: throw DefNotFoundException("Embedded Definition with $name not found")
+            val model = if (this.propertyDefinition.definition is ContextualEmbeddedValuesDefinition<*> && context is ContainsDataModelContext<*>) {
+                context.dataModel
+            } else {
+                this.propertyDefinition.definition.dataModel
+            }
+            val propertyReference = model?.get(index)?.ref(this)
+                ?: model.missingPropertyReference(index, "Embedded Definition with $index not found")
 
+            propertyReference.requireNamedStorageType(type)
             if (isDoneReading()) {
                 propertyReference
             } else {

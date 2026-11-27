@@ -104,15 +104,14 @@ class StorageFormatUpgradeTest {
                 rows.forEach { store.db.delete(handle, it.first) }
                 rows.forEach { store.db.put(handle, it.second, it.third) }
             }
-            for ((handle, historic) in listOf(families.unique to false, families.historic.unique to true)) {
-                val rows = snapshot(store, handle).map { (key, value) ->
-                    val bytes = key.hexToByteArray()
-                    val end = bytes.size - if (historic) 8 else 0
-                    Triple(bytes, fixture.legacyUnique(bytes.copyOfRange(0, end)) + bytes.copyOfRange(end, bytes.size), value.hexToByteArray())
-                }
-                rows.forEach { store.db.delete(handle, it.first) }
-                rows.forEach { store.db.put(handle, it.second, it.third) }
+            // The synthetic fixture already has the new bytewise historical unique family.
+            // Only the current unique rows in this fixture use the released key layout.
+            val uniqueRows = snapshot(store, families.unique).map { (key, value) ->
+                val bytes = key.hexToByteArray()
+                Triple(bytes, fixture.legacyUnique(bytes), value.hexToByteArray())
             }
+            uniqueRows.forEach { store.db.delete(families.unique, it.first) }
+            uniqueRows.forEach { store.db.put(families.unique, it.second, it.third) }
             val indexes = StorageUpgradeRecord.Meta.indexes!!
             val fixedPrefix = createIndexKey(indexes.last().referenceStorageByteArray.bytes, byteArrayOf()).toHexString()
             val fixed = snapshot(store, families.index).filterKeys { it.startsWith(fixedPrefix) }

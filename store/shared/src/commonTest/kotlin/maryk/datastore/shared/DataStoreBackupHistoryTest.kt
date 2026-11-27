@@ -37,6 +37,16 @@ private object BackupHistoryModel : RootDataModel<BackupHistoryModel>() {
 
 class DataStoreBackupHistoryTest {
     @Test
+    fun scanAndHistoryMustIdentifyTheSameRecordLifetime() = runTest {
+        assertSourceRejected(QualifierPagedHistoryStore(scanRecords = { listOf(it.copy(firstVersion = 2uL)) }))
+    }
+
+    @Test
+    fun duplicateScannedKeysCannotPublishAnIncompleteBackup() = runTest {
+        assertSourceRejected(QualifierPagedHistoryStore(scanRecords = { listOf(it, it) }))
+    }
+
+    @Test
     fun creationReadMustMatchTheHistoryIdentityAndVersion() = runTest {
         val corruptions: List<(ValuesWithMetaData<BackupHistoryModel>) -> ValuesWithMetaData<BackupHistoryModel>> = listOf(
             { it.copy(key = BackupHistoryModel.key(ByteArray(16) { 1 })) },
@@ -67,6 +77,13 @@ class DataStoreBackupHistoryTest {
     }
 
     @Test
+    fun eachWideHistoryPageMustStillContainItsStartingRevision() = runTest {
+        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, page ->
+            if (page == 1) changes else changes.filterNot { it.version == 1004uL }
+        }))
+    }
+
+    @Test
     fun olderPartialVersionsCanGainDenseFieldsOnALaterPage() = runTest {
         val records = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
         QualifierPagedHistoryStore(sparseVersion = 3uL).backup(object : DataStoreBackupWriter {
@@ -77,6 +94,29 @@ class DataStoreBackupHistoryTest {
         assertEquals(listOf(1uL) + (3uL..2003uL).toList(), records.single().changes.map { it.version })
         assertEquals(setOf("dense-3", "sparse-3"), records.single().changes.first { it.version == 3uL }
             .changes.filterIsInstance<Change>().flatMap { it.referenceValuePairs }.map { it.value }.toSet())
+    }
+
+    @Test
+    fun terminalReplayWatermarkCanBeRecoveredFromMatchingSourceState() = runTest {
+        val records = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
+        QualifierPagedHistoryStore(headVersion = 2500uL).backup(object : DataStoreBackupWriter {
+            override suspend fun begin(manifest: DataStoreBackupManifest) = Unit
+            override suspend fun write(chunk: DataStoreBackupChunk) { records += chunk.records }
+            override suspend fun complete() = Unit
+        }, snapshotVersion = 3000uL)
+        assertEquals(VersionedChanges(2500uL, emptyList()), records.single().changes.last())
+    }
+
+    @Test
+    fun aMissingValueMutationCannotBeExportedAsAReplayWatermark() = runTest {
+        assertSourceRejected(QualifierPagedHistoryStore(headVersion = 2500uL, headValue = "unrecorded change"))
+    }
+
+    @Test
+    fun matchingTerminalVersionDoesNotProveMatchingValues() = runTest {
+        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, _ ->
+            changes.map { if (it.version == 2003uL) VersionedChanges(it.version, emptyList()) else it }
+        }))
     }
 
     private suspend fun assertSourceRejected(source: IsDataStore) {
@@ -101,7 +141,9 @@ class DataStoreBackupHistoryTest {
             override suspend fun complete() { completed = true }
         }
         assertFailsWith<RequestException> {
-            QualifierPagedHistoryStore().backup(writer, snapshotVersion = 2003uL)
+            QualifierPagedHistoryStore(historyPage = { changes, _ ->
+                changes + VersionedChanges(2003uL, listOf(Change(BackupHistoryModel.ref { dense } with "outside requested range")))
+            }).backup(writer, snapshotVersion = 2003uL)
         }
         assertFalse(completed)
     }
@@ -140,6 +182,9 @@ class DataStoreBackupHistoryTest {
 private class QualifierPagedHistoryStore(
     private val omitHistory: Boolean = false,
     sparseVersion: ULong = 2uL,
+    private val headVersion: ULong = 2003uL,
+    private val headValue: String = "dense-2003",
+    private val scanRecords: (ValuesWithMetaData<BackupHistoryModel>) -> List<ValuesWithMetaData<BackupHistoryModel>> = { listOf(it) },
     private val creationRead: (ValuesWithMetaData<BackupHistoryModel>) -> ValuesWithMetaData<BackupHistoryModel> = { it },
     private val historyPage: (List<VersionedChanges>, Int) -> List<VersionedChanges> = { changes, _ -> changes },
 ) : IsDataStore {
@@ -151,6 +196,8 @@ private class QualifierPagedHistoryStore(
     override val supportsSubReferenceFiltering = false
     private val key = BackupHistoryModel.key(ByteArray(16))
     private val creationValues = BackupHistoryModel.create { dense with "dense-1"; sparse with "sparse-1" }
+    private val latestValues = BackupHistoryModel.create { dense with "dense-2003"; sparse with "sparse-$sparseVersion" }
+    private val headValues = BackupHistoryModel.create { dense with headValue; sparse with "sparse-$sparseVersion" }
     private val creation = VersionedChanges(1uL, listOf(ObjectCreate, Change(
         BackupHistoryModel.ref { dense } with "dense-1", BackupHistoryModel.ref { sparse } with "sparse-1",
     )))
@@ -165,9 +212,14 @@ private class QualifierPagedHistoryStore(
     override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP =
         when (request) {
             is ScanRequest<*> -> ValuesResponse(BackupHistoryModel,
-                listOf(ValuesWithMetaData(key, creationValues, 1uL, 2003uL, false)))
+                scanRecords(ValuesWithMetaData(key, creationValues, 1uL, 2003uL, false)))
             is GetRequest<*> -> ValuesResponse(BackupHistoryModel,
-                listOf(creationRead(ValuesWithMetaData(key, creationValues, 1uL, 1uL, false))))
+                listOf(when (request.toVersion) {
+                    null -> ValuesWithMetaData(key, headValues, 1uL, headVersion, false)
+                    1uL -> creationRead(ValuesWithMetaData(key, creationValues, 1uL, 1uL, false))
+                    2003uL -> ValuesWithMetaData(key, latestValues, 1uL, 2003uL, false)
+                    else -> error("Unexpected backup version")
+                }))
             is GetChangesRequest<*> -> {
                 val changes = listOf(creation) + listOf(denseChanges, sparseChanges).flatMap { history ->
                     history.filter { it.version <= (request.toVersion ?: ULong.MAX_VALUE) }.takeLast(request.maxVersions.toInt())

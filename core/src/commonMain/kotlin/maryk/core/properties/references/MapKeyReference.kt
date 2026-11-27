@@ -1,6 +1,7 @@
 package maryk.core.properties.references
 
 import maryk.core.exceptions.UnexpectedValueException
+import maryk.core.processors.datastore.matchers.ReferencedQualifierMatcher
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
@@ -54,5 +55,10 @@ class MapKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal constru
         throw NotImplementedError("Map Key reference is not supported to convert to storage bytes.")
     }
 
-    override fun resolve(values: Map<K, V>): K = key
+    internal fun entryReference() = mapDefinition.valueRef(key, parentReference)
+
+    override fun toQualifierMatcher(childMatcher: ReferencedQualifierMatcher?) =
+        entryReference().toQualifierMatcher(childMatcher)
+
+    override fun resolve(values: Map<K, V>): K? = key.takeIf(values::containsKey)
 }

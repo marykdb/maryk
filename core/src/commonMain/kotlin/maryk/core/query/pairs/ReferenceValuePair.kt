@@ -17,6 +17,9 @@ import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.references.MapAnyKeyReference
+import maryk.core.properties.references.MapAnyValueReference
+import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.properties.references.TypeReference
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.RequestContext
@@ -42,11 +45,18 @@ data class ReferenceValuePair<T : Any> internal constructor(
             definition = ContextualPropertyValueDefinition(
                 contextualResolver = { context: RequestContext? ->
                     context?.reference?.let {
+                        // Wildcard filters compare each member with the operand.
+                        val definition = when (it) {
+                            is MapAnyKeyReference<*, *, *> -> it.mapDefinition.keyDefinition
+                            is MapAnyValueReference<*, *, *> -> it.mapDefinition.valueDefinition
+                            is SetAnyValueReference<*, *> -> it.setDefinition.valueDefinition
+                            else -> it.comparablePropertyDefinition
+                        }
                         @Suppress("UNCHECKED_CAST")
-                        it.comparablePropertyDefinition as IsSerializablePropertyDefinition<Any, IsPropertyContext>
+                        definition as IsSerializablePropertyDefinition<Any, IsPropertyContext>
                     } ?: throw ContextNotFoundException()
                 }
-            )
+            ),
         )
 
         override fun invoke(values: ObjectValues<ReferenceValuePair<Any>, Companion>) = ReferenceValuePair(

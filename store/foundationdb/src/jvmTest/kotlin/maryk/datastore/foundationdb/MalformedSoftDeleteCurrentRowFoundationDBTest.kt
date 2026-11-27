@@ -17,12 +17,36 @@ import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.test.models.Log
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
 class MalformedSoftDeleteCurrentRowFoundationDBTest {
+    @Test
+    fun overlongPropertyQualifierFailsCurrentGet() = runTest {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "overlong-property-qualifier", Uuid.random().toString()),
+            keepAllVersions = true,
+            dataModelsById = mapOf(1u to Log),
+        )
+        try {
+            val added = assertIs<AddSuccess<Log>>(store.execute(Log.add(Log("stored"))).statuses.single())
+            val prefix = store.getTableDirs(Log).tablePrefix
+            store.runTransaction { tr ->
+                tr.set(
+                    packKey(prefix, added.key.bytes + byteArrayOf(0x89.toByte(), 0)),
+                    HLC.toStorageBytes(HLC(added.version)) + byteArrayOf(1) + "alias".encodeToByteArray(),
+                )
+            }
+            assertFails { store.execute(Log.get(added.key)) }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun malformedOverlongCurrentSoftDeleteRowIsIgnoredByGetAndGetChanges() = runTest {
         val store = FoundationDBDataStore.open(

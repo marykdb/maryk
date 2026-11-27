@@ -116,6 +116,17 @@ class StrictProtoBufFieldsTest {
     }
 
     @Test
+    fun strictTransportCombinesEmbeddedFragmentsAndRejectsRepeatedLeafValues() {
+        val fragments = byteArrayOf(0x12, 3, 0x0a, 1, 0x61, 0x12, 3, 0x1a, 1, 0x62)
+        val combined = read(fragments, true).get { details }
+        assertEquals("a", combined?.get { value })
+        assertEquals("b", combined?.get { description })
+
+        fragments[7] = 0x0a
+        assertFailsWith<ParseException> { read(fragments, true) }
+    }
+
+    @Test
     fun strictTransportRejectsUnknownEmptyCollectionMarkers() {
         val bytes = encode(NewStrictRecord.create { value with "known"; additionalItems with emptyList() })
         assertFailsWith<ParseException> { read(bytes, true) }
@@ -156,6 +167,7 @@ class StrictProtoBufFieldsTest {
 
 private object OldStrictDetails : DataModel<OldStrictDetails>() {
     val value by string(1u)
+    val description by string(3u, required = false)
 }
 private object NewStrictDetails : DataModel<NewStrictDetails>() {
     val value by string(1u)

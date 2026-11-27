@@ -14,3 +14,8 @@ internal val modelTransactionHlcWatermarkRepairCompleteKey = byteArrayOf(9)
 internal val modelStorageFormatKey = "maryk.storage/source-schema-format".encodeToByteArray()
 
 internal val modelMigrationTargetKey = "maryk.migration/target-schema".encodeToByteArray()
+internal val modelInitializationSchemaKey = "maryk.migration/initial-schema".encodeToByteArray()
+internal val modelIndexTransitionKey = "maryk.migration/index-transition".encodeToByteArray()
+internal val modelSecondaryIndexCoverageKey = "maryk.storage/secondary-index-coverage".encodeToByteArray()
+internal val modelPendingHistoryDeletePrefix = "maryk.history/pending-hard-deletes/".encodeToByteArray()
+internal val modelHistoryGapKey = "maryk.history/unretained-writes".encodeToByteArray()

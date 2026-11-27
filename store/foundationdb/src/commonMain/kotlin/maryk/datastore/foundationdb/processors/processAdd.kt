@@ -1,10 +1,13 @@
 package maryk.datastore.foundationdb.processors
 
 import kotlinx.coroutines.currentCoroutineContext
+import maryk.datastore.shared.RestoreCreationContext
 import maryk.foundationdb.FdbFuture
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
 import maryk.core.processors.datastore.StorageTypeEnum.Embed
 import maryk.core.processors.datastore.StorageTypeEnum.ListSize
 import maryk.core.processors.datastore.StorageTypeEnum.MapSize
@@ -30,20 +33,26 @@ import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
+import maryk.datastore.foundationdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.foundationdb.processors.helpers.setCreatedVersion
 import maryk.datastore.foundationdb.processors.helpers.setIndexValue
 import maryk.datastore.foundationdb.processors.helpers.setTypedValue
 import maryk.datastore.foundationdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.foundationdb.processors.helpers.setValue
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.foundationdb.processors.helpers.unwrapFdb
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.foundationdb.clusterlog.ClusterLogAddition
 import maryk.core.properties.types.Bytes
+import kotlin.uuid.Uuid
+import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
 
 internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
     tableDirs: IsTableDirectories,
@@ -57,6 +66,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
     val keyBytes = key.bytes
     val dataModelId = getDataModelId(dataModel)
     objectToAdd.validate()
+    dataModel.validateRecordIdentity(key, objectToAdd)
 
     var updateToEmit: Update<DM>? = null
     val initialState = currentCoroutineContext()[FoundationDBBulkAddContext]
@@ -76,16 +86,21 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             tombstoneRead = if (initialState == null) tr.get(tombstoneKey) else null
             existing = if (initialState != null) initialState.existing else requireNotNull(existingRead).await()
             tombstoneVersion = if (initialState != null) initialState.tombstoneVersion
-                else requireNotNull(tombstoneRead).await()?.readHLCTimestampIfExact()
+                else requireNotNull(tombstoneRead).await()?.readReplicationTombstoneVersion()
         } finally {
             existingRead?.cancel()
             tombstoneRead?.cancel()
         }
+        checkRecordDirectory(keyBytes, existing != null, { initialState?.hasPrimaryRows ?: hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
+            return@runRequestTransaction ServerFail(it)
+        }
         if (ignoreIfVersionNotNewer) {
             val currentVersion = if (existing != null) {
-                tr.get(packKey(tableDirs.tablePrefix, keyBytes)).await()?.readHLCTimestampIfExact()
+                val creationVersion = existing.readHLCTimestampIfExact()
+                    ?: throw StorageException("Invalid stored creation version for $key")
+                tr.get(packKey(tableDirs.tablePrefix, keyBytes)).await().requireStoredLatestVersion(key, creationVersion)
             } else null
-            val lastAppliedVersion = listOfNotNull(currentVersion, tombstoneVersion).maxOrNull()
+            val lastAppliedVersion = currentVersion ?: tombstoneVersion
             if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
                 return@runRequestTransaction AddSuccess(key, version.timestamp, emptyList())
             }
@@ -96,11 +111,16 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             val writeVersion = if (!ignoreIfVersionNotNewer && tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
                 HLC(tombstoneVersion).increment()
             } else version
+            requireSafeUpdateVersion(writeVersion.timestamp)
             val versionBytes = HLC.toStorageBytes(writeVersion)
+            if (tombstoneVersion != null) tr.recordHardDelete(tableDirs, tombstoneVersion, keyBytes, repair = true)
             tr.clear(tombstoneKey)
 
             // Store first and last version markers
             setCreatedVersion(tr, tableDirs, keyBytes, versionBytes)
+            if (keepAllVersions) {
+                tr.set(packKey(tableDirs.modelPrefix, modelUpdateHistoryLifetimePrefix, keyBytes), Uuid.random().toByteArray())
+            }
             tableDirs.updateHistoryPrefix?.let { prefix ->
                 tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), keyBytes), EMPTY_BYTEARRAY)
             }
@@ -207,18 +227,22 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             persistDurableClockWatermark(tr, tableDirs, keyBytes, versionBytes)
 
             val finalValues = objectToAdd.change(emptyList())
+            val firstVersion = currentCoroutineContext()[RestoreCreationContext]
+                ?.firstVersion(dataModel, key, writeVersion.timestamp) ?: writeVersion.timestamp
             updateToEmit = Update.Addition(
                 dataModel,
                 key,
                 writeVersion.timestamp,
                 finalValues,
                 isDeleted,
+                firstVersion,
             )
 
             clusterUpdateLog?.append(
                 tr = tr,
                 modelId = dataModelId,
-                update = ClusterLogAddition(Bytes(keyBytes), writeVersion.timestamp, finalValues, isDeleted),
+                update = ClusterLogAddition(Bytes(keyBytes), writeVersion.timestamp, finalValues, isDeleted, firstVersion),
+                replayed = ignoreIfVersionNotNewer,
             )
 
             AddSuccess(key, writeVersion.timestamp, emptyList())

@@ -3,12 +3,12 @@ package maryk.datastore.foundationdb.processors.helpers
 import kotlinx.coroutines.runBlocking
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
-import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.datastore.foundationdb.FoundationDBReadBudget
 import maryk.datastore.foundationdb.foundationDbFuture
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
+import maryk.datastore.foundationdb.processors.REPLAY_WATERMARK_INDICATOR
 import maryk.datastore.foundationdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.shared.simpleScalarReadProperty
 import maryk.foundationdb.FdbFuture
@@ -128,34 +128,48 @@ internal fun <DM : IsRootDataModel> DM.prepareStructuralRecordRead(
     }
 }
 
-/** One immutable selection layout can serve every record in the same request. */
+/** Snapshot metadata includes writes to unselected and retired qualifiers. */
 internal fun <DM : IsRootDataModel> DM.prepareRecordSelection(
     select: RootPropRefGraph<DM>?,
     toVersion: ULong?,
 ): PreparedRecordSelection {
+    if (toVersion != null && select != null) return fullRecordSelection
+    return prepareChangeSelection(select, toVersion)
+}
+
+/** Chronological changes need only the requested qualifiers and deletion markers. */
+internal fun <DM : IsRootDataModel> DM.prepareChangeSelection(
+    select: RootPropRefGraph<DM>?,
+    toVersion: ULong?,
+): PreparedRecordSelection {
+    // Retired qualifiers may still carry retained revision evidence.
+    if (toVersion != null && !Meta.reservedIndices.isNullOrEmpty()) return fullRecordSelection
     val selected = select?.properties ?: if (toVersion != null) this.toList() else null
-    if (selected == null || selected.size !in 1..16) return fullRecordSelection
-    for (property in selected) {
-        if (simpleScalarReadProperty(property) == null) {
-            return fullRecordSelection
-        }
-    }
+    if (selected == null || selected.size > 16) return fullRecordSelection
     val softDeleteQualifier = byteArrayOf(SOFT_DELETE_INDICATOR)
-    val qualifiers = ArrayList<ByteArray>(selected.size + 1)
+    if (selected.isEmpty()) {
+        return if (toVersion == null) PreparedRecordSelection(listOf(softDeleteQualifier), softDeleteQualifier)
+        else fullRecordSelection
+    }
+    val qualifiers = ArrayList<ByteArray>(selected.size + 2)
     var lastQualifier = softDeleteQualifier
-    for (property in selected) {
-        val qualifier = (property as IsDefinitionWrapper<*, *, *, *>).ref().toStorageByteArray()
+    for (node in selected) {
+        val property = simpleScalarReadProperty(node) ?: return fullRecordSelection
+        if (this[property.index] !== property) return fullRecordSelection
+        val qualifier = property.ref().toStorageByteArray()
+        if (qualifiers.any { it.contentEquals(qualifier) }) continue
         qualifiers.add(qualifier)
         if (qualifier.compareTo(lastQualifier) > 0) lastQualifier = qualifier
     }
     qualifiers.add(softDeleteQualifier)
+    if (toVersion != null && select == null) qualifiers.add(byteArrayOf(REPLAY_WATERMARK_INDICATOR))
     var contiguousEnd = if (toVersion == null) lastQualifier else null
     if (contiguousEnd != null) {
         for (property in this) {
             var isSelected = false
             // At most sixteen scalar properties; avoid a temporary set and duplicate qualifiers.
             for (selection in selected) {
-                if ((selection as IsDefinitionWrapper<*, *, *, *>).index == property.index) {
+                if (selection.index == property.index) {
                     isSelected = true
                     break
                 }
@@ -218,12 +232,50 @@ internal fun <DM : IsRootDataModel> DM.prepareRecordRead(
         val reversedVersion = toVersion.toReversedVersionBytes()
         PreparedRecordRead(listOf(marker), qualifiers.map { qualifier ->
             val qualifierPrefix = packKey(recordPrefix, encodeZeroFreeUsing01(qualifier))
-            tr.prepareBoundedRows(Range(
-                packKey(qualifierPrefix, byteArrayOf(0), reversedVersion),
-                packKey(qualifierPrefix, byteArrayOf(1)),
-            ), budget, limit = 1)
+            tr.prepareBoundedRows(historicQualifierRange(qualifierPrefix, reversedVersion), budget, limit = 1)
         }, budget)
     }
+}
+
+/** Read up to [maxVersions] changes for each exact qualifier, including both version endpoints. */
+internal fun Transaction.readHistoricChangeRows(
+    recordPrefix: ByteArray,
+    qualifiers: List<ByteArray>,
+    fromVersion: ULong,
+    toVersion: ULong,
+    maxVersions: UInt,
+    budget: FoundationDBReadBudget,
+): List<KeyValue> {
+    val rows = ArrayList<KeyValue>()
+    get(recordPrefix).awaitResult()?.let {
+        val marker = KeyValue(recordPrefix, it)
+        budget.consume(marker)
+        rows.add(marker)
+    }
+    if (fromVersion > toVersion) return rows
+    val reversedTo = toVersion.toReversedVersionBytes()
+    val reversedBeforeFrom = if (fromVersion == 0uL) null else (fromVersion - 1uL).toReversedVersionBytes()
+    for (qualifier in qualifiers) {
+        val prefix = packKey(recordPrefix, encodeZeroFreeUsing01(qualifier))
+        val keySize = prefix.size + 1 + VERSION_BYTE_SIZE
+        var range = historicQualifierRange(prefix, reversedTo, reversedBeforeFrom)
+        var remaining = maxVersions.toInt()
+        while (remaining > 0) {
+            val batch = boundedRows(range, budget, remaining).awaitResult()
+            val exhausted = batch.size < remaining
+            for (row in batch) {
+                if (row.key.size == keySize) {
+                    rows.add(row)
+                    remaining--
+                }
+            }
+            if (exhausted || remaining == 0) break
+            // A malformed key took a place in this batch. Continue to the next eligible version.
+            range = Range(packKey(batch.last().key, byteArrayOf(0)), range.end)
+        }
+    }
+    rows.sortWith { first, second -> first.key.compareTo(second.key) }
+    return rows
 }
 
 internal fun Transaction.boundedRows(range: Range, budget: FoundationDBReadBudget, limit: Int = 0): FdbFuture<List<KeyValue>> =

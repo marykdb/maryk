@@ -5,6 +5,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -68,7 +69,7 @@ class TransactionSavepoint internal constructor(internal val owner: Any, interna
 class Transaction internal constructor(
     private val store: IsDataStore,
     val id: String,
-    private val opened: TransactionResponse,
+    opened: TransactionResponse,
     private val capabilities: TransactionCapabilities,
     val readOnly: Boolean,
 ) {
@@ -80,15 +81,27 @@ class Transaction internal constructor(
     private var committedRequest: TransactionRequest? = null
     var state: TransactionState = TransactionState.Active
         private set
-    val stagingVersion: ULong get() = requireNotNull(opened.version)
+    private val openingRevision = requireNotNull(opened.revision)
+    val stagingVersion: ULong = requireNotNull(opened.version)
     val operationCount: Int get() = journal.size
     private var lastCommit: TransactionResponse? = null
     private var lastAbort: TransactionResponse? = null
 
+    private fun snapshot(request: TransactionRequest): TransactionRequest {
+        val bindings = mutableMapOf<String, IsRootDataModel>()
+        for (member in request.requests) {
+            val model = member.dataModel
+            val name = model.Meta.name
+            if (bindings.getOrPut(name) { model } !== model) {
+                throw RequestException("Transaction model '$name' uses different definitions")
+            }
+        }
+        val models = store.dataModelsById.mapValues { (_, model) -> bindings[model.Meta.name] ?: model }
+        return AtomicReceiptCodec(models).snapshotTransactionRequest(request)
+    }
+
     private fun normalize(requests: List<IsStoreRequest<*, *>>): List<IsStoreRequest<*, *>> = try {
-        AtomicReceiptCodec(store.dataModelsById).snapshotTransactionRequest(
-            TransactionRequest(id, requests, readOnly = readOnly),
-        ).requests
+        snapshot(TransactionRequest(id, requests, readOnly = readOnly)).requests
     } catch (limit: AtomicRequestLimitException) {
         throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
             failure = AtomicFailure(AtomicFailureCode.LimitExceeded, limit.limit, limit.maximum.toULong(), limit.actual.toULong())))
@@ -110,10 +123,10 @@ class Transaction internal constructor(
     }
 
     private fun request(commit: Boolean): TransactionRequest = try {
-        TransactionRequest(id, journal.toList(), opened.revision, stagingVersion, commit, readOnly = readOnly).also { request ->
+        TransactionRequest(id, journal.toList(), openingRevision, stagingVersion, commit, readOnly = readOnly).also { request ->
             if (request.mutationCount > capabilities.storage.maxMutations) throw AtomicRequestLimitException("mutations", capabilities.storage.maxMutations, request.mutationCount)
             if (request.readKeyCount > capabilities.maxReadKeys) throw AtomicRequestLimitException("readKeys", capabilities.maxReadKeys, request.readKeyCount)
-        }.let { AtomicReceiptCodec(store.dataModelsById).snapshotTransactionRequest(it) }
+        }.let(::snapshot)
     } catch (limit: AtomicRequestLimitException) {
         throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
             failure = AtomicFailure(AtomicFailureCode.LimitExceeded, limit.limit, limit.maximum.toULong(), limit.actual.toULong())))
@@ -128,41 +141,32 @@ class Transaction internal constructor(
             failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "readRows", capabilities.maxReadRows.toULong(), rows.toULong())))
     }
 
-    suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): TransactionStep<RP> = lock.withLock {
-        active()
-        val normalized = normalize(listOf(request)).single()
-        if (journal.size.toUInt() >= capabilities.maxOperations) throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
-            message = "Transaction operation limit exceeded", failure = AtomicFailure(AtomicFailureCode.LimitExceeded,
-                "operations", capabilities.maxOperations.toULong(), journal.size.toULong() + 1u)))
-        journal += normalized
-        try {
-            val response = store.executeTransaction(request(false))
-            validatePreview(response)
-            @Suppress("UNCHECKED_CAST")
-            TransactionStep(response.responses.last() as RP, id)
-        } catch (error: Throwable) {
-            state = TransactionState.Aborted
-            if (error is TransactionException) lastAbort = error.response
-            throw error
-        }
+    suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): TransactionStep<RP> {
+        val response = executeBatch(listOf(request))
+        @Suppress("UNCHECKED_CAST")
+        return TransactionStep(response.responses.single() as RP, id)
     }
 
     /** Stage a bounded group without replaying its intermediate prefixes. */
-    suspend fun executeBatch(requests: List<IsStoreRequest<*, *>>): TransactionResponse = lock.withLock {
-        active()
-        val count = journal.size + requests.size
-        if (count.toUInt() > capabilities.maxOperations) throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
-            failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "operations", capabilities.maxOperations.toULong(), count.toULong())))
+    suspend fun executeBatch(requests: List<IsStoreRequest<*, *>>): TransactionResponse {
+        // A previous preview may hold the lock across I/O. Own all operands before waiting.
         val normalized = normalize(requests)
-        journal.addAll(normalized)
-        try {
-            val response = store.executeTransaction(request(false))
-            validatePreview(response)
-            response.copy(responses = response.responses.takeLast(normalized.size))
-        } catch (error: Throwable) {
-            state = TransactionState.Aborted
-            if (error is TransactionException) lastAbort = error.response
-            throw error
+        return lock.withLock {
+            active()
+            val count = journal.size + normalized.size
+            if (count.toUInt() > capabilities.maxOperations) throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
+                failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "operations", capabilities.maxOperations.toULong(), count.toULong())))
+            journal.addAll(normalized)
+            try {
+                val response = store.executeTransaction(request(false))
+                validatePreview(response)
+                check(response.responses.size == journal.size) { "Transaction preview response count differs from journal size" }
+                response.copy(responses = response.responses.takeLast(normalized.size))
+            } catch (error: Throwable) {
+                state = TransactionState.Aborted
+                if (error is TransactionException) lastAbort = error.response
+                throw error
+            }
         }
     }
 
@@ -201,6 +205,10 @@ class Transaction internal constructor(
     }
 
     suspend fun rollbackTo(savepoint: TransactionSavepoint) = lock.withLock {
+        rollbackToLocked(savepoint, release = false)
+    }
+
+    private fun rollbackToLocked(savepoint: TransactionSavepoint, release: Boolean) {
         require(savepoint.owner === this && savepoint in savepoints) { "Savepoint is not active in this transaction" }
         if (state == TransactionState.Aborted && lastAbort?.failure?.code in setOf(AtomicFailureCode.ValidationFailed, AtomicFailureCode.LimitExceeded)) {
             state = TransactionState.Active
@@ -208,7 +216,7 @@ class Transaction internal constructor(
         }
         active()
         while (journal.size > savepoint.position) journal.removeAt(journal.lastIndex)
-        savepoints.removeAll { it.ordinal > savepoint.ordinal }
+        savepoints.removeAll { it.ordinal > savepoint.ordinal || (release && it === savepoint) }
     }
 
     suspend fun release(savepoint: TransactionSavepoint) = lock.withLock {
@@ -221,8 +229,15 @@ class Transaction internal constructor(
         val point = savepoint()
         return try { block(this).also { release(point) } }
         catch (error: Throwable) {
-            if (state == TransactionState.Active || state == TransactionState.Aborted &&
-                lastAbort?.failure?.code in setOf(AtomicFailureCode.ValidationFailed, AtomicFailureCode.LimitExceeded)) rollbackTo(point)
+            withContext(NonCancellable) {
+                lock.withLock {
+                    // An outer rollback can already have discarded this scope.
+                    if (point in savepoints && (state == TransactionState.Active || state == TransactionState.Aborted &&
+                            lastAbort?.failure?.code in setOf(AtomicFailureCode.ValidationFailed, AtomicFailureCode.LimitExceeded))) {
+                        rollbackToLocked(point, release = true)
+                    }
+                }
+            }
             throw error
         }
     }
@@ -270,6 +285,13 @@ suspend fun IsDataStore.beginTransaction(id: String = Uuid.random().toString(), 
     val capabilities = transactionCapabilities ?: throw TransactionException(TransactionResponse(TransactionStatus.Unsupported))
     val response = executeTransaction(TransactionRequest(id, readOnly = readOnly))
     if (response.status != TransactionStatus.Staged) throw TransactionException(response)
+    if (response.revision == null || response.version == null) {
+        throw TransactionException(TransactionResponse(
+            TransactionStatus.Aborted,
+            message = "Transaction opening did not supply a revision and staging version",
+            failure = AtomicFailure(AtomicFailureCode.InvalidState),
+        ))
+    }
     return Transaction(this, id, response, capabilities, readOnly)
 }
 
@@ -289,7 +311,9 @@ suspend fun <T> IsDataStore.transaction(readOnly: Boolean = false, block: suspen
             message = "Transaction deadline exceeded", failure = AtomicFailure(AtomicFailureCode.Expired)), tx)
         }
     } catch (error: Throwable) {
-        if (tx.state == TransactionState.Active || tx.state == TransactionState.Aborted || tx.state == TransactionState.Expired) tx.rollback()
+        if (tx.state == TransactionState.Active || tx.state == TransactionState.Aborted || tx.state == TransactionState.Expired) {
+            withContext(NonCancellable) { tx.rollback() }
+        }
         if (error is CancellationException && tx.state == TransactionState.OutcomeUnknown) throw TransactionCancellationException(tx, error)
         throw error
     }

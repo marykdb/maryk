@@ -1,6 +1,7 @@
 package maryk.datastore.foundationdb.clusterlog
 
 import maryk.core.clock.HLC
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.core.models.migration.hasLegacyTransportStorage
 import maryk.core.models.migration.readLegacyTransportStorage
 import maryk.core.models.IsRootDataModel
@@ -14,8 +15,11 @@ import maryk.core.query.RequestContext
 import maryk.core.query.changes.VersionedChanges
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
+import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.updates.Update
 import maryk.foundationdb.FdbFuture
+import maryk.foundationdb.KeyValue
+import maryk.foundationdb.async.CloseableAsyncIterator
 import maryk.foundationdb.MutationType
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
@@ -33,9 +37,18 @@ private const val maxChunkValueSize = 90_000
 private const val maxChunkedValueSize = 3_000_000
 private val nextKeySuffix = byteArrayOf(0)
 private const val retentionIndexMarker = "retention-v2"
+private const val replayRetentionIndexMarker = "retention-replay-v1"
+private const val replayDeliveryClockMarker = "replay-delivery-v1"
+private const val prunedThroughMarker = "cluster-log-pruned-through-v1"
 private const val cursorMarker = "cluster-log-cursor-v2"
 private const val chunkKeyMarker = "cluster-log-chunk-v1"
 private val chunkManifestMagic = byteArrayOf(0x43, 0x4c, 0x43, 0x01)
+
+internal class ClusterLogIntegrityException(detail: String, cause: Throwable? = null) :
+    UpdateStreamGapException("Cannot read FoundationDB cluster update: $detail. Resubscribe to obtain a fresh snapshot.", cause)
+
+internal class ClusterLogRetentionGapException(val resumeCursor: ByteArray) :
+    UpdateStreamGapException("FoundationDB pruned unread cluster updates. Resubscribe to obtain a fresh snapshot.")
 
 internal class ClusterUpdateLog(
     private val logPrefix: ByteArray,
@@ -44,7 +57,7 @@ internal class ClusterUpdateLog(
     private val headGroupCount: Int,
     private val hlcMaxPrefix: ByteArray?,
     private val shardCount: Int,
-    private val originId: String,
+    originId: String,
     private val dataModelsById: Map<UInt, IsRootDataModel>,
     private val consumerId: String,
     private val retention: Duration,
@@ -65,7 +78,7 @@ internal class ClusterUpdateLog(
             .toMutableMap()
     )
 
-    fun append(tr: Transaction, modelId: UInt, update: ClusterLogUpdate) {
+    fun append(tr: Transaction, modelId: UInt, update: ClusterLogUpdate, replayed: Boolean = false) {
         require(update !is ClusterLogAddition || !update.isDeleted || allowDeletedAdditions) {
             "Deleted cluster-log additions require clusterUpdateLogAllowDeletedAdditions after all consumers are upgraded"
         }
@@ -73,7 +86,13 @@ internal class ClusterUpdateLog(
         val hlcBytes = update.version.toBigEndianBytes()
         val versionstamp = Versionstamp.incomplete()
         val key = buildLogKey(modelId, update, versionstamp)
-        val retentionKey = buildRetentionKey(shard, modelId, hlcBytes, update.keyBytes.bytes, originBytes, versionstamp)
+        // Replay retains the source revision in the main log key and payload.
+        val resentAt = if (replayed) HLC().timestamp.takeIf { it > update.version } else null
+        val retentionKey = buildRetentionKey(shard, modelId, hlcBytes, update.keyBytes.bytes, originBytes, versionstamp, resentAt)
+        if (resentAt != null) {
+            val deliveryKey = replayDeliveryKey(shard, modelId, update.version, update.keyBytes.bytes, originBytes, versionstamp)
+            tr.mutate(MutationType.SET_VERSIONSTAMPED_KEY, deliveryKey, resentAt.toBigEndianBytes())
+        }
         val value = encodeValue(modelId, update, dataModelsById.getValue(modelId))
         if (value.size <= maxChunkValueSize) {
             tr.mutate(MutationType.SET_VERSIONSTAMPED_KEY, key, value)
@@ -112,12 +131,26 @@ internal class ClusterUpdateLog(
         modelId: UInt,
         cursorKey: ByteArray?,
         limit: Int,
+        useNativeSnapshotBoundary: Boolean = false,
     ): TailResult {
         require(limit > 0) { "Tail limit should be positive" }
         val shardModelPrefix = shardModelPrefix(shard, modelId)
         val shardModelRange = Range.startsWith(shardModelPrefix)
         val v2RangeStart = v2RangeStart(shard, modelId)
         var cursor = decodeCursor(cursorKey, shard, modelId)
+        val position = if (cursor.v2Active) cursor.v2Key else cursor.legacyKey
+        val prunedThrough = tr.get(prunedThroughKey(shard, modelId, cursor.v2Active)).awaitResult()?.also {
+            try {
+                validateRegionCursor(it, shard, modelId, expectsV2 = cursor.v2Active)
+            } catch (error: IllegalArgumentException) {
+                throw ClusterLogIntegrityException("invalid retention marker", error)
+            }
+        }
+        if (prunedThrough != null && (position == null || position < prunedThrough)) {
+            val resume = if (cursor.v2Active) cursor.copy(v2Key = prunedThrough)
+                else cursor.copy(legacyKey = prunedThrough)
+            throw ClusterLogRetentionGapException(encodeCursor(resume))
+        }
         val updates = ArrayList<DecodedUpdate>(limit)
         val range = if (cursor.v2Active) {
             val begin = cursor.v2Key?.let { combineToByteArray(it, nextKeySuffix) } ?: v2RangeStart
@@ -128,15 +161,21 @@ internal class ClusterUpdateLog(
         }
         val entries = tr.getRange(range, limit, false).iterator()
         var processed = 0
-        while (entries.hasNext()) {
-            val kv = entries.nextBlocking()
-            cursor = if (cursor.v2Active) cursor.copy(v2Key = kv.key) else cursor.copy(legacyKey = kv.key)
-            processed++
-            decodeStoredEntry(tr, kv.key, kv.value)?.also { decoded ->
-                if (decoded.header.origin != originId && cursor.includes(decoded)) {
-                    updates += decoded
+        try {
+            while (entries.hasNext()) {
+                val kv = entries.nextBlocking()
+                val identity = decodeEntryIdentity(kv.key)?.takeIf { it.shard == shard && it.modelId == modelId }
+                if (cursor.v2Active && identity == null) {
+                    throw ClusterLogIntegrityException("invalid commit-ordered update key")
                 }
+                if (identity != null && (useNativeSnapshotBoundary && cursor.v2Active || isWithinDeliveryWindow(tr, identity, cursor))) {
+                    updates += decodeStoredEntry(tr, kv.key, kv.value, identity)
+                }
+                cursor = if (cursor.v2Active) cursor.copy(v2Key = kv.key) else cursor.copy(legacyKey = kv.key)
+                processed++
             }
+        } finally {
+            if (entries is CloseableAsyncIterator<KeyValue>) entries.close() else entries.cancel()
         }
 
         val activatedV2 = !cursor.v2Active && processed == 0
@@ -149,7 +188,17 @@ internal class ClusterUpdateLog(
     }
 
     fun readCursorKey(tr: Transaction, shard: Int, modelId: UInt): ByteArray? =
-        tr.get(cursorKey(shard, modelId)).awaitResult()
+        tr.get(cursorKey(shard, modelId)).awaitResult()?.also {
+            try {
+                validateStoredCursor(it, shard, modelId)
+            } catch (error: IllegalArgumentException) {
+                throw ClusterLogIntegrityException("invalid stored consumer cursor", error)
+            }
+        }
+
+    internal fun validateStoredCursor(key: ByteArray, shard: Int, modelId: UInt) {
+        decodeCursor(key, shard, modelId)
+    }
 
     fun writeCursorKey(tr: Transaction, shard: Int, modelId: UInt, lastKey: ByteArray) {
         tr.set(cursorKey(shard, modelId), lastKey)
@@ -165,47 +214,66 @@ internal class ClusterUpdateLog(
     ): Boolean {
         require(limit > 0) { "Retention clear limit should be positive" }
         require(maxAffectedKeyBytes > 0) { "Retention clear byte limit should be positive" }
-        val shardModelPrefix = shardModelPrefix(shard, modelId)
-        val end = minimalKeyAtOrAfter(shard, modelId, cutoff)
-        tr.clear(Range(shardModelPrefix, end))
+        val legacyRange = Range(shardModelPrefix(shard, modelId), minimalKeyAtOrAfter(shard, modelId, cutoff))
+        val newestLegacy = tr.getRange(legacyRange, 1, true).iterator()
+        try {
+            if (newestLegacy.hasNext()) {
+                recordPrunedThrough(tr, shard, modelId, v2 = false, newestLegacy.nextBlocking().key)
+                tr.clear(legacyRange)
+            }
+        } finally {
+            if (newestLegacy is CloseableAsyncIterator<KeyValue>) newestLegacy.close() else newestLegacy.cancel()
+        }
 
-        val retentionRange = retentionRangeBefore(shard, modelId, cutoff)
-        val retentionEntries = tr.getRange(retentionRange, limit, false).iterator()
         var cleared = 0
         var affectedKeyBytes = 0
-        var stoppedForBytes = false
-        while (retentionEntries.hasNext()) {
-            val retentionKey = retentionEntries.nextBlocking().key
-            val mainKey = mainLogKeyFromRetentionKey(retentionKey)
-            val entryBytes = retentionKey.size + (mainKey?.size ?: 0)
-            if (cleared > 0 && affectedKeyBytes + entryBytes > maxAffectedKeyBytes) {
-                stoppedForBytes = true
-                break
+        var greatestPruned: ByteArray? = null
+        try {
+            for (marker in listOf(retentionIndexMarker, replayRetentionIndexMarker)) {
+                if (cleared == limit) return true
+                val range = retentionRangeBefore(marker, shard, modelId, cutoff)
+                val entries = tr.getRange(range, limit - cleared, false).iterator()
+                try {
+                    while (entries.hasNext()) {
+                        val retentionKey = entries.nextBlocking().key
+                        val mainKey = mainLogKeyFromRetentionKey(retentionKey, marker)
+                        val deliveryKey = if (marker == replayRetentionIndexMarker) {
+                            mainKey?.let(::decodeEntryIdentity)?.let(::replayDeliveryKey)
+                        } else null
+                        val entryBytes = retentionKey.size + (mainKey?.size ?: 0) + (deliveryKey?.size ?: 0)
+                        if (cleared > 0 && affectedKeyBytes + entryBytes > maxAffectedKeyBytes) return true
+                        if (mainKey != null) {
+                            tr.clear(mainKey)
+                            chunkRangeForMainKey(mainKey)?.also(tr::clear)
+                            if (greatestPruned?.let { it < mainKey } != false) greatestPruned = mainKey
+                        }
+                        deliveryKey?.let(tr::clear)
+                        tr.clear(retentionKey)
+                        cleared++
+                        affectedKeyBytes += entryBytes
+                    }
+                } finally {
+                    if (entries is CloseableAsyncIterator<KeyValue>) entries.close() else entries.cancel()
+                }
             }
-            mainKey?.also { key ->
-                tr.clear(key)
-                chunkRangeForMainKey(key)?.also(tr::clear)
-            }
-            tr.clear(retentionKey)
-            cleared++
-            affectedKeyBytes += entryBytes
+            return cleared == limit
+        } finally {
+            greatestPruned?.let { recordPrunedThrough(tr, shard, modelId, v2 = true, it) }
         }
-        return stoppedForBytes || cleared == limit
+    }
+
+    private fun prunedThroughKey(shard: Int, modelId: UInt, v2: Boolean): ByteArray =
+        combineToByteArray(logPrefix, Tuple.from(prunedThroughMarker, shard, modelId.toLong(), v2).pack())
+
+    private fun recordPrunedThrough(tr: Transaction, shard: Int, modelId: UInt, v2: Boolean, lastRemoved: ByteArray) {
+        val key = prunedThroughKey(shard, modelId, v2)
+        val previous = tr.get(key).awaitResult()
+        if (previous == null || previous < lastRemoved) tr.set(key, lastRemoved)
     }
 
     internal fun chunkRange(shard: Int, modelId: UInt): Range = Range.startsWith(
         combineToByteArray(logPrefix, Tuple.from(chunkKeyMarker, shard, modelId.toLong()).pack())
     )
-
-    fun cursorIsBeforeCutoff(shard: Int, modelId: UInt, cursorKey: ByteArray, cutoff: ULong): Boolean {
-        val cursor = decodeCursor(cursorKey, shard, modelId)
-        // A V2 cursor already carries an explicit startup floor and advances through both key regions.
-        // Retention GC removes expired rows behind it, so repeatedly moving this floor would add a
-        // consumer write transaction on every small cutoff-clock advance.
-        if (cursor.minimumHlc != null) return false
-        val legacyKey = cursor.legacyKey ?: return true
-        return legacyKey < minimalKeyAtOrAfter(shard, modelId, cutoff)
-    }
 
     fun initialCursorAtOrAfter(shard: Int, modelId: UInt, cutoff: ULong): ByteArray = encodeCursor(
         ClusterLogCursor(
@@ -213,22 +281,6 @@ internal class ClusterUpdateLog(
             minimumHlc = cutoff,
         )
     )
-
-    fun advanceCursorToCutoff(
-        shard: Int,
-        modelId: UInt,
-        cursorKey: ByteArray,
-        cutoff: ULong,
-    ): ByteArray {
-        val cursor = decodeCursor(cursorKey, shard, modelId)
-        val legacyCutoff = minimalKeyAtOrAfter(shard, modelId, cutoff)
-        return encodeCursor(
-            cursor.copy(
-                legacyKey = cursor.legacyKey?.let { if (it >= legacyCutoff) it else legacyCutoff } ?: legacyCutoff,
-                minimumHlc = maxOf(cursor.minimumHlc ?: 0uL, cutoff),
-            )
-        )
-    }
 
     fun shardModelPrefix(shard: Int, modelId: UInt): ByteArray =
         combineToByteArray(logPrefix, Tuple.from(shard, modelId.toLong()).pack())
@@ -275,6 +327,7 @@ internal class ClusterUpdateLog(
                         version = update.version,
                         values = values,
                         isDeleted = update.isDeleted,
+                        firstVersion = update.firstVersion,
                     )
                 }
                 is ClusterLogChange -> Update.Change(
@@ -305,10 +358,13 @@ internal class ClusterUpdateLog(
             is ClusterLogDeletion -> byteArrayOf(if (update.hardDelete) 1 else 0)
         }
 
-        // Preserve legacy bytes for live additions; deleted additions append one optional flag.
-        val hasDeletedAdditionFlag = update is ClusterLogAddition && update.isDeleted
+        // A restored addition can append its creation revision after the deletion flag.
+        val addition = update as? ClusterLogAddition
+        val distinctCreation = addition?.firstVersion?.takeIf { it != update.version }
+        require(distinctCreation == null || distinctCreation <= update.version)
+        val hasAdditionFlags = addition?.isDeleted == true || distinctCreation != null
         val total =
-            (if (hasDeletedAdditionFlag) 1 else 0) +
+            (if (hasAdditionFlags) 1 else 0) + (if (distinctCreation != null) ULong.SIZE_BYTES else 0) +
             2 + originLen + // origin
                 4 + // modelId
                 1 + // type
@@ -354,7 +410,9 @@ internal class ClusterUpdateLog(
         out[o++] = ((pl ushr 8) and 0xFF).toByte()
         out[o++] = (pl and 0xFF).toByte()
         payloadBytes.copyInto(out, o)
-        if (hasDeletedAdditionFlag) out[o + payloadBytes.size] = 1
+        val trailingOffset = o + payloadBytes.size
+        if (addition?.isDeleted == true) out[trailingOffset] = 1
+        distinctCreation?.toBigEndianBytes()?.copyInto(out, trailingOffset + 1)
 
         return out
     }
@@ -409,19 +467,27 @@ internal class ClusterUpdateLog(
         val isDeletedAddition = if (trailingLength == 0) {
             false
         } else {
-            if (type != ClusterLogUpdate.TYPE_ADDITION || trailingLength != 1) return null
+            if (type != ClusterLogUpdate.TYPE_ADDITION || trailingLength != 1 && trailingLength != 1 + ULong.SIZE_BYTES) return null
             when (value[o + payloadLen].toInt()) {
                 0 -> false
                 1 -> true
                 else -> return null
             }
         }
+        var firstVersion = version
+        if (trailingLength == 1 + ULong.SIZE_BYTES) {
+            firstVersion = 0uL
+            for (index in o + payloadLen + 1 until value.size) {
+                firstVersion = (firstVersion shl 8) or value[index].toUByte().toULong()
+            }
+            if (firstVersion > version) return null
+        }
         fun readPayload(): ClusterLogUpdate? {
             return when (type) {
                 ClusterLogUpdate.TYPE_ADDITION -> {
                     val valuesDecoded = decodeValuesBytes(ctx, dataModel, value, o, payloadLen)
                         ?: return null
-                    ClusterLogAddition(keyBytes = keyBytes, version = version, values = valuesDecoded, isDeleted = isDeletedAddition)
+                    ClusterLogAddition(keyBytes, version, valuesDecoded, isDeletedAddition, firstVersion)
                 }
                 ClusterLogUpdate.TYPE_CHANGE -> {
                     val changes = decodeChangesBytes(ctx, value, o, payloadLen) ?: return null
@@ -429,7 +495,12 @@ internal class ClusterUpdateLog(
                 }
                 ClusterLogUpdate.TYPE_DELETION -> {
                     if (payloadLen != 1) return null
-                    ClusterLogDeletion(keyBytes = keyBytes, version = version, hardDelete = value[o].toInt() != 0)
+                    val hardDelete = when (value[o].toInt()) {
+                        0 -> false
+                        1 -> true
+                        else -> return null
+                    }
+                    ClusterLogDeletion(keyBytes = keyBytes, version = version, hardDelete = hardDelete)
                 }
                 else -> return null
             }
@@ -443,7 +514,19 @@ internal class ClusterUpdateLog(
         )
     }
 
-    internal fun decodeEntry(key: ByteArray, value: ByteArray): DecodedUpdate? {
+    internal fun decodeEntry(key: ByteArray, value: ByteArray): DecodedUpdate? =
+        decodeEntryIdentity(key)?.let { decodeEntryPayload(it, value) }
+
+    private class EntryIdentity(
+        val shard: Int,
+        val modelId: UInt,
+        val version: ULong,
+        val recordKey: ByteArray,
+        val origin: ByteArray,
+        val versionstamp: Versionstamp,
+    )
+
+    private fun decodeEntryIdentity(key: ByteArray): EntryIdentity? {
         val tuple = unpackLogTuple(key) ?: return null
         if (tuple.size != 6) return null
         val shard = tuple[0] as? Long ?: return null
@@ -457,24 +540,38 @@ internal class ClusterUpdateLog(
         val origin = tuple[if (v2) 5 else 4] as? ByteArray ?: return null
         if (clock.size != ULong.SIZE_BYTES) return null
 
-        val decoded = decodeValue(value) ?: return null
-        if (
-            decoded.header.modelId != modelId.toUInt() ||
-            !clock.contentEquals(decoded.update.version.toBigEndianBytes()) ||
-            !recordKey.contentEquals(decoded.update.keyBytes.bytes) ||
-            !origin.contentEquals(decoded.header.origin.encodeToByteArray())
-        ) return null
-        return decoded.copy(commitVersion = versionstamp.transactionVersion().readLongBigEndian())
+        return EntryIdentity(shard.toInt(), modelId.toUInt(), clock.readULongBigEndian(), recordKey, origin, versionstamp)
     }
 
-    private fun decodeStoredEntry(tr: Transaction, key: ByteArray, value: ByteArray): DecodedUpdate? {
-        if (!value.isChunkManifest()) return decodeEntry(key, value)
-        val manifest = decodeChunkManifest(value) ?: return null
-        val chunkPrefix = chunkPrefixForMainKey(key) ?: return null
+    private fun decodeEntryPayload(identity: EntryIdentity, value: ByteArray): DecodedUpdate? {
+        val decoded = decodeValue(value) ?: return null
+        if (decoded.header.modelId != identity.modelId || decoded.update.version != identity.version ||
+            !identity.recordKey.contentEquals(decoded.update.keyBytes.bytes) ||
+            !identity.origin.contentEquals(decoded.header.origin.encodeToByteArray())
+        ) return null
+        return decoded.copy(commitVersion = identity.versionstamp.transactionVersion().readLongBigEndian())
+    }
+
+    private fun requireEntryPayload(identity: EntryIdentity, value: ByteArray, detail: String): DecodedUpdate {
+        val decoded = try {
+            decodeEntryPayload(identity, value)
+        } catch (error: Exception) {
+            if (!error.isSkippableDataError()) throw error
+            throw ClusterLogIntegrityException(detail, error)
+        }
+        return decoded ?: throw ClusterLogIntegrityException(detail)
+    }
+
+    private fun decodeStoredEntry(tr: Transaction, key: ByteArray, value: ByteArray, identity: EntryIdentity): DecodedUpdate {
+        if (!value.isChunkManifest()) {
+            return requireEntryPayload(identity, value, "invalid inline update")
+        }
+        val chunkPrefix = chunkPrefixForMainKey(key) ?: throw ClusterLogIntegrityException("invalid chunked update key")
+        val manifest = decodeChunkManifest(value) ?: throw ClusterLogIntegrityException("invalid manifest")
         val reconstructed = ByteArray(manifest.totalSize)
         var offset = 0
         // Bound the number of outstanding chunk reads, and release every future
-        // even when a missing/corrupt chunk causes an early return.
+        // even when an incomplete update stops the tail read.
         for (start in 0 until manifest.chunkCount step 8) {
             val reads = ArrayList<FdbFuture<ByteArray?>>(8)
             try {
@@ -482,9 +579,9 @@ internal class ClusterUpdateLog(
                     reads += tr.get(chunkKey(chunkPrefix, index))
                 }
                 for (chunkRead in reads) {
-                    val chunk = chunkRead.awaitResult() ?: return null
+                    val chunk = chunkRead.awaitResult() ?: throw ClusterLogIntegrityException("missing chunk at offset $offset")
                     val expectedSize = minOf(maxChunkValueSize, manifest.totalSize - offset)
-                    if (chunk.size != expectedSize) return null
+                    if (chunk.size != expectedSize) throw ClusterLogIntegrityException("invalid chunk size at offset $offset")
                     chunk.copyInto(reconstructed, offset)
                     offset += chunk.size
                 }
@@ -492,8 +589,7 @@ internal class ClusterUpdateLog(
                 reads.forEach { it.cancel() }
             }
         }
-        if (offset != manifest.totalSize) return null
-        return decodeEntry(key, reconstructed)
+        return requireEntryPayload(identity, reconstructed, "invalid reconstructed update")
     }
 
     internal fun buildLogKey(
@@ -539,9 +635,29 @@ internal class ClusterUpdateLog(
         keyBytes: ByteArray,
         origin: ByteArray,
         versionstamp: Versionstamp,
+        resentAt: ULong?,
     ): ByteArray = packVersionstampedTuple(
-        Tuple.from(retentionIndexMarker, shard, modelId.toLong(), hlcBytes, keyBytes, origin, versionstamp),
+        if (resentAt == null) Tuple.from(retentionIndexMarker, shard, modelId.toLong(), hlcBytes, keyBytes, origin, versionstamp)
+        else Tuple.from(replayRetentionIndexMarker, shard, modelId.toLong(), resentAt.toBigEndianBytes(), hlcBytes, keyBytes, origin, versionstamp),
     )
+
+    private fun replayDeliveryKey(
+        shard: Int, modelId: UInt, version: ULong, key: ByteArray, origin: ByteArray, stamp: Versionstamp,
+    ): ByteArray = packVersionstampedTuple(
+        Tuple.from(replayDeliveryClockMarker, shard, modelId.toLong(), stamp, version.toBigEndianBytes(), key, origin),
+    )
+
+    private fun replayDeliveryKey(identity: EntryIdentity): ByteArray =
+        replayDeliveryKey(identity.shard, identity.modelId, identity.version, identity.recordKey, identity.origin, identity.versionstamp)
+
+    private fun isWithinDeliveryWindow(tr: Transaction, identity: EntryIdentity, cursor: ClusterLogCursor): Boolean {
+        val floor = cursor.minimumHlc ?: return true
+        if (identity.version >= floor) return true
+        if (!cursor.v2Active) return false
+        val clock = tr.get(replayDeliveryKey(identity)).awaitResult() ?: return false
+        if (clock.size != ULong.SIZE_BYTES) throw ClusterLogIntegrityException("invalid replay delivery clock")
+        return clock.readULongBigEndian() >= floor
+    }
 
     private fun buildChunkKey(
         shard: Int,
@@ -640,6 +756,7 @@ internal class ClusterUpdateLog(
     }
 
     private fun validateCursor(cursor: ClusterLogCursor, shard: Int, modelId: UInt) {
+        require(cursor.v2Active || cursor.v2Key == null) { "Commit-ordered cursor must be active" }
         cursor.legacyKey?.also { validateRegionCursor(it, shard, modelId, expectsV2 = false) }
         cursor.v2Key?.also { validateRegionCursor(it, shard, modelId, expectsV2 = true) }
     }
@@ -651,7 +768,11 @@ internal class ClusterUpdateLog(
             "Cluster-log cursor key belongs to another shard or model"
         }
         require((tuple[2] is Versionstamp) == expectsV2) { "Cluster-log cursor key belongs to the wrong format region" }
-        if (!expectsV2) require(tuple[2] is ByteArray) { "Invalid legacy cursor ordering field" }
+        if (expectsV2) {
+            require(decodeEntryIdentity(key) != null) { "Incomplete commit-ordered cursor identity" }
+        } else {
+            require(tuple[2] is ByteArray) { "Invalid legacy cursor ordering field" }
+        }
     }
 
     private fun encodeCursor(cursor: ClusterLogCursor): ByteArray = Tuple.from(
@@ -670,32 +791,24 @@ internal class ClusterUpdateLog(
         // Operators must quiesce and upgrade every writer/reader before activation. Old binaries cannot
         // observe or enforce this marker, so concurrent V1 writes after activation are unsupported.
         val v2Active: Boolean = false,
-    ) {
-        fun includes(decoded: DecodedUpdate): Boolean =
-            minimumHlc?.let { decoded.update.version >= it } ?: true
-    }
+    )
 
-    private fun retentionRangeBefore(shard: Int, modelId: UInt, cutoff: ULong): Range {
-        val prefix = combineToByteArray(
-            logPrefix,
-            Tuple.from(retentionIndexMarker, shard, modelId.toLong()).pack(),
-        )
-        val end = combineToByteArray(
-            logPrefix,
-            Tuple.from(retentionIndexMarker, shard, modelId.toLong(), cutoff.toBigEndianBytes()).pack(),
-        )
+    private fun retentionRangeBefore(marker: String, shard: Int, modelId: UInt, cutoff: ULong): Range {
+        val prefix = combineToByteArray(logPrefix, Tuple.from(marker, shard, modelId.toLong()).pack())
+        val end = combineToByteArray(logPrefix, Tuple.from(marker, shard, modelId.toLong(), cutoff.toBigEndianBytes()).pack())
         return Range(prefix, end)
     }
 
-    private fun mainLogKeyFromRetentionKey(key: ByteArray): ByteArray? {
+    private fun mainLogKeyFromRetentionKey(key: ByteArray, marker: String): ByteArray? {
         val tuple = unpackLogTuple(key) ?: return null
-        if (tuple.size < 7 || tuple[0] != retentionIndexMarker) return null
+        val revisionIndex = if (marker == replayRetentionIndexMarker) 4 else 3
+        if (tuple.size != revisionIndex + 4 || tuple[0] != marker) return null
         val shard = tuple[1] as? Long ?: return null
         val modelId = tuple[2] as? Long ?: return null
-        val hlcBytes = tuple[3] as? ByteArray ?: return null
-        val keyBytes = tuple[4] as? ByteArray ?: return null
-        val origin = tuple[5] as? ByteArray ?: return null
-        val versionstamp = tuple[6] as? Versionstamp ?: return null
+        val hlcBytes = tuple[revisionIndex] as? ByteArray ?: return null
+        val keyBytes = tuple[revisionIndex + 1] as? ByteArray ?: return null
+        val origin = tuple[revisionIndex + 2] as? ByteArray ?: return null
+        val versionstamp = tuple[revisionIndex + 3] as? Versionstamp ?: return null
         if (shard !in 0..Int.MAX_VALUE.toLong() || modelId !in 0..UInt.MAX_VALUE.toLong()) return null
         return buildLogKey(shard.toInt(), modelId.toUInt(), hlcBytes, keyBytes, origin, versionstamp)
     }

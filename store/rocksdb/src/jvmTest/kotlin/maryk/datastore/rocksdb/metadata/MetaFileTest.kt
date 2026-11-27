@@ -34,7 +34,7 @@ class MetaFileTest {
 
         // Verify exact YAML structure
         val expected = """
-            |version: 2
+            |version: 3
             |indexKeyFormatVersion: 2
             |models:
             |  1:
@@ -154,6 +154,53 @@ class MetaFileTest {
     }
 
     @Test
+    fun rejectsIncompleteModelInsteadOfDroppingItFromTheInventory() {
+        File.writeText("$path/MARYK_META.yml", """
+            version: 3
+            indexKeyFormatVersion: 2
+            models:
+              1:
+                name: Unreadable
+        """.trimIndent())
+
+        assertFailsWith<IllegalArgumentException> { readStoreMetaFile(path) }
+    }
+
+    @Test
+    fun rejectsASecondSpellingOfTheSameModelId() {
+        File.writeText("$path/MARYK_META.yml", """
+            version: 3
+            indexKeyFormatVersion: 2
+            models:
+              1:
+                name: First
+                keySize: 16
+              01:
+                name: Second
+                keySize: 8
+        """.trimIndent())
+
+        assertFailsWith<IllegalArgumentException> { readStoreMetaFile(path) }
+    }
+
+    @Test
+    fun rejectsTheSameModelNameBoundToTwoStoredIds() {
+        File.writeText("$path/MARYK_META.yml", """
+            version: 3
+            indexKeyFormatVersion: 2
+            models:
+              1:
+                name: ReusedName
+                keySize: 16
+              2:
+                name: ReusedName
+                keySize: 16
+        """.trimIndent())
+
+        assertFailsWith<IllegalArgumentException> { readStoreMetaFile(path) }
+    }
+
+    @Test
     fun defaultsMissingIndexKeyFormatVersionToLegacy() {
         File.writeText(
             "$path/MARYK_META.yml",
@@ -185,7 +232,7 @@ class MetaFileTest {
         """.trimIndent())
         assertEquals(StoreMeta(mapOf(1u to ModelMeta("KnownModel", 16)), 2), readStoreMetaFile(path))
 
-        File.writeText("$path/MARYK_META.yml", "extension: true\nversion: 3\nmodels: {}")
+        File.writeText("$path/MARYK_META.yml", "extension: true\nversion: 4\nmodels: {}")
         assertFailsWith<IllegalArgumentException> { readStoreMetaFile(path) }
     }
 
@@ -194,7 +241,7 @@ class MetaFileTest {
         File.writeText(
             "$path/MARYK_META.yml",
             """
-                |version: 3
+                |version: 4
                 |indexKeyFormatVersion: 2
                 |models: {}
                 |

@@ -32,6 +32,7 @@ class GetKeyByUniqueValueTest {
                     columnFamilies = columnFamilies,
                     readOptions = store.defaultReadOptions,
                     reference = reference,
+                    referenceSize = 2,
                     keySize = CompleteMarykModel.Meta.keyByteSize,
                     toVersion = null,
                 ) { _, _ ->

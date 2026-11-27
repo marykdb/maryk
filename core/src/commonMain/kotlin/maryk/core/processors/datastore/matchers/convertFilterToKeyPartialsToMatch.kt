@@ -11,11 +11,12 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.Split
-import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.isStorageOrderReversed
 import maryk.core.properties.definitions.index.queryToStorageByteArrays
 import maryk.core.properties.definitions.index.normalizeStringForIndex
 import maryk.core.properties.definitions.index.coveringPrefixes
 import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.properties.references.MapKeyReference
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.filters.And
@@ -240,7 +241,7 @@ private fun handleComparison(
         val keyIndex = convertIndex?.invoke(index)
         listOfIndexParts.add(
             indexPartialWithDirection(
-                (keyDefinition !is Reversed<*>) xor isReversed,
+                !keyDefinition.isStorageOrderReversed() xor isReversed,
                 index,
                 keyIndex,
                 keySize,
@@ -266,9 +267,10 @@ private fun handleRange(
             val keyIndex = convertIndex?.invoke(index)
             val fromBytes = convertValueToIndexableBytes(keyDefinition, value.from)
             val toBytes = convertValueToIndexableBytes(keyDefinition, value.to)
+            val reversed = keyDefinition.isStorageOrderReversed()
             listOfIndexParts.add(
                 indexPartialWithDirection(
-                    keyDefinition !is Reversed<*>,
+                    !reversed,
                     index,
                     keyIndex,
                     keySize,
@@ -279,7 +281,7 @@ private fun handleRange(
             )
             listOfIndexParts.add(
                 indexPartialWithDirection(
-                    keyDefinition is Reversed<*>,
+                    reversed,
                     index,
                     keyIndex,
                     keySize,
@@ -313,7 +315,7 @@ private fun handleValueIn(
             propertyReference.comparablePropertyDefinition.let {
                 // Unique matchers are conjunctive single-record lookups, not alternatives.
                 if (it is IsComparableDefinition<*, *> && it.unique && value.size == 1) {
-                    listOfUniqueFilters.add(createUniqueToMatch(reference, it, value.single()))
+                    createUniqueToMatch(reference, it, value.single())?.let(listOfUniqueFilters::add)
                 }
             }
         }
@@ -380,7 +382,7 @@ private fun <T : Any> walkFilterReferencesAndValues(
             val propertyReference: AnyPropertyReference = reference
             propertyReference.comparablePropertyDefinition.let {
                 if (it is IsComparableDefinition<*, *> && it.unique) {
-                    listOfUniqueFilters.add(createUniqueToMatch(reference, it, value))
+                    createUniqueToMatch(reference, it, value)?.let(listOfUniqueFilters::add)
                 }
             }
         }
@@ -390,13 +392,18 @@ private fun <T : Any> walkFilterReferencesAndValues(
 @Suppress("UNCHECKED_CAST")
 private fun <T : Any> createUniqueToMatch(
     reference: IsPropertyReference<out T, IsSerializablePropertyDefinition<out T, IsPropertyContext>, *>,
-    it: IsComparableDefinition<*, *>,
+    definition: IsComparableDefinition<*, *>,
     value: T
-) = UniqueToMatch(
-    reference.toStorageByteArray(),
-    it as IsComparableDefinition<out Comparable<Any>, IsPropertyContext>,
-    value as Comparable<*>
-)
+): UniqueToMatch? {
+    if (reference is MapKeyReference<*, *, *>) return null
+    val matcher = reference.toQualifierMatcher() as? QualifierExactMatcher ?: return null
+    if (matcher.referencedQualifierMatcher != null) return null
+    return UniqueToMatch(
+        matcher.qualifier,
+        definition as IsComparableDefinition<out Comparable<Any>, IsPropertyContext>,
+        value as Comparable<*>
+    )
+}
 
 /** Get key definition by [reference] and [processKeyDefinitionWhenFound] using [indexable] or null if not part of key */
 private fun <T : Any> getDefinitionOrNull(

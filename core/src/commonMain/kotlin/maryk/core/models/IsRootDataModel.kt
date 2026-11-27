@@ -11,6 +11,8 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.UUIDv4Key
+import maryk.core.properties.definitions.index.UUIDv7Key
 import maryk.core.properties.definitions.index.checkKeyDefinitionAndCountBytes
 import maryk.core.properties.definitions.index.normalizeStringForIndex
 import maryk.core.properties.definitions.IsChangeableValueDefinition
@@ -22,6 +24,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.exceptions.RequiredException
+import maryk.core.properties.exceptions.InvalidValueException
 import maryk.core.properties.graph.IsPropRefGraphNode
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsIndexablePropertyReference
@@ -34,7 +37,6 @@ import maryk.core.properties.references.ListItemReference
 import maryk.core.properties.references.toListIndex
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.TypedValue
-import maryk.core.properties.types.geoHashBits
 import maryk.core.query.RequestContext
 import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.ObjectCreate
@@ -169,6 +171,30 @@ fun <DM : IsRootDataModel> DM.key(values: Values<DM>): Key<DM> {
     return Key(this.Meta.keyDefinition.toKeyStorageBytes(values, this.Meta.keyByteSize))
 }
 
+/** Reject a record whose explicit key disagrees with its property-derived components. */
+fun IsRootDataModel.validateRecordIdentity(key: Key<*>, values: Values<*>) {
+    if (values.dataModel !== this) throw InvalidValueException(null, "Record values belong to a different model")
+    if (key.size != Meta.keyByteSize) throw InvalidValueException(null, "Record key has an incorrect size")
+    val definition = Meta.keyDefinition
+    if (definition === UUIDv4Key || definition === UUIDv7Key) return
+
+    val keyBytes = key.bytes
+    var offset = 0
+    fun matches(part: IsIndexable): Boolean {
+        if (part is Multiple) return part.references.all(::matches)
+        val size = checkKeyDefinitionAndCountBytes(part)
+        val start = offset
+        offset += size
+        if (offset > keyBytes.size) return false
+        if (part is IsFixedBytesPropertyReference<*> && part.toQualifierStorageByteArray() == null) return true
+        val expected = part.toKeyStorageBytes(values, size)
+        return expected.indices.all { keyBytes[start + it] == expected[it] }
+    }
+    if (!matches(definition) || offset != keyBytes.size) {
+        throw InvalidValueException(null, "Record key does not match the properties defined as key parts")
+    }
+}
+
 private fun IsIndexable.toKeyStorageBytes(
     values: IsValuesGetter,
     expectedByteSize: Int,
@@ -190,7 +216,7 @@ private fun IsIndexable.toKeyStorageBytes(
     is GeoHash -> {
         val value = reference.getValueOrNull(values) ?: throw RequiredException(null)
         encodeKeyBytes(expectedByteSize) { writer ->
-            value.geoHashBits(precisionBits).forEach(writer)
+            encodePoint(value).forEach(writer)
         }
     }
     is Reversed<*> -> encodeKeyBytes(expectedByteSize) { writer ->

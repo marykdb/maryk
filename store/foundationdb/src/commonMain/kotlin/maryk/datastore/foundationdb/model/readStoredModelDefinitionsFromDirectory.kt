@@ -4,13 +4,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 import maryk.core.models.RootDataModel
-import maryk.core.models.migration.StorageFormat
 import maryk.datastore.foundationdb.openFoundationDatabase
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.loadStoredModelDefinitions
 import maryk.datastore.foundationdb.metadata.readStoredModelNames
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
+import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
+import maryk.datastore.foundationdb.StorageFormatDirectoryPath
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.runSuspend
 import maryk.foundationdb.directory.DirectoryLayer
@@ -64,14 +65,15 @@ suspend fun readStoredModelDefinitionsFromDirectory(
                 throw e
             }
             val metadataPrefix = metadataDirectory.pack()
-            val legacyStorage = withTimeout(10_000.milliseconds) {
+            val storeFormat = withTimeout(10_000.milliseconds) {
                 tc.runSuspend { tr ->
-                    val path = listOf("__meta__", "storage_format")
+                    val path = StorageFormatDirectoryPath
                     val formatDirectory = if (rootDirectory.asDirectory().exists(tr, path).await()) {
                         rootDirectory.open(tr, path).await()
                     } else null
                     val format = formatDirectory?.let { tr.get(it.pack() + StorageFormatMetadataKey).await() }
-                    decodeStorageFormat(format) != StorageFormat.CURRENT
+                    val checkpoint = formatDirectory?.let { tr.get(it.pack() + StorageFormatUpgradeStateKey).await() }
+                    decodeStorageFormat(format, checkpoint)
                 }
             }
 
@@ -90,7 +92,7 @@ suspend fun readStoredModelDefinitionsFromDirectory(
                     }
                 }
 
-                readStoredModelDefinition(tc, modelPrefix, conversionContext, legacyStorage)
+                readStoredModelDefinition(tc, modelPrefix, conversionContext, storeFormat)
             }
             storedModelsByEntry.mapKeys { (entry, _) -> entry.key }
         }

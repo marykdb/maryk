@@ -19,8 +19,10 @@ import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.types.TimePrecision
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
+import maryk.core.properties.types.timeFromUnitsOfDay
 import maryk.core.properties.types.writeBytes
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
@@ -47,6 +49,19 @@ data class TimeDefinition(
     override val wireType = VAR_INT
     override val byteSize = TimeDefinition.byteSize(precision)
 
+    init {
+        require(minValue == minValue?.atPrecision(precision)) { "Time minimum must be representable at $precision precision" }
+        require(maxValue == maxValue?.atPrecision(precision)) { "Time maximum must be representable at $precision precision" }
+    }
+
+    override fun validateWithRef(
+        previousValue: LocalTime?,
+        newValue: LocalTime?,
+        refGetter: () -> IsPropertyReference<LocalTime, IsPropertyDefinition<LocalTime>, *>?,
+    ) {
+        super<IsTimeDefinition>.validateWithRef(previousValue?.atPrecision(precision), newValue?.atPrecision(precision), refGetter)
+    }
+
     override fun readStorageBytes(length: Int, reader: () -> Byte): LocalTime {
         if (length != byteSize) {
             throw ParseException("Invalid storage byte length for Time: $length != $byteSize")
@@ -62,12 +77,13 @@ data class TimeDefinition(
         reader: () -> Byte,
         context: IsPropertyContext?,
         earlierValue: LocalTime?
-    ) =
-        when (this.precision) {
-            TimePrecision.SECONDS -> LocalTime.fromSecondOfDay(initIntByVar(reader))
-            TimePrecision.MILLIS -> LocalTime.fromMillisecondOfDay(initIntByVar(reader))
-            TimePrecision.NANOS -> LocalTime.fromNanosecondOfDay(initLongByVar(reader))
+    ): LocalTime {
+        val units = when (precision) {
+            TimePrecision.SECONDS, TimePrecision.MILLIS -> initIntByVar(reader).toLong()
+            TimePrecision.NANOS -> initLongByVar(reader)
         }
+        return precision.timeFromUnitsOfDay(units)
+    }
 
     override fun calculateTransportByteLength(value: LocalTime) = when (this.precision) {
         TimePrecision.SECONDS -> value.atPrecision(precision).toSecondOfDay().calculateVarByteLength()
@@ -167,8 +183,8 @@ data class TimeDefinition(
                 final = values(final.index),
                 unique = values(unique.index),
                 precision = resolvedPrecision,
-                minValue = values<LocalTime?>(minValue.index)?.atPrecision(resolvedPrecision),
-                maxValue = values<LocalTime?>(maxValue.index)?.atPrecision(resolvedPrecision),
+                minValue = values<LocalTime?>(minValue.index),
+                maxValue = values<LocalTime?>(maxValue.index),
                 default = values<LocalTime?>(default.index)?.atPrecision(resolvedPrecision)
             )
         }

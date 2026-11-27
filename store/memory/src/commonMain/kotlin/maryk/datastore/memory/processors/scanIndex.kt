@@ -22,6 +22,8 @@ import maryk.core.query.responses.FetchByIndexScan
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
 import maryk.datastore.memory.records.index.AbstractIndexValues
+import maryk.datastore.shared.primaryStartInEqualityIndex
+import maryk.datastore.shared.requiredIndexReadSelection
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.compareTo
@@ -35,13 +37,14 @@ internal fun <DM : IsRootDataModel> scanIndex(
     indexScan: IndexScan,
     keyScanRange: KeyScanRanges,
     continuation: ScanContinuation?,
-    processStoreValue: (DataRecord<DM>, ByteArray?) -> Unit
+    processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
     val index = dataStore.getOrCreateIndex(indexReference)
 
     var overallStartKey: ByteArray?
     var overallStopKey: ByteArray?
+    var startKeyExclusive = false
     var currentSize = 0u
     val seenKeys = mutableSetOf<Bytes>()
 
@@ -49,85 +52,60 @@ internal fun <DM : IsRootDataModel> scanIndex(
     if (indexScanRange.ranges.isEmpty()) {
         return FetchByIndexScan(indexReference, indexScan.direction, null, null)
     }
+    val toVersion = scanRequest.toVersion?.let(::HLC)
+    val indexSelection by lazy { scanRequest.dataModel.requiredIndexReadSelection(indexScan.index) }
+
+    fun canonicalIndexEntry(record: DataRecord<DM>): ByteArray? {
+        val values = if (toVersion == null) record else {
+            scanRequest.dataModel.recordToValueWithMeta(indexSelection, toVersion, record)?.values ?: return null
+        }
+        val candidates = indexScan.index.toStorageByteArraysForIndex(values, record.key.bytes)
+            .filter { candidate ->
+                resolveIndexValueSize(candidate, keyScanRange.keySize, indexScan.index.indexPartCount)?.let { valueSize ->
+                    indexScanRange.matchesPartials(candidate, length = valueSize) &&
+                        indexScanRange.ranges.any { range -> range.matchesIndexValue(indexScanRange, candidate, valueSize) }
+                } == true
+            }
+        return when (indexScan.direction) {
+            ASC -> candidates.minWithOrNull { first, second -> first compareTo second }
+            DESC -> candidates.maxWithOrNull { first, second -> first compareTo second }
+        }
+    }
+
     val startKey = continuation?.let {
         it.orderKey?.bytes ?: throw RequestException("Scan cursor has no index ordering boundary")
-    } ?: scanRequest.startKey?.let { startKey ->
-        recordFetcher(scanRequest.dataModel, scanRequest.startKey as Key<*>)?.let { startRecord ->
-            val allIndexValues = indexScan.index.toStorageByteArraysForIndex(startRecord, startKey.bytes)
-            allIndexValues
-                .filter { indexValue ->
-                    resolveIndexValueSize(indexValue, keyScanRange.keySize, indexScan.index.indexPartCount)?.let { valueSize ->
-                            indexScanRange.matchesPartials(indexValue, length = valueSize) &&
-                            indexScanRange.ranges.any { range ->
-                                range.matchesIndexValue(indexScanRange, indexValue, valueSize)
-                            }
-                    } == true
-                }
-                .let { candidateIndexValues ->
-                    when (indexScan.direction) {
-                        ASC -> candidateIndexValues.minWithOrNull { a, b -> a compareTo b }
-                        DESC -> candidateIndexValues.maxWithOrNull { a, b -> a compareTo b }
-                    }
-                }
-        }
+    } ?: scanRequest.primaryStartInEqualityIndex(indexScan, indexScanRange) ?: scanRequest.startKey?.let { startKey ->
+        dataStore.getByKeyAtVersion(startKey.bytes, toVersion)?.let(::canonicalIndexEntry)
     }
     val excludedStartIndexValue = startKey.takeIf { !keyScanRange.includeStart }
     val excludedStartRecordKey = continuation?.key ?: scanRequest.startKey
         ?.takeIf { excludedStartIndexValue != null }
         ?.let { Bytes((it as Key<*>).bytes) }
 
-    val toVersion = scanRequest.toVersion?.let(::HLC)
     val includeSoftDeleted = !scanRequest.filterSoftDeleted
 
-    fun isCanonicalCursorEntry(dataRecord: DataRecord<DM>, indexValue: ByteArray): Boolean {
-        if (continuation == null) return true
-        val candidates = indexScan.index.toStorageByteArraysForIndex(dataRecord, dataRecord.key.bytes)
-            .filter { candidate ->
-                resolveIndexValueSize(candidate, keyScanRange.keySize, indexScan.index.indexPartCount)?.let { valueSize ->
-                    indexScanRange.matchesPartials(candidate, length = valueSize) &&
-                        indexScanRange.ranges.any { range ->
-                            range.matchesIndexValue(indexScanRange, candidate, valueSize)
-                        }
-                } == true
-            }
-        val canonical = when (indexScan.direction) {
-            ASC -> candidates.minWithOrNull { first, second -> first compareTo second }
-            DESC -> candidates.maxWithOrNull { first, second -> first compareTo second }
-        }
-        return canonical?.contentEquals(indexValue) == true
-    }
+    fun isCanonicalCursorEntry(dataRecord: DataRecord<DM>, indexValue: ByteArray): Boolean =
+        continuation == null || canonicalIndexEntry(dataRecord)?.contentEquals(indexValue) == true
 
     when (indexScan.direction) {
         ASC -> {
-            overallStartKey = startKey?.let {
-                indexScanRange.ranges.first().getAscendingStartKey(it, keyScanRange.includeStart)
+            // Appending the minimum byte is the first lexicographic bound
+            // strictly above the cursor, including for variable-width entries.
+            val ascendingBoundary = startKey?.let { if (keyScanRange.includeStart) it else it + 0.toByte() }
+            overallStartKey = ascendingBoundary?.let {
+                indexScanRange.ranges.first().getAscendingStartKey(it)
             } ?: indexScanRange.ranges.first().start
             overallStopKey = indexScanRange.ranges.last().getDescendingStartKey()
 
             for (indexRange in indexScanRange.ranges) {
-                val indexStartKey = startKey?.let {
-                    indexRange.getAscendingStartKey(it, keyScanRange.includeStart)
+                val indexStartKey = ascendingBoundary?.let {
+                    indexRange.getAscendingStartKey(it)
                 } ?: indexRange.start
 
-                val startIndex = if (startKey != null) {
-                    indexStartKey.let { startRange ->
-                        if (!keyScanRange.includeStart && startKey === startRange) {
-                            index.indexValues.size
-                        } else {
-                            index.indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
-                                when {
-                                    valueIndex < 0 -> valueIndex * -1 - 1
-                                    else -> valueIndex
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    index.indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
-                        when {
-                            valueIndex < 0 -> valueIndex * -1 - 1
-                            else -> valueIndex
-                        }
+                val startIndex = index.indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
+                    when {
+                        valueIndex < 0 -> valueIndex * -1 - 1
+                        else -> valueIndex
                     }
                 }
 
@@ -173,52 +151,35 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         continue
                     }
 
-                    processStoreValue(dataRecord, indexRecord.value)
-
-                    // Break when limit is found
-                    if (++currentSize == scanRequest.limit) break
+                    if (processStoreValue(dataRecord, indexRecord.value) && ++currentSize == scanRequest.limit) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
         }
         DESC -> {
-            overallStartKey = if (!keyScanRange.includeStart &&
-                startKey != null &&
-                startKey.all { it == 0.toByte() } &&
-                indexScanRange.ranges.last().end?.let { end -> end.isEmpty() || startKey < end } != false
-            ) {
-                null
-            } else {
-                indexScanRange.ranges.last().getDescendingStartKey(startKey, keyScanRange.includeStart)
-            }
+            overallStartKey = indexScanRange.ranges.last().getDescendingStartKey(startKey)
+            startKeyExclusive = startKey != null && overallStartKey === startKey && !keyScanRange.includeStart
             overallStopKey = indexScanRange.ranges.first().getAscendingStartKey()
 
             for (indexRange in indexScanRange.ranges.reversed()) {
-                val rangeEnd = indexRange.end
-                val startIndex = if (!scanRequest.includeStart &&
-                    startKey != null &&
-                    startKey.all { it == 0.toByte() } &&
-                    (rangeEnd == null || rangeEnd.isEmpty() || startKey < rangeEnd)
-                ) {
-                    -1
-                } else {
-                    val lastKey = indexRange.getDescendingStartKey(startKey, scanRequest.includeStart)?.let {
-                        if (indexRange.endInclusive && indexRange.end === it) null else it
-                    }
+                // Seek to the cursor itself. A same-width predecessor can skip
+                // longer entries before the cursor; the loop excludes the cursor row.
+                val lastKey = indexRange.getDescendingStartKey(startKey)?.let {
+                    if (indexRange.endInclusive && indexRange.end === it) null else it
+                }
 
-                    lastKey?.let { endRange ->
-                        if (endRange.isEmpty()) {
-                            index.indexValues.lastIndex
-                        } else {
-                            index.indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
-                                when {
-                                    valueIndex < 0 -> valueIndex * -1 - 2 // If negative start at before first entry point because it should be before match
-                                    else -> valueIndex
-                                }
+                val startIndex = lastKey?.let { endRange ->
+                    if (endRange.isEmpty()) {
+                        index.indexValues.lastIndex
+                    } else {
+                        index.indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
+                            when {
+                                valueIndex < 0 -> valueIndex * -1 - 2 // Start before the insertion point.
+                                else -> valueIndex
                             }
                         }
-                    } ?: index.indexValues.lastIndex
-                }
+                    }
+                } ?: index.indexValues.lastIndex
 
                 for (i in min(startIndex, index.indexValues.lastIndex) downTo 0) {
                     val indexRecord = index.indexValues[i]
@@ -257,10 +218,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         continue
                     }
 
-                    processStoreValue(dataRecord, indexRecord.value)
-
-                    // Break when limit is found
-                    if (++currentSize == scanRequest.limit) break
+                    if (processStoreValue(dataRecord, indexRecord.value) && ++currentSize == scanRequest.limit) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
@@ -272,6 +230,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
         direction = indexScan.direction,
         startKey = overallStartKey,
         stopKey = overallStopKey,
+        startKeyExclusive = startKeyExclusive,
     )
 }
 

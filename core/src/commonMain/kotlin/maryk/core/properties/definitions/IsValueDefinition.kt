@@ -11,6 +11,9 @@ import maryk.core.protobuf.calculateKeyAndContentLength
 import maryk.core.protobuf.writeKeyWithLength
 import maryk.lib.exceptions.ParseException
 
+internal fun IsPropertyDefinition<*>.isScalarProtoBufAssignment() =
+    this is IsValueDefinition<*, *> && this !is IsEmbeddedDefinition<*> && this !is IsMultiTypeDefinition<*, *, *>
+
 /**
  * Property Definition to define properties containing single values of [T].
  * This is used for simple single value properties and not for lists and maps.

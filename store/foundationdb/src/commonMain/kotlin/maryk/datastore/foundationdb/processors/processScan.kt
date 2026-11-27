@@ -16,6 +16,7 @@ import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUniqueKey
+import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
@@ -27,8 +28,8 @@ import maryk.datastore.foundationdb.processors.helpers.TransactionRunner
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.checkTableScanAllowed
-import maryk.datastore.shared.optimizeTableScan
+import maryk.datastore.shared.matchesScanKey
+import maryk.datastore.shared.planTableScan
 import maryk.datastore.shared.orderToScanType
 
 internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
@@ -37,7 +38,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
     readContext: FoundationDBReadContext,
     scanSetup: ((ScanType) -> Unit)? = null,
     scanComplete: ((Transaction) -> Unit)? = null,
-    processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Unit
+    processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType = runReadTransaction(readContext, getDataModelId(scanRequest.dataModel)) { transaction ->
     processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, processRecord).also {
         scanComplete?.invoke(transaction)
@@ -50,7 +51,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     readContext: FoundationDBReadContext,
     transaction: Transaction,
     scanSetup: ((ScanType) -> Unit)?,
-    processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Unit,
+    processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean,
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
     val transactionRunner = object : TransactionRunner {
@@ -74,28 +75,28 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
         return FetchByTableScan(ASC, null, null)
     }
 
-    val deletedInclusiveScan = if (!scanRequest.filterSoftDeleted) {
-        scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs).also {
-            if (it is ScanType.IndexScan) throw RequestException("Secondary-index ordering cannot include soft-deleted records; use primary-key ordering")
-        }
-    } else null
+    val scanIndex = scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs)
+    if (!scanRequest.filterSoftDeleted && scanIndex is ScanType.IndexScan) {
+        throw RequestException("Secondary-index ordering cannot include soft-deleted records; use primary-key ordering")
+    }
 
     // If hard key match then quit with direct record
-    if (keyScanRange.isSingleKey()) {
+    if (scanIndex is ScanType.TableScan && keyScanRange.isSingleKey()) {
         val key = scanRequest.dataModel.key(keyScanRange.ranges.first().start)
         transactionRunner.run { tr ->
             val createdVersion = tr.readCreationVersion(tableDirs, key.bytes, scanRequest.toVersion)
             if (createdVersion != null) {
-                if (shouldProcessRecord(tr, tableDirs, key, createdVersion, scanRequest, keyScanRange, valueDecryptor)) {
-                    processRecord(tr, key, createdVersion, null)
+                if (shouldProcessRecord(tr, tableDirs, key, createdVersion, scanRequest, keyScanRange, scanIndex.direction, valueDecryptor)) {
+                    val _ = processRecord(tr, key, createdVersion, null)
                 }
             }
         }
         return FetchByKey
     }
 
+    var uniqueLookupMissed = false
     // Fast path for unique lookups: resolve unique -> key directly (supports toVersion).
-    keyScanRange.uniques?.takeIf { scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
+    keyScanRange.uniques?.takeIf { scanIndex is ScanType.TableScan && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
         val firstMatcher = uniqueMatchers.first()
         @Suppress("UNCHECKED_CAST")
         val valueBytes = (firstMatcher.definition as IsComparableDefinition<Comparable<Any>, IsPropertyContext>)
@@ -110,14 +111,16 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
             rawUniqueValue,
         )
 
-        transactionRunner.run { tr ->
+        val foundOwner = transactionRunner.run { tr ->
+            var found = false
             for (uniqueValue in uniqueValues) {
                 val reference = ByteArray(firstMatcher.reference.size + uniqueValue.size).apply {
                     firstMatcher.reference.copyInto(this)
                     uniqueValue.copyInto(this, firstMatcher.reference.size)
                 }
 
-                val found = tr.getKeyByUniqueValue(
+                var matched = false
+                val hasOwner = tr.getKeyByUniqueValue(
                     tableDirs = tableDirs,
                     reference = reference,
                     keySize = scanRequest.dataModel.Meta.keyByteSize,
@@ -127,32 +130,28 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
                     val key = scanRequest.dataModel.key {
                         keyBytes[keyReadIndex++]
                     }
-                    if (shouldProcessRecord(tr, tableDirs, key, setAtVersion, scanRequest, keyScanRange, valueDecryptor)) {
+                    if (shouldProcessRecord(tr, tableDirs, key, setAtVersion, scanRequest, keyScanRange, scanIndex.direction, valueDecryptor)) {
                         val createdVersion = tr.readCreationVersion(tableDirs, key.bytes, scanRequest.toVersion)
                         if (createdVersion != null) {
-                            processRecord(tr, key, createdVersion, null)
+                            matched = true
+                            val _ = processRecord(tr, key, createdVersion, null)
                         }
                     }
                 }
-                if (found) break
+                found = found || hasOwner
+                if (matched) break
             }
+            found
         }
 
-        return FetchByUniqueKey(firstMatcher.reference)
+        if (foundOwner || !scanRequest.allowTableScan) return FetchByUniqueKey(firstMatcher.reference)
+        uniqueLookupMissed = true
     }
 
-    val processedScanIndex = (deletedInclusiveScan ?: scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs)).let {
-        if (!scanRequest.filterSoftDeleted) {
-            scanRequest.dataModel.checkTableScanAllowed(it as ScanType.TableScan, keyScanRange, scanRequest.allowTableScan)
-        } else if (it is ScanType.TableScan) {
-            scanRequest.dataModel.optimizeTableScan(
-                it,
-                keyScanRange,
-                filter = scanRequest.where,
-                allowTableScan = scanRequest.allowTableScan
-            )
-        } else it
-    }
+    // Keep the original primary-key order and range when checking a missing unique owner.
+    val processedScanIndex = if (scanIndex is ScanType.TableScan && !uniqueLookupMissed) {
+        scanRequest.planTableScan(scanIndex, keyScanRange)
+    } else scanIndex
 
     scanSetup?.invoke(processedScanIndex)
 
@@ -188,11 +187,12 @@ internal fun <DM : IsRootDataModel> shouldProcessRecord(
     createdVersion: ULong?,
     scanRequest: IsScanRequest<DM, *>,
     scanRange: KeyScanRanges,
+    direction: Direction,
     decryptValue: DecryptValue? = null
 ): Boolean {
     if (createdVersion == null) return false
     val keyBytes = key.bytes
-    if (scanRange.keyBeforeStart(keyBytes) || !scanRange.keyWithinRanges(keyBytes, 0) || !scanRange.matchesPartials(keyBytes)) {
+    if (!scanRange.matchesScanKey(keyBytes, direction)) {
         return false
     }
     return !scanRequest.shouldBeFiltered(

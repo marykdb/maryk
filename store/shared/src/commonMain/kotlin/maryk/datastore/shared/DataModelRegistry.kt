@@ -2,6 +2,9 @@ package maryk.datastore.shared
 
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.IsValuesDataModel
+import maryk.core.models.migration.requireCurrentIndexFormats
+import maryk.core.properties.definitions.index.IsIndexable
 
 internal data class DataModelRegistry(
     val dataModelsById: Map<UInt, IsRootDataModel>,
@@ -32,6 +35,8 @@ internal fun validatedDataModelRegistry(
             throw StorageException("Data model with ID $id has a blank name")
         }
         model.checkModel()
+        model.requireCurrentIndexFormats()
+        model.validatedStorageDependencies().filterIsInstance<IsValuesDataModel>().forEach { it.checkModel() }
     }
 
     val duplicateNames = dataModelsById.entries
@@ -50,4 +55,15 @@ internal fun validatedDataModelRegistry(
         dataModelsById = dataModelsById,
         dataModelIdsByString = dataModelsById.entries.associate { (id, model) -> model.Meta.name to id },
     )
+}
+
+/** Version-only checks still need to detect changes to physical key and index descriptors. */
+fun IsRootDataModel.hasSameStorageDescriptors(stored: IsRootDataModel): Boolean =
+    Meta.keyDefinition.referenceStorageByteArray == stored.Meta.keyDefinition.referenceStorageByteArray &&
+        Meta.indexes.orEmpty().map { it.referenceStorageByteArray }.toSet() ==
+            stored.Meta.indexes.orEmpty().map { it.referenceStorageByteArray }.toSet()
+
+fun IsRootDataModel.retiredSecondaryIndexesFrom(stored: IsRootDataModel): List<IsIndexable> {
+    val descriptors = Meta.indexes.orEmpty().mapTo(mutableSetOf()) { it.referenceStorageByteArray }
+    return stored.Meta.indexes.orEmpty().filter { it.referenceStorageByteArray !in descriptors }
 }

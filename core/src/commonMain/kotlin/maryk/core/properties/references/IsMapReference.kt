@@ -4,10 +4,8 @@ import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.wrapper.IsMapDefinitionWrapper
 import maryk.core.properties.references.ReferenceType.MAP
-import maryk.core.protobuf.ProtoBuf
 import maryk.core.values.AbstractValues
 import maryk.lib.exceptions.ParseException
 
@@ -79,48 +77,8 @@ interface IsMapReference<K : Any, V : Any, CX : IsPropertyContext, D: IsMapDefin
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    override fun getEmbeddedRef(
-        reader: () -> Byte,
-        context: IsPropertyContext?
-    ): IsPropertyReference<*, IsPropertyDefinition<*>, *> {
-        val protoKey = ProtoBuf.readReferenceKey(reader)
-        val index = protoKey.tag
-        return when (index) {
-            0u -> MapValueReference(
-                this.propertyDefinition.definition.keyDefinition.readTransportBytes(
-                    ProtoBuf.getLength(protoKey.wireType, reader),
-                    reader,
-                    context as CX?
-                ),
-                this.propertyDefinition.definition,
-                this
-            )
-            1u -> MapKeyReference(
-                this.propertyDefinition.definition.keyDefinition.readTransportBytes(
-                    ProtoBuf.getLength(protoKey.wireType, reader),
-                    reader,
-                    context as CX?
-                ),
-                this.propertyDefinition.definition,
-                this
-            )
-            2u -> MapAnyValueReference(
-                this.propertyDefinition.definition,
-                this
-            )
-            3u -> IncMapAddIndexReference(
-                initIntByVar(reader),
-                this.propertyDefinition.definition,
-                this
-            )
-            4u -> MapAnyKeyReference(
-                this.propertyDefinition.definition,
-                this
-            )
-            else -> throw ParseException("Unknown Key reference type ${protoKey.tag}")
-        }
-    }
+    override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?): AnyPropertyReference =
+        requireNotNull(readCollectionReference(reader, context, propertyDefinition.definition))
 
     override fun getEmbeddedStorageRef(
         reader: () -> Byte,

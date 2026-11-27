@@ -3,6 +3,7 @@ package maryk.datastore.shared.updates
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.IsChange
+import maryk.core.query.changes.withStoredValues
 import maryk.core.values.Values
 import maryk.core.values.copyWithOwnedValues
 
@@ -18,8 +19,13 @@ sealed class Update<DM: IsRootDataModel>(
         version: ULong,
         values: Values<DM>,
         val isDeleted: Boolean,
+        val firstVersion: ULong,
     ): Update<DM>(dataModel, key, version) {
-        val values = values.copyWithOwnedValues()
+        init { require(firstVersion <= version) }
+        val values = values.withStoredValues().copyWithOwnedValues()
+
+        constructor(dataModel: DM, key: Key<DM>, version: ULong, values: Values<DM>, isDeleted: Boolean) :
+            this(dataModel, key, version, values, isDeleted, version)
 
         constructor(
             dataModel: DM,

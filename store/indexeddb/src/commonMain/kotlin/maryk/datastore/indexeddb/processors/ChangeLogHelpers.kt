@@ -1,17 +1,19 @@
 package maryk.datastore.indexeddb.processors
 
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.migration.readLegacyTransportStorage
 import maryk.core.exceptions.StorageException
 import maryk.core.models.key
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.types.Key
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.IsChange
+import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
+import maryk.core.query.changes.decodeStoredChange
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
@@ -20,13 +22,18 @@ import maryk.datastore.indexeddb.IndexedDbSensitiveFieldSupport
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.shared.rethrowIfFatal
 
+internal fun VersionedChanges.checkCreationRevision(key: Key<*>, creationVersion: ULong) {
+    if ((ObjectCreate in changes) != (version == creationVersion)) {
+        throw StorageException("IndexedDB change kind conflicts with the retained lifetime for $key at version $version")
+    }
+}
 
 
 internal fun <DM : IsRootDataModel> encodeVersionedChange(
     dataModel: DM,
     change: DataObjectVersionedChange<DM>,
 ): ByteArray {
-    val requestContext = requireNotNull(DataObjectVersionedChange.Serializer.transformContext(requestContextFor(dataModel)))
+    val requestContext = changeLogContext(dataModel)
     val cache = WriteCache()
     val byteLength = DataObjectVersionedChange.Serializer.calculateObjectProtoBufLength(change, cache, requestContext)
     val bytes = ByteArray(byteLength)
@@ -38,14 +45,20 @@ internal fun <DM : IsRootDataModel> encodeVersionedChange(
 internal fun <DM : IsRootDataModel> decodeVersionedChange(
     dataModel: DM,
     bytes: ByteArray,
-    legacyValueStorage: Boolean = false,
+): DataObjectVersionedChange<DM> = decodeVersionedChange(bytes, changeLogContext(dataModel))
+
+internal fun <DM : IsRootDataModel> decodeVersionedChange(
+    bytes: ByteArray,
+    requestContext: RequestContext,
 ): DataObjectVersionedChange<DM> {
-    val requestContext = requireNotNull(DataObjectVersionedChange.Serializer.transformContext(requestContextFor(dataModel)))
     var index = 0
     @Suppress("UNCHECKED_CAST")
-    val read = { DataObjectVersionedChange.Serializer.readProtoBuf(bytes.size, { bytes[index++] }, requestContext).toDataObject() as DataObjectVersionedChange<DM> }
-    return if (legacyValueStorage) requestContext.readLegacyTransportStorage(read) else read()
+    return DataObjectVersionedChange.Serializer.readProtoBuf(bytes.size, { bytes[index++] }, requestContext)
+        .toDataObject() as DataObjectVersionedChange<DM>
 }
+
+internal fun changeLogContext(dataModel: IsRootDataModel) =
+    requireNotNull(DataObjectVersionedChange.Serializer.transformContext(requestContextFor(dataModel)))
 
 /** Stored log rows represent exactly one revision of their key and version. */
 internal fun <DM : IsRootDataModel> decodeStoredVersionedChange(
@@ -54,7 +67,7 @@ internal fun <DM : IsRootDataModel> decodeStoredVersionedChange(
     keyBytes: ByteArray,
     version: ULong,
 ): DataObjectVersionedChange<DM> {
-    val decoded = decodeVersionedChange(dataModel, bytes)
+    val decoded = dataModel.decodeStoredChange(bytes, changeLogContext(dataModel))
     if (!decoded.key.bytes.contentEquals(keyBytes) || decoded.changes.singleOrNull()?.version != version) {
         throw StorageException("Stored IndexedDB history payload does not match its record key and version")
     }
@@ -84,6 +97,8 @@ internal fun MutableList<IndexedDbWriteOperation>.delete(
     add(IndexedDbWriteOperation.Delete(storeName, key))
 }
 
+internal class ChangeHistoryEncodingException(message: String, cause: Throwable) : IllegalStateException(message, cause)
+
 internal suspend fun <DM : IsRootDataModel> MutableList<IndexedDbWriteOperation>.addChangeLog(
     dataModel: DM,
     modelId: UInt,
@@ -92,9 +107,28 @@ internal suspend fun <DM : IsRootDataModel> MutableList<IndexedDbWriteOperation>
     keyBytes: ByteArray,
     version: ULong,
     changes: List<IsChange>,
+    retainWatermark: Boolean = false,
+    allowCreationSnapshotFallback: Boolean = false,
 ): ByteArray? {
-    if (changes.isEmpty()) return null
+    if (changes.isEmpty() && !retainWatermark) return null
 
+    val encoded = encodeChangeLogPayload(dataModel, modelId, sensitiveFields, keyBytes, version, changes, allowCreationSnapshotFallback)
+    put(
+        storeName = changeStoreName,
+        key = createChangeLogRowKey(keyBytes, version),
+        value = encoded,
+    )
+    return encoded
+}
+internal suspend fun <DM : IsRootDataModel> encodeChangeLogPayload(
+    dataModel: DM,
+    modelId: UInt,
+    sensitiveFields: IndexedDbSensitiveFieldSupport,
+    keyBytes: ByteArray,
+    version: ULong,
+    changes: List<IsChange>,
+    allowCreationSnapshotFallback: Boolean = false,
+): ByteArray {
     val versionedChange = DataObjectVersionedChange(
         key = dataModel.key(keyBytes),
         changes = listOf(
@@ -109,20 +143,20 @@ internal suspend fun <DM : IsRootDataModel> MutableList<IndexedDbWriteOperation>
         encodeVersionedChange(dataModel, versionedChange)
     } catch (e: Throwable) {
         e.rethrowIfFatal()
+        if (!allowCreationSnapshotFallback) {
+            throw ChangeHistoryEncodingException(
+                "Cannot serialize IndexedDB change history for ${dataModel.Meta.name} at version $version",
+                e,
+            )
+        }
         unserializableChangeLogMarker
     }
-    val encoded = if (plainEncoded.isUnserializableChangeLogMarker()) {
+    return if (plainEncoded.isUnserializableChangeLogMarker()) {
         plainEncoded
     } else {
         sensitiveFields.encryptChangeLogPayload(modelId, keyBytes, version, plainEncoded)
     }
 
-    put(
-        storeName = changeStoreName,
-        key = createChangeLogRowKey(keyBytes, version),
-        value = encoded,
-    )
-    return encoded
 }
 
 internal fun MutableList<IndexedDbWriteOperation>.addHistoricSnapshot(

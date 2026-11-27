@@ -1,26 +1,22 @@
 package maryk.datastore.rocksdb.model
 
-import maryk.core.definitions.Definitions
 import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.core.models.RootDataModel
-import maryk.core.models.migration.StorageFormat
-import maryk.core.models.migration.readLegacyTransportStorage
-import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.DefinitionsConversionContext
-import maryk.core.query.StorageDefinitionsConversionContext
 import maryk.datastore.rocksdb.RocksDBBlockCache
 import maryk.datastore.rocksdb.TableType
 import maryk.datastore.rocksdb.metadata.readMetaFile
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.StoredModelDefinitionsContext
+import maryk.datastore.shared.StoredModelDefinitionBytes
 import maryk.datastore.shared.loadStoredModelDefinitions
+import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
 import maryk.rocksdb.ColumnFamilyDescriptor
 import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.DBOptions
 import maryk.rocksdb.Options
 import maryk.rocksdb.RocksDB
-import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.withSnapshot
 import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.openRocksDB
@@ -75,6 +71,7 @@ fun readStoredModelDefinitionsFromPath(
         }
 
         try {
+            decodeStorageFormat(db.get(StorageFormatMetadataKey), db.get(StorageFormatUpgradeStateKey))
             val storedNamesById = metas.mapValues { it.value.name }
 
             val conversionContext = StoredModelDefinitionsContext()
@@ -110,48 +107,13 @@ fun readStoredModelDefinition(
     modelColumnFamily: ColumnFamilyHandle,
     conversionContext: DefinitionsConversionContext,
 ): RootDataModel<*>? = rocksDB.withSnapshot { readOptions ->
-    val legacyTransport = decodeStorageFormat(rocksDB.get(readOptions, StorageFormatMetadataKey)) == StorageFormat.LEGACY &&
-        decodeStorageFormat(rocksDB.get(modelColumnFamily, readOptions, modelStorageFormatKey)) == StorageFormat.LEGACY
-    // Each persisted pair is self-contained. In particular, recursive dependencies must
-    // resolve within this pair, even when another retained root uses the same names.
-    val sourceContext = (conversionContext as? StoredModelDefinitionsContext)?.newSourcePairContext()
-        ?: StorageDefinitionsConversionContext()
-    val model = if (legacyTransport) sourceContext.readLegacyTransportStorage {
-        readStoredModelDefinitionPayload(rocksDB, modelColumnFamily, sourceContext, readOptions)
-    } else readStoredModelDefinitionPayload(rocksDB, modelColumnFamily, sourceContext, readOptions)
-    conversionContext.dataModels.putAll(sourceContext.dataModels)
-    conversionContext.enums.putAll(sourceContext.enums)
-    conversionContext.typeEnums.putAll(sourceContext.typeEnums)
-    if (model != null) (conversionContext as? StoredModelDefinitionsContext)?.registerSourceRoot(model)
-    model
-}
-
-private fun readStoredModelDefinitionPayload(
-    rocksDB: RocksDB,
-    modelColumnFamily: ColumnFamilyHandle,
-    conversionContext: DefinitionsConversionContext,
-    readOptions: ReadOptions,
-): RootDataModel<*>? {
     val storedDefinitions = rocksDB.multiGetAsList(
         readOptions,
         listOf(modelColumnFamily, modelColumnFamily),
         listOf(modelDependentsDefinitionKey, modelDefinitionKey)
     )
-    storedDefinitions[0]?.let { dependentBytes ->
-        var readIndex = 0
-        Definitions.Serializer
-            .readProtoBuf(dependentBytes.size, { dependentBytes[readIndex++] }, conversionContext)
-            .toDataObject()
-    }
-
-    val modelBytes = storedDefinitions[1] ?: return null
-
-    var readIndex = 0
-    val storedDataModel = RootDataModel.Model.Serializer
-        .readProtoBuf(modelBytes.size, { modelBytes[readIndex++] }, conversionContext)
-        .toDataObject()
-
-    conversionContext.dataModels[storedDataModel.Meta.name] = DataModelReference(storedDataModel)
-
-    return storedDataModel
+    val modelBytes = storedDefinitions[1] ?: return@withSnapshot null
+    val schemaStamp = rocksDB.get(modelColumnFamily, readOptions, modelStorageFormatKey)
+    val storeFormat = decodeStorageFormat(rocksDB.get(readOptions, StorageFormatMetadataKey), rocksDB.get(readOptions, StorageFormatUpgradeStateKey))
+    StoredModelDefinitionBytes(modelBytes, storedDefinitions[0]).decode(conversionContext, schemaStamp, storeFormat)
 }

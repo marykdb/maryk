@@ -24,7 +24,6 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.ProcessResponse
-import maryk.core.values.copyWithOwnedValues
 
 /** Explicit capability for atomic replay; decorators can forward it independently of ordinary replication. */
 interface VersionedRestoreDataStore {
@@ -47,6 +46,25 @@ class RestoreVersionRequest private constructor(
     // A staged payload can retain its measurement until its mutable graph is exposed.
     val updates get() = ownedUpdates.also { payloadBytes.value = EXPOSED_PAYLOAD_BYTES }
 
+    /** Freeze the payload before size checks or backend replay can suspend. */
+    internal fun snapshotForSubmission(): RestoreVersionRequest {
+        val submitted = RestoreVersionRequest(ownedUpdates, stateBaseline, staged = true)
+        if (submitted.ownedTargets != ownedTargets || submitted.version != version) {
+            throw RequestException("Restore record identities and version must match the original version group")
+        }
+        val knownBytes = payloadBytes.value
+        if (knownBytes != EXPOSED_PAYLOAD_BYTES) {
+            submitted.payloadBytes.value = knownBytes
+            submitted.stagedByteUpperBound = stagedByteUpperBound
+        }
+        submitted.stateCreationVersions = stateCreationVersions.toMap()
+        submitted.stateAllocations = stateAllocations.mapValues { (_, maxima) -> maxima.toMap() }
+        submitted.historyAllocations = historyAllocations.mapValues { (_, records) ->
+            records.mapValues { (_, allocation) -> allocation.copy(maxima = allocation.maxima.toMap()) }
+        }
+        return submitted
+    }
+
     internal fun fitsSerializedUpdateLimit(limit: Long): Boolean =
         (payloadBytes.value != EXPOSED_PAYLOAD_BYTES && stagedByteUpperBound <= limit) || serializedUpdateSize() <= limit
 
@@ -64,6 +82,7 @@ class RestoreVersionRequest private constructor(
     /** Fresh authorization metadata; no mutable payload operands escape through this view. */
     fun requiredRequestTypes(): Map<IsRootDataModel, Set<RequestType>> = ownedUpdates.associate { response ->
         val types = mutableSetOf<RequestType>()
+        if (response.dataModel in historyAllocations) types += RequestType.Change
         for (record in (response.update as InitialChangesUpdate).changes) {
             for (version in record.changes) types += changeRequestTypes(version.changes)
         }
@@ -77,7 +96,8 @@ class RestoreVersionRequest private constructor(
         for (response in ownedUpdates) {
             val update = response.update as? InitialChangesUpdate
                 ?: throw RequestException("Restore requires versioned record changes")
-            requireSafeUpdateVersion(update.version)
+            // The envelope carries an exclusive snapshot boundary. Only its
+            // record and allocation revisions become datastore mutations.
             if (modelNames != null && !modelNames.add(response.dataModel.Meta.name)) throw RequestException("Duplicate restore model groups")
             val records = update.changes
             if (records.isEmpty()) throw RequestException("Restore requires one version per record in a group")
@@ -101,6 +121,23 @@ class RestoreVersionRequest private constructor(
 
     var stateAllocations: Map<Key<IsRootDataModel>, StateBackupAllocations> = emptyMap()
         private set
+
+    var historyAllocations: Map<IsRootDataModel, Map<Key<IsRootDataModel>, HistoryRestoreAllocation>> = emptyMap()
+        private set
+
+    internal fun setHistoryAllocations(allocations: Map<IsRootDataModel, Map<Key<IsRootDataModel>, HistoryRestoreAllocation>>) {
+        if (stateBaseline || !targets.keys.containsAll(allocations.keys)) throw RequestException("Allocation metadata must belong to a history restore record")
+        historyAllocations = allocations.mapValues { (model, records) ->
+            val maxima = snapshotStateAllocationRecords(model, targets.getValue(model).toSet(), records.mapValues { it.value.maxima })
+            records.mapValues { (key, allocation) ->
+                requireSafeUpdateVersion(allocation.creationVersion)
+                if (allocation.creationVersion > version || allocation.maxima.isEmpty()) {
+                    throw RequestException("Invalid history allocation lifetime")
+                }
+                allocation.copy(maxima = maxima.getValue(key))
+            }
+        }
+    }
 
     companion object {
         private const val UNKNOWN_PAYLOAD_BYTES = -1L
@@ -132,7 +169,7 @@ class RestoreVersionRequest private constructor(
             }
             return RestoreVersionRequest(listOf(UpdateResponse(model, InitialChangesUpdate(version + 1uL, changes))), true).also { request ->
                 request.stateAllocations = detachedAllocations
-                request.stateCreationVersions = records.associate { Key<IsRootDataModel>(it.key.bytes.copyOf()) to it.firstVersion }
+                request.stateCreationVersions = records.associate { it.key to it.firstVersion }
             }
         }
     }
@@ -141,9 +178,10 @@ class RestoreVersionRequest private constructor(
     val version = ownedUpdates.maxOf { (it.update as InitialChangesUpdate).changes.maxOf { record -> record.changes.single().version } }
     internal val stateChangeVersions get() = ownedUpdates.flatMap { (it.update as InitialChangesUpdate).changes }
         .associate { it.key to it.changes.single().version }
-    val targets = ownedUpdates.associate { update ->
+    private val ownedTargets = ownedUpdates.associate { update ->
         update.dataModel to (update.update as InitialChangesUpdate).changes.map { it.key }
     }
+    val targets get() = ownedTargets.mapValues { (_, keys) -> keys.toList() }
 }
 
 /** Staging has already performed codec validation; each request still owns its containers. */
@@ -152,12 +190,8 @@ private fun copyStagedRestoreUpdates(updates: List<UpdateResponse<IsRootDataMode
         throw RequestException("Restore version group exceeds mutation limit")
     }
     return updates.map { response ->
-        val update = response.update as? InitialChangesUpdate ?: throw RequestException("Restore requires versioned record changes")
-        UpdateResponse(response.dataModel, InitialChangesUpdate(update.version, update.changes.map { record ->
-            record.copy(changes = record.changes.map { version ->
-                version.copy(changes = version.changes.map { it.copyWithOwnedValues() })
-            })
-        }))
+        if (response.update !is InitialChangesUpdate) throw RequestException("Restore requires versioned record changes")
+        response.snapshotMutationInput()
     }
 }
 
@@ -196,13 +230,34 @@ suspend fun applyRestoreVersion(
     apply: suspend (UpdateResponse<IsRootDataModel>) -> ProcessResponse<IsRootDataModel>,
     installUnique: suspend (List<RestoreUniqueClaim>) -> Unit,
 ) {
+    require(request.historyAllocations.isEmpty()) { "This restore backend must install history allocation metadata" }
+    applyRestoreVersion(request, read, clearUnique, apply, installUnique, installHistoryAllocations = {})
+}
+
+suspend fun applyRestoreVersion(
+    request: RestoreVersionRequest,
+    read: suspend (IsRootDataModel, Key<IsRootDataModel>) -> ValuesWithMetaData<IsRootDataModel>?,
+    clearUnique: suspend (List<RestoreUniqueClaim>) -> Unit,
+    apply: suspend (UpdateResponse<IsRootDataModel>) -> ProcessResponse<IsRootDataModel>,
+    installUnique: suspend (List<RestoreUniqueClaim>) -> Unit,
+    installHistoryAllocations: suspend (Map<IsRootDataModel, Map<Key<IsRootDataModel>, HistoryRestoreAllocation>>) -> Unit,
+) {
     val uniqueModels = request.targets.keys.filterTo(mutableSetOf()) { it.mayContainUniqueValues() }
     val active = mutableMapOf<IsRootDataModel, List<Key<IsRootDataModel>>>()
     val before = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
+    val creationsToVerify = mutableListOf<Pair<IsRootDataModel, Key<IsRootDataModel>>>()
     for ((model, keys) in request.targets) {
         active[model] = keys.filter { key ->
             val record = read(model, key)
+            val allocation = request.historyAllocations[model]?.get(key)
+            if (allocation != null && record != null && record.firstVersion != allocation.creationVersion) {
+                if (request.version > record.lastVersion) throw RequestException("History restore conflicts with another record lifetime")
+                return@filter false
+            }
             if (request.stateCreationVersions.isNotEmpty() && record != null) throw RequestException("State import cannot overwrite an existing record")
+            if (record == null && model !in uniqueModels && request.stateCreationVersions.isEmpty()) {
+                creationsToVerify += model to key
+            }
             (record == null || record.lastVersion < request.version).also { include ->
                 if (include && record != null && model in uniqueModels) before += record
             }
@@ -232,12 +287,31 @@ suspend fun applyRestoreVersion(
             throw RequestException("Could not restore version ${request.version}: ${response.statuses.joinToString()}")
         }
     }
+    // Replication may acknowledge a stale creation suppressed by a hard-delete tombstone.
+    for ((model, key) in creationsToVerify) {
+        if (read(model, key) == null) throw RequestException("History restore did not install record ${model.Meta.name}/$key")
+    }
+    if (request.historyAllocations.isNotEmpty()) {
+        val eligible = request.historyAllocations.mapValues { (model, records) ->
+            val activeKeys = active.getValue(model).toSet()
+            records.filterKeys { it in activeKeys }.also { entries ->
+                for ((key, allocation) in entries) {
+                    if (read(model, key)?.firstVersion != allocation.creationVersion) {
+                        throw RequestException("History allocation does not match the restored record lifetime")
+                    }
+                }
+            }
+        }
+        installHistoryAllocations(eligible)
+    }
     if (uniqueModels.isEmpty() && request.stateCreationVersions.isEmpty()) return
 
     val after = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
     for ((model, keys) in active) {
         if (model !in uniqueModels && request.stateCreationVersions.isEmpty()) continue
-        for (key in keys) read(model, key)?.let { after += it }
+        for (key in keys) {
+            after += read(model, key) ?: throw RequestException("Restore did not install record ${model.Meta.name}/$key")
+        }
     }
     if (request.stateCreationVersions.isNotEmpty()) {
         val expectedStateVersions = request.stateChangeVersions
@@ -266,6 +340,9 @@ fun validateRestoreVersion(request: RestoreVersionRequest, capabilities: AtomicC
     val allocationBytes = request.stateCreationVersions.keys.sumOf { key ->
         8L + key.size + stateAllocationBytes(request.stateAllocations[key].orEmpty())
     }
-    val remainingBytes = capabilities.maxRequestBytes.toLong() - allocationBytes
+    val historyBytes = request.historyAllocations.values.sumOf { records ->
+        records.entries.sumOf { (key, allocation) -> historyRestoreAllocationBytes(key, allocation) }
+    }
+    val remainingBytes = capabilities.maxRequestBytes.toLong() - allocationBytes - historyBytes
     if (remainingBytes < 0 || !request.fitsSerializedUpdateLimit(remainingBytes)) throw RequestException("Restore version group exceeds byte limit")
 }

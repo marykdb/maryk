@@ -1,7 +1,6 @@
 package maryk.core.properties.definitions.index
 
 import maryk.core.properties.types.GeoBounds
-import kotlin.math.floor
 
 const val MAX_GEOHASH_COVER_CELLS = 256
 
@@ -20,11 +19,9 @@ fun GeoHash.coveringPrefixes(
     while (precision >= 8) {
         val latitudeBits = precision / 2
         val longitudeBits = precision - latitudeBits
-        val latitudeCells = 1L shl latitudeBits
-        val longitudeCells = 1L shl longitudeBits
-        val southIndex = coordinateIndex(bounds.south, -90.0, 90.0, latitudeCells)
-        val northIndex = coordinateIndex(bounds.north, -90.0, 90.0, latitudeCells)
-        val longitudeRanges = longitudeRanges(bounds.west, bounds.east, longitudeCells)
+        val southIndex = coordinateIndex(bounds.south, -90.0, 90.0, latitudeBits)
+        val northIndex = coordinateIndex(bounds.north, -90.0, 90.0, latitudeBits)
+        val longitudeRanges = longitudeRanges(bounds.west, bounds.east, longitudeBits)
         val count = longitudeRanges.sumOf { it.last - it.first + 1 } *
             (northIndex - southIndex + 1)
 
@@ -44,21 +41,33 @@ fun GeoHash.coveringPrefixes(
     return emptyList()
 }
 
-private fun longitudeRanges(west: Double, east: Double, cellCount: Long): List<LongRange> {
-    val westIndex = coordinateIndex(west, -180.0, 180.0, cellCount)
-    val eastIndex = coordinateIndex(east, -180.0, 180.0, cellCount)
+private fun longitudeRanges(west: Double, east: Double, bits: Int): List<LongRange> {
+    val westIndex = coordinateIndex(west, -180.0, 180.0, bits)
+    val eastIndex = coordinateIndex(east, -180.0, 180.0, bits)
     return if (west <= east) {
         listOf(westIndex..eastIndex)
     } else {
-        listOf(westIndex until cellCount, 0L..eastIndex)
+        listOf(westIndex until (1L shl bits), 0L..eastIndex)
     }
 }
 
-private fun coordinateIndex(value: Double, minimum: Double, maximum: Double, cellCount: Long): Long {
+private fun coordinateIndex(value: Double, minimum: Double, maximum: Double, bits: Int): Long {
     require(value.isFinite() && value in minimum..maximum) { "Coordinate is outside its valid bounds" }
-    if (value == maximum) return cellCount - 1
-    return floor((value - minimum) / (maximum - minimum) * cellCount).toLong()
-        .coerceIn(0, cellCount - 1)
+    // Match GeoPoint.geoHashBits at splits, where scaling and flooring can round across the boundary.
+    var lower = minimum
+    var upper = maximum
+    var index = 0L
+    repeat(bits) {
+        val middle = (lower + upper) / 2
+        index = index shl 1
+        if (value >= middle) {
+            index++
+            lower = middle
+        } else {
+            upper = middle
+        }
+    }
+    return index
 }
 
 private fun interleave(

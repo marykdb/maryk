@@ -44,6 +44,7 @@ class DataStoreScanChangesTest(
         "executeScanChangesOnAscendingIndexRequest" to ::executeScanChangesOnAscendingIndexRequest,
         "executeScanChangesOnDescendingIndexRequest" to ::executeScanChangesOnDescendingIndexRequest,
         "executeScanChangesRequestWithLimit" to ::executeScanChangesRequestWithLimit,
+        "executeScanChangesLimitCountsRecordsInWindow" to ::executeScanChangesLimitCountsRecordsInWindow,
         "executeScanChangesRequestWithToVersion" to ::executeScanChangesRequestWithToVersion,
         "executeScanChangesOnIndexRequestWithToVersion" to ::executeScanChangesOnIndexRequestWithToVersion,
         "executeScanChangesRequestWithFromVersion" to ::executeScanChangesRequestWithFromVersion,
@@ -243,6 +244,29 @@ class DataStoreScanChangesTest(
                 it.changes
             }
             expect(keys[2]) { it.key }
+        }
+    }
+
+    private suspend fun executeScanChangesLimitCountsRecordsInWindow() {
+        val change = Change(Log.ref { message } with "Updated within the scan window")
+        val version = assertStatusIs<ChangeSuccess<Log>>(
+            dataStore.execute(Log.change(keys[1].change(change))).statuses.single()
+        ).version
+        val upperBounds = if (dataStore.keepAllVersions) listOf(null, version) else listOf(null)
+        for (toVersion in upperBounds) {
+            for (order in listOf(null, Log.ref { severity }.ascending())) {
+                val result = dataStore.execute(
+                    Log.scanChanges(
+                        startKey = keys[2],
+                        order = order,
+                        fromVersion = version,
+                        toVersion = toVersion,
+                        limit = 1u,
+                    )
+                ).changes.single()
+                assertEquals(keys[1], result.key)
+                assertEquals(listOf(VersionedChanges(version, listOf(change))), result.changes)
+            }
         }
     }
 

@@ -29,6 +29,7 @@ import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
+import maryk.core.properties.definitions.canonicalStoredMember
 import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.exceptions.AlreadySetException
@@ -100,6 +101,7 @@ import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.hasActiveStoredType
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.diffIndexValues
+import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.updates.FlowUpdateEmitter
 import maryk.datastore.shared.updates.Update
@@ -224,9 +226,6 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
             changes.filterIsInstance<Change>().flatMap { change -> change.referenceValuePairs.map { it.reference } },
             wasSoftDeleted,
         )
-        val oldIndexValues = indexesToMaintain?.map {
-            it.toStorageByteArraysForIndex(objectToChange, objectToChange.key.bytes)
-        }
 
         for (change in changes) {
             try {
@@ -568,11 +567,7 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                             val originalList = getList(newValueList, listChange.reference)
                             val list = originalList?.toMutableList() ?: mutableListOf()
                             val originalCount = list.size
-                            listChange.deleteValues?.let {
-                                for (deleteValue in it) {
-                                    list.remove(deleteValue)
-                                }
-                            }
+                            listChange.removeFrom(list)
                             listChange.addValuesAtIndex?.let {
                                 for ((index, value) in it) {
                                     list.add(index.toListIndex(), value)
@@ -630,17 +625,20 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                                         val setItemRef = setDefinition.itemRef(value, setReference as CanContainSetItemReference<*, *, *>)
                                         try {
                                             setDefinition.valueDefinition.validateValueWithRef(null, value) { setItemRef }
-                                            setValue(
+                                            val qualifier = setItemRef.toStorageByteArray()
+                                            val index = newValueList.binarySearch { it.reference compareTo qualifier }
+                                            if (getValueAtIndex<Any>(newValueList, index) != null) continue
+                                            if (finalSetPresent) throw AlreadySetException(setReference)
+                                            setValueAtIndex(
                                                 newValueList,
-                                                setItemRef,
-                                                value,
-                                                version
-                                            ) { _, prevValue ->
-                                                if (prevValue == null) {
-                                                    if (finalSetPresent) throw AlreadySetException(setReference)
-                                                    countChange++
-                                                }
-                                            }.also(setChanged)
+                                                index,
+                                                qualifier,
+                                                canonicalStoredValue(setItemRef.propertyDefinition, setDefinition.canonicalStoredMember(value), setItemRef),
+                                                version,
+                                                keepAllVersions,
+                                            )
+                                            countChange++
+                                            setChanged(true)
                                         } catch (e: ValidationException) {
                                             addException(e)
                                         }
@@ -758,8 +756,31 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
         if (!isChanged) {
             if (advanceVersionOnNoOp && version > objectToChange.lastVersion) {
                 objectToChange.lastVersion = version
+                if (keepAllVersions) {
+                    objectToChange.replayWatermarks = objectToChange.replayWatermarks + version.timestamp
+                }
+                if (dataStore.keepUpdateHistoryIndex) {
+                    dataStore.addToUpdateHistory(version, objectToChange.key.bytes)
+                }
+                updateSharedFlow(Update.Change(dataModel, objectToChange.key, version.timestamp, emptyList()))
             }
             return ChangeSuccess(objectToChange.lastVersion.timestamp, outChanges)
+        }
+
+        val validateNestedKey = dataModel.Meta.keyDefinition.captureNestedKeyParts { objectToChange }
+        if (validateNestedKey != null) {
+            validateNestedKey(objectToChange.copy(values = newValueList))?.let { return ValidationFail(it) }
+        }
+
+        // A model-defined index may fail. Encode both sides before publishing any mutation.
+        val indexDifferences = indexesToMaintain?.takeIf { it.isNotEmpty() }?.let { indexes ->
+            val staged = objectToChange.copy(values = newValueList)
+            val recordKey = objectToChange.key.bytes
+            indexes.map { index ->
+                val before = if (wasSoftDeleted) emptyList() else index.toStorageByteArraysForIndex(objectToChange, recordKey)
+                val after = if (isSoftDeleted) emptyList() else index.toStorageByteArraysForIndex(staged, recordKey)
+                index.referenceStorageByteArray to diffIndexValues(before, after)
+            }
         }
 
         if (version > objectToChange.lastVersion) {
@@ -789,31 +810,25 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
         objectToChange.values = newValueList
 
         // Process indexes
-        indexesToMaintain?.forEachIndexed { index, it ->
+        indexDifferences?.forEach { (reference, difference) ->
             if (indexUpdates == null) {
                 indexUpdates = mutableListOf()
             }
-
-            val oldValues = if (wasSoftDeleted) emptyList() else oldIndexValues?.get(index).orEmpty()
-            val newValues = if (isSoftDeleted) emptyList() else {
-                it.toStorageByteArraysForIndex(objectToChange, objectToChange.key.bytes)
-            }
-
-            (val removed, val added) = diffIndexValues(oldValues, newValues)
+            (val removed, val added) = difference
 
             if (removed.size == 1 && added.size == 1) {
                 val oldValue = removed.first()
                 val newValue = added.first()
-                dataStore.addToIndex(objectToChange, it.referenceStorageByteArray.bytes, newValue, version, oldValue)
-                indexUpdates.add(IndexUpdate(it.referenceStorageByteArray, Bytes(newValue), Bytes(oldValue)))
+                dataStore.addToIndex(objectToChange, reference.bytes, newValue, version, oldValue)
+                indexUpdates.add(IndexUpdate(reference, Bytes(newValue), Bytes(oldValue)))
             } else {
                 removed.forEach { oldValue ->
-                    dataStore.removeFromIndex(objectToChange, it.referenceStorageByteArray.bytes, version, oldValue)
-                    indexUpdates.add(IndexDelete(it.referenceStorageByteArray, Bytes(oldValue)))
+                    dataStore.removeFromIndex(objectToChange, reference.bytes, version, oldValue)
+                    indexUpdates.add(IndexDelete(reference, Bytes(oldValue)))
                 }
                 added.forEach { newValue ->
-                    dataStore.addToIndex(objectToChange, it.referenceStorageByteArray.bytes, newValue, version)
-                    indexUpdates.add(IndexUpdate(it.referenceStorageByteArray, Bytes(newValue), null))
+                    dataStore.addToIndex(objectToChange, reference.bytes, newValue, version)
+                    indexUpdates.add(IndexUpdate(reference, Bytes(newValue), null))
                 }
             }
         }

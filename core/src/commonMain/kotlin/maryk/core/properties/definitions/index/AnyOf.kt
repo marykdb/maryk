@@ -113,7 +113,7 @@ data class AnyOf(
                 )
             ),
             toSerializable = { value ->
-                TypedValue(value.indexKeyPartType, value)
+                TypedValue(value.descriptorKeyPartType, value)
             },
             fromSerializable = { it.toStringIndexablePropertyReference() }
         )

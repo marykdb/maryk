@@ -54,6 +54,7 @@ class DataStoreProcessUpdateTest(
         "executeProcessAddInChangeRequest" to ::executeProcessAddInChangeRequest,
         "executeProcessRemovalRequest" to ::executeProcessRemovalRequest,
         "executeProcessInitialChangesRequest" to ::executeProcessInitialChangesRequest,
+        "rejectWrongWidthReplicationKeysBeforeApplyingChanges" to ::rejectWrongWidthReplicationKeysBeforeApplyingChanges,
         "rejectInitialChangesAboveEnvelopeVersion" to ::rejectInitialChangesAboveEnvelopeVersion,
         "rejectUnorderedInitialChangesBeforeApplyingPrefix" to ::rejectUnorderedInitialChangesBeforeApplyingPrefix,
         "failOnInitialValuesRequest" to ::failOnInitialValuesUpdateRequest,
@@ -352,7 +353,7 @@ class DataStoreProcessUpdateTest(
                     firstVersion = 1234uL,
                     insertionIndex = 1,
                     isDeleted = false,
-                    values = logs[0]
+                    values = logs[1]
                 )
             )
         )
@@ -389,12 +390,13 @@ class DataStoreProcessUpdateTest(
 
     private suspend fun executeProcessDeletedCreateChangesRequest() {
         for (initial in listOf(false, true)) {
-            val key = keys[if (initial) 1 else 0]
+            val index = if (initial) 1 else 0
+            val key = keys[index]
             val changes = listOf(
                 ObjectCreate,
                 Change(Log.ref { message } with "deleted on creation"),
-                Change(Log.ref { severity } with ERROR),
-                Change(Log.ref { timestamp } with LocalDateTime(2020, 9, 5, 12, 0)),
+                Change(Log.ref { severity } with logs[index] { severity }),
+                Change(Log.ref { timestamp } with logs[index] { timestamp }),
                 ObjectSoftDeleteChange(true),
                 ObjectSoftDeleteChange(false),
                 ObjectSoftDeleteChange(true),
@@ -429,8 +431,8 @@ class DataStoreProcessUpdateTest(
                     changes = listOf(
                         ObjectCreate,
                         Change(Log.ref { message } with newMessage),
-                        Change(Log.ref { severity } with ERROR),
-                        Change(Log.ref { timestamp } with LocalDateTime(2020, 9, 5, 12, 0))
+                        Change(Log.ref { severity } with logs[2] { severity }),
+                        Change(Log.ref { timestamp } with logs[2] { timestamp })
                     )
                 )
             )
@@ -461,7 +463,7 @@ class DataStoreProcessUpdateTest(
                     firstVersion = 1234uL,
                     insertionIndex = 1,
                     isDeleted = false,
-                    values = logs[0]
+                    values = logs[3]
                 )
             )
         )
@@ -475,7 +477,7 @@ class DataStoreProcessUpdateTest(
                     firstVersion = 1234uL,
                     insertionIndex = 1,
                     isDeleted = false,
-                    values = logs[1]
+                    values = logs[4]
                 )
             )
         )
@@ -538,7 +540,7 @@ class DataStoreProcessUpdateTest(
                     firstVersion = 1234uL,
                     insertionIndex = 1,
                     isDeleted = false,
-                    values = logs[0]
+                    values = logs[5]
                 )
             )
         )
@@ -569,8 +571,8 @@ class DataStoreProcessUpdateTest(
                                 changes = listOf(
                                     ObjectCreate,
                                     Change(Log.ref { message } with newMessage),
-                                    Change(Log.ref { severity } with ERROR),
-                                    Change(Log.ref { timestamp } with LocalDateTime(2020, 9, 5, 12, 0))
+                                    Change(Log.ref { severity } with logs[6] { severity }),
+                                    Change(Log.ref { timestamp } with logs[6] { timestamp })
                                 )
                             ))
                         )
@@ -594,6 +596,33 @@ class DataStoreProcessUpdateTest(
         expect(2) { getResponse.values.size }
         expect(editedMessage) { getResponse.values[0].values { message } }
         expect(newMessage) { getResponse.values[1].values { message } }
+    }
+
+    private suspend fun rejectWrongWidthReplicationKeysBeforeApplyingChanges() {
+        val key = keys[0]
+        keysToDelete.add(key)
+        dataStore.processUpdate(UpdateResponse(Log, AdditionUpdate(key, 10uL, 10uL, 0, false, logs[0])))
+        val before = dataStore.execute(Log.get(key)).values.single()
+        val change = Change(Log.ref { message } with "must not publish")
+
+        for (width in listOf(Log.Meta.keyByteSize - 1, Log.Meta.keyByteSize + 1)) {
+            val invalid = Key<Log>(ByteArray(width))
+            val updates = listOf(
+                AdditionUpdate(invalid, 20uL, 20uL, 0, false, logs[0]),
+                ChangeUpdate(invalid, 20uL, 0, listOf(change)),
+                RemovalUpdate(invalid, 20uL, HardDelete),
+                InitialChangesUpdate(20uL, listOf(
+                    DataObjectVersionedChange(key = key, changes = listOf(VersionedChanges(20uL, listOf(change)))),
+                    DataObjectVersionedChange(key = invalid, changes = listOf(VersionedChanges(20uL, listOf(change)))),
+                )),
+            )
+            for (event in updates) {
+                val response = UpdateResponse(Log, event)
+                assertFailsWith<RequestException> { dataStore.processUpdate(response) }
+                assertFailsWith<RequestException> { dataStore.execute(response) }
+            }
+        }
+        assertEquals(before, dataStore.execute(Log.get(key)).values.single())
     }
 
     private suspend fun rejectInitialChangesAboveEnvelopeVersion() {

@@ -28,7 +28,7 @@ data class StoreMeta(
 }
 
 private const val META_FILE_NAME = "MARYK_META.yml"
-private const val CURRENT_VERSION = 2
+private const val CURRENT_VERSION = 3
 private const val MAX_META_FILE_BYTES = 4 * 1024 * 1024
 internal const val LEGACY_INDEX_KEY_FORMAT_VERSION = 1
 internal const val CURRENT_INDEX_KEY_FORMAT_VERSION = 2
@@ -93,7 +93,7 @@ fun readModelKeySizes(storePath: String): Map<UInt, Int> =
     readMetaFile(storePath).mapValues { it.value.keySize }
 
 internal fun parseStoreMeta(text: String): StoreMeta = try {
-    parseMeta(text, strict = true).also {
+    parseMeta(text).also {
         require(it.indexKeyFormatVersion <= CURRENT_INDEX_KEY_FORMAT_VERSION) {
             "Unsupported backup index key format version ${it.indexKeyFormatVersion}"
         }
@@ -104,8 +104,9 @@ internal fun parseStoreMeta(text: String): StoreMeta = try {
     throw IllegalArgumentException("Malformed backup store metadata", error)
 }
 
-private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
+private fun parseMeta(text: String): StoreMeta {
     val models = mutableMapOf<UInt, ModelMeta>()
+    val modelNames = mutableSetOf<String>()
     var indexKeyFormatVersion = LEGACY_INDEX_KEY_FORMAT_VERSION
     var metaFileVersion: Int? = null
 
@@ -116,16 +117,13 @@ private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
         currentToken = reader.nextToken()
     }
 
-    if (strict) require(currentToken is JsonToken.StartObject) { "Store metadata must be an object" }
+    require(currentToken is JsonToken.StartObject) { "Store metadata must be an object" }
     val rootFields = mutableSetOf<String>()
-    var token = currentToken
-    if (token is JsonToken.StartObject) {
-        token = reader.nextToken()
-    }
+    var token = reader.nextToken()
 
     while (token !is JsonToken.EndObject && token !is JsonToken.EndDocument) {
         if (token is JsonToken.FieldName) {
-            if (strict) require(rootFields.add(token.value!!)) { "Duplicate store metadata field: ${token.value}" }
+            require(rootFields.add(token.value!!)) { "Duplicate store metadata field: ${token.value}" }
             when (token.value) {
                 "version" -> {
                     val valueToken = reader.nextToken() as? JsonToken.Value<*>
@@ -139,24 +137,15 @@ private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
                 }
                 "models" -> {
                     var innerToken = reader.nextToken()
-                    if (strict) require(innerToken is JsonToken.StartObject) { "Store models metadata must be an object" }
-                    if (innerToken !is JsonToken.StartObject) {
-                        token = innerToken
-                        continue
-                    }
+                    require(innerToken is JsonToken.StartObject) { "Store models metadata must be an object" }
                     innerToken = reader.nextToken()
                     while (innerToken !is JsonToken.EndObject) {
                         require(innerToken !is JsonToken.EndDocument) { "Incomplete models metadata" }
                         val idField = innerToken as? JsonToken.FieldName
                         val modelId = idField?.value?.toUIntOrNull()
-                        if (strict) require(modelId != null && modelId !in models) { "Invalid or duplicate model metadata id" }
+                        require(modelId != null && modelId !in models) { "Invalid or duplicate model metadata id" }
                         var modelToken = reader.nextToken()
-                        if (strict) require(modelToken is JsonToken.StartObject) { "Model metadata must be an object" }
-                        if (modelToken !is JsonToken.StartObject) {
-                            reader.skipUntilNextField()
-                            innerToken = reader.nextToken()
-                            continue
-                        }
+                        require(modelToken is JsonToken.StartObject) { "Model metadata must be an object" }
                         var name: String? = null
                         var keySize: Int? = null
                         val modelFields = mutableSetOf<String>()
@@ -165,8 +154,8 @@ private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
                         while (modelToken !is JsonToken.EndObject) {
                             require(modelToken !is JsonToken.EndDocument) { "Incomplete model metadata" }
                             val metaField = modelToken as? JsonToken.FieldName
-                            if (strict) require(metaField != null && modelFields.add(metaField.value!!)) { "Invalid or duplicate model metadata field" }
-                            when (metaField?.value) {
+                            require(metaField != null && modelFields.add(metaField.value!!)) { "Invalid or duplicate model metadata field" }
+                            when (metaField.value) {
                                 "name" -> {
                                     val valueToken = reader.nextToken() as? JsonToken.Value<*>
                                     name = valueToken?.value as? String
@@ -184,10 +173,9 @@ private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
                             modelToken = reader.nextToken()
                         }
 
-                        if (strict) require(modelId != null && name != null && keySize != null) { "Incomplete model metadata" }
-                        if (modelId != null && name != null && keySize != null) {
-                            models[modelId] = ModelMeta(name, keySize)
-                        }
+                        require(name != null && keySize != null) { "Incomplete model metadata" }
+                        require(modelNames.add(name)) { "Duplicate store model name: $name" }
+                        models[modelId] = ModelMeta(name, keySize)
 
                         innerToken = reader.nextToken()
                     }
@@ -202,13 +190,11 @@ private fun parseMeta(text: String, strict: Boolean = false): StoreMeta {
         token = reader.nextToken()
     }
 
-    if (strict) {
-        require("models" in rootFields) { "Missing store model metadata" }
-        require(token is JsonToken.EndObject && reader.nextToken() is JsonToken.EndDocument) {
-            "Store metadata must contain exactly one complete object"
-        }
-        require(metaFileVersion == null || metaFileVersion > 0) { "Invalid store metadata version $metaFileVersion" }
+    require("models" in rootFields) { "Missing store model metadata" }
+    require(token is JsonToken.EndObject && reader.nextToken() is JsonToken.EndDocument) {
+        "Store metadata must contain exactly one complete object"
     }
+    require(metaFileVersion == null || metaFileVersion > 0) { "Invalid store metadata version $metaFileVersion" }
     require(metaFileVersion == null || metaFileVersion <= CURRENT_VERSION) {
         "Unsupported RocksDB metadata version $metaFileVersion; this Maryk version supports up to $CURRENT_VERSION"
     }

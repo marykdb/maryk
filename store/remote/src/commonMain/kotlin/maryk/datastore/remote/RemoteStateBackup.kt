@@ -77,10 +77,14 @@ internal suspend fun decodeStateRestoreBatch(models: Map<UInt, IsRootDataModel>,
 
 internal suspend fun receiveStateBackup(
     statement: HttpStatement,
+    schema: String,
     models: Map<UInt, IsRootDataModel>,
     writer: DataStoreStateBackupWriter,
 ): DataStoreStateBackupManifest = statement.execute { response ->
     requireSuccess(response, "state-backup")
+    if (response.headers[RemoteStoreProtocol.stateSchemaHeader] != schema) {
+        throw RequestException("Remote state backup schema changed; reconnect to refresh definitions")
+    }
     requireContentType(response, RemoteStoreProtocol.stateStreamContentType, "state-backup")
     val channel = response.bodyAsChannel()
     try {

@@ -2,6 +2,8 @@ package maryk.datastore.indexeddb.processors
 
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
+import maryk.core.properties.definitions.index.IsIndexable
+import maryk.core.values.IsValuesGetter
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.nextByteInSameLength
 
@@ -31,3 +33,6 @@ internal fun createIndexKeyWithPrefix(indexKeyPrefix: ByteArray, valueAndKey: By
 
 internal fun createIndexRangeEnd(indexReference: ByteArray) =
     createIndexKeyPrefix(indexReference).nextByteInSameLength()
+
+internal fun IsIndexable.matchesIndexEntry(values: IsValuesGetter, key: ByteArray, valueAndKey: ByteArray): Boolean =
+    toStorageByteArraysForIndex(values, key).any { it.contentEquals(valueAndKey) }

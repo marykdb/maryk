@@ -100,6 +100,9 @@ internal expect suspend fun openPlatformIndexedDbByteStore(
     version: Int,
 ): IndexedDbByteStore
 
+/** Includes retained object stores for models that are not configured on this open. */
+internal expect fun IndexedDbByteStore.dataObjectStoreNames(): List<String>
+
 /** Serialize all startup migrations before this store is exposed to callers. */
 internal expect suspend fun <T> IndexedDbByteStore.withStartupWriteLock(
     block: suspend (IndexedDbByteStore) -> T,

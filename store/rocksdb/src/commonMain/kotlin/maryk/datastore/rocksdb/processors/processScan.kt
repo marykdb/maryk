@@ -15,6 +15,7 @@ import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUniqueKey
+import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
@@ -31,8 +32,8 @@ import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.ScanType.UpdateHistoryScan
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.checkTableScanAllowed
-import maryk.datastore.shared.optimizeTableScan
+import maryk.datastore.shared.matchesScanKey
+import maryk.datastore.shared.planTableScan
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
@@ -47,7 +48,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
     softDeleteCache: RequestKeySoftDeleteCache? = null,
     historicalReader: HistoricalTableReader? = null,
     scanSetup: ((ScanType) -> Unit)? = null,
-    processRecord: (Key<DM>, ULong, ByteArray?) -> Unit
+    processRecord: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
     val continuation = (scanRequest as? ScanRequest<*>)?.resolveCursor()
@@ -63,15 +64,14 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
         return FetchByTableScan(ASC, null, null)
     }
 
-    val deletedInclusiveScan = if (!scanRequest.filterSoftDeleted) {
-        scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs).also {
-            if (it is ScanType.IndexScan) throw RequestException("Secondary-index ordering cannot include soft-deleted records; use primary-key ordering")
-        }
-    } else null
+    val scanIndex = scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs)
+    if (!scanRequest.filterSoftDeleted && scanIndex is ScanType.IndexScan) {
+        throw RequestException("Secondary-index ordering cannot include soft-deleted records; use primary-key ordering")
+    }
 
     when {
         // If hard key match then quit with direct record
-        keyScanRange.isSingleKey() -> {
+        scanIndex is ScanType.TableScan && keyScanRange.isSingleKey() -> {
             val key = scanRequest.dataModel.key(keyScanRange.ranges.first().start)
             val createdVersion = readCreationVersion(
                 dbAccessor,
@@ -81,15 +81,16 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                 scanRequest.toVersion
             )
             if (createdVersion != null) {
-                if (shouldProcessRecord(dbAccessor, columnFamilies, readOptions, key, createdVersion, scanRequest, keyScanRange, softDeleteCache, historicalReader)) {
-                    processRecord(key, createdVersion, null)
+                if (shouldProcessRecord(dbAccessor, columnFamilies, readOptions, key, createdVersion, scanRequest, keyScanRange, scanIndex.direction, softDeleteCache, historicalReader)) {
+                    val _ = processRecord(key, createdVersion, null)
                 }
             }
             return FetchByKey
         }
         else -> {
+            var uniqueLookupMissed = false
             // Process uniques as a fast path
-            keyScanRange.uniques?.takeIf { scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
+            keyScanRange.uniques?.takeIf { scanIndex is ScanType.TableScan && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
                 // Only process the first unique since it has to match every found unique matcher
                 // and if first is set it can go to direct key to match further
                 val firstMatcher = uniqueMatchers.first()
@@ -106,23 +107,26 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                     rawUniqueValue,
                 )
 
+                var foundOwner = false
                 for (uniqueValue in uniqueValues) {
                     val reference = ByteArray(firstMatcher.reference.size + uniqueValue.size).apply {
                         firstMatcher.reference.copyInto(this)
                         uniqueValue.copyInto(this, firstMatcher.reference.size)
                     }
 
-                    val found = getKeyByUniqueValue(
+                    var matched = false
+                    val hasOwner = getKeyByUniqueValue(
                         dbAccessor = dbAccessor,
                         columnFamilies = columnFamilies,
                         readOptions = readOptions,
                         reference = reference,
                         keySize = scanRequest.dataModel.Meta.keyByteSize,
-                        toVersion = scanRequest.toVersion
+                        toVersion = scanRequest.toVersion,
+                        referenceSize = firstMatcher.reference.size,
                     ) { keyReader, setAtVersion ->
                         val key = scanRequest.dataModel.key(keyReader)
 
-                        if (shouldProcessRecord(dbAccessor, columnFamilies, readOptions, key, setAtVersion, scanRequest, keyScanRange, softDeleteCache, historicalReader)) {
+                        if (shouldProcessRecord(dbAccessor, columnFamilies, readOptions, key, setAtVersion, scanRequest, keyScanRange, scanIndex.direction, softDeleteCache, historicalReader)) {
                             (softDeleteCache?.getCreationVersion(key.bytes)
                                 ?: readCreationVersion(
                                     dbAccessor,
@@ -131,26 +135,21 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                                     key.bytes,
                                     scanRequest.toVersion
                                 ))?.let { createdVersion ->
-                                processRecord(key, createdVersion, null)
+                                matched = true
+                                val _ = processRecord(key, createdVersion, null)
                             }
                         }
                     }
-                    if (found) break
+                    foundOwner = foundOwner || hasOwner
+                    if (matched) break
                 }
-                return FetchByUniqueKey(firstMatcher.reference)
+                if (foundOwner || !scanRequest.allowTableScan) return FetchByUniqueKey(firstMatcher.reference)
+                uniqueLookupMissed = true
             }
 
-            val scanIndex = deletedInclusiveScan ?: scanRequest.dataModel.orderToScanType(scanRequest.order, keyScanRange.equalPairs)
-
-            val processedScanIndex = if (!scanRequest.filterSoftDeleted) {
-                scanRequest.dataModel.checkTableScanAllowed(scanIndex as TableScan, keyScanRange, scanRequest.allowTableScan)
-            } else if (scanIndex is TableScan) {
-                scanRequest.dataModel.optimizeTableScan(
-                    scanIndex,
-                    keyScanRange,
-                    filter = scanRequest.where,
-                    allowTableScan = scanRequest.allowTableScan
-                )
+            // A missing owner may mean the derived row was lost. Use the primary range the caller allowed.
+            val processedScanIndex = if (scanIndex is TableScan && !uniqueLookupMissed) {
+                scanRequest.planTableScan(scanIndex, keyScanRange)
             } else scanIndex
 
             scanSetup?.invoke(processedScanIndex)
@@ -243,13 +242,14 @@ internal fun <DM: IsRootDataModel> shouldProcessRecord(
     createdVersion: ULong?,
     scanRequest: IsScanRequest<DM, *>,
     scanRange: KeyScanRanges,
+    direction: Direction,
     softDeleteCache: RequestKeySoftDeleteCache? = null,
     historicalReader: HistoricalTableReader? = null
 ): Boolean {
     if (createdVersion == null) {
         // record was not created
         return false
-    } else if (scanRange.keyBeforeStart(key.bytes) || !scanRange.keyWithinRanges(key.bytes, 0) || !scanRange.matchesPartials(key.bytes)) {
+    } else if (!scanRange.matchesScanKey(key.bytes, direction)) {
         return false
     }
 

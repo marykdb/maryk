@@ -2,6 +2,9 @@ package maryk.datastore.rocksdb
 
 import maryk.createTestDBFolder
 import maryk.deleteFolder
+import maryk.core.models.migration.MigrationException
+import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import maryk.core.models.RootDataModel
@@ -85,5 +88,23 @@ class TransactionReceiptStorageUpgradeTest {
             assertEquals(committed, store.executeTransaction(request))
             assertEquals(2, store.execute(ReceiptNanosRecord.scan(allowTableScan = true)).values.size)
         } finally { store.close(); deleteFolder(folder) }
+    }
+
+    @Test
+    fun currentStoreRejectsUnconvertedTransactionRevision() = runTest {
+        val folder = createTestDBFolder("unconverted-transaction-revision")
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to ReceiptNanosRecord))
+        try {
+            val store = open()
+            try {
+                store.db.put(store.transactionMetadataHandle, LegacyTransactionRevisionKey, ByteArray(16))
+            } finally {
+                store.close()
+            }
+            val failure = assertFailsWith<MigrationException> { open().close() }
+            assertContains(failure.message.orEmpty(), "unconverted transaction revision")
+        } finally {
+            deleteFolder(folder)
+        }
     }
 }

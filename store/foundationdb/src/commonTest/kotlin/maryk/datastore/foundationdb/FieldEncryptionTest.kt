@@ -1,6 +1,14 @@
 package maryk.datastore.foundationdb
 
+import maryk.core.clock.HLC
+import maryk.datastore.foundationdb.processors.helpers.setUniqueIndexValue
+import maryk.datastore.test.assertUniqueLookupSurvivesStaleToken
+import maryk.core.properties.IsPropertyContext
+import maryk.core.properties.references.IsMapReference
+import maryk.datastore.foundationdb.processors.helpers.readMapByReference
+import maryk.test.models.AnyValueMapIndexModel
 import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.StorageException
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.models.RootDataModel
@@ -23,6 +31,7 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.EncryptedFieldRecord
 import maryk.datastore.shared.encryption.FieldEncryptionContext
@@ -31,6 +40,7 @@ import maryk.datastore.shared.encryption.FieldEncryptionEnvelope
 import maryk.datastore.shared.encryption.KeyringFieldEncryptionProvider
 import maryk.datastore.shared.encryption.ReEncryptionBatch
 import maryk.datastore.shared.encryption.ReEncryptionState
+import maryk.datastore.shared.encryption.ReEncryptionStatus
 import maryk.datastore.shared.encryption.SensitiveIndexTokenProvider
 import maryk.datastore.shared.encryption.runReEncryptionBatch
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
@@ -51,6 +61,39 @@ import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
 class FieldEncryptionTest {
+    @Test
+    fun currentMapValuesUseTheFullMemberQualifier() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "map-member-context", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to AnyValueMapIndexModel)
+        )
+        try {
+            val values = AnyValueMapIndexModel.create {
+                name with "context"
+                mapValues with mapOf("m1" to "v1")
+            }
+            val addStatus = assertIs<AddSuccess<AnyValueMapIndexModel>>(store.execute(AnyValueMapIndexModel.add(values)).statuses.single())
+            val mapReference = AnyValueMapIndexModel.ref { mapValues }
+            val memberQualifier = AnyValueMapIndexModel.ref { mapValues at "m1" }.toStorageByteArray()
+            store.runTransaction { tr ->
+                @Suppress("UNCHECKED_CAST")
+                val persisted = tr.readMapByReference(
+                    store.getTableDirs(AnyValueMapIndexModel), addStatus.key.bytes,
+                    mapReference as IsMapReference<Any, Any, IsPropertyContext, *>,
+                    decryptValue = { _, bytes, offset, length, recordKey, qualifier ->
+                        assertContentEquals(addStatus.key.bytes, recordKey)
+                        assertContentEquals(memberQualifier, qualifier)
+                        bytes.copyOfRange(offset, offset + length)
+                    }
+                )
+                assertEquals(mapOf<Any, Any>("m1" to "v1"), persisted)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun sensitiveCompositeIndexesAndKeysAreRejected() = runBoundedIntegrationTest {
         listOf(SensitiveAnyOfRecord, SensitiveNormalizedRecord, SensitiveKeyRecord).forEachIndexed { index, model ->
@@ -90,7 +133,7 @@ class FieldEncryptionTest {
     }
 
     @Test
-    fun reEncryptionBatchRotatesPersistedContextualField() {
+    fun reEncryptionBatchRotatesPersistedContextualFieldAndResumesAfterLostCheckpoint() {
         runBoundedIntegrationTest {
             val directoryPath = listOf("maryk", "test", "persisted-field-rotation", Uuid.random().toString())
             val oldProvider = AesGcmHmacSha256EncryptionProvider(
@@ -132,15 +175,14 @@ class FieldEncryptionTest {
 
                 val sensitiveReference = SensitiveRecord.secret.ref().toStorageByteArray()
                 val storedKey = packKey(store.getTableDirs(901u).tablePrefix, key.bytes, sensitiveReference)
-                val storedValue = assertNotNull(store.runTransaction { tr ->
-                    tr.get(storedKey).awaitResult()
-                })
-                val persistedPayload = storedValue.copyOfRange(VERSION_BYTE_SIZE, storedValue.size)
-
-                runReEncryptionBatch(
+                suspend fun readStored() = assertNotNull(store.runTransaction { tr -> tr.get(storedKey).awaitResult() })
+                val storedValue = readStored()
+                var writes = 0
+                suspend fun rotate(persist: suspend (ReEncryptionState) -> Unit) = runReEncryptionBatch(
                     provider = newKeyring,
                     state = ReEncryptionState(targetKeyId = "current"),
                     read = {
+                        val stored = readStored()
                         ReEncryptionBatch(
                             records = listOf(
                                 EncryptedFieldRecord(
@@ -148,7 +190,7 @@ class FieldEncryptionTest {
                                     modelId = 901u,
                                     recordKey = key.bytes,
                                     reference = sensitiveReference,
-                                    payload = persistedPayload,
+                                    payload = stored.copyOfRange(VERSION_BYTE_SIZE, stored.size),
                                 )
                             ),
                             nextCursor = null,
@@ -156,14 +198,38 @@ class FieldEncryptionTest {
                     },
                     write = { id, payload ->
                         store.runTransaction { tr ->
+                            assertContentEquals(storedValue, tr.get(id).awaitResult())
                             tr.set(id, storedValue.copyOfRange(0, VERSION_BYTE_SIZE) + payload)
                         }
+                        writes++
                     },
-                    persistState = {},
+                    persistState = persist,
                 )
 
+                val interrupted = assertFailsWith<IllegalStateException> {
+                    rotate { error("checkpoint unavailable") }
+                }
+                assertEquals("checkpoint unavailable", interrupted.message)
+                assertEquals(1, writes)
+                val committed = readStored()
+                store.close()
+                store = FoundationDBDataStore.open(
+                    fdbClusterFilePath = "./fdb.cluster",
+                    directoryPath = directoryPath,
+                    dataModelsById = mapOf(901u to SensitiveRecord),
+                    keepAllVersions = false,
+                    fieldEncryptionProvider = newKeyring,
+                )
+                var persisted: ReEncryptionState? = null
+                val resumed = rotate { persisted = it }
+                assertEquals(resumed, persisted)
+                assertEquals(ReEncryptionStatus.Completed, resumed.status)
+                assertEquals(1uL, resumed.processed)
+                assertEquals(1, writes)
                 assertEquals("rotate-me", store.execute(SensitiveRecord.get(key)).values.single().values { secret })
-                val rotatedValue = assertNotNull(store.runTransaction { tr -> tr.get(storedKey).awaitResult() })
+                val rotatedValue = readStored()
+                assertContentEquals(committed, rotatedValue)
+                assertContentEquals(storedValue.copyOf(VERSION_BYTE_SIZE), rotatedValue.copyOf(VERSION_BYTE_SIZE))
                 val keyringOffset = VERSION_BYTE_SIZE + FieldEncryptionEnvelope.Contextual.magic.size
                 assertEquals(
                     "current",
@@ -532,6 +598,98 @@ class FieldEncryptionTest {
     }
 
     @Test
+    fun verifiesCurrentAndRetainedClaimsBeforeEnrollingLegacyTokenKeys() {
+        runBoundedIntegrationTest {
+            val path = listOf("maryk", "test", "legacy-token-baseline", Uuid.random().toString())
+            suspend fun open(provider: RotatingTokenFieldEncryptionProvider, historic: Boolean = true) = FoundationDBDataStore.open(
+                fdbClusterFilePath = "./fdb.cluster", directoryPath = path, keepAllVersions = historic,
+                dataModelsById = mapOf(904u to SensitiveUniqueRecord), fieldEncryptionProvider = provider,
+            )
+            val initial = open(RotatingTokenFieldEncryptionProvider(1))
+            val owner = try {
+                val added = assertIs<AddSuccess<SensitiveUniqueRecord>>(initial.execute(SensitiveUniqueRecord.add(
+                    SensitiveUniqueRecord(Bytes(ByteArray(16) { 1 }), "legacy"),
+                )).statuses.single())
+                initial.clearTestTokenGenerations(904u)
+                added.key
+            } finally {
+                initial.close()
+            }
+            assertFailsWith<StorageException> { open(RotatingTokenFieldEncryptionProvider(2)).close() }
+
+            val compatible = open(RotatingTokenFieldEncryptionProvider(1))
+            try {
+                assertIs<ValidationFail<SensitiveUniqueRecord>>(compatible.execute(SensitiveUniqueRecord.add(
+                    SensitiveUniqueRecord(Bytes(ByteArray(16) { 2 }), "legacy"),
+                )).statuses.single())
+                assertIs<DeleteSuccess<SensitiveUniqueRecord>>(compatible.execute(SensitiveUniqueRecord.delete(owner)).statuses.single())
+                compatible.clearTestTokenGenerations(904u)
+            } finally {
+                compatible.close()
+            }
+            // With the current claim gone, the retained historical ownership still requires the original token.
+            assertFailsWith<StorageException> { open(RotatingTokenFieldEncryptionProvider(2), historic = false).close() }
+            open(RotatingTokenFieldEncryptionProvider(1)).close()
+        }
+    }
+
+    @Test
+    fun staleTokenWriterIsFencedWhenAnotherGenerationActivates() {
+        runBoundedIntegrationTest {
+            val path = listOf("maryk", "test", "stale-token-writer", Uuid.random().toString())
+            suspend fun open(provider: RotatingTokenFieldEncryptionProvider) = FoundationDBDataStore.open(
+                fdbClusterFilePath = "./fdb.cluster", directoryPath = path, keepAllVersions = false,
+                dataModelsById = mapOf(904u to SensitiveUniqueRecord), fieldEncryptionProvider = provider,
+            )
+            val old = open(RotatingTokenFieldEncryptionProvider(1))
+            try {
+                val rotated = open(RotatingTokenFieldEncryptionProvider(2, listOf(1)))
+                try {
+                    val owning = SensitiveUniqueRecord(Bytes(ByteArray(16) { 1 }), "same-secret")
+                    assertIs<AddSuccess<SensitiveUniqueRecord>>(rotated.execute(SensitiveUniqueRecord.add(owning)).statuses.single())
+                    val competing = SensitiveUniqueRecord(Bytes(ByteArray(16) { 2 }), "same-secret")
+                    val stale = assertIs<ServerFail<SensitiveUniqueRecord>>(old.execute(
+                        SensitiveUniqueRecord.add(competing),
+                    ).statuses.single())
+                    assertTrue(stale.reason.contains("token configuration is stale"))
+                    assertIs<ValidationFail<SensitiveUniqueRecord>>(rotated.execute(
+                        SensitiveUniqueRecord.add(competing),
+                    ).statuses.single())
+                } finally {
+                    rotated.close()
+                }
+            } finally {
+                old.close()
+            }
+        }
+    }
+
+    @Test
+    fun staleSensitiveTokenDoesNotHideTheRetainedOwner() = runBoundedIntegrationTest {
+        val model = SensitiveUniqueRecord
+        val directory = listOf("maryk", "test", "stale-unique-token", Uuid.random().toString())
+        assertUniqueLookupSurvivesStaleToken(
+            model,
+            model(Bytes(ByteArray(16) { 1 }), "expected-secret"),
+            Equals(model.secret.ref() with "expected-secret"),
+            open = { rotated ->
+                FoundationDBDataStore.open(
+                    directoryPath = directory, dataModelsById = mapOf(904u to model), keepAllVersions = true,
+                    fieldEncryptionProvider = if (rotated) RotatingTokenFieldEncryptionProvider(2, listOf(1))
+                    else RotatingTokenFieldEncryptionProvider(1),
+                )
+            },
+            insertStaleToken = { store, revision ->
+                val reference = model.secret.ref().toStorageByteArray() + ByteArray(16) { 2 }
+                store.runTransaction {
+                    setUniqueIndexValue(it, store.getTableDirs(904u), reference,
+                        HLC.toStorageBytes(HLC(revision)), ByteArray(16) { 9 })
+                }
+            },
+        )
+    }
+
+    @Test
     fun softDeleteRemovesRetainedSensitiveUniqueRotationToken() {
         runBoundedIntegrationTest {
             val directoryPath = listOf("maryk", "test", "field-encryption-unique-rotation", Uuid.random().toString())
@@ -728,6 +886,11 @@ class FieldEncryptionTest {
         assertContentEquals(first, distinct[0])
         assertContentEquals(second, distinct[1])
     }
+}
+
+private fun FoundationDBDataStore.clearTestTokenGenerations(modelId: UInt) {
+    val prefix = packKey(getTableDirs(modelId).modelPrefix, "maryk.sensitive-unique/token-generation/v1".encodeToByteArray())
+    runTransaction { it.clear(FDBRange.startsWith(prefix)) }
 }
 
 private suspend fun FoundationDBDataStore.historicUniqueOwners(modelId: UInt): List<ByteArray> {

@@ -1,11 +1,13 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.atomicfu.atomic
 import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.migration.MigrationException
+import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.hasFloatingPointStorage
 import maryk.core.models.migration.StorageFormat
 import maryk.core.models.migration.requiresStorageFormatUpgrade
@@ -37,15 +39,22 @@ import maryk.datastore.shared.tagReleasedTransactionReceipt
 
 private val LegacyIndexRebuildKey = "maryk.storage/rebuild-legacy-indexes".encodeToByteArray()
 
+internal val afterRocksStorageFormatCheckpointForTests = atomic<(() -> Unit)?>(null)
+
 /** Runs under RocksDB's exclusive database lock, before requests or schema hooks start. */
 internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
     storePath: String,
     storeMeta: StoreMeta,
     preparePublication: suspend (Boolean) -> Unit,
 ) {
-    val handles = storageUpgradeHandles
+    val handles = columnFamilyHandles
     val metadata = handles.first()
-    if (decodeStorageFormat(db.get(metadata, StorageFormatMetadataKey), db.get(metadata, StorageFormatUpgradeStateKey)) == StorageFormat.CURRENT) return
+    if (decodeStorageFormat(db.get(metadata, StorageFormatMetadataKey), db.get(metadata, StorageFormatUpgradeStateKey)) == StorageFormat.CURRENT) {
+        if (db.get(metadata, LegacyTransactionRevisionKey)?.size == 16) {
+            throw MigrationException("A current-format store contains an unconverted transaction revision. Recover from a consistent snapshot before opening.")
+        }
+        return
+    }
     val context = StoredModelDefinitionsContext()
     val models = linkedMapOf<UInt, IsRootDataModel>()
     val familyInfo = handles.drop(1).mapNotNull { handle ->
@@ -69,11 +78,17 @@ internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
         }
     }
     val rebuildLegacyIndexes = storeMeta.indexKeyFormatVersion < 2 || db.keyExists(metadata, LegacyIndexRebuildKey)
+    val persistedState = db.get(metadata, StorageFormatUpgradeStateKey)
+        ?.let(MigrationState::requireFromPersistedBytes)
+    val includeRetiredUnique = persistedState?.migrationId
+        ?.removePrefix("storage:${StorageFormat.LEGACY}->${StorageFormat.CURRENT}:")?.substringBefore(",transaction-receipts")
+        ?.split(',')?.any { it.endsWith(":${TableType.HistoricUnique.byte}") } == true
     val namespaces = familyInfo.filter { (id, type, _) ->
         val model = models[id]
         when (type) {
             TableType.Table, TableType.HistoricTable -> model?.let { it.hasFloatingPointStorage() || it.hasLegacyCollectionStorage() } == true
-            TableType.Unique, TableType.HistoricUnique -> model?.hasFloatingPointStorage() == true
+            TableType.Unique -> model?.hasFloatingPointStorage() == true
+            TableType.HistoricUnique -> includeRetiredUnique && model?.hasFloatingPointStorage() == true
             TableType.Index, TableType.HistoricIndex -> !rebuildLegacyIndexes && model?.Meta?.indexes.orEmpty().any { it.requiresStorageFormatUpgrade() }
             else -> false
         }
@@ -117,6 +132,10 @@ internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
                 }
                 transaction.commit()
             }
+            val observeCheckpoint = afterRocksStorageFormatCheckpointForTests.value
+            if (observeCheckpoint != null && writes.any { it.namespace != 0 && it.value == null } &&
+                writes.any { it.namespace == 0 && it.key.contentEquals(StorageFormatUpgradeStateKey) && it.value != null }
+            ) observeCheckpoint()
         }
         override suspend fun preparePublication() {
             Transaction(this@upgradeRocksStorageFormat).use { transaction ->

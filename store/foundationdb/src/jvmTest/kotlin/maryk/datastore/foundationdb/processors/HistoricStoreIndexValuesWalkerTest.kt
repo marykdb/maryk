@@ -16,6 +16,7 @@ import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.lib.bytes.combineToByteArray
 import maryk.test.models.AnyValueMapIndexModel
 import maryk.test.models.AnyValueSetIndexModel
+import maryk.test.models.ComplexModel
 import maryk.test.models.Person
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -97,6 +98,41 @@ class HistoricStoreIndexValuesWalkerTest {
             }
 
             assertEquals(expected.map { it.toHexString() }, collected.map { it.toHexString() })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun walkMapKeyHistoryIncludesCollectionEntryMarkers() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "historic-map-key-walker-collection", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to ComplexModel),
+            keepAllVersions = true,
+        )
+
+        try {
+            val values = ComplexModel.create {
+                mapWithList with mapOf("member" to listOf("first", "second"))
+            }
+            val addStatus = assertIs<AddSuccess<ComplexModel>>(store.execute(ComplexModel.add(values)).statuses.single())
+            val indexable = ComplexModel.ref { mapWithList.anyKey() }
+            val expected = indexable.toStorageByteArraysForIndex(values, addStatus.key.bytes).single() + addStatus.version.toReversedVersionBytes()
+
+            val collected = mutableListOf<ByteArray>()
+            val tableDirs = assertIs<HistoricTableDirectories>(store.getTableDirs(ComplexModel))
+            store.runTransaction { tr ->
+                HistoricStoreIndexValuesWalker(tableDirs).walkHistoricalValuesForIndexKeys(
+                    addStatus.key.bytes,
+                    tr,
+                    indexable
+                ) { valueAndKey, version ->
+                    collected += valueAndKey + version.toReversedVersionBytes()
+                }
+            }
+
+            assertEquals(listOf(expected.toHexString()), collected.map { it.toHexString() })
         } finally {
             store.close()
         }

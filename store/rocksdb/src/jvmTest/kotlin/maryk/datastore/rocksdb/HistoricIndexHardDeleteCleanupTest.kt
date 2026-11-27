@@ -3,6 +3,7 @@ package maryk.datastore.rocksdb
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import maryk.core.query.changes.Change
+import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
@@ -20,8 +21,55 @@ import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 
 class HistoricIndexHardDeleteCleanupTest {
+    @Test
+    fun hardDeleteRemovesFormerIndexRowsAndTheirReleaseMarkers() = runTest {
+        val folder = createTestDBFolder("historic-index-owned-revisions")
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to TestMarykModel))
+        fun RocksDBDataStore.rows(): List<Pair<Bytes, Bytes>> {
+            val families = getColumnFamilies(1u) as HistoricTableColumnFamilies
+            return db.newIterator(families.historic.index).use { iterator ->
+                iterator.seekToFirst()
+                buildList {
+                    while (iterator.isValid()) {
+                        add(Bytes(iterator.key()) to Bytes(iterator.value()))
+                        iterator.next()
+                    }
+                }
+            }
+        }
+        fun record(sequence: UInt) = TestMarykModel.create {
+            int with 5
+            uint with sequence
+            double with 1.2
+            dateTime with LocalDateTime(2024, 1, 1, 0, 0)
+            bool with true
+            enum with Option.V1
+        }
+        val store = open()
+        var reopened: RocksDBDataStore? = null
+        try {
+            assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(1u))).statuses.single())
+            val survivingRows = store.rows()
+            val added = assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(2u))).statuses.single())
+            assertIs<ChangeSuccess<TestMarykModel>>(store.execute(TestMarykModel.change(added.key.change(
+                Change(TestMarykModel.int.ref() with 6),
+            ))).statuses.single())
+            assertNotEquals(survivingRows, store.rows())
+            assertIs<DeleteSuccess<TestMarykModel>>(store.execute(TestMarykModel.delete(added.key, hardDelete = true)).statuses.single())
+            assertEquals(survivingRows, store.rows())
+            store.close()
+            reopened = open()
+            assertEquals(survivingRows, reopened.rows())
+        } finally {
+            reopened?.close()
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun hardDeleteRemovesHistoricIndexLookupsBeforeDeletion() = runTest {
         val folder = createTestDBFolder("historic-index-hard-delete-cleanup")

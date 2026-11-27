@@ -92,7 +92,7 @@ class StorageFormatSourceSchemaTest {
                     store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(3u to SimpleMarykModel))
                     val context = DefinitionsConversionContext()
                     assertSources((1u..2u).associateWith { id ->
-                        val handle = store.storageUpgradeHandles.first { it.getName().contentEquals(TableType.Model.getName(id)) }
+                        val handle = store.columnFamilyHandles.first { it.getName().contentEquals(TableType.Model.getName(id)) }
                         assertNotNull(readStoredModelDefinition(store.db, handle, context))
                     })
                     store.close()
@@ -134,7 +134,7 @@ class StorageFormatSourceSchemaTest {
                 // The conversion must rewrite retained source definitions, without publishing configured replacements.
                 repeat(2) {
                     store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(2u to SimpleMarykModel))
-                    val sourceHandle = store.storageUpgradeHandles.first { it.getName().contentEquals(TableType.Model.getName(1u)) }
+                    val sourceHandle = store.columnFamilyHandles.first { it.getName().contentEquals(TableType.Model.getName(1u)) }
                     assertSourceDefaults(assertNotNull(readStoredModelDefinition(store.db, sourceHandle, DefinitionsConversionContext())))
                     assertContentEquals(versionBytes, store.db.get(sourceHandle, modelVersionKey))
                     assertContentEquals(modelBytes, store.db.get(sourceHandle, modelDefinitionKey))

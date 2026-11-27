@@ -1,14 +1,24 @@
 package maryk.datastore.memory
 
+import maryk.datastore.shared.HistoryAllocationCollector
+import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryAllocationsResponse
+import maryk.datastore.shared.HistoryBackupAllocationSource
+import maryk.datastore.shared.HistoryBackupAllocations
+import maryk.datastore.shared.mergeStateAllocation
 import maryk.datastore.shared.StateBackupAllocationCollector
 import maryk.datastore.shared.incrementingMapKeysForQualifier
 import maryk.datastore.shared.encodeIncrementingMapMaximum
 
 import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.RestoreCreationContext
 import maryk.datastore.shared.applyRestoreVersion
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.ProcessResponse
 import maryk.core.query.requests.get
+import maryk.core.exceptions.StorageException
+import maryk.core.models.graph
+import maryk.datastore.shared.RestoreTargetAbsenceVerifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -73,6 +83,7 @@ import maryk.datastore.memory.processors.processScanRequest
 import maryk.datastore.memory.processors.processScanUpdateHistoryRequest
 import maryk.datastore.memory.processors.processScanUpdatesRequest
 import maryk.datastore.memory.records.DataRecordValue
+import maryk.datastore.memory.records.DeletedValue
 import maryk.datastore.memory.records.DataStore
 import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.TransactionCapabilities
@@ -101,6 +112,7 @@ import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
+import maryk.datastore.shared.requireSafeUpdateVersion
 
 /**
  * DataProcessor that stores all data changes in local memory.
@@ -123,7 +135,7 @@ class InMemoryDataStore private constructor(
     override val keepAllVersions: Boolean = false,
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
-) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor {
+) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetAbsenceVerifier {
 
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxStagedNodes = MAX_ATOMIC_STAGED_NODES.toUInt())
     override val supportsAtomicRequests: Boolean = true
@@ -142,11 +154,26 @@ class InMemoryDataStore private constructor(
 
     override val supportsStateBackup = true
 
+    override suspend fun readHistoryAllocations(
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        creationVersion: ULong,
+        toVersion: ULong,
+        maxVersions: UInt,
+    ): HistoryBackupAllocations = execute(HistoryAllocationsRequest(model, key, creationVersion, toVersion, maxVersions)).allocations
+
     override val supportsVersionedRestore = true
+    override val supportsRestoreTargetEmptiness = true
+
+    override suspend fun verifyRestoreTargetAbsence(model: IsRootDataModel, keys: List<Key<IsRootDataModel>>) {
+        // In-memory history is stored on the records themselves.
+        val existing = execute(model.get(*keys.toTypedArray(), select = model.graph { emptyList() }, filterSoftDeleted = false))
+        if (existing.values.isNotEmpty()) throw StorageException("Restore target key is no longer absent")
+    }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) {
         val target = request.targets.entries.singleOrNull()
-        if (request.stateCreationVersions.isEmpty() && target != null && target.value.size == 1 &&
+        if (request.stateCreationVersions.isEmpty() && request.historyAllocations.isEmpty() && target != null && target.value.size == 1 &&
             target.key.Meta.indexes.isNullOrEmpty() && !target.key.mayContainUniqueValues()
         ) {
             restoreUnindexedRecord(request, target.key, target.value.single())
@@ -188,6 +215,23 @@ class InMemoryDataStore private constructor(
                 data.validateUniqueNotExists(DataRecordValue(claim.qualifier, claim.value, version), record)
                 data.addToUniqueIndex(record, claim.qualifier, claim.value, version)
             } },
+            installHistoryAllocations = { allocations ->
+                for ((model, records) in allocations) {
+                    val data = fetcher(model)
+                    for ((key, allocation) in records) {
+                        val record = data.getByKey(key.bytes) ?: throw RequestException("History allocation record is missing")
+                        val maxima = allocation.maxima
+                        val atVersion = record.restoredAllocationHistory[request.version].orEmpty().toMutableMap()
+                        val lifetime = record.stateAllocations.toMutableMap()
+                        for ((reference, maximum) in maxima) {
+                            atVersion[reference] = mergeStateAllocation(model, reference, atVersion[reference], maximum)
+                            lifetime[reference] = mergeStateAllocation(model, reference, lifetime[reference], maximum)
+                        }
+                        record.restoredAllocationHistory = record.restoredAllocationHistory + (request.version to atVersion)
+                        record.stateAllocations = lifetime
+                    }
+                }
+            },
         )
         if (request.stateCreationVersions.isNotEmpty()) {
             val data = fetcher(request.dataModel)
@@ -200,7 +244,8 @@ class InMemoryDataStore private constructor(
         }
         staged.values.forEach { it.finishAtomicCopy() }
         atomicDataStores.putAll(staged)
-        publishRestoredVersion(request.version, updates)
+        val creation = RestoreCreationContext(request)
+        publishRestoredVersion(request.version, updates.map { creation.withCreationVersion(it) })
     }
 
     /** Ordinary record processors validate staged cells before committing an unindexed record. */
@@ -218,6 +263,9 @@ class InMemoryDataStore private constructor(
         val currentVersion = record?.currentVersion()?.timestamp
         val updates = mutableListOf<Update<*>>()
         if (currentVersion == null || currentVersion < request.version) {
+            if (record == null && data.lastAppliedVersion(key.bytes)?.let { it.timestamp >= request.version } == true) {
+                throw RequestException("History restore conflicts with a hard-delete tombstone for ${model.Meta.name}/$key")
+            }
             val response = CompletableDeferred<ProcessResponse<IsRootDataModel>>()
             processInitialChangesUpdate(StoreAction(request.updates.single(), response), { data }) { updates += it }
             val statuses = (response.await().result as? AddOrChangeResponse<*>)?.statuses
@@ -331,11 +379,11 @@ class InMemoryDataStore private constructor(
                 }) { storeAction ->
                     try {
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
+                            val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
+                            val next = nextMutationClock(clock, sourceVersion)
+                            if (sourceVersion == null) requireSafeUpdateVersion(next.timestamp)
                             transactionRevision = freshTransactionRevision()
-                            clock = nextMutationClock(
-                                clock,
-                                (storeAction.request as? UpdateResponse<*>)?.update?.version,
-                            )
+                            clock = next
                             observeCommittedVersion(clock.timestamp)
                         }
 
@@ -355,6 +403,28 @@ class InMemoryDataStore private constructor(
                                 processChangeRequest(clock, storeAction as AnyChangeStoreAction, dataStoreFetcher) { update -> emitFlowUpdate(update) }
                             is DeleteRequest<*> ->
                                 processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, dataStoreFetcher) { update -> emitFlowUpdate(update) }
+                            is HistoryAllocationsRequest -> {
+                                val request = storeAction.request as HistoryAllocationsRequest
+                                val record = dataStores[getDataModelId(request.dataModel)]?.getByKey(request.key.bytes)
+                                if (record == null || record.firstVersion.timestamp != request.creationVersion) {
+                                    throw RequestException("Record lifetime changed during history backup")
+                                }
+                                val collector = HistoryAllocationCollector(request.dataModel, request.creationVersion, request.toVersion, request.maxVersions)
+                                for (node in record.values) {
+                                    val original = when (node) {
+                                        is DataRecordHistoricValues<*> -> node.history.firstOrNull()
+                                        is DataRecordValue<*> -> node
+                                        is DeletedValue<*> -> null
+                                    } ?: continue
+                                    for (maximum in incrementingMapKeysForQualifier(request.dataModel, node.reference)) {
+                                        collector.add(original.version.timestamp, maximum.reference.toStorageByteArray(), encodeIncrementingMapMaximum(maximum))
+                                    }
+                                }
+                                for ((version, maxima) in record.restoredAllocationHistory) {
+                                    for ((reference, maximum) in maxima) collector.add(version, reference.bytes, maximum.bytes)
+                                }
+                                (storeAction.response as CompletableDeferred<HistoryAllocationsResponse>).complete(HistoryAllocationsResponse(collector.snapshot()))
+                            }
                             is GetRequest<*> ->
                                 processGetRequest(storeAction as AnyGetStoreAction, dataStoreFetcher)
                             is GetChangesRequest<*> ->

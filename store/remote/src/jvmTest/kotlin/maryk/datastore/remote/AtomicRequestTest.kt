@@ -1,6 +1,17 @@
 package maryk.datastore.remote
 
 import java.net.ServerSocket
+import maryk.core.query.changes.IncMapAddition
+import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.change
+import maryk.core.query.requests.change
+import maryk.core.query.responses.ChangeResponse
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.datastore.test.InterruptedAtomicRecord
+import maryk.datastore.test.interruptedAtomicKey
+import maryk.datastore.test.interruptedAtomicModels
+import maryk.datastore.test.seedInterruptedAtomicRecords
+import kotlin.test.assertIs
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.Requests
@@ -26,6 +37,34 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class AtomicRequestTest {
+    @Test
+    fun generatedValuesMatchTheCommittedRemoteRequest() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = interruptedAtomicModels)
+        val inputs = mutableListOf("submitted")
+        val port = ServerSocket(0).use { it.localPort }
+        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false,
+            config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer {
+                if (it.modelName == InterruptedAtomicRecord.Meta.name) inputs[0] = "changed after transmission"
+                true
+            }))
+        try {
+            seedInterruptedAtomicRecords(store)
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+            try {
+                inputs[0] = "submitted"
+                val key = interruptedAtomicKey(1)
+                val change = IncMapChange(InterruptedAtomicRecord.ref { allocated }.change(addValues = inputs))
+                val response = remote.executeAtomic(AtomicRequest("owned-response", InterruptedAtomicRecord.change(key.change(change))))
+                assertEquals(AtomicStatus.Committed, response.status)
+                assertEquals("changed after transmission", inputs.single())
+                val status = assertIs<ChangeSuccess<*>>(assertIs<ChangeResponse<*>>(response.responses.single()).statuses.single())
+                val added = status.changes.orEmpty().filterIsInstance<IncMapAddition>().single().additions.single()
+                assertEquals("submitted", added.addedValues?.single())
+                assertEquals("submitted", store.execute(InterruptedAtomicRecord.get(key)).values.single().values { allocated }?.get(2u))
+            } finally { remote.close() }
+        } finally { server.stop(0, 1000); store.close() }
+    }
+
     @Test
     fun sharedAtomicContractThroughRemote() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)

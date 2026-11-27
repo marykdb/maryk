@@ -59,6 +59,20 @@ class IncMapKeyAdditionsTransportTest {
     }
 
     @Test
+    fun legacyAdditionRequiresUnambiguousInputsAndOwnsTheRecoveredValues() {
+        val receipt = """{"reference":"incMap","addedKeys":[1]}"""
+        assertFailsWith<ParseException> { IncMapKeyAdditions.Serializer.readJson(receipt, context(true)) }
+        val inputs = mutableListOf("original")
+        val context = context().apply {
+            collectIncMapChange(IncMapChange(TestMarykModel.ref { incMap }.change(inputs)))
+            collectIncMapChange(IncMapChange(TestMarykModel.ref { incMap }.change(listOf("a", "b"))))
+        }
+        val decoded = IncMapKeyAdditions.Serializer.readJson(receipt, context).toDataObject()
+        inputs[0] = "changed"
+        assertEquals(listOf("original"), decoded.addedValues)
+    }
+
+    @Test
     fun repeatedSameReferenceResponsesCarryTheirExactValuesWithoutRequestInputs() {
         val response = ChangeResponse(TestMarykModel, listOf(
             ChangeSuccess(10uL, listOf(IncMapAddition(

@@ -1,8 +1,10 @@
 package maryk.datastore.rocksdb.processors
 
 import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
@@ -14,6 +16,7 @@ import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.datastore.rocksdb.TransactionRevisionKey
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
@@ -25,21 +28,31 @@ import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.Cache
+import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryIndexRows
+import maryk.datastore.shared.UpdateHistoryIndexEligibility.Excluded
+import maryk.datastore.shared.UpdateHistoryIndexEligibility.HardDelete as EligibleHardDelete
+import maryk.datastore.shared.UpdateHistoryIndexEligibility.Record
+import maryk.datastore.shared.updateHistoryLifetimeKey
+import maryk.datastore.shared.usesReferencedHistoryFilter
 import maryk.datastore.shared.UpdateHistoryPaging
+import maryk.datastore.shared.VerifiedUpdateHistoryRequest
+import maryk.lib.extensions.compare.compareTo
 import maryk.datastore.shared.StoreAction
 
 internal typealias ScanUpdateHistoryStoreAction<DM> = StoreAction<DM, IsUpdateHistoryRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyScanUpdateHistoryStoreAction = ScanUpdateHistoryStoreAction<IsRootDataModel>
 
-internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryRequest(
+internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryRequest(
     storeAction: ScanUpdateHistoryStoreAction<DM>,
     cache: Cache,
     readContext: RocksDBReadContext,
 ) {
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
-    val scanRequest = storeAction.request
-    val paging = UpdateHistoryPaging(scanRequest)
+    val verification = storeAction.request as? VerifiedUpdateHistoryRequest<DM>
+    val scanRequest = verification?.query ?: storeAction.request
+    val paging = UpdateHistoryPaging(scanRequest, requiresIndexVerification = verification != null)
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
     val historicColumnFamilies = columnFamilies as? HistoricTableColumnFamilies
@@ -49,6 +62,48 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
         throw updateHistoryNotAvailable()
     }
 
+    fun matchesHistoryFilter(accessor: DBAccessor, key: ByteArray, version: ULong, creationVersion: ULong): Boolean =
+        !scanRequest.shouldBeFiltered(accessor, historicColumnFamilies, defaultReadOptions, key, 0, key.size, creationVersion, version)
+
+    val readIndex: UpdateHistoryIndexRows = { start, end, checkEligibility, visit ->
+        DBAccessor(this).use { accessor ->
+            accessor.getIterator(sequentialReadOptions, columnFamilies.updateHistory).use { rows ->
+                if (start == null) rows.seekToFirst() else rows.seek(start)
+                while (rows.isValid()) {
+                    val row = rows.key()
+                    if (end != null && row >= end) break
+                    val hardDeleteMarker = rows.value().singleOrNull() == 1.toByte()
+                    var lifetime: ByteArray? = null
+                    val eligibility = if (checkEligibility?.invoke(row) == true) {
+                        val key = row.copyOfRange(VERSION_BYTE_SIZE, row.size)
+                        val version = row.readReversedVersionBytes(0)
+                        val creation = readCreationVersion(accessor, historicColumnFamilies, defaultReadOptions, key, version)
+                        when {
+                            creation != null && matchesHistoryFilter(accessor, key, version, creation) -> {
+                                lifetime = accessor.get(columnFamilies.model, defaultReadOptions, updateHistoryLifetimeKey(key))
+                                Record
+                            }
+                            creation != null -> Excluded
+                            scanRequest.where == null && hardDeleteMarker -> EligibleHardDelete
+                            else -> Excluded
+                        }
+                    } else Excluded
+                    visit(row, hardDeleteMarker, eligibility, lifetime)
+                    rows.next()
+                }
+            }
+        }
+    }
+    val erasureRevision = db.get(columnFamilies.model, defaultReadOptions, UpdateHistoryErasureRevisionKey.bytes)?.let(::Bytes)
+    val filterRevision = if (scanRequest.usesReferencedHistoryFilter()) {
+        Bytes(db.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey) ?: byteArrayOf())
+    } else null
+    val verified = if (paging.requiresIndexVerification) {
+        updateHistoryScanIntegrity.prepare(dbIndex, scanRequest, paging, erasureRevision, filterRevision, readIndex) {
+            checkUpdateHistoryIndex(dbIndex, repair = false, readOptions = defaultReadOptions, scope = it)
+        }
+    } else null
+    val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision) else null
     val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val keySize = scanRequest.dataModel.Meta.keyByteSize
@@ -85,20 +140,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 if (scanRequest.filterSoftDeleted) {
                     values
                 } else {
-                    val deleted = if (version == scanRequest.toVersion) {
-                        softDeleteCache.get(key.bytes, 0, key.size)
-                    } else {
-                        isSoftDeleted(
-                            dbAccessor = dbAccessor,
-                            columnFamilies = historicColumnFamilies,
-                            readOptions = defaultReadOptions,
-                            toVersion = version,
-                            key = key.bytes,
-                            keyLength = key.size,
-                            historicalTableReader = null
-                        )
-                    }
-                    if (values.isDeleted == deleted) values else values.copy(isDeleted = deleted)
+                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, version))
                 }
             }
 
@@ -130,15 +172,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 historyIterator.next()
                 continue
             }
-            val isHardDelete = historyIterator.value().firstOrNull() == 1.toByte()
-            // A tombstone belongs to this event, even if the key now identifies a new record.
-            if (isHardDelete) {
-                if (scanRequest.where == null) {
-                    updates += RemovalUpdate(key = key, version = version, reason = HardDelete)
-                }
-                historyIterator.next()
-                continue
-            }
             val creationVersion = readCreationVersion(
                 dbAccessor,
                 historicColumnFamilies,
@@ -146,21 +179,23 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 key.bytes,
                 version
             )
+            val isHardDelete = creationVersion == null && historyIterator.value().singleOrNull() == 1.toByte()
+            // A tombstone belongs to this event, even if the key now identifies a newer record.
+            if (isHardDelete) {
+                if (scanRequest.where == null) {
+                    if (readCreationVersion(dbAccessor, historicColumnFamilies, defaultReadOptions, key.bytes, ULong.MAX_VALUE) == null) {
+                        requireAbsentRecord(dbAccessor, historicColumnFamilies, key.bytes, sequentialReadOptions)
+                    }
+                    updates += RemovalUpdate(key = key, version = version, reason = HardDelete)
+                }
+                historyIterator.next()
+                continue
+            }
             if (creationVersion == null) {
                 historyIterator.next()
                 continue
             }
-            if (scanRequest.shouldBeFiltered(
-                    dbAccessor,
-                    historicColumnFamilies,
-                    defaultReadOptions,
-                    key.bytes,
-                    0,
-                    key.size,
-                    creationVersion,
-                    version
-                )
-            ) {
+            if (!matchesHistoryFilter(dbAccessor, key.bytes, version, creationVersion)) {
                 historyIterator.next()
                 continue
             }
@@ -187,6 +222,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 continue
             }
 
+            var hasRetainedVersion = false
             val objectChange = scanRequest.dataModel.readTransactionIntoObjectChanges(
                 iterator = valuesIterator,
                 creationVersion = creationVersion,
@@ -201,6 +237,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 dataStore = this,
                 dbAccessor = dbAccessor,
                 readOptions = defaultReadOptions,
+                onRetainedVersion = { if (it == version) hasRetainedVersion = true },
             )
             val updatedObjectChange = addSoftDeleteChangeIfMissing(
                 dbAccessor = dbAccessor,
@@ -212,6 +249,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
                 maxVersions = 1u,
                 objectChange = objectChange
             )
+            if (updatedObjectChange == null && scanRequest.select == null && !hasRetainedVersion && historyIterator.value().isEmpty()) {
+                throw StorageException("Indexed update-history revision $version for $key is missing from primary history")
+            }
             updatedObjectChange?.changes?.forEach { versionedChange ->
                 val changes = versionedChange.changes
                 if (changes.contains(ObjectCreate)) {
@@ -235,7 +275,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHistoryReq
     }
 
     storeAction.response.complete(
-        paging.response(updates)
+        if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))
+        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, erasureRevision, filterRevision, readIndex)
     )
 }
 

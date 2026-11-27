@@ -1,6 +1,8 @@
 package maryk.datastore.remote
 
 import io.ktor.client.HttpClient
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -1301,7 +1303,7 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateRejectsMissingContentType() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
+            val response = client.postReplication(baseUrl) {
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(validProcessUpdatePayload())
             }
@@ -1312,8 +1314,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateIgnoresUnacceptableAcceptHeader() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "application/json")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1324,8 +1326,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateRejectsEmptyPayload() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(byteArrayOf())
             }
@@ -1336,8 +1338,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateRejectsOversizedPayload() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(oversizedPayload())
             }
@@ -1348,8 +1350,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateRejectsMalformedPayload() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1363,8 +1365,8 @@ class RemoteStoreServerTest {
         val (server, port) = startTestServer { remoteStoreModule(store) }
         val client = HttpClient(CIO) { expectSuccess = false }
         try {
-            val response = client.post("http://127.0.0.1:$port${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication("http://127.0.0.1:$port") {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 setBody(unsafeAdditionProcessUpdatePayload())
             }
 
@@ -1385,8 +1387,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateRejectsUnsafeNestedVersion() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 setBody(initialChangesWithCreatePayload(ULong.MAX_VALUE))
             }
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -1400,8 +1402,8 @@ class RemoteStoreServerTest {
                 authorizer = RemoteStoreAuthorizer { request -> request.requestType != RequestType.Add },
             )
         ) { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(initialChangesWithCreatePayload())
             }
@@ -1416,13 +1418,13 @@ class RemoteStoreServerTest {
         withServer(
             RemoteStoreServerConfig(
                 authorizer = RemoteStoreAuthorizer { request ->
-                    authorizedRequestTypes += request.requestType
+                    if (request.operation == RemoteStoreOperation.ProcessUpdate) authorizedRequestTypes += request.requestType
                     request.requestType != RequestType.Delete
                 },
             )
         ) { baseUrl, client ->
-            client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(changeWithSoftDeletePayload())
             }
@@ -1437,13 +1439,13 @@ class RemoteStoreServerTest {
         withServer(
             RemoteStoreServerConfig(
                 authorizer = RemoteStoreAuthorizer { request ->
-                    authorizedRequestTypes += request.requestType
+                    if (request.operation == RemoteStoreOperation.ProcessUpdate) authorizedRequestTypes += request.requestType
                     request.requestType != RequestType.Delete
                 },
             )
         ) { baseUrl, client ->
-            client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(softDeleteChangePayload())
             }
@@ -1458,13 +1460,13 @@ class RemoteStoreServerTest {
         withServer(
             RemoteStoreServerConfig(
                 authorizer = RemoteStoreAuthorizer { request ->
-                    authorizedRequestTypes += request.requestType
+                    if (request.operation == RemoteStoreOperation.ProcessUpdate) authorizedRequestTypes += request.requestType
                     request.requestType != RequestType.Change
                 },
             )
         ) { baseUrl, client ->
-            client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(restoreChangePayload())
             }
@@ -1479,13 +1481,13 @@ class RemoteStoreServerTest {
         withServer(
             RemoteStoreServerConfig(
                 authorizer = RemoteStoreAuthorizer { request ->
-                    authorizedRequestTypes += request.requestType
+                    if (request.operation == RemoteStoreOperation.ProcessUpdate) authorizedRequestTypes += request.requestType
                     request.requestType != RequestType.Delete
                 },
             )
         ) { baseUrl, client ->
-            client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                 setBody(initialChangesWithMixedOperationsPayload())
             }
@@ -1500,8 +1502,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateTypeWildcardFallsThroughToPayloadValidation() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "application/*")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1512,8 +1514,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateIgnoresQZeroAccept() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "${RemoteStoreProtocol.contentType};q=0")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1524,8 +1526,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateIgnoresInvalidQValue() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "${RemoteStoreProtocol.contentType};q=oops")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1536,8 +1538,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateIgnoresOutOfRangeQValue() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "${RemoteStoreProtocol.contentType};q=9")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1548,8 +1550,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateTypeWildcardWithFallbackFallsThroughToPayloadValidation() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, RemoteStoreProtocol.schemaBoundUpdateContentType)
                 header(HttpHeaders.Accept, "application/*;q=0, ${RemoteStoreProtocol.contentType};q=0.2")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1560,8 +1562,8 @@ class RemoteStoreServerTest {
     @Test
     fun processUpdateAcceptsContentTypeWithCharset() = runBoundedIntegrationTest {
         withServer { baseUrl, client ->
-            val response = client.post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
-                header(HttpHeaders.ContentType, "${RemoteStoreProtocol.contentType}; charset=utf-8")
+            val response = client.postReplication(baseUrl) {
+                header(HttpHeaders.ContentType, "${RemoteStoreProtocol.schemaBoundUpdateContentType}; charset=utf-8")
                 header(HttpHeaders.Accept, "${RemoteStoreProtocol.contentType};q=1")
                 setBody(byteArrayOf(4, 5, 6))
             }
@@ -1571,12 +1573,13 @@ class RemoteStoreServerTest {
 
     @Test
     fun processUpdateRejectsInvalidContentLengthHeader() = runBoundedIntegrationTest {
-        withServer { baseUrl, _ ->
+        withServer { baseUrl, client ->
             assertRawStatus(
                 baseUrl = baseUrl,
                 path = RemoteStoreProtocol.processUpdatePath,
                 headers = mapOf(
-                    HttpHeaders.ContentType to RemoteStoreProtocol.contentType,
+                    HttpHeaders.ContentType to RemoteStoreProtocol.schemaBoundUpdateContentType,
+                    RemoteStoreProtocol.stateSchemaHeader to client.readSchemaBinding(baseUrl),
                     HttpHeaders.Accept to RemoteStoreProtocol.contentType,
                     HttpHeaders.ContentLength to "invalid",
                 ),
@@ -1587,12 +1590,13 @@ class RemoteStoreServerTest {
 
     @Test
     fun processUpdateRejectsNegativeContentLengthHeader() = runBoundedIntegrationTest {
-        withServer { baseUrl, _ ->
+        withServer { baseUrl, client ->
             assertRawStatus(
                 baseUrl = baseUrl,
                 path = RemoteStoreProtocol.processUpdatePath,
                 headers = mapOf(
-                    HttpHeaders.ContentType to RemoteStoreProtocol.contentType,
+                    HttpHeaders.ContentType to RemoteStoreProtocol.schemaBoundUpdateContentType,
+                    RemoteStoreProtocol.stateSchemaHeader to client.readSchemaBinding(baseUrl),
                     HttpHeaders.Accept to RemoteStoreProtocol.contentType,
                     HttpHeaders.ContentLength to "-3",
                 ),
@@ -2187,6 +2191,17 @@ private object NamedIndexSourceModel : RootDataModel<NamedIndexSourceModel>(
 }
 
 private fun oversizedPayload(): ByteArray = ByteArray((16 * 1024 * 1024) + 1) { 0x01 }
+
+private suspend fun HttpClient.readSchemaBinding(baseUrl: String): String =
+    requireNotNull(get("$baseUrl${RemoteStoreProtocol.infoPath}").headers[RemoteStoreProtocol.stateSchemaHeader])
+
+private suspend fun HttpClient.postReplication(baseUrl: String, configure: HttpRequestBuilder.() -> Unit): HttpResponse {
+    val schema = readSchemaBinding(baseUrl)
+    return post("$baseUrl${RemoteStoreProtocol.processUpdatePath}") {
+        header(RemoteStoreProtocol.stateSchemaHeader, schema)
+        configure()
+    }
+}
 
 private fun assertRawStatus(
     baseUrl: String,

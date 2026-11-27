@@ -4,6 +4,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -17,15 +18,26 @@ import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.IndexChange
 import maryk.core.query.changes.IndexDelete
 import maryk.core.query.changes.IndexUpdate
+import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.pairs.with
 import maryk.core.query.changes.change
 import maryk.core.query.requests.change
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
+import maryk.core.query.responses.updates.IsUpdateResponse
+import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.indexeddb.processors.encodeVersionedChange
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.test.LaggedSnapshotRecord
+import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
 import maryk.test.models.SimpleMarykModel
 import kotlin.random.Random
 import kotlin.test.Test
@@ -36,6 +48,117 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
 
 class JournalReadOptimizationTest {
+    @Test
+    fun activeConsumerWithoutAcknowledgementPreventsOrdinaryPruning() = runTest {
+        installIndexedDbForTests()
+        val writer = IndexedDbDataStore.open("journal-no-ack-${Random.nextInt()}", mapOf(1u to SimpleMarykModel))
+        try {
+            val consumer = byteArrayOf(42)
+            writer.byteStore.put(CommitConsumerStoreName, consumer,
+                encodeJournalConsumer(writer.byteStore.currentEpochMillis(), null))
+            val status = assertIs<AddSuccess<SimpleMarykModel>>(writer.execute(SimpleMarykModel.add(
+                SimpleMarykModel.create { value with "ha-awaiting-acknowledgement" },
+            )).statuses.single())
+            val retained = writer.byteStore.getAllKeys(CommitJournalStoreName)
+            assertContentEquals(createCommitJournalKey(status.version, 0u), retained.single())
+            writer.byteStore.delete(CommitConsumerStoreName, consumer)
+        } finally {
+            writer.close()
+        }
+    }
+
+    @Test
+    fun peerRestoreAdditionPreservesCreationRevision() = runTest {
+        installIndexedDbForTests()
+        withContext(Dispatchers.Default) {
+            val database = "journal-restore-creation-${Random.nextInt()}"
+            suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to LaggedSnapshotRecord), keepAllVersions = false)
+            val writer = open()
+            try {
+                val reader = open()
+                try {
+                    assertOrderedReconnectAfterSameRevisionRestore(writer, listenerStore = reader)
+                } finally {
+                    reader.close()
+                }
+            } finally {
+                writer.close()
+            }
+        }
+    }
+
+    @Test
+    fun snapshotAndJournalDrainAgreeWhenPeerCommitsDuringOpen() = runTest {
+        assertSnapshotAndDrain(usePointUpdates = false)
+    }
+
+    @Test
+    fun pointUpdateSnapshotAndJournalDrainAgreeWhenPeerCommitsDuringOpen() = runTest {
+        assertSnapshotAndDrain(usePointUpdates = true)
+    }
+
+    private suspend fun assertSnapshotAndDrain(usePointUpdates: Boolean) {
+        installIndexedDbForTests()
+        withContext(Dispatchers.Default) {
+            withTimeout(15_000) {
+                val model = LaggedSnapshotRecord
+                val database = "journal-snapshot-race-${Random.nextInt()}"
+                suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to model))
+                val writer = open()
+                try {
+                    val reader = open()
+                    try {
+                        val added = assertIs<AddSuccess<LaggedSnapshotRecord>>(writer.execute(model.add(model.create {
+                            enabled with "yes"
+                            rank with "one"
+                            items with listOf("seed")
+                        })).statuses.single())
+                        suspend fun append(value: String) = assertIs<ChangeSuccess<LaggedSnapshotRecord>>(writer.execute(
+                            model.change(added.key.change(ListChange(model.ref { items }.change(addValuesToEnd = listOf(value))))),
+                        ).statuses.single()).version
+
+                        reader.beforeFlowSnapshotRead = {
+                            reader.beforeFlowSnapshotRead = null
+                            append("during open")
+                        }
+                        val events = Channel<IsUpdateResponse<LaggedSnapshotRecord>>(4)
+                        val listener = launch {
+                            val flow = if (usePointUpdates) reader.executeFlow(model.getUpdates(added.key))
+                                else reader.executeFlow(model.get(added.key))
+                            flow.collect { events.send(it) }
+                        }
+                        try {
+                            val initial = if (usePointUpdates) {
+                                val header = assertIs<OrderedKeysUpdate<LaggedSnapshotRecord>>(events.receive())
+                                val reset = assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receive())
+                                val row = assertIs<AdditionUpdate<LaggedSnapshotRecord>>(events.receive())
+                                assertEquals(listOf(added.key), header.keys)
+                                assertEquals(header.version, row.version)
+                                assertEquals(emptyList(), reset.values)
+                                processUpdateResponse(row, reset.values)
+                            } else {
+                                assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receive()).values
+                            }
+                            assertEquals(listOf("seed", "during open"), initial.single().values { items })
+                            val later = append("after open")
+                            val expected = reader.execute(model.get(added.key)).values
+                            val update = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(events.receive())
+                            assertEquals(later, update.version, "The opening snapshot's list append was sent again")
+                            assertEquals(expected, processUpdateResponse(update, initial))
+                        } finally {
+                            listener.cancelAndJoin()
+                            events.cancel()
+                        }
+                    } finally {
+                        reader.close()
+                    }
+                } finally {
+                    writer.close()
+                }
+            }
+        }
+    }
+
     @Test
     fun soleConsumerBulkPruningLeavesAConsistentFloorForNewPeers() = runTest {
         installIndexedDbForTests()
@@ -218,7 +341,8 @@ class JournalReadOptimizationTest {
             native.put("rows", byteArrayOf(255.toByte()), byteArrayOf(3))
             val expected = listOf(byteArrayOf(1), byteArrayOf(1, 0), byteArrayOf(255.toByte()))
             val keyOnly = object : IndexedDbByteStore by native, IndexedDbKeyReadStore {
-                override suspend fun getAllKeys(storeName: String) = (native as IndexedDbKeyReadStore).getAllKeys(storeName)
+                override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?) =
+                    (native as IndexedDbKeyReadStore).getAllKeys(storeName, startKey, endKey)
                 override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean,
                     endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt): List<Pair<ByteArray, ByteArray>> =
                     error("Key enumeration must not read journal payloads")

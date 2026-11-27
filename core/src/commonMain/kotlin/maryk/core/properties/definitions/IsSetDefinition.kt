@@ -13,6 +13,8 @@ interface IsSetDefinition<T : Any, CX : IsPropertyContext> :
     IsCollectionDefinition<T, Set<T>, CX, IsValueDefinition<T, CX>>,
     IsChangeableValueDefinition<Set<T>, CX>,
     HasDefaultValueDefinition<Set<T>> {
+    val canonicalUniqueMembers: Boolean get() = false
+
     /** Get a reference by [value] to a specific set item of set of [setReference] */
     fun itemRef(value: T, setReference: CanContainSetItemReference<*, *, *>?) =
         SetItemReference(value, this, setReference)
@@ -54,9 +56,18 @@ interface IsSetDefinition<T : Any, CX : IsPropertyContext> :
         if (definition is IsSetDefinition<*, *>) {
             compatible = isCompatible(definition, addIncompatibilityReason) && compatible
 
+            if (canonicalUniqueMembers != definition.canonicalUniqueMembers) {
+                addIncompatibilityReason?.invoke("Unique set member storage identity changed")
+                compatible = false
+            }
+
             compatible = valueDefinition.compatibleWith(definition.valueDefinition, checkedDataModelNames) { addIncompatibilityReason?.invoke("Value: $it") } && compatible
         }
 
         return compatible
     }
 }
+
+/** Keep the stored value and unique claim in agreement with the set member's qualifier. */
+fun <T : Any> IsSetDefinition<T, *>.canonicalStoredMember(value: T): T =
+    if (canonicalUniqueMembers) canonicalCollectionMember(valueDefinition, value) else value

@@ -38,8 +38,10 @@ import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.encodeChangeJournalPayload
 import maryk.datastore.indexeddb.encodeStorageValue
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.diffIndexValues
+import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.updates.Update
 
@@ -81,22 +83,24 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
             byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
                 val keyBytes = objectChange.key.bytes
                 val tombstoneVersion = if (ignoreIfVersionNotNewer) {
-                    byteStore.get("hd:$modelId", keyBytes)?.readTrailingVersion()
+                    byteStore.get("hd:$modelId", keyBytes)?.readTombstoneVersion()
                 } else null
                 val currentSnapshot = byteStore.get(keyStoreName, keyBytes)
                 val currentMeta = currentSnapshot?.let(::decodeRecordMeta)
+                checkRecordDirectory(keyBytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, keyBytes) }) {
+                    statuses += ServerFail(it)
+                    return@transaction
+                }
                 if (currentMeta == null) {
-                    statuses += if (tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
-                        ChangeSuccess(tombstoneVersion, emptyList())
-                    } else {
-                        DoesNotExist(objectChange.key)
+                    statuses += when {
+                        tombstoneVersion != null && version.timestamp <= tombstoneVersion -> ChangeSuccess(tombstoneVersion, emptyList())
+                        else -> DoesNotExist(objectChange.key)
                     }
                     return@transaction
                 }
 
-                val lastAppliedVersion = maxOf(currentMeta.lastVersion, tombstoneVersion ?: 0uL)
-                if (ignoreIfVersionNotNewer && version.timestamp <= lastAppliedVersion) {
-                    statuses += ChangeSuccess(lastAppliedVersion, emptyList())
+                if (ignoreIfVersionNotNewer && version.timestamp <= currentMeta.lastVersion) {
+                    statuses += ChangeSuccess(currentMeta.lastVersion, emptyList())
                     return@transaction
                 }
 
@@ -142,6 +146,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                 }
 
                 val changedValues = applyMaterializedChanges(currentValues, materializedChanges.appliedChanges, ignoreIfVersionNotNewer)
+                val validateNestedKey = request.dataModel.Meta.keyDefinition.captureNestedKeyParts { currentValues }
+                validateNestedKey?.invoke(changedValues)?.let { throw it }
                 val softDeleteChange = objectChange.changes
                     .filterIsInstance<ObjectSoftDeleteChange>()
                     .lastOrNull()
@@ -150,23 +156,28 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     changedValues.validate()
                 }
                 val watermarkWrites = prepareIncrementingMapWatermarks(byteStore, modelId, keyBytes,
-                    materializedChanges.incrementingMapMaxima, collectIncrementingMapMaxima(currentValues))
+                    materializedChanges.incrementingMapMaxima, version.timestamp.takeIf { keepAllVersions }, originalMaxima = collectIncrementingMapMaxima(currentValues))
 
                 if (!watermarkWrites.advanced && targetIsDeleted == currentMeta.isDeleted && haveSameStorageValues(changedValues, currentValues)) {
                     if (ignoreIfVersionNotNewer) {
                         val operations = mutableListOf<IndexedDbWriteOperation>()
-                        val currentRows = encodedCurrentRows?.map { (qualifier, value) -> createTableRowKey(keyBytes, qualifier) to value }
-                            ?: scanTableRows(tableStoreName, keyBytes)
+                        val currentRows = encodedCurrentRows ?: scanTableRows(tableStoreName, keyBytes).map { (rowKey, rowValue) ->
+                            tableQualifierFromRowKey(rowKey, keyBytes) to rowValue
+                        }
+                        val meta = IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted)
                         operations.put(
                             keyStoreName,
                             keyBytes,
-                            encodeCurrentSnapshot(
-                                IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted),
-                                currentRows.map { (rowKey, rowValue) ->
-                                    tableQualifierFromRowKey(rowKey, keyBytes) to rowValue
-                                },
-                            ),
+                            encodeCurrentSnapshot(meta, currentRows),
                         )
+                        val changePayload = if (keepAllVersions) {
+                            operations.addHistoricSnapshot(historicTableStoreName, keyBytes, version.timestamp, meta, currentRows)
+                            operations.addChangeLog(request.dataModel, modelId, sensitiveFields, changeStoreName,
+                                keyBytes, version.timestamp, emptyList(), retainWatermark = true)
+                        } else null
+                        if (keepUpdateHistoryIndex && changePayload != null) {
+                            operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, keyBytes), changePayload)
+                        }
                         val update = Update.Change(request.dataModel, objectChange.key, version.timestamp, emptyList())
                         val journalPayload = encodeChangeJournalPayload(
                             request.dataModel,
@@ -174,7 +185,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                             sensitiveFields,
                             keyBytes,
                             version.timestamp,
-                            changePayload = null,
+                            changePayload = changePayload,
                             changes = update.changes,
                         )
                         commitIndexedDbUpdate(operations, update, journalPayload)
@@ -280,8 +291,17 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, keyBytes, oldIndexRows, version.timestamp, active = false)
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, keyBytes, storagePlan.indexRows, version.timestamp, active = true)
                     operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, oldUniqueRows, version.timestamp, active = false)
-                    operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, storagePlan.uniqueRows, version.timestamp, active = true)
+                    operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, activeUniqueRows, version.timestamp, active = true)
                 }
+                val appliedChanges = materializedChanges.appliedChanges.filterNot { it is Check }
+                // A normal batch can change the same record more than once at its request revision.
+                // The stored revision includes every change, while each journal row is delivered separately.
+                val previousChanges = if (currentMeta.lastVersion == version.timestamp) {
+                    byteStore.get(changeStoreName, createChangeLogRowKey(keyBytes, version.timestamp))?.let { stored ->
+                        val plain = sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, keyBytes, version.timestamp, stored)
+                        decodeStoredVersionedChange(request.dataModel, plain, keyBytes, version.timestamp).changes.single().changes
+                    }.orEmpty()
+                } else emptyList()
                 val changePayload = operations.addChangeLog(
                     dataModel = request.dataModel,
                     modelId = modelId,
@@ -289,7 +309,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     changeStoreName = changeStoreName,
                     keyBytes = keyBytes,
                     version = version.timestamp,
-                    changes = materializedChanges.appliedChanges.filterNot { it is Check }
+                    changes = previousChanges + appliedChanges,
                 )
                 if (keepUpdateHistoryIndex && changePayload != null) {
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, keyBytes), changePayload)
@@ -299,8 +319,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     request.dataModel,
                     objectChange.key,
                     version.timestamp,
-                    materializedChanges.appliedChanges.filterNot { it is Check } +
-                        indexChanges.takeUnless { it.isEmpty() }?.let { listOf(IndexChange(it)) }.orEmpty()
+                    appliedChanges + indexChanges.takeUnless { it.isEmpty() }?.let { listOf(IndexChange(it)) }.orEmpty(),
                 )
                 val journalPayload = encodeChangeJournalPayload(
                     request.dataModel,
@@ -308,7 +327,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     sensitiveFields,
                     keyBytes,
                     version.timestamp,
-                    changePayload,
+                    changePayload = if (previousChanges.isEmpty()) changePayload else encodeChangeLogPayload(
+                        request.dataModel, modelId, sensitiveFields, keyBytes, version.timestamp, appliedChanges,
+                    ),
                     update.changes,
                 )
                 commitIndexedDbUpdate(operations, update, journalPayload)

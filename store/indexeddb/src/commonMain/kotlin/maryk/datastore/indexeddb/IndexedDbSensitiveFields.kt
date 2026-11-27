@@ -4,8 +4,6 @@ import maryk.datastore.shared.collectSensitiveReferences
 
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
-import maryk.core.properties.definitions.IsComparableDefinition
-import maryk.core.properties.references.AnyPropertyReference
 import maryk.datastore.indexeddb.processors.toBigEndianBytes
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionContext

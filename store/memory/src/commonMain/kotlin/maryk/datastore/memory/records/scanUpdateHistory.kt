@@ -3,24 +3,29 @@ package maryk.datastore.memory.records
 import maryk.datastore.memory.records.DataStore.UpdateHistoryRecord
 import maryk.lib.extensions.compare.compareTo
 
+/** Seek a bounded version in the maintained descending index. */
+internal fun List<UpdateHistoryRecord>.firstHistoryIndexAtOrBefore(version: ULong): Int {
+    var low = 0
+    var high = size
+    while (low < high) {
+        val middle = low + (high - low) / 2
+        if (this[middle].version > version) low = middle + 1 else high = middle
+    }
+    return low
+}
+
 /** Read the maintained descending version/key index in descending version, ascending key order. */
 internal fun List<UpdateHistoryRecord>.scanUpdateHistory(
     fromVersion: ULong,
     toVersion: ULong,
     afterKey: ByteArray? = null,
 ): Sequence<UpdateHistoryRecord> = sequence {
-    var low = 0
-    var high = size
-    while (low < high) {
-        val middle = low + (high - low) / 2
-        if (this@scanUpdateHistory[middle].version > toVersion) low = middle + 1 else high = middle
-    }
-    var groupStart = low
+    var groupStart = firstHistoryIndexAtOrBefore(toVersion)
     while (groupStart < size) {
         val version = this@scanUpdateHistory[groupStart].version
         if (version < fromVersion) break
-        low = groupStart + 1
-        high = if (low < size && this@scanUpdateHistory[low].version == version) size else low
+        var low = groupStart + 1
+        var high = if (low < size && this@scanUpdateHistory[low].version == version) size else low
         while (low < high) {
             val middle = low + (high - low) / 2
             if (this@scanUpdateHistory[middle].version == version) low = middle + 1 else high = middle
@@ -37,12 +42,7 @@ internal fun List<UpdateHistoryRecord>.scanUpdateHistory(
             keyEnd = low
         }
         while (keyEnd > groupStart) {
-            val key = this@scanUpdateHistory[keyEnd - 1].keyBytes
-            var keyStart = keyEnd - 1
-            while (keyStart > groupStart && this@scanUpdateHistory[keyStart - 1].keyBytes.contentEquals(key)) keyStart--
-            // Preserve the stable order of entries sharing both a key and a version.
-            for (index in keyStart until keyEnd) yield(this@scanUpdateHistory[index])
-            keyEnd = keyStart
+            yield(this@scanUpdateHistory[--keyEnd])
         }
         groupStart = groupEnd
     }

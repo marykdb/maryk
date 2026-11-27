@@ -87,6 +87,9 @@ kotlin {
                 implementation(projects.store.test)
             }
         }
+        getByName("jvmTest") {
+            dependencies { implementation(projects.store.remote) }
+        }
     }
 }
 

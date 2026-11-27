@@ -375,6 +375,7 @@ interface IsMultiTypeDefinition<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
     ): TypedValue<E, T> {
         var value: T? = null
         val wrappedReader = BoundedProtoBufReader.create(reader, length, "Multi type value exceeds declared length")
+        val strict = context is RequestContext && context.rejectUnknownProtoBufFields
 
         var type: E? = null
         var emptyMarker = false
@@ -392,6 +393,9 @@ interface IsMultiTypeDefinition<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
                 null -> {
                     // Repeated occurrences may continue the same branch, but
                     // a different branch must start with its own payload.
+                    if (strict && earlierValue != null && earlierValue.type != newType) {
+                        throw ParseException("Multiple type values must not replace an earlier type")
+                    }
                     value = earlierValue?.takeIf { it.type == newType }?.value
                     newType
                 }
@@ -415,6 +419,9 @@ interface IsMultiTypeDefinition<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
                 continue
             }
             if (emptyMarker) throw ParseException("Empty multi type collection marker conflicts with another value")
+            if (strict && value != null && def.isScalarProtoBufAssignment()) {
+                throw ParseException("Duplicate scalar value for multi type '${type.name}'")
+            }
             payloadRead = true
             if (!def.acceptsProtoBufWireType(key.wireType, context)) {
                 throw ParseException("Unexpected wire type ${key.wireType} for multi type '${type.name}'")

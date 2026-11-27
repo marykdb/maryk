@@ -16,10 +16,13 @@ import maryk.core.query.requests.add
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
+import maryk.core.query.pairs.with
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.beginTransaction
 import kotlin.random.Random
+import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -41,6 +44,106 @@ private object PendingOtherTarget : RootDataModel<PendingOtherTarget>(name = "Pe
 }
 
 class PendingMigrationSchemaTest {
+    @Test
+    fun publishedBundleRetainsEmbeddedReservations() = runTest {
+        installIndexedDbForTests()
+        val database = "embedded-schema-reservations-${Random.nextInt()}"
+        assertEmbeddedReservationsArePublished { model ->
+            IndexedDbDataStore.open(database, mapOf(1u to model), keepAllVersions = true)
+        }
+    }
+
+    @Test
+    fun retiredSchemaIdentifiersCannotResurfaceStoredValues() = runTest {
+        installIndexedDbForTests()
+        val database = "schema-reservations-${Random.nextInt()}"
+        assertSchemaReservationPreservesStoredValues { model ->
+            IndexedDbDataStore.open(database, mapOf(1u to model), keepAllVersions = true)
+        }
+    }
+
+    @Test
+    fun storedModelIdCannotChangeWhenTheOriginalIdIsOmitted() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-durable-model-id-${Random.nextInt()}"
+        val models = mapOf(1u to PendingSource)
+        val first = IndexedDbDataStore.open(database, models)
+        val key = try {
+            assertIs<AddSuccess<PendingSource>>(first.execute(
+                PendingSource.add(PendingSource.create { value with "original" }),
+            ).statuses.single()).key
+        } finally {
+            first.close()
+        }
+        assertFailsWith<MigrationException> {
+            IndexedDbDataStore.open(database, mapOf(8u to PendingSource)).close()
+        }
+        val reopened = IndexedDbDataStore.open(database, models)
+        try {
+            assertEquals("original", reopened.execute(PendingSource.get(key)).values.single().values { value })
+            // Simulate definitions left by an earlier open that admitted the same name under a second ID.
+            reopened.byteStore.storeModelDefinition(8u, PendingSource)
+        } finally {
+            reopened.close()
+        }
+        assertFailsWith<MigrationException> { IndexedDbDataStore.open(database, models).close() }
+    }
+
+    @Test
+    fun interruptedInitialSeedRequiresTheOriginalSchemaAndHandler() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-initial-seed-${Random.nextInt()}"
+        val models = mapOf(1u to PendingSource)
+        var seedKey: Key<PendingSource>? = null
+        assertFailsWith<IllegalStateException> {
+            IndexedDbDataStore.open(database, models, versionUpdateHandler = { store, previous, _ ->
+                assertNull(previous)
+                seedKey = assertIs<AddSuccess<PendingSource>>(store.execute(
+                    PendingSource.add(PendingSource.create { value with "ABCD" }),
+                ).statuses.single()).key
+                error("Interrupted after the seed committed")
+            }).close()
+        }
+        val key = assertNotNull(seedKey)
+        assertFailsWith<MigrationException> { IndexedDbDataStore.open(database, models).close() }
+        assertFailsWith<MigrationException> {
+            IndexedDbDataStore.open(database, mapOf(1u to PendingTarget), versionUpdateHandler = { _, _, _ ->
+                error("Do not run an incompatible seed handler")
+            }).close()
+        }
+        assertFailsWith<MigrationException> { IndexedDbDataStore.open(database, mapOf(8u to PendingSource)).close() }
+        IndexedDbDataStore.open(database, models, versionUpdateHandler = { store, previous, _ ->
+            assertNull(previous)
+            assertEquals("ABCD", store.execute(PendingSource.get(key)).values.single().values { value })
+        }).close()
+        val reopened = IndexedDbDataStore.open(database, models)
+        try {
+            assertEquals("ABCD", reopened.execute(PendingSource.get(key)).values.single().values { value })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun olderOrphanedSeedCannotBeOpenedWithAnUnverifiedSchema() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-legacy-orphaned-seed-${Random.nextInt()}"
+        val models = mapOf(1u to PendingSource)
+        assertFailsWith<IllegalStateException> {
+            IndexedDbDataStore.open(database, models, versionUpdateHandler = { store, _, _ ->
+                assertIs<AddSuccess<PendingSource>>(store.execute(
+                    PendingSource.add(PendingSource.create { value with "ABCD" }),
+                ).statuses.single())
+                store.byteStore.delete("meta", initializationMetadataKey(1u))
+                error("Leave the same bytes as older interrupted initialization")
+            }).close()
+        }
+        val failure = assertFailsWith<MigrationException> {
+            IndexedDbDataStore.open(database, mapOf(1u to PendingTarget)).close()
+        }
+        assertTrue(failure.message.orEmpty().contains("writing schema"))
+    }
+
     @Test
     fun failedMigrationFencesOldReadsAndBindsTheExactTarget() = runTest {
         installIndexedDbForTests()

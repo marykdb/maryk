@@ -24,4 +24,11 @@ internal val modelHlcWatermarkPrefix = byteArrayOf(12)
 /** Legacy-store recovery floor, retained after the initial bounded migration scan. */
 internal val modelHlcRecoveryWatermarkKey = byteArrayOf(12, 0)
 
+/** Per-live-record namespace for history verification across hard deletes and replays. */
+internal val modelUpdateHistoryLifetimePrefix = byteArrayOf(13)
+
 internal val modelMigrationTargetKey = "maryk.migration/target-schema".encodeToByteArray()
+internal val modelInitializationSchemaKey = "maryk.migration/initial-schema".encodeToByteArray()
+internal val modelUpdateHistoryCoverageKey = "maryk.history/coverage".encodeToByteArray()
+internal val modelPendingHistoryDeletePrefix = "maryk.history/pending-hard-deletes/".encodeToByteArray()
+internal val modelHistoryGapKey = "maryk.history/unretained-writes".encodeToByteArray()

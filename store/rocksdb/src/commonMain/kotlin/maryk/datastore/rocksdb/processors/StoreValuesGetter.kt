@@ -3,7 +3,6 @@ package maryk.datastore.rocksdb.processors
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsPropertyDefinition
-import maryk.core.properties.definitions.IsStorageBytesEncodable
 import maryk.core.properties.references.IsMapReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.SetReference
@@ -19,18 +18,22 @@ import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.helpers.convertToValue
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
-import maryk.rocksdb.RocksDB
+import maryk.datastore.rocksdb.DBAccessor
+import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.processors.helpers.readFilterStructure
+import maryk.datastore.shared.requiresStoredStructure
 import kotlin.math.max
 
 /** Reads requested values from the RocksDB [db] for [key] in [columnFamilies] */
 internal class StoreValuesGetter(
     var key: ByteArray?,
-    val db: RocksDB,
+    val dataStore: RocksDBDataStore,
     val columnFamilies: TableColumnFamilies,
     val readOptions: ReadOptions,
     private val captureVersion: Boolean = false,
     private val decryptValue: DecryptValue? = null
 ) : IsValuesGetter {
+    private val db get() = dataStore.db
     private val cache = mutableMapOf<IsPropertyReference<*, *, *>, Any?>()
 
     internal var lastVersion: ULong? = null
@@ -58,7 +61,9 @@ internal class StoreValuesGetter(
 
             is SetReference<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
-                readSetValue(currentKey, propertyReference as SetReference<Any, IsPropertyContext>?) as T?
+                DBIterator(db.newIterator(columnFamilies.table, readOptions)).use { iterator ->
+                    iterator.readCurrentSet(currentKey, propertyReference as SetReference<Any, IsPropertyContext>)
+                } as T?
             }
 
             else -> {
@@ -111,6 +116,12 @@ internal class StoreValuesGetter(
         if (propertyReference == null) return null
         val mapDefinition = propertyReference.propertyDefinition.definition
         val mapValueDefinition = mapDefinition.valueDefinition
+        if (mapValueDefinition.requiresStoredStructure()) {
+            @Suppress("UNCHECKED_CAST")
+            return DBAccessor(dataStore).use { accessor ->
+                accessor.readFilterStructure(columnFamilies, readOptions, key, propertyReference, null, null) as? Map<Any, Any>
+            }
+        }
         val mapPrefix = key + propertyReference.toStorageByteArray()
         val map = linkedMapOf<Any, Any>()
 
@@ -168,48 +179,5 @@ internal class StoreValuesGetter(
         }
 
         return map.takeIf { it.isNotEmpty() }
-    }
-
-    private fun readSetValue(
-        key: ByteArray,
-        propertyReference: SetReference<Any, IsPropertyContext>?
-    ): Set<Any>? {
-        if (propertyReference == null) return null
-        val setDefinition = propertyReference.propertyDefinition.definition
-        val setPrefix = key + propertyReference.toStorageByteArray()
-        val set = linkedSetOf<Any>()
-
-        DBIterator(db.newIterator(columnFamilies.table, readOptions)).use { iterator ->
-            iterator.seek(setPrefix)
-            while (iterator.isValid()) {
-                val qualifier = iterator.key()
-                if (!qualifier.matchesRangePart(0, setPrefix)) break
-
-                val setItem = try {
-                    var readIndex = setPrefix.size
-                    val setItemLength = initIntByVar { qualifier[readIndex++] }
-                    @Suppress("UNCHECKED_CAST")
-                    val valueDefinition = setDefinition.valueDefinition as IsStorageBytesEncodable<Any>
-                    val itemValue = valueDefinition.readStorageBytes(setItemLength) { qualifier[readIndex++] }
-                    if (readIndex != qualifier.size) {
-                        iterator.next()
-                        continue
-                    }
-                    itemValue
-                } catch (error: Throwable) {
-                    error.rethrowIfFatal()
-                    if (!error.isSkippableDataError()) {
-                        throw error
-                    }
-                    iterator.next()
-                    continue
-                }
-
-                set += setItem
-                iterator.next()
-            }
-        }
-
-        return set.takeIf { it.isNotEmpty() }
     }
 }

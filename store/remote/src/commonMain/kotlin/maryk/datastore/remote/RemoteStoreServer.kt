@@ -11,6 +11,13 @@ import maryk.datastore.shared.supportsStateBackup
 import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.shared.changeRequestTypes
 import maryk.datastore.shared.RestoreVersionTransportCodec
+import maryk.datastore.shared.RestoreTargetKeysTransportCodec
+import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.RestoreTargetCreationTransportCodec
+import maryk.core.properties.types.Key
+import maryk.datastore.shared.HistoryBackupAllocationSource
+import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.core.exceptions.StorageException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -37,9 +44,10 @@ import io.ktor.util.AttributeKey
 import kotlinx.atomicfu.atomic
 import kotlinx.io.readByteArray
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
@@ -121,6 +129,8 @@ import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.updates.UpdateListenerOverflowException
+import maryk.datastore.shared.updates.UpdateStreamGapException
 
 class RemoteStoreServer(
     private val dataStore: IsDataStore,
@@ -235,6 +245,33 @@ internal fun Application.remoteStoreModule(
     val stateCaptures = RemoteStateCaptureRegistry(limits.maxConcurrentCalls)
     val flowAdmission = RequestAdmission(limits.maxConcurrentFlows)
     val info = buildRemoteStoreInfo(dataStore)
+    // Definitions are fixed for the lifetime of this route registration.
+    val stateSchema = Uuid.random().toString()
+
+    fun requireSchemaBinding(call: ApplicationCall) {
+        if (call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != stateSchema) {
+            throw RequestValidationException(HttpStatusCode.Conflict, "Remote schema binding is missing or stale; reconnect to refresh definitions")
+        }
+    }
+
+    fun requireTypedRequest(call: ApplicationCall) {
+        if (requestMediaType(call) == RemoteStoreProtocol.schemaBoundRequestContentType ||
+            call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
+        ) {
+            requireRequestContentType(call, RemoteStoreProtocol.schemaBoundRequestContentType)
+            requireSchemaBinding(call)
+            call.response.header(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
+        } else {
+            requireRequestContentType(call, RemoteStoreProtocol.contentType)
+        }
+    }
+
+    fun checkOptionalSchemaBinding(call: ApplicationCall) {
+        if (call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null) {
+            requireSchemaBinding(call)
+            call.response.header(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
+        }
+    }
 
     routing {
         intercept(ApplicationCallPipeline.Call) {
@@ -269,6 +306,7 @@ internal fun Application.remoteStoreModule(
                     DefinitionsConversionContext(),
                     MAX_FRAME_SIZE_BYTES,
                 )
+                call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
                 call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
             }
         }
@@ -283,6 +321,7 @@ internal fun Application.remoteStoreModule(
                 )
             ) return@get
             call.respondValidationErrors {
+                checkOptionalSchemaBinding(call)
                 call.respondBytes(
                     RemoteStoreCodec.encodeVersion(dataStore.captureSnapshotVersion()),
                     ContentType.parse(RemoteStoreProtocol.contentType),
@@ -290,12 +329,73 @@ internal fun Application.remoteStoreModule(
             }
         }
 
+        get(RemoteStoreProtocol.historyAllocationsPath) {
+            val principal = call.authenticate(config) ?: return@get
+            call.respondValidationErrors {
+                checkOptionalSchemaBinding(call)
+                val source = (dataStore as? HistoryBackupAllocationSource)?.takeIf { it.supportsHistoryAllocations && dataStore.keepAllVersions }
+                    ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "History allocation export is unsupported")
+                val parameters = call.request.queryParameters
+                val modelName = parameters["model"] ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Missing model")
+                if (!call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.GetChanges, modelName)) return@respondValidationErrors
+                val modelId = dataStore.dataModelIdsByString[modelName]
+                val model = modelId?.let { dataStore.dataModelsById[it] }
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Unknown history allocation model")
+                val key = decodeRequest("history allocation key") {
+                    val encoded = requireNotNull(parameters["key"]) { "Missing record key" }
+                    Key<IsRootDataModel>(encoded).also { require(it.size == model.Meta.keyByteSize) { "Invalid record key size" } }
+                }
+                val creation = parameters["creationVersion"]?.toULongOrNull()
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid creation version")
+                val cutoff = parameters["toVersion"]?.toULongOrNull()
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid history cutoff")
+                val maxVersions = parameters["maxVersions"]?.toUIntOrNull()?.takeIf { it > 0u }
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid history revision limit")
+                if (creation > cutoff || cutoff >= ULong.MAX_VALUE - 1uL) {
+                    throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid history allocation boundaries")
+                }
+                val result = RemoteHistoryAllocations(source.readHistoryAllocations(model, key, creation, cutoff, maxVersions))
+                val bytes = RemoteStoreCodec.encode(RemoteHistoryAllocations.Serializer, result, null, MAX_FRAME_SIZE_BYTES)
+                call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
+
+        get(RemoteStoreProtocol.historyBackupCoveragePath) {
+            val principal = call.authenticate(config) ?: return@get
+            call.respondValidationErrors {
+                checkOptionalSchemaBinding(call)
+                val parameters = call.request.queryParameters
+                val modelName = parameters["model"] ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Missing model")
+                if (!call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.Scan, modelName) ||
+                    !call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.GetChanges, modelName)
+                ) return@respondValidationErrors
+                val source = (dataStore as? HistoryBackupCoverage)?.takeIf { info.supportsHistoryBackupCoverage }
+                    ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "History backup coverage is unsupported")
+                val model = dataStore.dataModelIdsByString[modelName]?.let(dataStore.dataModelsById::get)
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Unknown history backup model")
+                val cutoff = parameters["toVersion"]?.toULongOrNull()
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid history cutoff")
+                try {
+                    source.verifyHistoryBackupCoverage(model, cutoff)
+                } catch (_: StorageException) {
+                    throw RequestValidationException(HttpStatusCode.Conflict, "History backup coverage check found inconsistent primary data")
+                }
+                call.respondBytes(RemoteStoreCodec.encodeVersion(cutoff), ContentType.parse(RemoteStoreProtocol.contentType))
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
+
         post(RemoteStoreProtocol.executePath) {
             val principal = call.authenticate(config) ?: return@post
             call.respondValidationErrors {
-                requireRequestContentType(call, RemoteStoreProtocol.contentType)
+                requireTypedRequest(call)
                 val requestBytes = readRequestBytes(call, "execute", limits)
-                val requestContext = createRequestContext(dataStore)
+                val requestContext = createRequestContext(dataStore).also {
+                    it.rejectUnknownProtoBufFields = call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
+                }
                 val requests = decodeRequest(
                     operation = "execute",
                     decode = { RemoteStoreCodec.decodeValues(Requests.Serializer, requestBytes, requestContext) },
@@ -353,11 +453,12 @@ internal fun Application.remoteStoreModule(
                 val responseChunks = ArrayList<ByteArray>(rawRequests.size * 2)
                 var totalSize = 0
                 for ((index, rawRequest) in rawRequests.withIndex()) {
-                    val preparedRequest = preparedRequests[index] ?: call.prepareExecuteRequest(
-                        rawRequest = rawRequest,
-                        config = config,
-                        principal = principal,
-                    )
+                    val preparedRequest = preparedRequests[index] ?: try {
+                        call.prepareExecuteRequest(rawRequest, config, principal)
+                    } catch (error: RequestValidationException) {
+                        if (index == 0) throw error
+                        throw PartialBatchRequestException(index, error)
+                    }
                     val request = preparedRequest.request
                     val executableRequest = preparedRequest.executableRequest
                     val storeRequest = preparedRequest.storeRequest
@@ -481,9 +582,11 @@ internal fun Application.remoteStoreModule(
             try {
                 val principal = call.authenticate(config) ?: return@post
                 call.respondValidationErrors {
-                requireRequestContentType(call, RemoteStoreProtocol.contentType)
+                    requireTypedRequest(call)
                 val requestBytes = readRequestBytes(call, "flow", limits)
-                val requestContext = createRequestContext(dataStore)
+                    val requestContext = createRequestContext(dataStore).also {
+                        it.rejectUnknownProtoBufFields = call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
+                    }
                 val requests = decodeRequest(
                     operation = "flow",
                     decode = { RemoteStoreCodec.decode(Requests.Serializer, requestBytes, requestContext) },
@@ -506,7 +609,14 @@ internal fun Application.remoteStoreModule(
 
                 @Suppress("UNCHECKED_CAST")
                 val typedFetch = fetchRequest as IsFlowRequest<IsRootDataModel, IsDataResponse<IsRootDataModel>>
-                val updates = dataStore.executeFlow(typedFetch)
+                val supportsGapFrame = call.request.headers[RemoteStoreProtocol.flowGapHeader] ==
+                    RemoteStoreProtocol.flowGapVersion
+                val updates = try {
+                    dataStore.executeFlow(typedFetch)
+                } catch (failure: Exception) {
+                    if (!supportsGapFrame || !failure.isSubscriptionGap()) throw failure
+                    flow { throw failure }
+                }
                 val heartbeatMillis = config.flowHeartbeatMillis?.takeIf {
                     call.request.headers[RemoteStoreProtocol.flowProtocolHeader] ==
                         RemoteStoreProtocol.resumableFlowProtocol
@@ -524,11 +634,14 @@ internal fun Application.remoteStoreModule(
                 }
 
                 val callPermit = call.attributes[RemoteStoreCallAdmissionPermitKey]
+                if (supportsGapFrame) {
+                    call.response.header(RemoteStoreProtocol.flowGapHeader, RemoteStoreProtocol.flowGapVersion)
+                }
                 flowPermit.deferRelease()
                 callPermit.deferRelease()
                 try {
                     call.respondBytesWriter(ContentType.parse(RemoteStoreProtocol.streamContentType)) {
-                        coroutineScope {
+                        supervisorScope {
                             val updateChannel = updates.buffer(capacity = 0).produceIn(this)
                             try {
                                 while (true) {
@@ -544,6 +657,17 @@ internal fun Application.remoteStoreModule(
                                         writeFully(RemoteStoreCodec.lengthPrefix(0))
                                         flush()
                                         continue
+                                    }
+                                    val failure = updateResult.exceptionOrNull()
+                                    if (failure != null) {
+                                        if (supportsGapFrame && failure.isSubscriptionGap()) {
+                                            if (isStillAuthorized()) {
+                                                writeFully(RemoteStoreProtocol.flowGapFrame)
+                                                flush()
+                                            }
+                                            break
+                                        }
+                                        throw failure
                                     }
                                     val update = updateResult.getOrNull() ?: break
                                     if (!isStillAuthorized()) break
@@ -580,6 +704,7 @@ internal fun Application.remoteStoreModule(
             val principal = call.authenticate(config) ?: return@get
             call.respondValidationErrors {
                 if (!dataStore.supportsStateBackup) throw RequestValidationException(HttpStatusCode.NotImplemented, "State backup is unsupported")
+                requireSchemaBinding(call)
                 val captureId = decodeRequest("state capture identity") { stateCaptureId(call) }
                 val options = decodeRequest("state-backup options") {
                     val parameters = call.request.queryParameters
@@ -601,6 +726,7 @@ internal fun Application.remoteStoreModule(
                 val permit = call.attributes[RemoteStoreCallAdmissionPermitKey]
                 permit.deferRelease()
                 try {
+                    call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
                     call.respondBytesWriter(ContentType.parse(RemoteStoreProtocol.stateStreamContentType)) {
                         try {
                             stateCaptures.capture(captureId, principal.id, requestedAt) {
@@ -635,6 +761,7 @@ internal fun Application.remoteStoreModule(
                 val target = (dataStore as? StateBackupDataStore)?.takeIf { it.supportsStateBackup }
                     ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "State restore is unsupported")
                 if (dataStore.keepAllVersions) throw RequestValidationException(HttpStatusCode.BadRequest, "State restore requires history disabled")
+                requireSchemaBinding(call)
                 requireRequestContentType(call, RemoteStoreProtocol.stateArchiveContentType)
                 val bytes = readRequestBytes(call, "state-restore", limits, MAX_STATE_BATCH_ARCHIVE_BYTES)
                 val chunk = decodeRequest("state-restore") { decodeStateRestoreBatch(dataStore.dataModelsById, bytes) }
@@ -653,12 +780,82 @@ internal fun Application.remoteStoreModule(
             }
         }
 
+        post(RemoteStoreProtocol.restoreTargetEmptyPath) {
+            val principal = call.authenticate(config) ?: return@post
+            call.respondValidationErrors {
+                checkOptionalSchemaBinding(call)
+                val modelName = call.request.queryParameters["model"]
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Missing model")
+                if (!call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.Scan, modelName)) return@respondValidationErrors
+                if (!info.supportsRestoreTargetEmptiness) {
+                    throw RequestValidationException(HttpStatusCode.NotImplemented, "Restore target emptiness verification is unsupported")
+                }
+                val model = dataStore.dataModelIdsByString[modelName]?.let(dataStore.dataModelsById::get)
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Unknown restore target model")
+                try {
+                    dataStore.verifyEmptyRestoreTarget(model)
+                } catch (error: Exception) {
+                    if (error !is RequestException && !error.isRestoreTargetConflict()) throw error
+                    throw RequestValidationException(HttpStatusCode.Conflict, "Restore target model is not empty or contains inconsistent stored records")
+                }
+                call.respondBytes(RemoteStoreProtocol.restoreTargetVerificationAcknowledgement, ContentType.parse(RemoteStoreProtocol.contentType))
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
+
+        post(RemoteStoreProtocol.restoreTargetAbsencePath) {
+            val principal = call.authenticate(config) ?: return@post
+            call.respondValidationErrors {
+                checkOptionalSchemaBinding(call)
+                val modelName = call.request.queryParameters["model"]
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Missing model")
+                if (!call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.Get, modelName) ||
+                    !call.authorize(config, principal, RemoteStoreOperation.ProcessUpdate, RequestType.Add, modelName)
+                ) return@respondValidationErrors
+                val target = dataStore.restoreTargetAbsenceVerifier?.takeIf { info.supportsRestoreTargetAbsence }
+                    ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "Restore target verification is unsupported")
+                val model = dataStore.dataModelIdsByString[modelName]?.let(dataStore.dataModelsById::get)
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Unknown restore target model")
+                val withoutVersions = call.request.headers[HttpHeaders.ContentType]?.substringBefore(';')?.trim()
+                    ?.equals(RemoteStoreProtocol.restoreTargetCreationsContentType, ignoreCase = true) != true
+                val verify: suspend () -> Unit = if (withoutVersions) {
+                    requireRequestContentType(call, RemoteStoreProtocol.restoreTargetKeysContentType)
+                    val maxBytes = RestoreTargetKeysTransportCodec.maxPayloadBytes(model, MAX_REQUEST_BODY_BYTES)
+                    val bytes = readRequestBytes(call, "restore-target-absence", limits, maxBytes)
+                    val keys = decodeRequest("restore-target-absence") {
+                        RestoreTargetKeysTransportCodec.decode(model, bytes, maxBytes)
+                    }
+                    suspend { target.verifyRestoreTargetAbsence(model, keys) }
+                } else {
+                    val creationVerifier = (target as? RestoreTargetCreationVerifier)?.takeIf { info.supportsRestoreTargetCreation }
+                        ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "Restore creation verification is unsupported")
+                    val maxBytes = RestoreTargetCreationTransportCodec.maxPayloadBytes(model, MAX_REQUEST_BODY_BYTES)
+                    val bytes = readRequestBytes(call, "restore-target-absence", limits, maxBytes)
+                    val versions = decodeRequest("restore-target-absence") {
+                        RestoreTargetCreationTransportCodec.decode(model, bytes, maxBytes)
+                    }
+                    suspend { creationVerifier.verifyRestoreTargetCreation(model, versions) }
+                }
+                try {
+                    verify()
+                } catch (error: Exception) {
+                    if (!error.isRestoreTargetConflict()) throw error
+                    throw RequestValidationException(HttpStatusCode.Conflict, "Restore target has conflicting record data or deletion metadata")
+                }
+                call.respondBytes(RemoteStoreProtocol.restoreTargetVerificationAcknowledgement, ContentType.parse(RemoteStoreProtocol.contentType))
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
+
         post(RemoteStoreProtocol.restoreVersionPath) {
             val principal = call.authenticate(config) ?: return@post
             call.respondValidationErrors {
                 val target = dataStore as? VersionedRestoreDataStore
                 val capabilities = target?.restoreCapabilities ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "Atomic version-group restore is unsupported")
-                requireRequestContentType(call, RemoteStoreProtocol.contentType)
+                requireRequestContentType(call, RemoteStoreProtocol.schemaBoundUpdateContentType)
+                requireSchemaBinding(call)
                 val bytes = readRequestBytes(call, "restore-version", limits)
                 val context = createRequestContext(dataStore).also { it.rejectUnknownProtoBufFields = true }
                 val request = decodeRequest("restore-version") {
@@ -678,9 +875,10 @@ internal fun Application.remoteStoreModule(
         post(RemoteStoreProtocol.processUpdatePath) {
             val principal = call.authenticate(config) ?: return@post
             call.respondValidationErrors {
-                requireRequestContentType(call, RemoteStoreProtocol.contentType)
+                requireRequestContentType(call, RemoteStoreProtocol.schemaBoundUpdateContentType)
+                requireSchemaBinding(call)
                 val requestBytes = readRequestBytes(call, "process-update", limits)
-                val requestContext = createRequestContext(dataStore)
+                val requestContext = createRequestContext(dataStore).also { it.rejectUnknownProtoBufFields = true }
                 val decodedUpdateRequest = decodeRequest(
                     operation = "process-update",
                     decode = { RemoteStoreCodec.decode(UpdateResponse.Serializer, requestBytes, requestContext) },
@@ -1180,8 +1378,14 @@ private fun resolveRequest(rawRequest: Any, operation: String): IsTransportableR
     )
 }
 
+private fun Throwable.isSubscriptionGap() =
+    this is UpdateStreamGapException || this is UpdateListenerOverflowException
+
 private fun stateCaptureId(call: ApplicationCall): String =
     Uuid.parse(requireNotNull(call.request.queryParameters["captureId"]) { "Missing capture identity" }).toString()
+
+private fun Exception.isRestoreTargetConflict() =
+    this is StorageException || this is RemoteHttpStatusException && status == HttpStatusCode.Conflict
 
 private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
     val definitions = RemoteDataStore.collectDefinitions(dataStore.dataModelsById.values)
@@ -1201,6 +1405,12 @@ private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
         transactionCapabilities = dataStore.transactionCapabilities,
         supportsVersionedRestore = (dataStore as? VersionedRestoreDataStore)?.restoreCapabilities != null,
         supportsStateBackup = dataStore.supportsStateBackup,
+        supportsHistoryAllocations = dataStore.keepAllVersions && (dataStore as? HistoryBackupAllocationSource)?.supportsHistoryAllocations == true,
+        supportsHistoryBackupCoverage = dataStore.keepAllVersions && (dataStore as? HistoryBackupCoverage)?.supportsHistoryBackupCoverage == true,
+        supportsRestoreTargetAbsence = dataStore.keepAllVersions && dataStore.restoreTargetAbsenceVerifier?.supportsRestoreTargetAbsence == true,
+        supportsRestoreTargetCreation = dataStore.keepAllVersions &&
+            (dataStore.restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)?.supportsRestoreTargetCreation == true,
+        supportsRestoreTargetEmptiness = dataStore.supportsRestoreTargetEmptiness,
         valueStorageFormat = if (dataStore.dataModelsById.values.any { it.hasLegacyTransportStorage() }) StorageFormat.CURRENT.toUInt() else 1u,
     )
 }
@@ -1266,12 +1476,14 @@ private suspend fun readRequestBytes(
     return bytes
 }
 
-private fun requireRequestContentType(call: ApplicationCall, expected: String) {
-    val contentType = call.request.headers[HttpHeaders.ContentType]
+private fun requestMediaType(call: ApplicationCall): String? =
+    call.request.headers[HttpHeaders.ContentType]
         ?.substringBefore(';')
         ?.trim()
         ?.lowercase()
-    if (contentType != expected.lowercase()) {
+
+private fun requireRequestContentType(call: ApplicationCall, expected: String) {
+    if (requestMediaType(call) != expected.lowercase()) {
         throw RequestValidationException(
             HttpStatusCode.UnsupportedMediaType,
             "Content-Type must be `$expected`"

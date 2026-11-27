@@ -4,12 +4,50 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class KeyringFieldEncryptionProviderTest {
+    @Test
+    fun activeEnvelopeMustAuthenticateBeforeTheCursorCanAdvance() = runTest {
+        val cipher = AesGcmHmacSha256EncryptionProvider(ByteArray(32) { 5 }, ByteArray(32) { 6 })
+        val keyring = KeyringFieldEncryptionProvider("active", mapOf("active" to cipher))
+        val first = FieldEncryptionContext(7u, byteArrayOf(1), byteArrayOf(3))
+        val payload = FieldEncryptionEnvelope.Contextual.magic + keyring.encrypt(first, byteArrayOf(42))
+        val state = ReEncryptionState(targetKeyId = "active")
+        var checkpoint: ReEncryptionState? = null
+        suspend fun run(recordKey: ByteArray) = runReEncryptionBatch(
+            provider = keyring,
+            state = state,
+            read = { ReEncryptionBatch(listOf(EncryptedFieldRecord(byteArrayOf(1), 7u, recordKey, byteArrayOf(3), payload)), null) },
+            write = { _, _ -> error("A current envelope must never be rewritten") },
+            persistState = { checkpoint = it },
+        )
+        assertFails { run(byteArrayOf(2)) }
+        assertNull(checkpoint)
+        assertEquals(ReEncryptionStatus.Completed, run(byteArrayOf(1)).status)
+        assertEquals(1uL, checkpoint?.processed)
+    }
+
+    @Test
+    fun payloadKeyCanRotateWithoutChangingLookupTokens() = runTest {
+        val keys = mapOf("old" to XorProvider(1), "new" to XorProvider(2))
+        val tokenKey = XorProvider(3)
+        val old = KeyringFieldEncryptionProvider(tokenKey, "old", keys)
+        val rotated = KeyringFieldEncryptionProvider(tokenKey, "new", keys)
+        val plain = byteArrayOf(99)
+        val ref = byteArrayOf(42)
+
+        assertEquals("new", rotated.keyId(rotated.encrypt(plain)))
+        assertContentEquals(plain, rotated.decrypt(old.encrypt(plain)))
+        val oldToken = old.deriveDeterministicToken(1u, ref, plain)
+        assertContentEquals(oldToken, rotated.deriveDeterministicToken(1u, ref, plain))
+        assertContentEquals(oldToken, rotated.deriveDeterministicTokenCandidates(1u, ref, plain).single())
+    }
+
     @Test
     fun unencodableKeyIdsCannotProduceUnreadableCiphertext() {
         for (code in listOf(0xD800, 0xDC00)) {

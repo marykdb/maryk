@@ -1,5 +1,6 @@
 package maryk.core.properties.definitions
 
+import maryk.core.exceptions.DefNotFoundException
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextualValueDefinition
@@ -11,16 +12,18 @@ import maryk.core.properties.types.numeric.Float64
 import maryk.core.values.AbstractValues
 import maryk.lib.exceptions.ParseException
 
-/** Collection identities follow numeric equality; ordinary value payloads retain raw NaN bits. */
 @Suppress("UNCHECKED_CAST")
+internal fun <T : Any> canonicalCollectionMember(definition: Any, value: T): T =
+    when ((definition as? NumberDefinition<*>)?.type) {
+        Float32 -> if ((value as Float).isNaN()) Float.NaN else value
+        Float64 -> if ((value as Double).isNaN()) Double.NaN else value
+        else -> value
+    } as T
+
+/** Collection identities follow numeric equality; ordinary value payloads retain raw NaN bits. */
 internal fun <T : Any> IsStorageBytesEncodable<T>.writeCollectionQualifierBytes(value: T, writer: (Byte) -> Unit) {
     val definition = if (this is IsDefinitionWrapper<*, *, *, *>) definition else this
-    val canonical = when {
-        definition is NumberDefinition<*> && definition.type == Float32 && (value as Float).isNaN() -> Float.NaN
-        definition is NumberDefinition<*> && definition.type == Float64 && (value as Double).isNaN() -> Double.NaN
-        else -> value
-    }
-    writeStorageBytes(canonical as T, writer)
+    writeStorageBytes(canonicalCollectionMember(definition, value), writer)
 }
 
 internal fun <T : Any> IsStorageBytesEncodable<T>.toCollectionQualifierBytes(value: T): ByteArray =
@@ -28,6 +31,33 @@ internal fun <T : Any> IsStorageBytesEncodable<T>.toCollectionQualifierBytes(val
         var offset = 0
         writeCollectionQualifierBytes(value) { bytes[offset++] = it }
     }
+
+/** Resolve an existing collection member by qualifier, or decode the qualifier for a new member. */
+@Suppress("UNCHECKED_CAST")
+internal fun IsPropertyDefinition<*>.resolveCollectionMember(value: Any, members: Set<Any>): Any {
+    if (value in members || this is StringDefinition) return value
+    val codec = this as? IsStorageBytesEncodable<Any> ?: return value
+    return normalizeStoredOperand(value) {
+        val qualifier = codec.toCollectionQualifierBytes(value)
+        var offset = 0
+        val canonical = codec.readStorageBytes(qualifier.size) { qualifier[offset++] }
+        if (canonical in members) canonical
+        else members.firstOrNull { codec.toCollectionQualifierBytes(it).contentEquals(qualifier) } ?: canonical
+    }
+}
+
+/** Staging can precede validation, so keep an unrepresentable operand available to the validator. */
+internal inline fun normalizeStoredOperand(value: Any, normalize: () -> Any): Any = try {
+    normalize()
+} catch (_: ParseException) {
+    value
+} catch (_: DefNotFoundException) {
+    value
+} catch (_: ClassCastException) {
+    value
+} catch (_: IllegalArgumentException) {
+    value
+}
 
 @Suppress("UNCHECKED_CAST")
 internal fun IsPropertyDefinition<*>.canonicalCollectionQualifierBytes(bytes: ByteArray): ByteArray {

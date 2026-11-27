@@ -13,14 +13,21 @@ import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
 
 /** Class to encode multiple [references] for key or other indexable usages */
-data class Multiple(
-    val references: List<IsIndexable>
+data class Multiple private constructor(
+    val references: List<IsIndexable>,
+    private val legacyDescriptor: Boolean,
 ) : IsIndexable {
+    constructor(references: List<IsIndexable>) : this(references, false)
+
+    fun copy(references: List<IsIndexable> = this.references): Multiple = Multiple(references, legacyDescriptor)
+
     init {
         require(references.isNotEmpty()) { "Multiple index requires at least one reference" }
     }
 
     override val indexKeyPartType = IndexKeyPartType.Multiple
+    internal val versionedDescriptorType: IndexKeyPartType<Multiple>
+        get() = if (legacyDescriptor) IndexKeyPartType.Multiple else IndexKeyPartType.MultipleV2
     override val referenceStorageByteArray by lazy { Bytes(this.toReferenceStorageByteArray()) }
     override val indexPartCount by lazy { references.sumOf { it.indexPartCount } }
 
@@ -124,25 +131,32 @@ data class Multiple(
         return true
     }
 
-    /**
-     * Add all lengths of sub references + their lengths
-     */
-    override fun calculateReferenceStorageByteLength() =
-        this.indexKeyPartType.index.calculateVarByteLength() + references.sumOf {
+    override fun calculateReferenceStorageByteLength(): Int {
+        val bodyLength = references.sumOf {
             it.calculateReferenceStorageByteLength().let { length ->
                 length + length.calculateVarByteLength()
             }
         }
+        val headerLength = if (legacyDescriptor) indexKeyPartType.index.calculateVarByteLength()
+        else indexReferenceHeaderSize(bodyLength, legacy = false)
+        return headerLength + bodyLength
+    }
 
     /**
-     * Write defining byte + all sub reference bytes preceded by their length to avoid conflicts
+     * Frame the whole descriptor so the namespace of a shorter tuple cannot contain a longer one.
      */
     override fun writeReferenceStorageBytes(writer: (Byte) -> Unit) {
-        this.indexKeyPartType.index.writeVarBytes(writer)
+        val bodyLength = references.sumOf { it.calculateReferenceStorageByteLength().let { size -> size + size.calculateVarByteLength() } }
+        writeDescriptorHeader(bodyLength, writer)
         for (reference in this.references) {
             reference.calculateReferenceStorageByteLength().writeVarBytes(writer)
             reference.writeReferenceStorageBytes(writer)
         }
+    }
+
+    internal fun writeDescriptorHeader(bodyLength: Int, writer: (Byte) -> Unit) {
+        if (legacyDescriptor) indexKeyPartType.index.writeVarBytes(writer)
+        else writeIndexReferenceHeader(bodyLength, legacy = false, writer)
     }
 
     internal object Model :
@@ -161,11 +175,30 @@ data class Multiple(
                 definitionMap = mapOfSimpleIndexKeyPartDefinitions
             ),
             toSerializable = { value ->
-                TypedValue(value.indexKeyPartType, value)
+                TypedValue(value.descriptorKeyPartType, value)
             },
             fromSerializable = { typedValue ->
                 typedValue.value
             }
+        )
+    }
+
+    internal object LegacyModel :
+        SingleValueDataModel<List<TypedValue<IndexKeyPartType<*>, IsIndexable>>, List<IsIndexable>, Multiple, LegacyModel, DefinitionsConversionContext>(
+            singlePropertyDefinitionGetter = { LegacyModel.references }
+        ) {
+        override fun invoke(values: ObjectValues<Multiple, LegacyModel>) =
+            Multiple(references = values(1u), legacyDescriptor = true)
+
+        val references by list(
+            1u,
+            getter = Multiple::references,
+            valueDefinition = InternalMultiTypeDefinition(
+                typeEnum = IndexKeyPartType,
+                definitionMap = mapOfSimpleIndexKeyPartDefinitions,
+            ),
+            toSerializable = { value -> TypedValue(value.descriptorKeyPartType, value) },
+            fromSerializable = { it.value },
         )
     }
 }

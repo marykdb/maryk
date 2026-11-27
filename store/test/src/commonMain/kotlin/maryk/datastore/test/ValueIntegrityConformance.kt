@@ -3,6 +3,7 @@ package maryk.datastore.test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
 import maryk.core.properties.IsPropertyContext
@@ -68,12 +69,14 @@ import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.ChangeResponse
+import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.datastore.shared.IsDataStore
 import maryk.json.JsonWriter
 import maryk.test.models.MarykTypeEnum
@@ -143,7 +146,19 @@ object FixedKeyIntegrityRecord : RootDataModel<FixedKeyIntegrityRecord>(
     val id by number(1u, type = UInt32, final = true)
 }
 
-val validatedIntegrityModels = mapOf(1u to ValueIntegrityRecord, 2u to FixedKeyIntegrityRecord, 3u to AnonymousCollectionRecord)
+object NestedKeyIntegrityFields : DataModel<NestedKeyIntegrityFields>() {
+    val code by number(1u, type = SInt32, final = true)
+    val label by string(2u)
+}
+
+object NestedKeyIntegrityRecord : RootDataModel<NestedKeyIntegrityRecord>(
+    keyDefinition = { NestedKeyIntegrityFields.code.ref(NestedKeyIntegrityRecord.detail.ref()) },
+) {
+    val detail by embed(1u, dataModel = { NestedKeyIntegrityFields })
+}
+
+val validatedIntegrityModels = mapOf(1u to ValueIntegrityRecord, 2u to FixedKeyIntegrityRecord,
+    3u to AnonymousCollectionRecord, 4u to NestedKeyIntegrityRecord)
 
 suspend fun assertErasedTypeWriteIntegrity(store: IsDataStore) {
     val model = ValueIntegrityRecord
@@ -473,6 +488,16 @@ suspend fun assertImmutableWriteIntegrity(store: IsDataStore) {
     assertEquals(original, store.execute(model.get(added.key)).values.single().values)
 
     val keyed = FixedKeyIntegrityRecord
+    val mismatchedKey = keyed.key(keyed.create { id with 2u })
+    val mismatchedValues = keyed.create { id with 3u }
+    assertIs<ValidationFail<FixedKeyIntegrityRecord>>(
+        store.execute(keyed.add(mismatchedKey to mismatchedValues)).statuses.single(),
+    )
+    val replay = store.processUpdate(UpdateResponse(keyed, AdditionUpdate(
+        mismatchedKey, 1uL, 1uL, 0, false, mismatchedValues,
+    )))
+    assertIs<ValidationFail<FixedKeyIntegrityRecord>>(assertIs<AddResponse<*>>(replay.result).statuses.single())
+    assertEquals(emptyList(), store.execute(keyed.get(mismatchedKey)).values)
     val keyAdded = assertIs<AddSuccess<FixedKeyIntegrityRecord>>(store.execute(keyed.add(keyed.create { id with 1u })).statuses.single())
     assertIs<ValidationFail<FixedKeyIntegrityRecord>>(store.execute(keyed.change(keyAdded.key.change(
         Change(keyed.ref { id } with 2u),
@@ -484,6 +509,30 @@ suspend fun assertImmutableWriteIntegrity(store: IsDataStore) {
         Change(keyed.ref { id } with 1u),
     ))).statuses.single())
     assertEquals(keyAdded.version, sameKey.version)
+
+    val nested = NestedKeyIntegrityRecord
+    val detailRef = nested.detail.ref()
+    fun details(id: Int, description: String) = NestedKeyIntegrityFields.create { code with id; label with description }
+    val nestedAdd = assertIs<AddSuccess<NestedKeyIntegrityRecord>>(store.execute(nested.add(
+        nested.create { detail with details(7, "original") },
+    )).statuses.single())
+    val badChange = Change(detailRef with details(42, "wrong key"))
+    assertIs<ValidationFail<NestedKeyIntegrityRecord>>(store.execute(nested.change(
+        nestedAdd.key.change(badChange),
+    )).statuses.single())
+    val replayFailure = store.processUpdate(UpdateResponse(nested,
+        ChangeUpdate(nestedAdd.key, nestedAdd.version + 1uL, 0, listOf(badChange)),
+    )).result
+    assertIs<ValidationFail<NestedKeyIntegrityRecord>>((replayFailure as ChangeResponse<*>).statuses.single())
+    val unchanged = store.execute(nested.get(nestedAdd.key)).values.single()
+    assertEquals(nestedAdd.version, unchanged.lastVersion)
+    assertEquals(details(7, "original"), unchanged.values { detail })
+    assertIs<ChangeSuccess<NestedKeyIntegrityRecord>>(store.execute(nested.change(
+        nestedAdd.key.change(Change(detailRef with details(7, "new label"))),
+    )).statuses.single())
+    val updated = store.execute(nested.get(nestedAdd.key)).values.single().values
+    assertEquals(details(7, "new label"), updated { detail })
+    assertEquals(nestedAdd.key, nested.key(updated))
 
     val fresh = assertIs<AddSuccess<ValueIntegrityRecord>>(store.execute(model.add(model.create {
         label with "uninitialized"

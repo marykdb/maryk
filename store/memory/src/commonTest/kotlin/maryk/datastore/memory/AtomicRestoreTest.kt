@@ -11,9 +11,16 @@ import maryk.test.models.SimpleMarykModel
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import maryk.core.models.IsRootDataModel
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
+import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
+import maryk.datastore.test.assertSparseRecordHistoryBackup
+import maryk.datastore.test.recordHistoryBackupModels
+import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
+import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
 import maryk.datastore.test.checkAtomicRestoreSwap
 import maryk.datastore.test.checkInvalidAtomicRestore
 import kotlin.test.Test
@@ -30,11 +37,35 @@ class AtomicRestoreTest {
     }
     @Test
     fun restoresCyclicUniqueTransfer() = runTest(timeout = 3.minutes) {
-        runCase("swap", ::checkAtomicRestoreSwap)
+        runCase("swap", check = ::checkAtomicRestoreSwap)
     }
     @Test
+    fun equivalentScalarDoesNotAdvanceArchivedHead() = runTest(timeout = 3.minutes) {
+        runCase("equivalent-scalar", models = recordHistoryBackupModels) { source, _ ->
+            assertEquivalentScalarDoesNotAdvanceArchivedHead(source)
+        }
+    }
+
+    @Test
+    fun sparseHistoryPagesPreserveEveryRevisionAndWatermark() = runTest(timeout = 5.minutes) {
+        runCase("sparse-history", models = recordHistoryBackupModels) { source, target ->
+            assertSparseRecordHistoryBackup(source, target)
+        }
+    }
+
+    @Test
+    fun allocationOnlyRevisionIsAdmittedWithItsEntireGroup() = runTest(timeout = 3.minutes) {
+        runCase("allocation-only", check = ::checkAllocationOnlyRestoreGroup, models = allocationOnlyRestoreModels)
+    }
+
+    @Test
+    fun crossModelGroupFailureAndRetry() = runTest(timeout = 3.minutes) {
+        runCase("cross-model-retry", check = ::checkCrossModelRestoreFailureAndRetry)
+    }
+
+    @Test
     fun invalidGroupRollsBack() = runTest(timeout = 3.minutes) {
-        runCase("invalid", ::checkInvalidAtomicRestore)
+        runCase("invalid", check = ::checkInvalidAtomicRestore)
     }
     @Test
     fun oversizedLateVersionGroupFailsBeforeAnyReplay() = runTest {
@@ -51,8 +82,8 @@ class AtomicRestoreTest {
         }
     }
 
-    private suspend fun runCase(name: String, check: suspend (IsDataStore, IsDataStore) -> Unit) {
-        suspend fun open() = InMemoryDataStore.open(dataModelsById = atomicRestoreModels, keepAllVersions = true, keepUpdateHistoryIndex = true)
+    private suspend fun runCase(name: String, models: Map<UInt, IsRootDataModel> = atomicRestoreModels, check: suspend (IsDataStore, IsDataStore) -> Unit) {
+        suspend fun open() = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true, keepUpdateHistoryIndex = true)
         val source = open()
         val target = open()
         try { check(source, target) } finally {

@@ -1,5 +1,11 @@
 package maryk.datastore.foundationdb
 
+import maryk.datastore.foundationdb.clusterlog.ClusterLogAddition
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.AddResponse
+import maryk.core.query.requests.get
+import maryk.core.models.key
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CompletableDeferred
@@ -17,10 +23,12 @@ import maryk.core.query.requests.add
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.clusterlog.ClusterLogDeletion
+import maryk.datastore.foundationdb.clusterlog.ClusterLogRetentionGapException
 import maryk.datastore.foundationdb.clusterlog.ClusterUpdateLog
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.test.dataModelsForTests
+import maryk.datastore.test.assertReplayMovesHistoryWindow
 import maryk.foundationdb.MutationType
 import maryk.foundationdb.directory.DirectoryLayer
 import maryk.foundationdb.tuple.Tuple
@@ -28,6 +36,7 @@ import maryk.lib.bytes.combineToByteArray
 import maryk.test.models.Log
 import maryk.test.models.Severity.INFO
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -37,6 +46,120 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
 class ClusterUpdateLogReliabilityTest {
+    @Test
+    fun replayOfAnOldRevisionGetsItsOwnDeliveryWindow() = runBoundedIntegrationTest {
+        val path = listOf("maryk", "test", "cluster-log", "late-replay", Uuid.random().toString())
+        suspend fun open(consumer: String) = FoundationDBDataStore.open(
+            directoryPath = path,
+            dataModelsById = mapOf(1u to Log),
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true,
+                clusterUpdateLogConsumerId = consumer,
+                clusterUpdateLogShardCount = 1,
+            ),
+        )
+        val writer = open("late-writer")
+        val reader = open("late-reader")
+        try {
+            val log = requireNotNull(reader.clusterUpdateLog)
+            val cutoff = ClusterUpdateLog.cutoffTimestamp(ClusterUpdateLog.retentionDefault())
+            val start = log.initialCursorAtOrAfter(0, 1u, cutoff)
+            val cursor = assertNotNull(reader.runTransaction { log.tailOnce(it, 0, 1u, start, 10) }.lastKey)
+            val values = Log("late archive replay", timestamp = LocalDateTime(2026, 1, 1, 0, 0))
+            val key = Log.key(values)
+            val version = 20uL
+            val result = writer.processUpdate(UpdateResponse(Log, AdditionUpdate(key, version, version, 0, false, values)))
+            assertIs<AddSuccess<Log>>(assertIs<AddResponse<Log>>(result.result).statuses.single())
+            assertEquals(version, reader.execute(Log.get(key)).values.single().firstVersion)
+
+            suspend fun checkDelivery() {
+                val tail = reader.runTransaction { log.tailOnce(it, 0, 1u, cursor, 10) }
+                val delivered = assertIs<ClusterLogAddition>(tail.decoded.single().update)
+                assertEquals(version, delivered.version)
+                assertEquals(values, delivered.values)
+            }
+
+            checkDelivery()
+            writer.runTransaction { log.clearBefore(it, 0, 1u, cutoff) }
+            checkDelivery()
+            val consumed = assertNotNull(reader.runTransaction { log.tailOnce(it, 0, 1u, cursor, 10) }.lastKey)
+            assertTrue(writer.runTransaction { log.clearBefore(it, 0, 1u, ULong.MAX_VALUE, limit = 1) })
+            val gap = assertFailsWith<ClusterLogRetentionGapException> {
+                reader.runTransaction { log.tailOnce(it, 0, 1u, cursor, 10) }
+            }
+            assertTrue(reader.runTransaction { log.tailOnce(it, 0, 1u, consumed, 10) }.decoded.isEmpty())
+            assertTrue(reader.runTransaction { log.tailOnce(it, 0, 1u, gap.resumeCursor, 10) }.decoded.isEmpty())
+        } finally {
+            reader.close()
+            writer.close()
+        }
+    }
+
+    @Test
+    fun legacyRangePruningReportsTheSameGapBeforeV2Activation() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "cluster-log", "legacy-prune", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to Log),
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true,
+                clusterUpdateLogConsumerId = "legacy-reader",
+                clusterUpdateLogShardCount = 1,
+            ),
+        )
+        try {
+            val log = requireNotNull(store.clusterUpdateLog)
+            val revision = HLC().timestamp
+            val update = ClusterLogDeletion(Bytes(ByteArray(Log.Meta.keyByteSize)), revision, hardDelete = true)
+            val cursor = log.initialCursorAtOrAfter(0, 1u, revision)
+            store.runTransaction { tr ->
+                tr.mutate(MutationType.SET_VERSIONSTAMPED_KEY,
+                    log.buildLegacyLogKey(1u, update), log.encodeValue(1u, update, Log))
+            }
+            store.runTransaction { tr -> log.clearBefore(tr, 0, 1u, revision + 1uL) }
+            val gap = assertFailsWith<ClusterLogRetentionGapException> {
+                store.runTransaction { tr -> log.tailOnce(tr, 0, 1u, cursor, 10) }
+            }
+            val activated = store.runTransaction { tr -> log.tailOnce(tr, 0, 1u, gap.resumeCursor, 10) }
+            assertNotNull(activated.lastKey, "An empty legacy range must still activate the V2 region")
+            assertTrue(activated.decoded.isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun replicatedWatermarkMovesTheNewestRecordOnAnotherConnection() = runBoundedIntegrationTest {
+        val path = listOf("maryk", "test", "cluster-log", "replay-watermark", Uuid.random().toString())
+        suspend fun open(consumer: String) = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = path,
+            dataModelsById = mapOf(1u to Log),
+            keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true,
+                clusterUpdateLogConsumerId = consumer,
+            ),
+        )
+        val writer = open("writer")
+        try {
+            val first = assertIs<AddSuccess<Log>>(writer.execute(Log.add(
+                Log("earlier", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 0)),
+            )).statuses.single())
+            val second = assertIs<AddSuccess<Log>>(writer.execute(Log.add(
+                Log("later", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 1)),
+            )).statuses.single())
+            val reader = open("reader")
+            try {
+                assertReplayMovesHistoryWindow(reader, Log, first.key, second.key, second.version + 2uL, writer)
+            } finally {
+                reader.close()
+            }
+        } finally {
+            writer.close()
+        }
+    }
+
     @Test
     fun legacyHighShardBacklogWithoutPersistedConfigurationIsRejected() = runBoundedIntegrationTest {
         val root = listOf("maryk", "test", "cluster-log", "legacy-high-shard", Uuid.random().toString())
@@ -131,16 +254,19 @@ class ClusterUpdateLogReliabilityTest {
                 clusterUpdateLogConsumerId = "writer-${Uuid.random()}",
             )
         )
-        val reader = FoundationDBDataStore.open(
+        val readerId = "reader-${Uuid.random()}"
+        suspend fun openReader() = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",
             directoryPath = root,
             dataModelsById = dataModelsForTests,
             keepAllVersions = false,
             clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
                 enableClusterUpdateLog = true,
-                clusterUpdateLogConsumerId = "reader-${Uuid.random()}",
+                clusterUpdateLogConsumerId = readerId,
             )
         )
+
+        var reader = openReader()
 
         try {
             val modelId = 4u
@@ -162,7 +288,7 @@ class ClusterUpdateLogReliabilityTest {
                 }
             }
 
-            val readerLog = reader.clusterUpdateLog ?: error("Cluster log must be enabled")
+            var readerLog = requireNotNull(reader.clusterUpdateLog)
             var populatedShard = -1
             var first: ClusterUpdateLog.TailResult? = null
             for (shard in 0 until 64) {
@@ -205,12 +331,24 @@ class ClusterUpdateLogReliabilityTest {
             }
             assertEquals(listOf(30uL), thirdTail.decoded.map { it.update.version })
 
+            val legacyCursor = assertNotNull(thirdTail.lastKey)
+            reader.runTransaction { tr -> readerLog.writeCursorKey(tr, populatedShard, modelId, legacyCursor) }
+            val uncommittedActivation = reader.runTransaction { tr ->
+                readerLog.tailOnce(tr, populatedShard, modelId, legacyCursor, limit = 1)
+            }
+            assertTrue(uncommittedActivation.decoded.isEmpty())
+            reader.close()
+            reader = openReader()
+            readerLog = requireNotNull(reader.clusterUpdateLog)
+            val beforeActivation = reader.runTransaction { tr -> readerLog.readCursorKey(tr, populatedShard, modelId) }
+            assertContentEquals(legacyCursor, beforeActivation)
+
             val activation = reader.runTransaction { tr ->
                 readerLog.tailOnce(
                     tr,
                     populatedShard,
                     modelId,
-                    cursorKey = assertNotNull(thirdTail.lastKey),
+                    cursorKey = assertNotNull(beforeActivation),
                     limit = 1,
                 )
             }
@@ -218,6 +356,10 @@ class ClusterUpdateLogReliabilityTest {
             reader.runTransaction { tr ->
                 readerLog.writeCursorKey(tr, populatedShard, modelId, assertNotNull(activation.lastKey))
             }
+            assertContentEquals(uncommittedActivation.lastKey, activation.lastKey)
+            reader.close()
+            reader = openReader()
+            readerLog = requireNotNull(reader.clusterUpdateLog)
             val resumedV2Cursor = reader.runTransaction { tr ->
                 readerLog.readCursorKey(tr, populatedShard, modelId)
             }
@@ -282,17 +424,27 @@ class ClusterUpdateLogReliabilityTest {
                 gcTransactions++
             } while (hasMore)
             assertEquals(2, gcTransactions)
+            val legacyGap = assertFailsWith<ClusterLogRetentionGapException> {
+                reader.runTransaction { tr ->
+                    readerLog.tailOnce(tr, populatedShard, modelId, cursorKey = null, limit = 10)
+                }
+            }
             val afterGcLegacy = reader.runTransaction { tr ->
-                readerLog.tailOnce(tr, populatedShard, modelId, cursorKey = null, limit = 10)
+                readerLog.tailOnce(tr, populatedShard, modelId, legacyGap.resumeCursor, limit = 10)
             }
             assertEquals(listOf(20uL, 30uL), afterGcLegacy.decoded.map { it.update.version })
             val afterGcActivation = reader.runTransaction { tr ->
                 readerLog.tailOnce(tr, populatedShard, modelId, assertNotNull(afterGcLegacy.lastKey), limit = 10)
             }
-            val afterGcV2 = reader.runTransaction { tr ->
-                readerLog.tailOnce(tr, populatedShard, modelId, assertNotNull(afterGcActivation.lastKey), limit = 10)
+            val v2Gap = assertFailsWith<ClusterLogRetentionGapException> {
+                reader.runTransaction { tr ->
+                    readerLog.tailOnce(tr, populatedShard, modelId, assertNotNull(afterGcActivation.lastKey), limit = 10)
+                }
             }
-            assertEquals(listOf(40uL), afterGcV2.decoded.map { it.update.version })
+            val afterGcV2 = reader.runTransaction { tr ->
+                readerLog.tailOnce(tr, populatedShard, modelId, v2Gap.resumeCursor, limit = 10)
+            }
+            assertTrue(afterGcV2.decoded.isEmpty())
         } finally {
             reader.close()
             writer.close()

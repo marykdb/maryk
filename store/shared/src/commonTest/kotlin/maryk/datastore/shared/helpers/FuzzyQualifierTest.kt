@@ -3,6 +3,7 @@ package maryk.datastore.shared.helpers
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
 import maryk.core.properties.references.IsPropertyReference
+import maryk.test.models.ComplexModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -10,6 +11,23 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class FuzzyQualifierTest {
+    @Test
+    fun readsNestedWildcardMembersFromTheMatchedRow() {
+        val reference = ComplexModel.getPropertyReferenceByName("mapIntObject.*.marykModel.setOfString.*")
+        val row = ComplexModel.getPropertyReferenceByName("mapIntObject.@42.marykModel.setOfString.#member").toStorageByteArray()
+        assertEquals("member", readFuzzyValue(reference, row, 0, row.size))
+    }
+
+    @Test
+    fun wildcardScalarReadsCannotEscapeTheirQualifierSlice() {
+        val key = ComplexModel.getPropertyReferenceByName("mapStringString.~")
+        val row = ComplexModel.getPropertyReferenceByName("mapStringString.@abc").toStorageByteArray()
+        assertNull(readFuzzyValue(key, row, 0, Int.MAX_VALUE))
+        assertNull(readFuzzyValue(key, row + byteArrayOf(0), 0, row.size + 1))
+        val otherMap = ComplexModel.getPropertyReferenceByName("mapWithMap.@abc").toStorageByteArray()
+        assertNull(readFuzzyValue(key, otherMap, 0, otherMap.size))
+    }
+
     @Test
     fun decodesMapKeysAndSetValuesFromQualifierSlices() {
         val time = LocalTime(12, 30)

@@ -10,13 +10,21 @@ import maryk.core.processors.datastore.matchers.IsIndexPartialToMatch
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.processors.datastore.matchers.convertFilterToIndexPartsToMatch
 import maryk.core.properties.definitions.index.IsIndexable
+import maryk.core.query.filters.And
 import maryk.core.query.filters.IsFilter
+import maryk.core.query.filters.Matches
+import maryk.core.query.filters.MatchesPrefix
+import maryk.core.query.filters.MatchesRegEx
 import maryk.lib.extensions.compare.nextByteInSameLength
 
 /** Create a scan range with [filter] and [keyScanRange] */
 fun IsIndexable.createScanRange(filter: IsFilter?, keyScanRange: KeyScanRanges, startIndexKey: ByteArray? = null): IndexableScanRanges {
     val listOfKeyParts = mutableListOf<IsIndexPartialToMatch>()
-    convertFilterToIndexPartsToMatch(this, keyScanRange.keySize, null, filter, listOfKeyParts)
+    if (this is AnyOf) {
+        addSearchCandidateParts(filter, keyScanRange.keySize, listOfKeyParts)
+    } else {
+        convertFilterToIndexPartsToMatch(this, keyScanRange.keySize, null, filter, listOfKeyParts)
+    }
     listOfKeyParts.sortWith(compareBy<IsIndexPartialToMatch> { it.indexableIndex }.thenBy {
         when (it) {
             is IndexPartialToMatch -> 0
@@ -25,6 +33,26 @@ fun IsIndexable.createScanRange(filter: IsFilter?, keyScanRange: KeyScanRanges, 
         }
     })
     return createScanRangeFromParts(listOfKeyParts, keyScanRange, startIndexKey, this is AnyOf)
+}
+
+private fun AnyOf.addSearchCandidateParts(
+    filter: IsFilter?,
+    keySize: Int,
+    parts: MutableList<IsIndexPartialToMatch>,
+) {
+    when (filter) {
+        is And -> {
+            // Each conjunct can match a different token. Narrow by one conjunct
+            // and leave the full filter to the primary-row check.
+            for (child in filter.filters) {
+                addSearchCandidateParts(child, keySize, parts)
+                if (parts.isNotEmpty()) break
+            }
+        }
+        is Matches, is MatchesPrefix, is MatchesRegEx ->
+            convertFilterToIndexPartsToMatch(this, keySize, null, filter, parts)
+        else -> Unit
+    }
 }
 
 /**

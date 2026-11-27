@@ -1,11 +1,14 @@
 package maryk.core.models.migration
 
+import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
+import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.models.migration.MigrationStatus.NeedsMigration
 import maryk.core.models.migration.MigrationStatus.NewIndicesOnExistingProperties
 import maryk.core.models.migration.MigrationStatus.OnlySafeAdds
 import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.properties.definitions.boolean
+import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.references.IsFixedBytesPropertyReference
 import maryk.core.properties.definitions.string
@@ -50,7 +53,79 @@ private object CurrentIdentityEqualityKeyModel : RootDataModel<CurrentIdentityEq
     keyDefinition = { IdentityEqualityKey() },
 )
 
+private object BeforePropertyRetirement : RootDataModel<BeforePropertyRetirement>(name = "PropertyRetirement") {
+    val retained by string(1u)
+    val retired by string(2u, alternativeNames = setOf("legacyName"))
+}
+
+private object WithRetiredProperty : RootDataModel<WithRetiredProperty>(
+    name = "PropertyRetirement",
+    reservedIndices = listOf(2u),
+    reservedNames = listOf("retired", "legacyName"),
+) {
+    val retained by string(1u)
+}
+
+private object MissingPropertyReservations : RootDataModel<MissingPropertyReservations>(name = "PropertyRetirement") {
+    val retained by string(1u)
+}
+
+private object ReusesPropertyIndex : RootDataModel<ReusesPropertyIndex>(
+    name = "PropertyRetirement",
+    reservedNames = listOf("retired", "legacyName"),
+) {
+    val retained by string(1u)
+    val replacement by string(2u, required = false)
+}
+
+private object ReusesPropertyAlias : RootDataModel<ReusesPropertyAlias>(
+    name = "PropertyRetirement",
+    reservedIndices = listOf(2u),
+    reservedNames = listOf("retired"),
+) {
+    val retained by string(1u)
+    val replacement by string(3u, required = false, alternativeNames = setOf("legacyName"))
+}
+
+private object BeforeLeafRetirement : DataModel<BeforeLeafRetirement>({ DataModelDefinition("EmbeddedRetirementLeaf") }) {
+    val retained by string(1u)
+    val retired by string(2u)
+}
+
+private object AfterLeafRetirement : DataModel<AfterLeafRetirement>({
+    DataModelDefinition("EmbeddedRetirementLeaf", reservedIndices = listOf(2u), reservedNames = listOf("retired"))
+}) {
+    val retained by string(1u)
+}
+
+private object BeforeEmbeddedRetirement : RootDataModel<BeforeEmbeddedRetirement>(name = "EmbeddedRetirementRoot") {
+    val child by embed(1u, dataModel = { BeforeLeafRetirement })
+}
+
+private object AfterEmbeddedRetirement : RootDataModel<AfterEmbeddedRetirement>(name = "EmbeddedRetirementRoot") {
+    val child by embed(1u, dataModel = { AfterLeafRetirement })
+}
+
 class IsMigrationNeededTest {
+    @Test
+    fun embeddedRetirementRequiresPublishingItsRootBundle() {
+        assertIs<OnlySafeAdds>(AfterEmbeddedRetirement.isMigrationNeeded(BeforeEmbeddedRetirement))
+        assertEquals(UpToDate, AfterEmbeddedRetirement.isMigrationNeeded(AfterEmbeddedRetirement))
+        assertIs<NeedsMigration>(BeforeEmbeddedRetirement.isMigrationNeeded(AfterEmbeddedRetirement))
+    }
+    @Test
+    fun removalWithReservationsRequiresSchemaPublication() {
+        assertIs<OnlySafeAdds>(WithRetiredProperty.isMigrationNeeded(BeforePropertyRetirement))
+        assertIs<OnlySafeAdds>(WithRetiredProperty.isMigrationNeeded(MissingPropertyReservations))
+    }
+
+    @Test
+    fun laterSchemasCannotAutomaticallyDropOrReusePropertyReservations() {
+        assertIs<NeedsMigration>(MissingPropertyReservations.isMigrationNeeded(WithRetiredProperty))
+        assertIs<NeedsMigration>(ReusesPropertyIndex.isMigrationNeeded(WithRetiredProperty))
+        assertIs<NeedsMigration>(ReusesPropertyAlias.isMigrationNeeded(WithRetiredProperty))
+    }
+
     @Test
     fun migrationIsNotNeeded() {
         assertEquals(

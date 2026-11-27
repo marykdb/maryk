@@ -1,6 +1,8 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.IsPropertyContext
@@ -8,6 +10,8 @@ import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.references.CanContainMapItemReference
+import maryk.datastore.shared.helpers.readFuzzyScalarValue
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Bytes
@@ -24,10 +28,12 @@ import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01OrNu
 import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.isHistoricDeleteMarker
+import maryk.datastore.foundationdb.processors.helpers.firstHistoricEntry
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.packVersionedKey
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
+import maryk.datastore.foundationdb.processors.helpers.readVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.withCurrentPayload
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
 import maryk.datastore.shared.readValue
@@ -36,6 +42,7 @@ import maryk.foundationdb.StreamingMode
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
+import maryk.lib.extensions.compare.matchesRangePart
 
 private val scratchEventsMarker = byteArrayOf(0)
 private val scratchStateMarker = byteArrayOf(1)
@@ -75,6 +82,7 @@ private sealed interface IndexMutation {
         val valueAndKey: ByteArray,
         val version: ByteArray,
         val marker: ByteArray,
+        val checkEffectiveRetirement: Boolean = false,
     ) : IndexMutation
 }
 
@@ -103,6 +111,9 @@ internal fun walkDataRecordsAndFillIndex(
     verifyRebuildOwner: ((Transaction) -> Unit)? = null,
     historicScratchPrefix: ByteArray? = null,
     keyRange: Range? = null,
+    verify: Boolean = false,
+    onVerificationBatch: ((presentCurrent: Int, missingCurrent: Int, missingHistorical: Int) -> Unit)? = null,
+    checkActive: () -> Unit = {},
 ): Int {
     if (indexesToIndex.isEmpty()) return 0
     require(rowsPerReadTransaction > 0) { "rowsPerReadTransaction must be positive" }
@@ -132,8 +143,10 @@ internal fun walkDataRecordsAndFillIndex(
     var writeTransactions = 0
 
     while (true) {
+        checkActive()
         val keyRow = keyCursor.next() ?: break
-        if (keyRow.value.readHLCTimestampIfExact() == null) continue
+        if (keyRow.key.size != tableDirectories.keysPrefix.size + dataModel.Meta.keyByteSize ||
+            keyRow.value.readHLCTimestampIfExact() == null) continue
 
         val keyBytes = keyRow.key.copyOfRange(tableDirectories.keysPrefix.size, keyRow.key.size)
         val sink = IndexMutationSink(
@@ -143,6 +156,8 @@ internal fun walkDataRecordsAndFillIndex(
             bytesPerWriteTransaction,
             verifyRebuildOwner,
             onWriteTransaction,
+            verify,
+            onVerificationBatch,
         )
         val materialized = materializeRecord(
             tc,
@@ -159,10 +174,17 @@ internal fun walkDataRecordsAndFillIndex(
             verifyRebuildOwner,
             writeBatchSize,
             bytesPerWriteTransaction,
+            verify,
         )
         if (!materialized) continue
         onRecordMaterialized?.invoke(keyBytes)
         writeTransactions += sink.flush()
+        if (verify && effectiveHistoricScratchPrefix != null) {
+            tc.run { transaction ->
+                verifyRebuildOwner?.invoke(transaction)
+                transaction.clear(Range.startsWith(effectiveHistoricScratchPrefix))
+            }
+        }
     }
 
     if (effectiveHistoricScratchPrefix != null && historicScratchPrefix == null) {
@@ -189,6 +211,7 @@ private fun materializeRecord(
     verifyRebuildOwner: ((Transaction) -> Unit)?,
     scratchMutationsPerTransaction: Int,
     scratchBytesPerTransaction: Int,
+    verify: Boolean,
 ): Boolean {
     val recordPrefix = packKey(tableDirectories.tablePrefix, keyBytes)
     val latestVersion = readCurrentLatestVersion(tc, recordPrefix, onReadTransaction)
@@ -206,8 +229,10 @@ private fun materializeRecord(
     indexesToIndex.forEach { indexable ->
         val indexReference = indexable.referenceStorageByteArray.bytes
         latestVersion?.let { currentVersion -> currentSnapshot.takeUnless { it.isDeleted }?.let { snapshot ->
+            // Multiple references can emit the same physical entry, for example equivalent AnyOf labels.
+            val seen = if (verify) HashSet<Bytes>() else null
             snapshot.forEachIndexValue(indexable, keyBytes) { value ->
-                sink.add(IndexMutation.Current(indexReference, value, currentVersion))
+                if (seen?.add(Bytes(value)) != false) sink.add(IndexMutation.Current(indexReference, value, currentVersion))
             }
         } }
         if (tableDirectories is HistoricTableDirectories) {
@@ -215,7 +240,7 @@ private fun materializeRecord(
                 tc, indexable, indexReference, keyBytes, tableDirectories.modelId,
                 rowsPerReadTransaction, bytesPerReadTransaction, decryptValue,
                 requireNotNull(historicScratchPrefix), sink, verifyRebuildOwner, onReadTransaction,
-                scratchMutationsPerTransaction, scratchBytesPerTransaction,
+                scratchMutationsPerTransaction, scratchBytesPerTransaction, verify,
             )
         }
     }
@@ -298,6 +323,162 @@ private fun forEachRawStoragePage(
     }
 }
 
+internal fun countCurrentIndexEntries(
+    tc: TransactionContext,
+    directories: IsTableDirectories,
+    checkActive: () -> Unit,
+): Long {
+    var count = 0L
+    forEachRawStoragePage(
+        tc, Range.startsWith(directories.indexPrefix),
+        INDEX_REBUILD_ROWS_PER_READ_TRANSACTION, INDEX_REBUILD_BYTES_PER_READ_TRANSACTION, null,
+    ) { page ->
+        checkActive()
+        count += page.size
+    }
+    return count
+}
+
+internal fun verifyPrimaryCreationMetadata(
+    tc: TransactionContext,
+    directories: IsTableDirectories,
+    keySize: Int,
+    checkActive: () -> Unit,
+    useRetainedHistory: Boolean = true,
+    historyCutoff: ULong? = null,
+) {
+    // Current table heads hold the latest version. Historical heads hold creation versions.
+    val history = (directories as? HistoricTableDirectories).takeIf { useRetainedHistory }
+    val prefix = history?.historicTablePrefix ?: directories.tablePrefix
+    val ownerEnd = prefix.size + keySize
+    var previousOwner: ByteArray? = null
+    fun matches(creation: ULong?, anchor: ULong?) =
+        creation != null && anchor != null && if (history != null) creation == anchor else creation <= anchor
+    forEachRawStoragePage(
+        tc, Range.startsWith(prefix),
+        INDEX_REBUILD_ROWS_PER_READ_TRANSACTION, INDEX_REBUILD_BYTES_PER_READ_TRANSACTION, null,
+    ) { page ->
+        checkActive()
+        val owners = buildList {
+            for (row in page) {
+                if (row.key.size < ownerEnd) continue
+                val previous = previousOwner
+                if (previous != null && row.key.matchesRangePart(prefix.size, previous)) continue
+                val owner = row.key.copyOfRange(prefix.size, ownerEnd)
+                previousOwner = owner
+                add(owner to row)
+            }
+        }
+        if (owners.isEmpty()) return@forEachRawStoragePage
+        tc.run { tr ->
+            val creationVersions = owners.map { (key, _) ->
+                tr.get(packKey(directories.keysPrefix, key))
+            }
+            for ((index, evidence) in owners.withIndex()) {
+                val (key, row) = evidence
+                val creation = creationVersions[index].awaitResult()?.readHLCTimestampIfExact()
+                val isAnchor = row.key.size == ownerEnd
+                if (isAnchor && matches(creation, row.value.readHLCTimestampIfExact())) continue
+                // The page and this check may span snapshots. Resolve a
+                // changed or deleted anchor in the same snapshot as its current key and retained data.
+                val anchor = tr.get(packKey(prefix, key)).awaitResult()
+                if (anchor == null && (isAnchor || tr.get(row.key).awaitResult() == null)) continue
+                if (!matches(creation, anchor?.readHLCTimestampIfExact())) {
+                    throw StorageException("Primary table has missing or inconsistent creation metadata for ${Bytes(key)}")
+                }
+            }
+        }
+    }
+    if (historyCutoff != null && history != null) {
+        val keysPrefix = directories.keysPrefix
+        forEachRawStoragePage(
+            tc, Range.startsWith(keysPrefix),
+            INDEX_REBUILD_ROWS_PER_READ_TRANSACTION, INDEX_REBUILD_BYTES_PER_READ_TRANSACTION, null,
+        ) { page ->
+            checkActive()
+            val keys = page.filter { it.key.size == keysPrefix.size + keySize &&
+                it.value.readHLCTimestampIfExact()?.let { creation -> creation <= historyCutoff } == true }
+            if (keys.isEmpty()) return@forEachRawStoragePage
+            tc.run { tr ->
+                val anchors = keys.map { row ->
+                    val owner = row.key.copyOfRange(keysPrefix.size, row.key.size)
+                    tr.get(packKey(history.historicTablePrefix, owner))
+                }
+                for ((index, row) in keys.withIndex()) {
+                    val retainedCreation = anchors[index].awaitResult()?.readHLCTimestampIfExact()
+                    if (retainedCreation == row.value.readHLCTimestampIfExact()) continue
+                    val creation = tr.get(row.key).awaitResult()?.readHLCTimestampIfExact() ?: continue
+                    if (creation <= historyCutoff && retainedCreation != creation) {
+                        val key = Bytes(row.key.copyOfRange(keysPrefix.size, row.key.size))
+                        throw StorageException("Primary table has missing or inconsistent retained creation metadata for $key")
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun countUnexpectedHistoricalIndexEntries(
+    tc: TransactionContext,
+    directories: HistoricTableDirectories,
+    indexes: List<IsIndexable>,
+    keySize: Int,
+    decryptValue: DecryptValue?,
+    checkActive: () -> Unit,
+): Long {
+    val prefix = directories.historicIndexPrefix
+    val scopes = indexes.map { it.referenceStorageByteArray.bytes to it }
+    val rowsPerRead = INDEX_REBUILD_ROWS_PER_READ_TRANSACTION
+    val bytesPerRead = INDEX_REBUILD_BYTES_PER_READ_TRANSACTION
+    var unexpected = 0L
+    forEachRawStoragePage(tc, Range.startsWith(prefix), rowsPerRead, bytesPerRead, null) { page ->
+        for (row in page) {
+            checkActive()
+            val versionOffset = row.key.size - VERSION_BYTE_SIZE
+            val separator = versionOffset - 1
+            if (separator <= prefix.size || row.key[separator] != 0.toByte() || !row.value.isHistoricIndexMarker()) {
+                unexpected++
+                continue
+            }
+            val qualifier = decodeZeroFreeUsing01OrNull(row.key, prefix.size, separator - prefix.size)
+            val scope = qualifier?.let { decoded ->
+                scopes.firstOrNull { (reference, index) ->
+                    decoded.matchesRangePart(0, reference) &&
+                        findIndexValueSize(decoded, reference.size, decoded.size, keySize, index.indexPartCount) >= 0
+                }
+            }
+            if (qualifier == null || scope == null) {
+                unexpected++
+                continue
+            }
+            val (reference, index) = scope
+            val owner = qualifier.copyOfRange(qualifier.size - keySize, qualifier.size)
+            val version = row.key.readReversedVersionBytes(versionOffset)
+            val deleted = tc.run { transaction ->
+                val creation = transaction.get(packKey(directories.keysPrefix, owner)).awaitResult()?.readHLCTimestampIfExact()
+                if (creation == null || creation > version) null
+                else isSoftDeleted(transaction, directories, version, owner, decryptValue = decryptValue)
+            }
+            val active = row.value.isEmpty()
+            if (deleted == null) {
+                unexpected++
+            } else if (active || !deleted) {
+                val values = RebuildValuesGetter.historical(
+                    tc, packKey(directories.historicTablePrefix, owner), owner, directories.modelId,
+                    version, decryptValue, rowsPerRead, bytesPerRead,
+                )
+                val indexedValue = qualifier.copyOfRange(reference.size, qualifier.size)
+                var expected = false
+                index.forEachStorageByteArrayForIndex(values, owner) { value ->
+                    if (value.contentEquals(indexedValue)) expected = true
+                }
+                if (expected != active) unexpected++
+            }
+        }
+    }
+    return unexpected
+}
+
 private fun decodeValue(
     reference: IsPropertyReferenceForCache<*, *>,
     payload: ByteArray,
@@ -335,6 +516,7 @@ private class RebuildValuesGetter private constructor(
     private val rowsPerTransaction: Int,
     private val bytesPerTransaction: Int,
     private val onReadTransaction: ((IndexRebuildReadTransaction) -> Unit)?,
+    private val toVersion: ULong? = null,
 ) : IsStreamingValuesGetter {
     companion object {
         fun current(
@@ -362,6 +544,19 @@ private class RebuildValuesGetter private constructor(
         ) = RebuildValuesGetter(
             tc, statePrefix, keyBytes, modelId, true, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
         )
+
+        fun historical(
+            tc: TransactionContext,
+            recordPrefix: ByteArray,
+            keyBytes: ByteArray,
+            modelId: UInt,
+            toVersion: ULong,
+            decryptValue: DecryptValue?,
+            rowsPerTransaction: Int,
+            bytesPerTransaction: Int,
+        ) = RebuildValuesGetter(
+            tc, recordPrefix, keyBytes, modelId, true, decryptValue, rowsPerTransaction, bytesPerTransaction, null, toVersion,
+        )
     }
 
     override fun <T : Any, D : maryk.core.properties.definitions.IsPropertyDefinition<T>, C : Any> get(
@@ -383,20 +578,11 @@ private class RebuildValuesGetter private constructor(
         @Suppress("UNCHECKED_CAST")
         val mapDefinition = parent.unwrappedDefinition() as? IsMapDefinition<Any, Any, IsPropertyContext>
             ?: return false
-        val parentBytes = parent.toStorageByteArray()
-        forEachQualifierStartingWith(parentBytes) { qualifier, _ ->
-            val key = try {
-                var index = parentBytes.size
-                val keyLength = initIntByVar { qualifier[index++] }
-                val key = mapDefinition.keyDefinition.readStorageBytes(keyLength) {
-                    qualifier[index++]
-                }
-                key.takeIf { index == qualifier.size }
-            } catch (error: Throwable) {
-                error.rethrowIfFatal()
-                null
-            }
-            key?.let(emit)
+        val mapParent = parent as? CanContainMapItemReference<*, *, *> ?: return false
+        val member = mapDefinition.anyKeyRef(mapParent)
+        val matcher = member.toQualifierMatcher()
+        forEachQualifierStartingWith(parent.toStorageByteArray()) { qualifier, _ ->
+            readFuzzyScalarValue(matcher, member, qualifier, 0, qualifier.size)?.let(emit)
         }
         return true
     }
@@ -425,10 +611,16 @@ private class RebuildValuesGetter private constructor(
     }
 
     fun isDeleted(): Boolean = readExact(byteArrayOf(SOFT_DELETE_INDICATOR))?.let { stored ->
-        payload(stored, byteArrayOf(SOFT_DELETE_INDICATOR)) { bytes, offset, length -> length == 1 && bytes[offset] == TRUE }
+        payload(stored, byteArrayOf(SOFT_DELETE_INDICATOR)) { bytes, offset, length -> length == 1 && decodeStoredSoftDeleteFlag(bytes[offset]) }
     } == true
 
     private fun readExact(qualifier: ByteArray): ByteArray? {
+        if (toVersion != null) {
+            val prefix = packKey(valuePrefix, encodeZeroFreeUsing01(qualifier))
+            return tc.run { transaction ->
+                transaction.firstHistoricEntry(prefix, toVersion)?.value?.takeUnless { it.isHistoricDeleteMarker() }
+            }
+        }
         val key = if (historicState) {
             packKey(valuePrefix, encodeZeroFreeUsing01(qualifier))
         } else {
@@ -448,11 +640,23 @@ private class RebuildValuesGetter private constructor(
         } else {
             packKey(valuePrefix, qualifierPrefix)
         }
+        var settledQualifier: ByteArray? = null
         forEachRawStoragePage(
             tc, Range.startsWith(keyPrefix), rowsPerTransaction, bytesPerTransaction, onReadTransaction,
         ) { page ->
             page.forEach { row ->
-                val qualifier = if (historicState) {
+                val qualifier = if (toVersion != null) {
+                    val versionOffset = row.key.size - VERSION_BYTE_SIZE
+                    val separator = versionOffset - 1
+                    if (separator <= valuePrefix.size || row.key[separator] != 0.toByte() ||
+                        row.key.readReversedVersionBytes(versionOffset) > toVersion) return@forEach
+                    val decoded = decodeZeroFreeUsing01OrNull(row.key, valuePrefix.size, separator - valuePrefix.size)
+                        ?: return@forEach
+                    if (decoded.contentEquals(settledQualifier)) return@forEach
+                    settledQualifier = decoded
+                    if (row.value.isHistoricDeleteMarker()) return@forEach
+                    decoded
+                } else if (historicState) {
                     decodeZeroFreeUsing01OrNull(row.key, valuePrefix.size, row.key.size - valuePrefix.size)
                         ?: return@forEach
                 } else {
@@ -535,6 +739,7 @@ private fun replayHistoricIndexThroughScratch(
     onReadTransaction: ((IndexRebuildReadTransaction) -> Unit)?,
     scratchMutationsPerTransaction: Int,
     scratchBytesPerTransaction: Int,
+    verify: Boolean,
 ) {
     val eventPrefix = scratchEventPrefix(scratchPrefix, keyBytes)
     val statePrefix = scratchStatePrefix(scratchPrefix, indexReference, keyBytes)
@@ -544,6 +749,7 @@ private fun replayHistoricIndexThroughScratch(
     )
     var previousOutput = 0
     var currentVersion: ByteArray? = null
+    var previousDeleted = false
 
     // Flush each version's state before deriving its index entries. Budgets also bound
     // large versions without changing the order of version materialization.
@@ -577,15 +783,21 @@ private fun replayHistoricIndexThroughScratch(
         val outputSink = ScratchOutputSink(
             tc, outputPrefix, scratchMutationsPerTransaction, scratchBytesPerTransaction, verifyRebuildOwner,
         )
-        snapshot.takeUnless { it.isDeleted }?.forEachIndexValue(indexable, keyBytes) { value ->
-            outputSink.add(value)
+        // Writers may retain valid historical index entries while a record is hidden.
+        // Keep those values in the audit so moves while hidden still retire the old entries.
+        if (verify || !snapshot.isDeleted) {
+            snapshot.forEachIndexValue(indexable, keyBytes, outputSink::add)
         }
         outputSink.flush()
         diffScratchOutputs(
             tc, outputPrefixes[previousOutput], outputPrefix, indexReference,
             version, mutationSink, rowsPerTransaction, bytesPerTransaction,
+            activateValues = !snapshot.isDeleted,
+            reactivateUnchangedValues = verify && previousDeleted && !snapshot.isDeleted,
+            checkEffectiveRetirement = verify && (previousDeleted || snapshot.isDeleted),
         )
         previousOutput = nextOutput
+        previousDeleted = snapshot.isDeleted
     }
 
     forEachRawStoragePage(
@@ -649,9 +861,23 @@ private fun diffScratchOutputs(
     sink: IndexMutationSink,
     rowsPerTransaction: Int,
     bytesPerTransaction: Int,
+    activateValues: Boolean,
+    reactivateUnchangedValues: Boolean,
+    checkEffectiveRetirement: Boolean,
 ) {
     val previousCursor = RebuildRangeCursor(tc, previousPrefix, rowsPerTransaction, bytesPerTransaction)
     val currentCursor = RebuildRangeCursor(tc, currentPrefix, rowsPerTransaction, bytesPerTransaction)
+    fun activate(row: RawStorageRow) {
+        if (activateValues) {
+            sink.add(IndexMutation.Historic(indexReference, decodeScratchOutput(currentPrefix, row), version, EMPTY_BYTEARRAY))
+        }
+    }
+    fun retire(row: RawStorageRow) {
+        sink.add(IndexMutation.Historic(
+            indexReference, decodeScratchOutput(previousPrefix, row), version, HISTORIC_REMOVAL_MARKER,
+            checkEffectiveRetirement = checkEffectiveRetirement,
+        ))
+    }
     var previous: RawStorageRow? = null
     var current: RawStorageRow? = null
     while (true) {
@@ -662,22 +888,23 @@ private fun diffScratchOutputs(
         if (old == null && next == null) return
         when {
             old == null -> {
-                sink.add(IndexMutation.Historic(indexReference, decodeScratchOutput(currentPrefix, next!!), version, EMPTY_BYTEARRAY))
+                activate(next!!)
                 current = null
             }
             next == null -> {
-                sink.add(IndexMutation.Historic(indexReference, decodeScratchOutput(previousPrefix, old), version, HISTORIC_REMOVAL_MARKER))
+                retire(old)
                 previous = null
             }
             compareUnsigned(old.key, previousPrefix.size, next.key, currentPrefix.size) < 0 -> {
-                sink.add(IndexMutation.Historic(indexReference, decodeScratchOutput(previousPrefix, old), version, HISTORIC_REMOVAL_MARKER))
+                retire(old)
                 previous = null
             }
             compareUnsigned(old.key, previousPrefix.size, next.key, currentPrefix.size) > 0 -> {
-                sink.add(IndexMutation.Historic(indexReference, decodeScratchOutput(currentPrefix, next), version, EMPTY_BYTEARRAY))
+                activate(next)
                 current = null
             }
             else -> {
+                if (reactivateUnchangedValues) activate(next)
                 previous = null
                 current = null
             }
@@ -722,6 +949,8 @@ private class IndexMutationSink(
     private val byteBudget: Int,
     private val verifyRebuildOwner: ((Transaction) -> Unit)?,
     private val onWriteTransaction: ((IndexRebuildWriteTransaction) -> Unit)?,
+    private val verify: Boolean,
+    private val onVerificationBatch: ((Int, Int, Int) -> Unit)?,
 ) {
     private val pending = mutableListOf<IndexMutation>()
     private var pendingBytes = 0
@@ -738,12 +967,50 @@ private class IndexMutationSink(
 
     fun flush(): Int {
         if (pending.isEmpty()) return transactions
-        tc.run { transaction ->
+        val verification = tc.run { transaction ->
             verifyRebuildOwner?.invoke(transaction)
-            pending.forEach { mutation -> transaction.writeIndexMutation(tableDirectories, mutation) }
+            if (!verify) {
+                pending.forEach { mutation -> transaction.writeIndexMutation(tableDirectories, mutation) }
+                null
+            } else {
+                val reads = pending.map { mutation ->
+                    if (mutation is IndexMutation.Historic && mutation.checkEffectiveRetirement) null
+                    else transaction.get(mutation.storageKey(tableDirectories))
+                }
+                var presentCurrent = 0
+                var current = 0
+                var historical = 0
+                pending.forEachIndexed { index, mutation ->
+                    val stored = reads[index]?.awaitResult()
+                    when (mutation) {
+                        is IndexMutation.Current -> {
+                            if (stored != null) presentCurrent++
+                            if (stored?.readHLCTimestampIfExact() != null) return@forEachIndexed
+                            current++
+                        }
+                        is IndexMutation.Historic -> {
+                            if (mutation.checkEffectiveRetirement) {
+                                // A rebuild can retire the value at the start of the hidden interval.
+                                val directories = tableDirectories as HistoricTableDirectories
+                                val prefix = packKey(directories.historicIndexPrefix,
+                                    encodeZeroFreeUsing01(mutation.indexReference, mutation.valueAndKey))
+                                val entry = transaction.firstHistoricEntry(prefix, mutation.version.readVersionBytes()) {
+                                    it.value.isHistoricIndexMarker()
+                                }
+                                if (entry?.value?.isEmpty() != true) return@forEachIndexed
+                            } else if (stored != null && stored.contentEquals(mutation.marker)) return@forEachIndexed
+                            historical++
+                        }
+                    }
+                }
+                Triple(presentCurrent, current, historical)
+            }
         }
-        onWriteTransaction?.invoke(IndexRebuildWriteTransaction(pending.size, pendingBytes))
-        transactions++
+        verification?.let { (present, current, historic) -> onVerificationBatch?.invoke(present, current, historic) }
+        if (!verify) {
+            onWriteTransaction?.invoke(IndexRebuildWriteTransaction(pending.size, pendingBytes))
+            transactions++
+        }
         pending.clear()
         pendingBytes = 0
         return transactions
@@ -753,6 +1020,15 @@ private class IndexMutationSink(
 private fun IndexMutation.estimatedSize() = when (this) {
     is IndexMutation.Current -> indexReference.size + valueAndKey.size + version.size
     is IndexMutation.Historic -> indexReference.size + valueAndKey.size + version.size + marker.size
+}
+
+private fun IndexMutation.storageKey(tableDirectories: IsTableDirectories): ByteArray = when (this) {
+    is IndexMutation.Current -> packKey(tableDirectories.indexPrefix, indexReference, valueAndKey)
+    is IndexMutation.Historic -> packVersionedKey(
+        (tableDirectories as HistoricTableDirectories).historicIndexPrefix,
+        encodeZeroFreeUsing01(indexReference, valueAndKey),
+        version = version,
+    )
 }
 
 private fun Transaction.writeIndexMutation(tableDirectories: IsTableDirectories, mutation: IndexMutation) = when (mutation) {

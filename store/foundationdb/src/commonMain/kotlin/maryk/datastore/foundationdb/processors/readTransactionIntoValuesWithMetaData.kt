@@ -1,10 +1,10 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.emptyValues
 import maryk.core.processors.datastore.StorageTypeEnum.Embed
 import maryk.core.processors.datastore.StorageTypeEnum.ListSize
 import maryk.core.processors.datastore.StorageTypeEnum.MapSize
@@ -34,6 +34,7 @@ import maryk.datastore.foundationdb.processors.helpers.isHistoricDeleteMarker
 import maryk.datastore.foundationdb.processors.helpers.nonHistoricQualifierRetriever
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readVersionBytes
+import maryk.datastore.foundationdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.foundationdb.processors.helpers.withCurrentPayload
 import maryk.datastore.foundationdb.processors.helpers.readStoredValue
 import maryk.datastore.shared.readStoredCount
@@ -63,11 +64,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     var maxVersion = creationVersion
     var isDeleted = false
 
-    val values: Values<DM> = if (select != null && select.properties.isEmpty()) {
-        // Preserve metadata without decoding unselected property values.
-        isDeleted = isSoftDeleted(tr, tableDirs, toVersion, key.bytes, decryptValue = decryptValue)
-        this.emptyValues()
-    } else if (toVersion == null) {
+    val values: Values<DM> = if (toVersion == null) {
         val prefixWithKeyRange = packKey(tableDirs.tablePrefix, key.bytes)
 
         val iterator = FDBIterator(
@@ -77,11 +74,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         checkExistence(iterator, prefixWithKeyRange)
 
         // The current record marker contains the latest version, including property removals.
-        if (select == null) {
-            val marker = iterator.current.value
-            if (marker.size != VERSION_BYTE_SIZE) throw StorageException("Invalid stored latest version: ${marker.size} bytes")
-            maxVersion = maxOf(maxVersion, marker.readVersionBytes())
-        }
+        maxVersion = iterator.current.value.requireStoredLatestVersion(key, creationVersion)
 
         // Will start by going to next key so will miss the creation timestamp
         val getQualifier = iterator.nonHistoricQualifierRetriever(prefixWithKeyRange)
@@ -96,7 +89,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
                 when (storageType) {
                     ObjectDelete -> {
                         val deleted = value.withCurrentPayload(decryptValue, tableDirs.modelId, { key.bytes }, { iterator.current.key.copyOfRange(prefixWithKeyRange.size, iterator.current.key.size) }) { payload, offset, length ->
-                            if (length == 1) payload[offset] == TRUE else null
+                            if (length == 1) decodeStoredSoftDeleteFlag(payload[offset]) else null
                         }
                         if (deleted != null) {
                             currentVersion = maxOf(value.readVersionBytes(), maxVersion)
@@ -182,10 +175,11 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
                     storedKey, prefixWithKeyRange.size, qualifierEnd - prefixWithKeyRange.size
                 ) ?: return@readStorageToValues false
                 if (storageType == ObjectDelete) {
+                    if (qualifier.singleOrNull() == REPLAY_WATERMARK_INDICATOR) return@readStorageToValues null
                     val cached = cachedRead(reference, currentVersion) {
                         val value = iterator.current.value
                         val payload = decryptValue?.invoke(tableDirs.modelId, value, 0, value.size, key.bytes, qualifier) ?: value
-                        if (payload.isNotEmpty()) payload[0] == TRUE else true
+                        if (payload.isNotEmpty()) decodeStoredSoftDeleteFlag(payload[0]) else true
                     }
                     if (cached is Boolean) {
                         isDeleted = cached

@@ -4,6 +4,7 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.inject.Inject
+import maryk.core.exceptions.RequestException
 import maryk.core.models.asValues
 import maryk.core.models.key
 import maryk.core.models.testExtendedMarykModelObject
@@ -22,8 +23,10 @@ import maryk.core.query.responses.ValuesResponse
 import maryk.test.models.EmbeddedMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.expect
 
 class InjectTest {
@@ -96,8 +99,24 @@ class InjectTest {
     }
 
     @Test
+    fun missingSelectedValueDoesNotFallBackToTheWholeResponse() {
+        val response = EmbeddedMarykModel.create { value with "present" }
+        context.addToCollect("partial", EmbeddedMarykModel)
+        context.collectResult("partial", response)
+        val selected = Inject("partial", EmbeddedMarykModel.ref { model { value } })
+        assertFailsWith<RequestException> { selected.resolve(context) }
+        assertSame(response, Inject("partial").resolve(context))
+    }
+
+    @Test
     fun testResolveAny() {
         expect(listOf("hay", "haas")) { injectFromAny.resolve(context) as List<*> }
+    }
+
+    @Test
+    fun emptyWildcardProjectionIsAResolvedList() {
+        context.collectResult("testCollection", ValuesResponse.asValues(ValuesResponse(TestMarykModel, emptyList())))
+        assertEquals(emptyList<Any>(), injectFromAny.resolve(context) as List<*>)
     }
 
     private val valuesToCollect = EmbeddedMarykModel.create {
@@ -140,7 +159,7 @@ class InjectTest {
         context.addToCollect("where", Equals)
 
         val getRequest = GetRequest.create(context = context) {
-            where with Inject("where", EmbeddedMarykModel.ref { this.model { value } })
+            where with Inject("where")
         }
 
         expect(InjectException("where")) {

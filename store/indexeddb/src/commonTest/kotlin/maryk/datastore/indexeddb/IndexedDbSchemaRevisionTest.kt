@@ -134,7 +134,7 @@ class IndexedDbSchemaRevisionTest {
                 }
             }
             assertEquals(false, baseline.matches(interleaved))
-            assertEquals(2, batches)
+            assertEquals(3, batches)
             assertEquals(false, baseline.matches(native))
         } finally { native.close() }
     }
@@ -153,7 +153,7 @@ class IndexedDbSchemaRevisionTest {
                 }
             }
             assertFailsWith<RequestException> { interleaved.captureSchemaSnapshot((1u..90u).toSet()) }
-            assertEquals(2, batches)
+            assertEquals(3, batches)
         } finally { native.close() }
     }
 }

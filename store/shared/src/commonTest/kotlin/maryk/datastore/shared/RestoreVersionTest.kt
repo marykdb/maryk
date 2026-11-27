@@ -51,12 +51,18 @@ class RestoreVersionTest {
         assertFailsWith<RequestException> { RestoreVersionRequest(listOf(update(emptyList()))) }
         assertFailsWith<RequestException> { RestoreVersionRequest(listOf(update(listOf(record(1, listOf(100uL, 101uL)))))) }
         assertFailsWith<RequestException> { RestoreVersionRequest(listOf(update(listOf(record(1)), 100uL))) }
-        assertFailsWith<RequestException> { RestoreVersionRequest(listOf(update(listOf(record(1)), ULong.MAX_VALUE - 1uL))) }
+        val highestAllowedRevision = ULong.MAX_VALUE - 2uL
+        val highest = RestoreVersionRequest(listOf(update(listOf(record(1, listOf(highestAllowedRevision))), ULong.MAX_VALUE - 1uL)))
+        assertEquals(highestAllowedRevision, highest.version)
+        assertFailsWith<RequestException> {
+            RestoreVersionRequest(listOf(update(listOf(record(1, listOf(ULong.MAX_VALUE - 1uL))), ULong.MAX_VALUE)))
+        }
     }
 
     @Test
     fun stateBaselineAllowsIndependentSourceVersions() {
-        val records = listOf(100uL, 200uL).mapIndexed { index, version ->
+        val highestAllowedRevision = ULong.MAX_VALUE - 2uL
+        val records = listOf(100uL, highestAllowedRevision - 10uL).mapIndexed { index, version ->
             ValuesWithMetaData(
                 key = RestorePayloadModel.key(ByteArray(16).also { it[15] = index.toByte() }),
                 values = RestorePayloadModel.create { entries with listOf("entry") },
@@ -65,7 +71,7 @@ class RestoreVersionTest {
         }
         @Suppress("UNCHECKED_CAST")
         val request = RestoreVersionRequest.state(RestorePayloadModel, records as List<ValuesWithMetaData<IsRootDataModel>>)
-        assertEquals(210uL, request.version)
+        assertEquals(highestAllowedRevision, request.version)
         assertEquals(2, request.targets.getValue(RestorePayloadModel).size)
     }
 

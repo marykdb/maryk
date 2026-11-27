@@ -1,5 +1,8 @@
 package maryk.datastore.indexeddb
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
+import maryk.datastore.shared.readStoredCount
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.initULong
 import maryk.core.extensions.bytes.toVarBytes
@@ -25,6 +28,8 @@ import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsPropertyReferenceForCache
+import maryk.core.properties.references.decodeStorageIndex
+import maryk.core.properties.references.getRetainedPropertyReference
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.invoke
 import maryk.core.query.ValuesWithMetaData
@@ -55,7 +60,10 @@ internal fun decodeRecordMeta(bytes: ByteArray): IndexedDbRecordMeta {
     var index = 0
     val firstVersion = initULong(reader = { bytes[index++] })
     val lastVersion = initULong(reader = { bytes[index++] })
-    val isDeleted = bytes[index] == 1.toByte()
+    val isDeleted = decodeStoredSoftDeleteFlag(bytes[index])
+    if (lastVersion < firstVersion) {
+        throw StorageException("Stored latest version $lastVersion precedes creation version $firstVersion")
+    }
     return IndexedDbRecordMeta(firstVersion, lastVersion, isDeleted)
 }
 
@@ -187,10 +195,7 @@ internal fun <DM : IsRootDataModel> decodeStorageRowsToValues(
                 ObjectDelete -> null
                 Embed -> Unit
                 Value -> decodeStorageValue(reference, valueBytes)
-                ListSize, SetSize, MapSize -> {
-                    var index = 0
-                    initIntByVar { valueBytes[index++] }
-                }
+                ListSize, SetSize, MapSize -> readStoredCount(valueBytes)
                 TypeValue -> error("TypeValue is encoded as a regular storage value")
             }
         }
@@ -244,6 +249,14 @@ internal fun objectKeyBytesFromScopedRowKey(rowKey: ByteArray): ByteArray {
     return rowKey.copyOfRange(index, index + keySize)
 }
 
+/** Versioned object rows contain the canonical model-key length, the full key and eight version bytes. */
+internal fun recordKeyFromVersionedRow(row: ByteArray, keySize: Int): ByteArray? {
+    val lengthPrefix = keySize.toVarBytes()
+    if (row.size != lengthPrefix.size + keySize + ULong.SIZE_BYTES ||
+        !row.matchesRangePart(0, lengthPrefix)) return null
+    return row.copyOfRange(lengthPrefix.size, lengthPrefix.size + keySize)
+}
+
 private fun ByteArray.nextKeyPrefixUpperBound(): ByteArray? {
     val next = this.copyOf()
     for (index in next.lastIndex downTo 0) {
@@ -263,11 +276,13 @@ internal suspend fun decryptSelectedStorageRows(
     decryptValue: suspend (ByteArray, ByteArray) -> ByteArray,
 ): List<Pair<ByteArray, ByteArray>> {
     if (select != null && select.properties.isEmpty()) return rows
-    return rows.map { row ->
+    return rows.mapNotNull { row ->
         val (qualifier, value) = row
+        if (dataModel.isReservedStorageRoot(qualifier)) return@mapNotNull null
         val selected = select == null || run {
             var index = 0
-            val reference = dataModel.getPropertyReferenceByStorageBytes(length = qualifier.size, reader = { qualifier[index++] })
+            val reference = dataModel.getRetainedPropertyReference(qualifier.size) { qualifier[index++] }
+                ?: return@mapNotNull null
             select.contains(reference)
         }
         if (!selected) row else {
@@ -275,4 +290,11 @@ internal suspend fun decryptSelectedStorageRows(
             if (decrypted === value) row else qualifier to decrypted
         }
     }
+}
+
+internal fun IsRootDataModel.isReservedStorageRoot(qualifier: ByteArray): Boolean {
+    val reserved = Meta.reservedIndices.orEmpty()
+    if (reserved.isEmpty()) return false
+    var offset = 0
+    return decodeStorageIndex({ qualifier[offset++] }) { index, _ -> index in reserved }
 }

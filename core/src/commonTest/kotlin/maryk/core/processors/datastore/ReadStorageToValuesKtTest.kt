@@ -2,6 +2,7 @@ package maryk.core.processors.datastore
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
+import maryk.core.exceptions.StorageException
 import maryk.core.models.emptyValues
 import maryk.core.properties.types.invoke
 import maryk.test.models.ComplexModel
@@ -13,6 +14,26 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class ReadStorageToValuesKtTest {
+    @Test
+    fun incompleteCollectionsFailFullReads() {
+        for (header in listOf("4b", "54", "7a")) {
+            for (count in listOf(1, Int.MAX_VALUE)) {
+                val qualifier = header.hexToByteArray()
+                var read = false
+                assertFailsWith<StorageException> {
+                    TestMarykModel.readStorageToValues(
+                        getQualifier = { handler ->
+                            if (!read) handler({ qualifier[it] }, qualifier.size)
+                            (!read).also { read = true }
+                        },
+                        select = null,
+                        processValue = { _, _ -> count },
+                    )
+                }
+            }
+        }
+    }
+
     @Test
     fun convertStorageToValues() {
         var qualifierIndex = -1

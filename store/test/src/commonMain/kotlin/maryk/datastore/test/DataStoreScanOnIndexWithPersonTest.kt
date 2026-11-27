@@ -82,7 +82,7 @@ class DataStoreScanOnIndexWithPersonTest(
         expect(4) { scanResponse.values.size }
         expect(FetchByIndexScan(
             direction = Direction.ASC,
-            index = byteArrayOf(4, 2, 10, 17, 2, 10, 9),
+            index = Person.Meta.indexes!!.single().referenceStorageByteArray.bytes,
             startKey = byteArrayOf(),
             stopKey = byteArrayOf(),
         )) { scanResponse.dataFetchType }
@@ -119,7 +119,7 @@ class DataStoreScanOnIndexWithPersonTest(
         expect(2) { scanResponse.values.size }
         expect(FetchByIndexScan(
             direction = Direction.ASC,
-            index = byteArrayOf(4, 2, 10, 17, 2, 10, 9),
+            index = Person.Meta.indexes!!.single().referenceStorageByteArray.bytes,
             startKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff730000".hexToByteArray(),
             stopKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff730001".hexToByteArray(),
         )) { scanResponse.dataFetchType }
@@ -148,7 +148,7 @@ class DataStoreScanOnIndexWithPersonTest(
         expect(1) { scanResponse.values.size }
         expect(FetchByIndexScan(
             direction = Direction.ASC,
-            index = byteArrayOf(4, 2, 10, 17, 2, 10, 9),
+            index = Person.Meta.indexes!!.single().referenceStorageByteArray.bytes,
             startKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff73000000ff4b00ff6100ff7200ff6500ff6c0000".hexToByteArray(),
             stopKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff73000000ff4b00ff6100ff7200ff6500ff6c0001".hexToByteArray(),
         )) { scanResponse.dataFetchType }
@@ -176,7 +176,7 @@ class DataStoreScanOnIndexWithPersonTest(
         expect(1) { scanResponse.values.size }
         expect(FetchByIndexScan(
             direction = Direction.ASC,
-            index = byteArrayOf(4, 2, 10, 17, 2, 10, 9),
+            index = Person.Meta.indexes!!.single().referenceStorageByteArray.bytes,
             startKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff73000000ff4b00ff6100ff7200ff6500ff6c0000".hexToByteArray(),
             stopKey = "00ff4b00ff6100ff7300ff7400ff6500ff6e00ff73000000ff4b00ff6100ff7200ff6500ff6c0001".hexToByteArray(),
         )) { scanResponse.dataFetchType }

@@ -1,17 +1,40 @@
 package maryk.datastore.foundationdb
 
+import maryk.datastore.shared.checkRecordDirectory
+import maryk.datastore.shared.hasSecondaryIndexCoverage
+import maryk.datastore.shared.secondaryIndexCoverageStamp
+import maryk.datastore.shared.HistoryAllocationCollector
+import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryAllocationsResponse
+import maryk.datastore.shared.HistoryBackupAllocationSource
+import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.datastore.shared.HistoryBackupCoverageRequest
+import maryk.datastore.shared.HistoryBackupCoverageResponse
+import maryk.datastore.shared.HistoryBackupAllocations
+import maryk.datastore.shared.ALLOCATION_COVERAGE_VERSION
+import maryk.datastore.shared.allocationVersionBytes
+import maryk.datastore.shared.allocationHistoryUpperBound
+import maryk.datastore.shared.incrementingMapHistoryPrefix
+import maryk.datastore.shared.requireAllocationHistoryCoverage
 import maryk.datastore.shared.StateBackupAllocationCollector
+import maryk.datastore.foundationdb.processors.helpers.writeIncrementingMapMaximum
+import maryk.datastore.shared.forEachHistoryAllocation
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
-import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.foundationdb.Range
+import maryk.foundationdb.directory.asDirectory
 
 import maryk.datastore.shared.collectSensitiveReferences
 import maryk.datastore.shared.collectUniqueReferences
 import maryk.datastore.shared.mergeUniqueReferences
 import maryk.datastore.shared.SensitiveModelReferences
 
-import maryk.datastore.foundationdb.processors.helpers.setCreatedVersion
+import maryk.datastore.foundationdb.processors.helpers.setCreationMetadata
 import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.RestoreCreationContext
+import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.checkRestoreCreationVersion
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceRequest
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceResponse
 import maryk.datastore.shared.applyRestoreVersion
 import maryk.datastore.foundationdb.processors.helpers.setUniqueIndexValue
 import maryk.core.query.requests.get
@@ -31,6 +54,14 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import maryk.datastore.shared.SecondaryIndexCheck
+import maryk.datastore.shared.SecondaryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryScanIntegrity
+import maryk.datastore.shared.VerifiedUpdateHistoryRequest
+import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryVerificationScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
@@ -67,10 +98,12 @@ import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
+import maryk.datastore.shared.currentTransaction
 import maryk.core.clock.HLC
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.exceptions.DefNotFoundException
 import maryk.core.exceptions.RequestException
+import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
 import maryk.core.models.IsRootDataModel
@@ -79,6 +112,7 @@ import maryk.core.models.migration.MigrationAuditEventType
 import maryk.core.models.migration.MigrationAuditLogStore
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.MigrationException
+import maryk.core.models.migration.MigrationLease
 import maryk.core.models.migration.MigrationMetrics
 import maryk.core.models.migration.MigrationPhase
 import maryk.core.models.migration.MigrationRuntimeStatus
@@ -92,12 +126,11 @@ import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.models.migration.StoredRootDataModelDefinition
 import maryk.core.models.migration.VersionUpdateHandler
 import maryk.core.models.migration.orderMigrationModelIds
-import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.index.IsIndexable
-import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.types.Key
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.loadStoredModelDefinitions
+import maryk.datastore.shared.retiredSecondaryIndexesFrom
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.requests.DeleteRequest
@@ -116,9 +149,16 @@ import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.datastore.foundationdb.clusterlog.ClusterLogIntegrityException
+import maryk.datastore.foundationdb.clusterlog.ClusterLogRetentionGapException
 import maryk.datastore.foundationdb.clusterlog.ClusterUpdateLog
 import maryk.datastore.foundationdb.metadata.readStoredModelNames
+import maryk.datastore.foundationdb.metadata.ensureModelNameMappings
+import maryk.datastore.foundationdb.metadata.missingModelNameMappings
 import maryk.datastore.foundationdb.model.modelMigrationStateKey
+import maryk.datastore.foundationdb.model.modelDefinitionKey
+import maryk.datastore.foundationdb.model.modelDependentsDefinitionKey
+import maryk.datastore.foundationdb.model.modelInitializationSchemaKey
 import maryk.datastore.foundationdb.model.modelSchemaStateKey
 import maryk.datastore.foundationdb.model.FoundationDBMigrationAuditLogStore
 import maryk.datastore.foundationdb.model.FoundationDBMigrationLease
@@ -131,14 +171,20 @@ import maryk.datastore.foundationdb.model.beginModelSchemaRebuild
 import maryk.datastore.foundationdb.model.encodeModelDefinition
 import maryk.datastore.foundationdb.model.publishModelSchemaReady
 import maryk.datastore.foundationdb.model.readModelSchemaState
+import maryk.datastore.foundationdb.model.modelPendingHistoryDeletePrefix
+import maryk.datastore.foundationdb.processors.recordHardDelete
+import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.foundationdb.model.validateModelSchemaReady
 import maryk.datastore.foundationdb.model.requireModelSchemaRebuildOwner
-import maryk.datastore.foundationdb.model.modelUpdateHistoryBackfillCompleteKey
+import maryk.datastore.foundationdb.model.modelUpdateHistoryCoverageKey
 import maryk.datastore.foundationdb.model.modelReplicationTombstoneBackfillCompleteKey
 import maryk.datastore.foundationdb.model.modelIndexRebuildScratchKey
 import maryk.datastore.foundationdb.model.modelHlcRecoveryWatermarkKey
 import maryk.datastore.foundationdb.model.modelHlcWatermarkPrefix
+import maryk.datastore.foundationdb.model.modelHistoryGapKey
 import maryk.datastore.foundationdb.model.storeModelDefinition
+import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.foundationdb.processors.AnyAddStoreAction
 import maryk.datastore.foundationdb.processors.AnyChangeStoreAction
 import maryk.datastore.foundationdb.processors.AnyDeleteStoreAction
@@ -157,6 +203,7 @@ import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
+import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfPresent
 import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
@@ -177,6 +224,9 @@ import maryk.datastore.foundationdb.processors.processScanRequest
 import maryk.datastore.foundationdb.processors.processScanUpdateHistoryRequest
 import maryk.datastore.foundationdb.processors.processScanUpdatesRequest
 import maryk.datastore.foundationdb.processors.walkDataRecordsAndFillIndex
+import maryk.datastore.foundationdb.processors.countCurrentIndexEntries
+import maryk.datastore.foundationdb.processors.countUnexpectedHistoricalIndexEntries
+import maryk.datastore.foundationdb.processors.verifyPrimaryCreationMetadata
 import maryk.datastore.shared.AbstractDataStore
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.RequestExecutionKind
@@ -190,12 +240,14 @@ import maryk.datastore.shared.migration.MigrationRuntimeDetails
 import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.foundationdb.Database
 import maryk.foundationdb.DatabaseOptions
 import maryk.foundationdb.FdbFuture
+import maryk.foundationdb.KeyValue
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.MutationType
 import maryk.foundationdb.directory.DirectoryLayer
@@ -209,10 +261,12 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
 import kotlin.coroutines.EmptyCoroutineContext
 
+internal val StorageFormatDirectoryPath = listOf("__meta__", "storage_format")
 private val storeMetadataModelsByIdDirectoryPath = listOf("__meta__", "models_by_id")
 private val CONTEXTUAL_ENCRYPTED_VALUE_MAGIC = FieldEncryptionEnvelope.Contextual.magic
 private const val UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE = 256
 private val nextKeySuffix = byteArrayOf(0)
+private val indexVerificationScratchKey = "maryk.index/verification/".encodeToByteArray()
 private val clusterLogShardCountKeySuffix = byteArrayOf(0)
 
 /**
@@ -241,7 +295,7 @@ class FoundationDBDataStore private constructor(
     coroutineContext = Dispatchers.IO,
     maxConcurrentReads = maxConcurrentReads,
     readWorkerCoroutineContext = Dispatchers.IO,
-), MigrationAdmin, ReplicationTombstoneCompactor {
+), MigrationAdmin, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
     override val supportsFuzzyQualifierFiltering: Boolean = true
     override val supportsSubReferenceFiltering: Boolean = true
 
@@ -285,6 +339,7 @@ class FoundationDBDataStore private constructor(
     private lateinit var metadataPrefix: ByteArray
     private lateinit var transactionRevisionKeyBytes: ByteArray
     internal val directoriesByDataModelIndex = mutableMapOf<UInt, IsTableDirectories>()
+    private var dormantPrimaryTablePrefixes = emptyMap<UInt, ByteArray>()
     private val expectedSchemaEpochs = atomic<Map<UInt, ByteArray?>>(emptyMap())
     internal val migrationTransactionGuards = atomic<Map<UInt, (Transaction) -> Unit>>(emptyMap())
     private val schemaRebuildTransactionGuards = atomic<Map<UInt, (Transaction) -> Unit>>(emptyMap())
@@ -329,6 +384,8 @@ class FoundationDBDataStore private constructor(
         dataModelsById.mapValues { (_, model) -> collectUniqueReferences(model) }
 
     internal val afterOrdinaryMutationPrepared = atomic<((Transaction) -> Unit)?>(null)
+    internal val beforeSecondaryIndexRepairFence = atomic<(() -> Unit)?>(null)
+    internal val afterSecondaryIndexRepairFence = atomic<(() -> Unit)?>(null)
     internal val afterClusterTailBatch = atomic<((Int, Boolean) -> Unit)?>(null)
     internal val ordinaryReceiptReplays = atomic(0L)
     internal val largestOrdinaryTransactionBytes = atomic(0L)
@@ -343,7 +400,6 @@ class FoundationDBDataStore private constructor(
     private suspend fun allocateOrdinaryReceiptSession(): Long {
         if (isClosing.value) throw CancellationException("Datastore closing")
         return tc.runSuspending(FoundationDBTransactionContext(FoundationDBTransactionKind.Maintenance)) { transaction ->
-            storageFormatTransactionGuard?.invoke(transaction)
             val (owner, bytes) = advanceOrdinaryReceiptSessionCounter(transaction.get(ordinaryReceiptsPrefix).await())
             transaction.set(ordinaryReceiptsPrefix, bytes)
             // Preserve owner uniqueness even when a hook suppresses automatic write conflicts.
@@ -392,6 +448,7 @@ class FoundationDBDataStore private constructor(
         var retained: OrdinaryMutationResult<T>? = null
         var receiptPrepared = false
         val result = tc.runSuspending(FoundationDBTransactionContext(FoundationDBTransactionKind.Request, dataModelId)) { tr ->
+            storageFormatTransactionGuard?.invoke(tr)
             val priorReceiptKey = receiptKey
             if (priorReceiptKey != null && tr.get(priorReceiptKey).await() != null) {
                 ordinaryReceiptReplays.incrementAndGet()
@@ -429,6 +486,83 @@ class FoundationDBDataStore private constructor(
         return result
     }
 
+    private data class SensitiveTokenGeneration(
+        val reference: ByteArray,
+        val prefix: ByteArray,
+        val active: ByteArray,
+        val candidates: List<ByteArray>,
+    )
+
+    private val sensitiveTokenGenerationProbe = "maryk.sensitive-unique/token-generation/v1".encodeToByteArray()
+    private var sensitiveTokenGenerations = emptyMap<UInt, List<SensitiveTokenGeneration>>()
+
+    private suspend fun registerSensitiveTokenGenerations() {
+        val provider = fieldEncryptionProvider as? SensitiveIndexTokenProvider ?: return
+        sensitiveTokenGenerations = sensitiveUniqueReferencesByModelId.filterValues { it.isNotEmpty() }.mapValues { (id, references) ->
+            val modelPrefix = getTableDirs(id).modelPrefix
+            references.map { reference ->
+                val active = provider.deriveDeterministicToken(id, reference, sensitiveTokenGenerationProbe)
+                val candidates = provider.deriveDeterministicTokenCandidates(id, reference, sensitiveTokenGenerationProbe)
+                if (active.size !in 1..512 || candidates.size !in 1..32 || candidates.any { it.size !in 1..512 } ||
+                    candidates.none(active::contentEquals)
+                ) throw RequestException("Invalid sensitive unique token generation configuration")
+                val prefix = packKey(modelPrefix, sensitiveTokenGenerationProbe, reference.size.toVarBytes(), reference)
+                SensitiveTokenGeneration(reference, prefix, active.copyOf(), candidates.map { it.copyOf() })
+            }
+        }
+        if (sensitiveTokenGenerations.isEmpty()) return
+        runTransaction { transaction ->
+            for ((id, generations) in sensitiveTokenGenerations) {
+                val directories = getTableDirs(id)
+                val modelName = dataModelsById.getValue(id).Meta.name
+                fun existingHistoricPrefix(name: String): ByteArray? {
+                    val path = listOf(modelName, name)
+                    return if (rootDirectory.asDirectory().exists(transaction, path).awaitResult()) {
+                        rootDirectory.open(transaction, path).awaitResult().pack()
+                    } else null
+                }
+                for (generation in generations) {
+                    val registered = requireSensitiveTokenGeneration(transaction, id, generation)
+                    val hasLegacyClaims = !registered && verifyLegacySensitiveTokenClaims(
+                        transaction, directories, generation.reference,
+                        (directories as? HistoricTableDirectories)?.historicUniquePrefix ?: existingHistoricPrefix("unique_versioned"),
+                        (directories as? HistoricTableDirectories)?.historicTablePrefix ?: existingHistoricPrefix("table_versioned"),
+                    )
+                    val required = if (hasLegacyClaims) generation.candidates else listOf(generation.active)
+                    for (fingerprint in required) {
+                        val key = packKey(generation.prefix, fingerprint)
+                        if (transaction.get(key).awaitResult() == null) transaction.set(key, byteArrayOf(1))
+                    }
+                }
+            }
+        }
+    }
+
+    /** A serializable read fences a writer whose token keyset no longer covers durable ownership. */
+    private fun requireSensitiveTokenGenerations(transaction: Transaction, modelId: UInt) {
+        for (generation in sensitiveTokenGenerations[modelId].orEmpty()) {
+            requireSensitiveTokenGeneration(transaction, modelId, generation)
+        }
+    }
+
+    private fun requireSensitiveTokenGeneration(transaction: Transaction, modelId: UInt, generation: SensitiveTokenGeneration): Boolean {
+        val iterator = transaction.getRange(Range.startsWith(generation.prefix)).iterator()
+        var registered = false
+        try {
+            while (iterator.hasNext()) {
+                registered = true
+                val key = iterator.nextBlocking().key
+                val fingerprint = key.copyOfRange(generation.prefix.size, key.size)
+                if (generation.candidates.none(fingerprint::contentEquals)) {
+                    throw StorageException("Sensitive unique token configuration is stale for model $modelId. Reopen with all retained token keys.")
+                }
+            }
+        } finally {
+            iterator.cancel()
+        }
+        return registered
+    }
+
     private fun requireModelSchemaReady(transaction: Transaction, dataModelId: UInt) =
         requireModelSchemaReady(transaction, dataModelId, null)
 
@@ -445,6 +579,7 @@ class FoundationDBDataStore private constructor(
         schemaReadyChecked: Boolean,
         check: (IsTableDirectories, Boolean) -> Unit,
     ) {
+        if (!schemaReadyChecked) requireSensitiveTokenGenerations(transaction, dataModelId)
         val activeMigrationGuard = migrationTransactionGuards.value[dataModelId]
         activeMigrationGuard?.invoke(transaction)
         migrationTransactionGuard?.invoke(transaction)
@@ -465,6 +600,8 @@ class FoundationDBDataStore private constructor(
         schemaReadyChecked: Boolean,
     ) = withSchemaReadinessCheck(transaction, dataModelId, migrationTransactionGuard, schemaReadyChecked) { tableDirectories, checkMigration ->
         val schemaState = transaction.get(packKey(tableDirectories.modelPrefix, modelSchemaStateKey))
+        val historyCoverage = transaction.get(packKey(tableDirectories.modelPrefix, modelUpdateHistoryCoverageKey))
+        val historyGap = if (keepAllVersions) transaction.get(packKey(tableDirectories.modelPrefix, modelHistoryGapKey)) else null
         try {
             runBlocking {
                 if (checkMigration && transaction.get(packKey(tableDirectories.modelPrefix, modelMigrationStateKey)).await() != null) {
@@ -472,9 +609,13 @@ class FoundationDBDataStore private constructor(
                 }
                 val expectedEpoch = expectedSchemaEpochs.value[dataModelId]
                 validateModelSchemaReady(schemaState.await(), expectedEpoch)
+                requireUpdateHistoryMode(historyCoverage.await())
+                if (historyGap?.await() != null) throw StorageException(HISTORY_GAP_MESSAGE)
             }
         } finally {
             schemaState.cancel()
+            historyCoverage.cancel()
+            historyGap?.cancel()
         }
     }
 
@@ -485,14 +626,28 @@ class FoundationDBDataStore private constructor(
         schemaReadyChecked: Boolean,
     ) = withSchemaReadinessCheck(transaction, dataModelId, migrationTransactionGuard, schemaReadyChecked) { tableDirectories, checkMigration ->
         val schemaState = transaction.get(packKey(tableDirectories.modelPrefix, modelSchemaStateKey))
+        val historyCoverage = transaction.get(packKey(tableDirectories.modelPrefix, modelUpdateHistoryCoverageKey))
+        val historyGap = if (keepAllVersions) transaction.get(packKey(tableDirectories.modelPrefix, modelHistoryGapKey)) else null
         try {
             if (checkMigration && transaction.get(packKey(tableDirectories.modelPrefix, modelMigrationStateKey)).await() != null) {
                 throw StorageException("Model has a pending migration; reopen with its target schema to resume")
             }
             val expectedEpoch = expectedSchemaEpochs.value[dataModelId]
             validateModelSchemaReady(schemaState.await(), expectedEpoch)
+            requireUpdateHistoryMode(historyCoverage.await())
+            if (historyGap?.await() != null) throw StorageException(HISTORY_GAP_MESSAGE)
         } finally {
             schemaState.cancel()
+            historyCoverage.cancel()
+            historyGap?.cancel()
+        }
+    }
+
+    private fun requireUpdateHistoryMode(coverage: ByteArray?) {
+        if (keepUpdateHistoryIndex && !coverage.contentEquals(UPDATE_HISTORY_COVERAGE_READY) ||
+            !keepUpdateHistoryIndex && coverage != null
+        ) {
+            throw StorageException("Model update-history index mode changed or is rebuilding; reopen the datastore")
         }
     }
 
@@ -587,7 +742,16 @@ class FoundationDBDataStore private constructor(
             for (modelId in dataModelsById.keys) requireModelSchemaReady(transaction, modelId)
             transaction.readTransactionRevision(transactionRevisionKey, false)
         }
-        withContext(FoundationDBStateBackupContext(revision)) { block() }
+        withContext(FoundationDBStateBackupContext(revision)) {
+            val context = currentCoroutineContext()
+            for ((modelId, model) in dataModelsById) {
+                verifyPrimaryCreationMetadata(
+                    tc, getTableDirs(modelId), model.Meta.keyByteSize, context::ensureActive, useRetainedHistory = false,
+                )
+            }
+            validateStateBackupSnapshot()
+            block()
+        }
     }
 
     override suspend fun validateStateBackupSnapshot() {
@@ -624,19 +788,42 @@ class FoundationDBDataStore private constructor(
             rootDirectory.createOrOpen(tr, listOf("__meta__", "ordinary_receipts")).awaitResult().pack()
         }
         storageFormatPrefix = runTransaction { tr ->
-            rootDirectory.createOrOpen(tr, listOf("__meta__", "storage_format")).awaitResult().pack()
+            rootDirectory.createOrOpen(tr, StorageFormatDirectoryPath).awaitResult().pack()
         }
 
+        val configuredNames = dataModelsById.mapValues { (_, model) -> model.Meta.name }
+        val storedNames = readStoredModelNamesById()
+        val missingNames = missingModelNameMappings(storedNames, configuredNames)
         for ((index, dataModel) in dataModelsById) {
             directoriesByDataModelIndex[index] = openTableDirs(index, dataModel.Meta.name, historic = keepAllVersions)
         }
-        upgradeFoundationDBStorageFormat {
-            initializeDurableClockWatermark()
-            if (keepUpdateHistoryIndex) {
-                for ((id, dirs) in directoriesByDataModelIndex) {
-                    ensureOpeningHistoryReady(id, dirs, storageFormatTransactionGuard)
+        if (!keepAllVersions) {
+            dormantPrimaryTablePrefixes = runTransaction { tr ->
+                dataModelsById.mapNotNull { (id, model) ->
+                    val path = listOf(model.Meta.name, "table_versioned")
+                    if (rootDirectory.asDirectory().exists(tr, path).awaitResult()) {
+                        id to rootDirectory.open(tr, path).awaitResult().pack()
+                    } else null
+                }.toMap()
+            }
+        }
+        if (keepAllVersions) {
+            runTransaction { transaction ->
+                for (dirs in directoriesByDataModelIndex.values) {
+                    if (transaction.get(packKey(dirs.modelPrefix, modelHistoryGapKey)).awaitResult() != null) {
+                        throw StorageException(HISTORY_GAP_MESSAGE)
+                    }
                 }
             }
+        }
+        upgradeFoundationDBStorageFormat {
+            initializeDurableClockWatermark()
+            initializeUpdateHistoryCoverage(storageFormatTransactionGuard)
+        }
+        registerSensitiveTokenGenerations()
+        initializeUpdateHistoryCoverage()
+        if (missingNames.isNotEmpty()) {
+            tc.run { transaction -> ensureModelNameMappings(transaction, metadataPrefix, missingNames) }
         }
         expectedSchemaEpochs.value = tc.run { transaction ->
             directoriesByDataModelIndex.mapValues { (_, tableDirectories) ->
@@ -674,14 +861,14 @@ class FoundationDBDataStore private constructor(
             val modelPrefix = tc.run { transaction ->
                 rootDirectory.open(transaction, listOf(name, "meta")).awaitResult().pack()
             }
-            readStoredModelDefinition(tc, modelPrefix, storedDefinitionsContext)
+            readStoredModelDefinition(tc, modelPrefix, storedDefinitionsContext, storeFormat = StorageFormat.CURRENT)
         }
         // Check every persisted target before a different model's opening hook can write.
         suspend fun validatePendingTarget(index: UInt) {
             val (state, identity) = migrationStateStore.readProgress(index) ?: return
             val dataModel = dataModelsById.getValue(index)
             val tableDirectories = directoriesByDataModelIndex.getValue(index)
-            val storedModel = readStoredModelDefinition(tc, tableDirectories.modelPrefix, storedDefinitionsContext)
+            val storedModel = readStoredModelDefinition(tc, tableDirectories.modelPrefix, storedDefinitionsContext, storeFormat = StorageFormat.CURRENT)
             if (validatePendingModelMigration(state, storedModel, dataModel, identity)) {
                 migrationStateStore.clearFinalizedForPublishedVersion(index, dataModel.Meta.version, state, identity)
             }
@@ -702,6 +889,15 @@ class FoundationDBDataStore private constructor(
         ) {
             val dataModel = dataModelsById.getValue(index)
             directoriesByDataModelIndex[index]?.let { tableDirectories ->
+                val indexes = dataModel.Meta.indexes.orEmpty()
+                val coverageKey = packKey(tableDirectories.modelPrefix, SecondaryIndexCoverageKey)
+                val targetCoverage = secondaryIndexCoverageStamp(keepAllVersions)
+                val repairCoverage = tc.run { transaction ->
+                    val stored = transaction.get(coverageKey).awaitResult()
+                    targetCoverage.takeUnless { hasSecondaryIndexCoverage(stored, keepAllVersions) }
+                }
+                fun indexesToBuild(added: List<IsIndexable>?) = if (repairCoverage != null) indexes else added.orEmpty()
+                fun coverageAfterBuild() = repairCoverage ?: if (!keepAllVersions) targetCoverage else null
                 when (
                     val migrationStatus = checkModelIfMigrationIsNeeded(
                         tc,
@@ -713,17 +909,32 @@ class FoundationDBDataStore private constructor(
                         storedDefinitionsContext
                     )
                 ) {
-                    UpToDate, MigrationStatus.AlreadyProcessed -> Unit
+                    UpToDate, MigrationStatus.AlreadyProcessed -> if (repairCoverage != null) {
+                        deferFinalization {
+                            rebuildIndexesAndPublish(index, dataModel, indexes, tableDirectories,
+                                persistModelDefinition = false, secondaryIndexCoverage = repairCoverage, replaceAll = true)
+                        }
+                    }
                     NewModel -> {
                         deferFinalization {
-                            versionUpdateHandler?.invoke(this, null, dataModel)
-                            storeModelDefinition(tc, metadataPrefix, index, tableDirectories.modelPrefix, dataModel)
+                            initializeModelDefinition(index, tableDirectories, dataModel, effectiveMigrationLease, repairCoverage)
                         }
                     }
                     is OnlySafeAdds -> {
                         deferFinalization {
-                            versionUpdateHandler?.invoke(this, migrationStatus.storedDataModel as StoredRootDataModelDefinition, dataModel)
-                            publishSchemaTransition(index, dataModel, tableDirectories)
+                            val stored = migrationStatus.storedDataModel as StoredRootDataModelDefinition
+                            val retired = dataModel.retiredSecondaryIndexesFrom(stored)
+                            val updateVersion: suspend () -> Unit = {
+                                versionUpdateHandler?.invoke(this, stored, dataModel)
+                            }
+                            if (repairCoverage == null && retired.isEmpty()) {
+                                updateVersion()
+                                publishSchemaTransition(index, dataModel, tableDirectories)
+                            } else {
+                                rebuildIndexesAndPublish(index, dataModel, indexesToBuild(null), tableDirectories,
+                                    beforeDefinitionPublication = updateVersion, secondaryIndexCoverage = repairCoverage,
+                                    retiredIndexes = retired, replaceAll = repairCoverage != null)
+                            }
                         }
                     }
                     is NewIndicesOnExistingProperties -> {
@@ -731,8 +942,11 @@ class FoundationDBDataStore private constructor(
                             rebuildIndexesAndPublish(
                                 index,
                                 dataModel,
-                                migrationStatus.indexesToIndex,
+                                indexesToBuild(migrationStatus.indexesToIndex),
                                 tableDirectories,
+                                secondaryIndexCoverage = coverageAfterBuild(),
+                                retiredIndexes = dataModel.retiredSecondaryIndexesFrom(migrationStatus.storedDataModel as StoredRootDataModelDefinition),
+                                replaceAll = repairCoverage != null,
                                 beforeDefinitionPublication = {
                                     versionUpdateHandler?.invoke(
                                         this,
@@ -763,13 +977,14 @@ class FoundationDBDataStore private constructor(
                             )
                         },
                         finalizeMigration = { storedModel, transactionGuard, clearMigrationState ->
-                            ensureUpdateHistoryIndexReady(index, tableDirectories, transactionGuard)
-                            migrationStatus.indexesToIndex?.let {
+                            val indexesToBuild = indexesToBuild(migrationStatus.indexesToIndex)
+                            val retired = dataModel.retiredSecondaryIndexesFrom(storedModel)
+                            if (indexesToBuild.isNotEmpty() || retired.isNotEmpty() || repairCoverage != null) {
                                 rebuildIndexesAndPublish(
-                                    index, dataModel, it, tableDirectories, transactionGuard,
-                                    persistModelDefinition = false,
+                                    index, dataModel, indexesToBuild, tableDirectories, transactionGuard,
+                                    persistModelDefinition = false, retiredIndexes = retired, replaceAll = repairCoverage != null,
                                 )
-                            } ?: publishSchemaTransition(
+                            } else publishSchemaTransition(
                                 index, dataModel, tableDirectories,
                                 transactionGuard = transactionGuard,
                                 persistModelDefinition = false,
@@ -797,6 +1012,8 @@ class FoundationDBDataStore private constructor(
                                     dataModel.Meta.name,
                                     definition,
                                 )
+                                val coverage = if (indexesToBuild.isNotEmpty()) coverageAfterBuild() else repairCoverage
+                                coverage?.let { transaction.set(coverageKey, it) }
                                 clearMigrationState(transaction)
                             }
                         },
@@ -823,9 +1040,6 @@ class FoundationDBDataStore private constructor(
                 immediateFinalizers.forEach { it() }
             }
             if (index !in pendingMigrationModelIds.value) {
-                if (keepUpdateHistoryIndex) {
-                    ensureOpeningHistoryReady(index, getTableDirs(index))
-                }
                 dependencyWaitingMigrationModelIds.update { it - index }
                 pendingMigrationReasons.update { it - index }
                 completePendingMigration(index)
@@ -990,14 +1204,6 @@ class FoundationDBDataStore private constructor(
                 }
             }
 
-        if (keepUpdateHistoryIndex) {
-            for ((index, _) in dataModelsById) {
-                if (index !in pendingMigrationModelIds.value && index !in dependencyWaitingMigrationModelIds.value) {
-                    ensureOpeningHistoryReady(index, getTableDirs(index))
-                }
-            }
-        }
-
         clusterUpdateLog?.also { log ->
             // Dedicated HLC syncer; independent from update listeners/tailing.
             this.launch(updateDispatcher) {
@@ -1081,59 +1287,45 @@ class FoundationDBDataStore private constructor(
                             continue
                         }
 
-                        val cutoff = ClusterUpdateLog.cutoffTimestamp(clusterUpdateLogConfiguration.clusterUpdateLogRetention)
                         val i = idx(modelIndex, shard)
                         if (cursors[i] == null) {
-                            val existingCursor = runTransaction { tr ->
+                            cursors[i] = runTransaction { tr ->
                                 log.readCursorKey(tr, shard, modelId)
                             }
-                            if (existingCursor != null) {
-                                cursors[i] = existingCursor
-                            } else {
-                                // For lazily activated models, start from retention cutoff (not "now") to avoid
-                                // missing writes which landed before this shard cursor got initialized.
-                                val cutoffCursor = log.initialCursorAtOrAfter(
-                                    shard,
-                                    modelId,
-                                    ClusterUpdateLog.cutoffTimestamp(clusterUpdateLogConfiguration.clusterUpdateLogRetention)
-                                )
-                                cursors[i] = cutoffCursor
-                                runTransaction { tr ->
-                                    log.writeCursorKey(tr, shard, modelId, cutoffCursor)
-                                }
-                            }
                         }
-                        val cursorKey = cursors[i]?.let { existing ->
-                            if (log.cursorIsBeforeCutoff(shard, modelId, existing, cutoff)) {
-                                val advanced = log.advanceCursorToCutoff(shard, modelId, existing, cutoff)
-                                cursors[i] = advanced
-                                runTransaction { tr ->
-                                    log.writeCursorKey(tr, shard, modelId, advanced)
-                                }
-                                advanced
-                            } else existing
-                        }
-
                         clusterLogTailTransactions.incrementAndGet()
-                        val tail = runTransaction(modelId) { tr ->
-                            log.tailOnce(
-                                tr = tr,
-                                shard = shard,
-                                modelId = modelId,
-                                cursorKey = cursorKey,
-                                limit = clusterUpdateLogConfiguration.clusterUpdateLogBatchSize
-                            )
+                        val tail = try {
+                            runTransaction(modelId) { tr ->
+                                log.tailOnce(
+                                    tr = tr,
+                                    shard = shard,
+                                    modelId = modelId,
+                                    cursorKey = cursors[i],
+                                    limit = clusterUpdateLogConfiguration.clusterUpdateLogBatchSize,
+                                    useNativeSnapshotBoundary = true,
+                                )
+                            }
+                        } catch (error: Throwable) {
+                            val gap = error.unwrapFdb() as? ClusterLogRetentionGapException ?: throw error
+                            failAllListeners(gap)
+                            runTransaction { tr -> log.writeCursorKey(tr, shard, modelId, gap.resumeCursor) }
+                            cursors[i] = gap.resumeCursor
+                            clusterLogTailErrors.incrementAndGet()
+                            advancePair()
+                            continue
                         }
 
                         afterClusterTailBatch.value?.invoke(shard, tail.decoded.isNotEmpty())
-                        for (decoded in tail.decoded) {
-                            val model = dataModelsById[decoded.header.modelId] ?: continue
-                            observedClusterHlc.value = maxOf(observedClusterHlc.value, decoded.update.version)
-                            clusterLogDecodedUpdates.incrementAndGet()
-                            emitFlowUpdate(
-                                decoded.toInternalUpdate(model),
-                                foundationDbCommitVersion = decoded.commitVersion,
-                            )
+                        publishCommittedTransactionUpdates {
+                            for (decoded in tail.decoded) {
+                                val model = dataModelsById.getValue(decoded.header.modelId)
+                                observedClusterHlc.value = maxOf(observedClusterHlc.value, decoded.update.version)
+                                clusterLogDecodedUpdates.incrementAndGet()
+                                emitFlowUpdate(
+                                    decoded.toInternalUpdate(model),
+                                    foundationDbCommitVersion = decoded.commitVersion,
+                                )
+                            }
                         }
                         if (tail.decoded.isNotEmpty()) {
                             clusterLogLastDecodedAtMs.value = HLC().toPhysicalUnixTime().toLong()
@@ -1147,7 +1339,7 @@ class FoundationDBDataStore private constructor(
                         }
 
                         // Visit every shard/model even when one shard remains busy.
-                        // Own-origin and malformed entries also count as progress.
+                        // Own-origin entries also count as progress.
                         advancePair()
                         if (tail.lastKey == null) {
                             idle++
@@ -1174,8 +1366,13 @@ class FoundationDBDataStore private constructor(
                         throw e
                     } catch (error: Throwable) {
                         error.rethrowIfFatal()
-                        // Conservative retry loop: transient FDB errors, decode errors, etc.
                         clusterLogTailErrors.incrementAndGet()
+                        val cause = error.unwrapFdb()
+                        if (cause is ClusterLogIntegrityException) {
+                            // Keep the cursor at the last complete batch and tell listeners their view has a gap.
+                            failAllListeners(cause)
+                            advancePair()
+                        }
                         clusterLogCurrentBackoffMs.value = backoffMs
                         delay(backoffMs.milliseconds)
                         backoffMs = minOf(backoffMs * 2, 5_000L)
@@ -1233,7 +1430,28 @@ class FoundationDBDataStore private constructor(
         modelId: UInt,
         modelName: String,
         historic: Boolean = false
-    ): IsTableDirectories = runTransaction { tr ->
+    ): IsTableDirectories = runTransaction { tr -> openTableDirs(tr, modelId, modelName, historic) }
+
+    internal fun retainedHistoryDirectories(tr: Transaction, directories: IsTableDirectories): HistoricTableDirectories? {
+        if (directories is HistoricTableDirectories) return directories
+        val modelId = directories.modelId
+        val name = dataModelsById.getValue(modelId).Meta.name
+        if (!rootDirectory.asDirectory().exists(tr, listOf(name, "table_versioned")).awaitResult()) return null
+        return openTableDirs(tr, modelId, name, historic = true) as HistoricTableDirectories
+    }
+
+    internal fun retainedUpdateHistoryPrefix(tr: Transaction, modelId: UInt): ByteArray? {
+        val path = listOf(dataModelsById.getValue(modelId).Meta.name, "update_history")
+        if (!rootDirectory.asDirectory().exists(tr, path).awaitResult()) return null
+        return rootDirectory.open(tr, path).awaitResult().pack()
+    }
+
+    private fun openTableDirs(
+        tr: Transaction,
+        modelId: UInt,
+        modelName: String,
+        historic: Boolean,
+    ): IsTableDirectories {
         val modelDir        = rootDirectory.createOrOpen(tr, listOf(modelName, "meta")).awaitResult()
         val keysDir         = rootDirectory.createOrOpen(tr, listOf(modelName, "keys")).awaitResult()
         val tableDir        = rootDirectory.createOrOpen(tr, listOf(modelName, "table")).awaitResult()
@@ -1247,7 +1465,7 @@ class FoundationDBDataStore private constructor(
             rootDirectory.createOrOpen(tr, listOf(modelName, "update_history")).awaitResult()
         } else null
 
-        if (!historic) {
+        return if (!historic) {
             TableDirectories(
                 dataStore = this,
                 modelId = modelId,
@@ -1344,19 +1562,26 @@ class FoundationDBDataStore private constructor(
                         try {
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
                             val observed = observedClusterHlc.value
-                            val requestVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version ?: 0uL
-                            val maxObserved = maxOf(observed, requestVersion, durableVersionFloor.value)
-                            clock = if (maxObserved != 0uL) {
+                            val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
+                            val maxObserved = maxOf(observed, sourceVersion ?: 0uL, durableVersionFloor.value)
+                            val next = if (maxObserved != 0uL) {
                                 clock.calculateMaxTimeStamp(HLC(maxObserved))
                             } else clock.calculateMaxTimeStamp()
+                            if (sourceVersion == null) requireSafeUpdateVersion(next.timestamp)
+                            clock = next
                             observeCommittedVersion(clock.timestamp)
                         }
                         @Suppress("UNCHECKED_CAST")
                         when (val request = storeAction.request) {
                             is FoundationDBBulkAddRequest<*> -> {
-                                val response = processBulkAdd(request as FoundationDBBulkAddRequest<IsRootDataModel>, clock)
-                                clock = HLC(clock.timestamp + request.request.objects.size.toULong())
-                                (storeAction.response as CompletableDeferred<AddResponse<IsRootDataModel>>).complete(response)
+                                val firstVersion = clock
+                                // A failed window can still have committed a subset of its rows.
+                                clock = request.lastVersion(firstVersion)
+                                observeCommittedVersion(clock.timestamp)
+                                publishCommittedTransactionUpdates {
+                                    val response = processBulkAdd(request as FoundationDBBulkAddRequest<IsRootDataModel>, firstVersion)
+                                    (storeAction.response as CompletableDeferred<AddResponse<IsRootDataModel>>).complete(response)
+                                }
                             }
                             is AddRequest<*> ->
                                 processAddRequest(clock, storeAction as AnyAddStoreAction)
@@ -1364,6 +1589,64 @@ class FoundationDBDataStore private constructor(
                                 processChangeRequest(clock, storeAction as AnyChangeStoreAction)
                             is DeleteRequest<*> ->
                                 processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, requireNotNull(cache))
+                            is HistoryAllocationsRequest -> {
+                                val id = getDataModelId(request.dataModel)
+                                val dirs = getTableDirs(id)
+                                val result = runReadTransaction(requireNotNull(readContext), id) { transaction ->
+                                    val key = request.key.bytes
+                                    val creationBytes = transaction.get(packKey(dirs.keysPrefix, key)).awaitResult()
+                                    if (creationBytes == null || !creationBytes.contentEquals(allocationVersionBytes(request.creationVersion))) {
+                                        throw RequestException("Record lifetime changed during history backup")
+                                    }
+                                    val headVersion = transaction.get(packKey(dirs.tablePrefix, key)).awaitResult()?.readHLCTimestampIfExact()
+                                    val currentMaxima = if (headVersion != null && headVersion <= request.toVersion) {
+                                        StateBackupAllocationCollector(request.dataModel)
+                                    } else null
+                                    val current = packKey(dirs.modelPrefix, incrementingMapWatermarkPrefix(id, key))
+                                    val history = packKey(dirs.modelPrefix, incrementingMapHistoryPrefix(id, key))
+                                    val coverage = packKey(history, allocationVersionBytes(ALLOCATION_COVERAGE_VERSION))
+                                    val counters = transaction.getRange(Range.startsWith(current)).iterator()
+                                    while (counters.hasNext()) {
+                                        val row = counters.nextBlocking()
+                                        val reference = row.key.copyOfRange(current.size, row.key.size)
+                                        requireAllocationHistoryCoverage(transaction.get(packKey(coverage, reference)).awaitResult() != null)
+                                        currentMaxima?.add(reference, row.value)
+                                    }
+                                    val collector = HistoryAllocationCollector(request.dataModel, request.creationVersion, request.toVersion, request.maxVersions)
+                                    val events = transaction.getRange(Range(history, allocationHistoryUpperBound(history, request.toVersion))).iterator()
+                                    while (events.hasNext()) {
+                                        val row = events.nextBlocking()
+                                        collector.addRow(row.key, history.size, row.value)
+                                    }
+                                    collector.snapshot(currentMaxima?.snapshot())
+                                }
+                                (storeAction.response as CompletableDeferred<HistoryAllocationsResponse>).complete(HistoryAllocationsResponse(result))
+                            }
+                            is HistoryBackupCoverageRequest -> {
+                                val id = getDataModelId(request.dataModel)
+                                request.checkCoverage {
+                                    val context = currentCoroutineContext()
+                                    verifyPrimaryCreationMetadata(
+                                        tc, getTableDirs(id), request.dataModel.Meta.keyByteSize,
+                                        context::ensureActive, useRetainedHistory = request.historyCutoff != null,
+                                        historyCutoff = request.historyCutoff,
+                                    )
+                                    val cutoff = request.historyCutoff
+                                    if (cutoff != null && canUseUpdateHistoryIndex(id) &&
+                                        !checkUpdateHistoryIndex(id, repair = false, backupCutoff = cutoff)
+                                    ) {
+                                        throw StorageException("Backup update-history index for ${request.dataModel.Meta.name} refers to revisions missing from primary history")
+                                    }
+                                }
+                                (storeAction.response as CompletableDeferred<HistoryBackupCoverageResponse>).complete(HistoryBackupCoverageResponse)
+                            }
+                            is VerifyRestoreTargetAbsenceRequest -> {
+                                val id = getDataModelId(request.dataModel)
+                                runReadTransaction(requireNotNull(readContext), id) { transaction ->
+                                    verifyAbsentRestoreKeys(transaction, getTableDirs(id), request.keys, request.creations)
+                                }
+                                (storeAction.response as CompletableDeferred<VerifyRestoreTargetAbsenceResponse>).complete(VerifyRestoreTargetAbsenceResponse)
+                            }
                             is GetRequest<*> ->
                                 processGetRequest(storeAction as AnyGetStoreAction, requireNotNull(cache), requireNotNull(readContext))
                             is ScanRequest<*> ->
@@ -1372,7 +1655,7 @@ class FoundationDBDataStore private constructor(
                                 processGetChangesRequest(storeAction as AnyGetChangesStoreAction, requireNotNull(cache), requireNotNull(readContext))
                             is ScanChangesRequest<*> ->
                                 processScanChangesRequest(storeAction as AnyScanChangesStoreAction, requireNotNull(cache), requireNotNull(readContext))
-                            is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*> ->
+                            is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*>, is VerifiedUpdateHistoryRequest<*> ->
                                 processScanUpdateHistoryRequest(storeAction as AnyScanUpdateHistoryStoreAction, requireNotNull(cache), requireNotNull(readContext))
                             is GetUpdatesRequest<*> ->
                                 processGetUpdatesRequest(storeAction as AnyGetUpdatesStoreAction, requireNotNull(cache), requireNotNull(readContext))
@@ -1452,6 +1735,164 @@ class FoundationDBDataStore private constructor(
         estimated to boundaries.zipWithNext { begin, end -> Range(begin, end) }
     }
 
+    private suspend fun initializeModelDefinition(
+        id: UInt,
+        directories: IsTableDirectories,
+        dataModel: IsRootDataModel,
+        lease: MigrationLease,
+        secondaryIndexCoverage: ByteArray?,
+    ) {
+        val name = dataModel.Meta.name
+        val handler = versionUpdateHandler
+        val definition = encodeModelDefinition(dataModel)
+        val pendingKey = packKey(directories.modelPrefix, modelInitializationSchemaKey)
+        val activeKey = packKey(directories.modelPrefix, modelDefinitionKey)
+        val identity = if (handler != null) migrationTargetIdentity(dataModel) else null
+        val leaseId = "initialize:$name"
+        if (handler != null && !lease.tryAcquire(id, leaseId)) {
+            throw MigrationException("Another writer is initializing $name")
+        }
+        try {
+            val needsHook = tc.run { transaction ->
+                (lease as? FoundationDBMigrationLease)?.takeIf { handler != null }
+                    ?.requireOwnership(transaction, id, leaseId)
+                val active = transaction.get(activeKey).awaitResult()
+                if (active != null) {
+                    val dependents = transaction.get(packKey(directories.modelPrefix, modelDependentsDefinitionKey)).awaitResult()
+                    if (!active.contentEquals(definition.model) || !dependents.contentEquals(definition.dependents)) {
+                        throw MigrationException("Model $name was concurrently initialized with a different schema")
+                    }
+                    return@run false
+                }
+                val pending = transaction.get(pendingKey).awaitResult()
+                if (pending == null) {
+                    val recordPrefixes = listOfNotNull(
+                        directories.keysPrefix, directories.tablePrefix, primaryHistoryPrefix(directories),
+                        directories.replicationTombstonePrefix,
+                    )
+                    val reads = recordPrefixes.map { prefix -> transaction.getRange(Range.startsWith(prefix), 1).asList() }
+                    val hasRetainedData = try {
+                        reads.any { it.awaitResult().isNotEmpty() }
+                    } finally {
+                        reads.forEach { it.cancel() }
+                    }
+                    if (hasRetainedData) {
+                        throw MigrationException(
+                            "Model $name has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
+                        )
+                    }
+                } else {
+                    if (identity == null) throw MigrationException("Resume initialization of $name with its original version update handler")
+                    if (!pending.contentEquals(identity)) throw MigrationException("Pending initialization schema changed for $name")
+                }
+                if (identity == null) {
+                    storeModelDefinition(transaction, metadataPrefix, id, directories.modelPrefix, name, definition)
+                    secondaryIndexCoverage?.let { transaction.set(packKey(directories.modelPrefix, SecondaryIndexCoverageKey), it) }
+                } else {
+                    transaction.set(pendingKey, identity)
+                }
+                identity != null
+            }
+            if (needsHook) {
+                requireNotNull(handler).invoke(this, null, dataModel)
+                tc.run { transaction ->
+                    (lease as? FoundationDBMigrationLease)?.requireOwnership(transaction, id, leaseId)
+                    if (!transaction.get(pendingKey).awaitResult().contentEquals(identity)) {
+                        throw MigrationException("Pending initialization identity changed for $name")
+                    }
+                    storeModelDefinition(transaction, metadataPrefix, id, directories.modelPrefix, name, definition)
+                    secondaryIndexCoverage?.let { transaction.set(packKey(directories.modelPrefix, SecondaryIndexCoverageKey), it) }
+                }
+            }
+        } finally {
+            if (handler != null) withContext(NonCancellable) { lease.release(id, leaseId) }
+        }
+    }
+
+    internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
+
+    override suspend fun verifyUpdateHistoryIndex(dataModelId: UInt): Boolean =
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = false) }
+
+    override suspend fun repairUpdateHistoryIndex(dataModelId: UInt) {
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = true) }
+    }
+
+    override suspend fun verifySecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = false)
+
+    override suspend fun repairSecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = true)
+
+    override suspend fun processSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck {
+        if (!storeInitializationReady.isCompleted) throw RequestException("Index maintenance requires an open FoundationDB datastore")
+        val model = dataModelsById.getValue(dataModelId)
+        val dirs = getTableDirs(dataModelId)
+        val indexes = model.Meta.indexes.orEmpty().distinctBy { it.referenceStorageByteArray }
+        val context = currentCoroutineContext()
+        val revision = runTransaction(dataModelId) { it.readTransactionRevision(transactionRevisionKey, true) }
+        verifyPrimaryCreationMetadata(tc, dirs, model.Meta.keyByteSize, context::ensureActive)
+        val validate: (Transaction) -> Unit = { transaction ->
+            context.ensureActive()
+            transaction.addReadConflictKey(transactionRevisionKey)
+            if (transaction.readTransactionRevision(transactionRevisionKey, true) != revision) {
+                throw StorageException("Datastore changed during secondary index verification; retry the check")
+            }
+            requireModelSchemaReady(transaction, dataModelId)
+        }
+        val scratch = if (dirs is HistoricTableDirectories)
+            packKey(dirs.modelPrefix, indexVerificationScratchKey, Uuid.random().toByteArray()) else null
+        var missingCurrent = 0L
+        var missingHistoric = 0L
+        var expectedEntriesPresent = 0L
+        val decryptValue: DecryptValue = { modelId, value, offset, length, key, reference ->
+            decryptValueIfNeeded(modelId, key, reference, value, offset, length)
+        }
+        val (currentEntries, unexpectedHistoric) = try {
+            walkDataRecordsAndFillIndex(
+                tc, dirs, indexes, model,
+                decryptValue = decryptValue,
+                verifyRebuildOwner = validate,
+                historicScratchPrefix = scratch,
+                verify = true,
+                onVerificationBatch = { present, current, historic ->
+                    expectedEntriesPresent += present
+                    missingCurrent += current
+                    missingHistoric += historic
+                },
+                checkActive = context::ensureActive,
+            )
+            val count = countCurrentIndexEntries(tc, dirs, context::ensureActive)
+            val unexpected = if (dirs is HistoricTableDirectories) {
+                countUnexpectedHistoricalIndexEntries(tc, dirs, indexes, model.Meta.keyByteSize, decryptValue, context::ensureActive)
+            } else 0L
+            runTransaction(dataModelId, validate)
+            count to unexpected
+        } finally {
+            if (scratch != null) {
+                withContext(NonCancellable) {
+                    runCatchingNonFatal { runTransaction { it.clear(Range.startsWith(scratch)) } }
+                }
+            }
+        }
+        val report = SecondaryIndexCheck(missingCurrent, missingHistoric, currentEntries - expectedEntriesPresent, unexpectedHistoric)
+        if (repair && !report.isComplete) {
+            beforeSecondaryIndexRepairFence.value?.invoke()
+            rebuildIndexesAndPublish(
+                dataModelId, model, indexes, dirs,
+                persistModelDefinition = false,
+                secondaryIndexCoverage = secondaryIndexCoverageStamp(keepAllVersions),
+                replaceAll = true,
+                afterFence = afterSecondaryIndexRepairFence.value,
+                beforeFence = { transaction ->
+                    validate(transaction)
+                    // Publish incomplete coverage with the fence so a restart resumes an interrupted repair.
+                    transaction.clear(packKey(dirs.modelPrefix, SecondaryIndexCoverageKey))
+                    transaction.clear(Range.startsWith(packKey(dirs.modelPrefix, indexVerificationScratchKey)))
+                },
+            )
+        }
+        return report
+    }
+
     private suspend fun rebuildIndexesAndPublish(
         dataModelId: UInt,
         dataModel: IsRootDataModel,
@@ -1459,26 +1900,80 @@ class FoundationDBDataStore private constructor(
         tableDirectories: IsTableDirectories,
         transactionGuard: ((Transaction) -> Unit)? = null,
         persistModelDefinition: Boolean = true,
+        secondaryIndexCoverage: ByteArray? = null,
+        retiredIndexes: List<IsIndexable> = emptyList(),
+        replaceAll: Boolean = false,
+        beforeFence: ((Transaction) -> Unit)? = null,
+        afterFence: (() -> Unit)? = null,
         beforeDefinitionPublication: (suspend () -> Unit)? = null,
     ) {
-        val fence = beginModelSchemaRebuild(tc, tableDirectories.modelPrefix, dataModel, transactionGuard)
-        val scratchPrefix = packKey(tableDirectories.modelPrefix, modelIndexRebuildScratchKey)
-        tc.run { transaction ->
+        if (replaceAll || indexesToIndex.isNotEmpty()) {
+            val context = currentCoroutineContext()
+            verifyPrimaryCreationMetadata(tc, tableDirectories, dataModel.Meta.keyByteSize, context::ensureActive)
+        }
+        val fence = beginModelSchemaRebuild(tc, tableDirectories.modelPrefix, dataModel) { transaction ->
+            transactionGuard?.invoke(transaction)
+            beforeFence?.invoke(transaction)
+        }
+        afterFence?.invoke()
+        val guard: (Transaction) -> Unit = { transaction ->
             transactionGuard?.invoke(transaction)
             transaction.requireModelSchemaRebuildOwner(tableDirectories.modelPrefix, fence)
-            transaction.clear(Range.startsWith(scratchPrefix))
         }
-        indexesToIndex.forEach { indexable ->
-            deleteCompleteIndexContents(tc, tableDirectories, indexable) { transaction ->
-                transactionGuard?.invoke(transaction)
-                transaction.requireModelSchemaRebuildOwner(tableDirectories.modelPrefix, fence)
+        if (replaceAll || retiredIndexes.isNotEmpty()) {
+            tc.run { transaction ->
+                guard(transaction)
+                if (replaceAll) {
+                    transaction.clear(Range.startsWith(tableDirectories.indexPrefix))
+                    if (tableDirectories is HistoricTableDirectories) {
+                        transaction.clear(Range.startsWith(tableDirectories.historicIndexPrefix))
+                    }
+                }
+                if (retiredIndexes.isNotEmpty()) {
+                    val directories = retainedHistoryDirectories(transaction, tableDirectories) ?: tableDirectories
+                    for (index in retiredIndexes) {
+                        deleteCompleteIndexContents(transaction, directories, index.referenceStorageByteArray.bytes)
+                    }
+                }
             }
         }
+        val scratchPrefix = if (indexesToIndex.isEmpty()) null else {
+            rebuildSecondaryIndexes(dataModelId, dataModel, indexesToIndex, tableDirectories, guard, replaceAll)
+        }
+        if (beforeDefinitionPublication != null) {
+            schemaRebuildTransactionGuards.update { it + (dataModelId to guard) }
+            try {
+                beforeDefinitionPublication()
+            } finally {
+                schemaRebuildTransactionGuards.update { it - dataModelId }
+            }
+        }
+        publishSchemaTransition(
+            dataModelId, dataModel, tableDirectories, fence, scratchPrefix,
+            transactionGuard, persistModelDefinition, secondaryIndexCoverage,
+        )
+    }
+
+    private suspend fun rebuildSecondaryIndexes(
+        dataModelId: UInt,
+        dataModel: IsRootDataModel,
+        indexesToIndex: List<IsIndexable>,
+        tableDirectories: IsTableDirectories,
+        guard: (Transaction) -> Unit,
+        replaceAll: Boolean,
+    ): ByteArray {
+        val scratchPrefix = packKey(tableDirectories.modelPrefix, modelIndexRebuildScratchKey)
+        tc.run { transaction ->
+            guard(transaction)
+            transaction.clear(Range.startsWith(scratchPrefix))
+        }
+        if (!replaceAll) indexesToIndex.forEach { deleteCompleteIndexContents(tc, tableDirectories, it, guard) }
         val (estimatedBytes, partitions) = indexRebuildPartitions(tableDirectories)
         maintenanceProgressByModel.update { it + (dataModelId to FoundationDBMaintenanceProgress(estimatedBytes, partitions.size, 0)) }
         coroutineScope {
             for (batch in partitions.chunked(executionConfiguration.maintenanceConcurrency)) {
                 batch.map { partition -> async(Dispatchers.IO) {
+                    val context = currentCoroutineContext()
                     walkDataRecordsAndFillIndex(
                         tc = tc,
                         tableDirectories = tableDirectories,
@@ -1489,10 +1984,8 @@ class FoundationDBDataStore private constructor(
                         },
                         historicScratchPrefix = scratchPrefix,
                         keyRange = partition,
-                        verifyRebuildOwner = { transaction ->
-                            transactionGuard?.invoke(transaction)
-                            transaction.requireModelSchemaRebuildOwner(tableDirectories.modelPrefix, fence)
-                        },
+                        verifyRebuildOwner = guard,
+                        checkActive = context::ensureActive,
                     )
                     maintenanceProgressByModel.update { progress ->
                         val current = progress.getValue(dataModelId)
@@ -1501,21 +1994,7 @@ class FoundationDBDataStore private constructor(
                 } }.awaitAll()
             }
         }
-        if (beforeDefinitionPublication != null) {
-            val rebuildOwnerGuard = { transaction: Transaction ->
-                transaction.requireModelSchemaRebuildOwner(tableDirectories.modelPrefix, fence)
-            }
-            schemaRebuildTransactionGuards.update { it + (dataModelId to rebuildOwnerGuard) }
-            try {
-                beforeDefinitionPublication()
-            } finally {
-                schemaRebuildTransactionGuards.update { it - dataModelId }
-            }
-        }
-        publishSchemaTransition(
-            dataModelId, dataModel, tableDirectories, fence, scratchPrefix,
-            transactionGuard, persistModelDefinition,
-        )
+        return scratchPrefix
     }
 
     private fun publishSchemaTransition(
@@ -1526,6 +2005,7 @@ class FoundationDBDataStore private constructor(
         scratchPrefix: ByteArray? = null,
         transactionGuard: ((Transaction) -> Unit)? = null,
         persistModelDefinition: Boolean = true,
+        secondaryIndexCoverage: ByteArray? = null,
     ) {
         val fence = existingFence ?: beginModelSchemaRebuild(tc, tableDirectories.modelPrefix, dataModel, transactionGuard)
         val definition = encodeModelDefinition(dataModel)
@@ -1542,6 +2022,7 @@ class FoundationDBDataStore private constructor(
                     definition,
                 )
             }
+            secondaryIndexCoverage?.let { transaction.set(packKey(tableDirectories.modelPrefix, SecondaryIndexCoverageKey), it) }
             transaction.publishModelSchemaReady(tableDirectories.modelPrefix, fence)
             scratchPrefix?.let { transaction.clear(Range.startsWith(it)) }
         }
@@ -1551,62 +2032,296 @@ class FoundationDBDataStore private constructor(
     internal fun canUseUpdateHistoryIndex(dbIndex: UInt) =
         keepUpdateHistoryIndex && dbIndex in updateHistoryReadyModelIds.value
 
-    private fun ensureOpeningHistoryReady(
-        dbIndex: UInt,
-        dirs: IsTableDirectories,
-        transactionGuard: ((Transaction) -> Unit)? = null,
-    ) {
-        if (!keepUpdateHistoryIndex || dirs.updateHistoryPrefix == null) return
-        val key = packKey(dirs.modelPrefix, StorageMaintenanceMetadataKey)
-        val completed = runTransaction { transaction ->
-            transactionGuard?.invoke(transaction)
-            transaction.get(key).awaitResult()
-        }
-        if (completed?.getOrNull(0) == StorageFormat.CURRENT.toByte() && completed.getOrNull(1)?.toInt()?.and(2) == 2) {
-            updateHistoryReadyModelIds.update { it + dbIndex }
-            return
-        }
-        ensureUpdateHistoryIndexReady(dbIndex, dirs, transactionGuard)
-        backfillReplicationTombstones(dbIndex, dirs)
-        runTransaction { transaction ->
-            transactionGuard?.invoke(transaction)
-            transaction.set(key, byteArrayOf(StorageFormat.CURRENT.toByte(), ((completed?.getOrNull(1)?.toInt() ?: 0) or 2).toByte()))
+    private fun initializeUpdateHistoryCoverage(transactionGuard: ((Transaction) -> Unit)? = null) {
+        for ((modelId, dirs) in directoriesByDataModelIndex) {
+            val coverageKey = packKey(dirs.modelPrefix, modelUpdateHistoryCoverageKey)
+            val historyPrefix = dirs.updateHistoryPrefix
+            if (historyPrefix == null) {
+                runTransaction { transaction ->
+                    transactionGuard?.invoke(transaction)
+                    if (transaction.get(coverageKey).awaitResult() != null) transaction.clear(coverageKey)
+                }
+                continue
+            }
+            if (canUseUpdateHistoryIndex(modelId)) continue
+
+            // Replacing a build token fences a previous opener. Each rewrite and the
+            // final publication must observe their token in the same transaction.
+            val buildToken = Uuid.random().toByteArray()
+            val needsBackfill = runTransaction { transaction ->
+                transactionGuard?.invoke(transaction)
+                if (transaction.get(coverageKey).awaitResult().contentEquals(UPDATE_HISTORY_COVERAGE_READY)) false
+                else {
+                    transaction.set(coverageKey, buildToken)
+                    true
+                }
+            }
+            if (needsBackfill) {
+                val verifyBuild: (Transaction) -> Unit = { transaction ->
+                    transactionGuard?.invoke(transaction)
+                    if (!transaction.get(coverageKey).awaitResult().contentEquals(buildToken)) {
+                        throw StorageException("Update-history rebuild ownership changed; reopen the datastore")
+                    }
+                }
+                backfillUpdateHistoryIndex(dirs, historyPrefix, verifyBuild)
+                val maintenanceKey = packKey(dirs.modelPrefix, StorageMaintenanceMetadataKey)
+                val needsTombstoneBackfill = runTransaction { transaction ->
+                    verifyBuild(transaction)
+                    transaction.get(maintenanceKey).awaitResult()?.takeIf { it.firstOrNull() == StorageFormat.CURRENT.toByte() }
+                        ?.getOrNull(1)?.toInt()
+                        ?.and(REPLICATION_TOMBSTONES_BACKFILLED) != REPLICATION_TOMBSTONES_BACKFILLED
+                }
+                if (needsTombstoneBackfill) backfillReplicationTombstones(modelId, dirs, verifyBuild)
+                backfillHardDeletesIntoUpdateHistory(modelId, dirs, historyPrefix, verifyBuild)
+                publishPendingHardDeletes(modelId, dirs, historyPrefix, verifyBuild)
+                runTransaction { transaction ->
+                    verifyBuild(transaction)
+                    val flags = transaction.get(maintenanceKey).awaitResult()
+                        ?.takeIf { it.firstOrNull() == StorageFormat.CURRENT.toByte() }?.getOrNull(1)?.toInt() ?: 0
+                    transaction.set(maintenanceKey, byteArrayOf(
+                        StorageFormat.CURRENT.toByte(), (flags or REPLICATION_TOMBSTONES_BACKFILLED).toByte(),
+                    ))
+                    transaction.set(coverageKey, UPDATE_HISTORY_COVERAGE_READY)
+                }
+            }
+            updateHistoryReadyModelIds.update { it + modelId }
         }
     }
 
-    private fun ensureUpdateHistoryIndexReady(
-        dbIndex: UInt,
-        tableDirectories: IsTableDirectories,
-        transactionGuard: ((Transaction) -> Unit)? = null,
+    private fun backfillHardDeletesIntoUpdateHistory(
+        modelId: UInt,
+        directories: IsTableDirectories,
+        updateHistoryPrefix: ByteArray,
+        transactionGuard: (Transaction) -> Unit,
     ) {
-        val updateHistoryPrefix = tableDirectories.updateHistoryPrefix ?: return
-        if (!keepUpdateHistoryIndex || canUseUpdateHistoryIndex(dbIndex)) return
+        val prefix = directories.replicationTombstonePrefix
+        val end = prefix.nextByteInSameLength()
+        val keySize = dataModelsById.getValue(modelId).Meta.keyByteSize
+        var start = prefix
+        while (true) {
+            start = runTransaction { transaction ->
+                transactionGuard(transaction)
+                val iterator = transaction.getRange(Range(start, end), UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE).iterator()
+                try {
+                    var lastKey: ByteArray? = null
+                    while (iterator.hasNext()) {
+                        val row = iterator.nextBlocking()
+                        lastKey = row.key
+                        val version = row.value.readHLCTimestampIfExact() ?: continue
+                        if (row.key.size != prefix.size + keySize) continue
+                        val key = row.key.copyOfRange(prefix.size, row.key.size)
+                        val creation = creationForDeletionEvidence(transaction, directories, key)
+                        if (creation == null || creation > version) {
+                            transaction.set(packKey(updateHistoryPrefix, version.toReversedVersionBytes(), key), byteArrayOf(1))
+                        }
+                    }
+                    lastKey?.let { it + nextKeySuffix }
+                } finally {
+                    iterator.cancel()
+                }
+            } ?: break
+        }
+    }
 
-        val markerKey = packKey(tableDirectories.modelPrefix, modelUpdateHistoryBackfillCompleteKey)
-        val complete = runTransaction { tr ->
-            transactionGuard?.invoke(tr)
-            tr.get(markerKey).awaitResult()?.firstOrNull() == 1.toByte()
+    private fun publishPendingHardDeletes(
+        modelId: UInt,
+        directories: IsTableDirectories,
+        updateHistoryPrefix: ByteArray,
+        transactionGuard: (Transaction) -> Unit,
+    ) {
+        val prefix = packKey(directories.modelPrefix, modelPendingHistoryDeletePrefix)
+        val end = prefix.nextByteInSameLength()
+        val expectedKeySize = prefix.size + ULong.SIZE_BYTES + dataModelsById.getValue(modelId).Meta.keyByteSize
+        var start = prefix
+        while (true) {
+            start = runTransaction { transaction ->
+                transactionGuard(transaction)
+                val iterator = transaction.getRange(Range(start, end), UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE).iterator()
+                try {
+                    var lastKey: ByteArray? = null
+                    while (iterator.hasNext()) {
+                        val row = iterator.nextBlocking()
+                        if (row.key.size != expectedKeySize || row.value.singleOrNull() != 1.toByte()) {
+                            throw StorageException("Invalid pending hard delete in model $modelId")
+                        }
+                        val historyKey = row.key.copyOfRange(prefix.size, row.key.size)
+                        transaction.set(packKey(updateHistoryPrefix, historyKey), row.value)
+                        transaction.clear(row.key)
+                        lastKey = row.key
+                    }
+                    lastKey?.let { it + nextKeySuffix }
+                } finally {
+                    iterator.cancel()
+                }
+            } ?: break
         }
-        if (complete) {
-            updateHistoryReadyModelIds.update { it + dbIndex }
-            return
+    }
+
+    internal suspend fun checkUpdateHistoryIndex(
+        modelId: UInt, repair: Boolean, scope: UpdateHistoryVerificationScope? = null,
+        backupCutoff: ULong? = null,
+    ): Boolean {
+        val dirs = getTableDirs(modelId)
+        val history = dirs.updateHistoryPrefix
+        if (!storeInitializationReady.isCompleted || history == null || !canUseUpdateHistoryIndex(modelId)) {
+            throw RequestException("Index maintenance requires a ready update-history index")
+        }
+        val model = dataModelsById.getValue(modelId)
+        val context = currentCoroutineContext()
+        val revision = runTransaction(modelId) { it.readTransactionRevision(transactionRevisionKey, true) }
+        val guard: (Transaction) -> Unit = { transaction ->
+            context.ensureActive()
+            transaction.addReadConflictKey(transactionRevisionKey)
+            if (transaction.readTransactionRevision(transactionRevisionKey, true) != revision) {
+                throw StorageException("Datastore changed during update-history index maintenance; retry the operation")
+            }
+            requireModelSchemaReady(transaction, modelId)
+        }
+        if (scope == null && backupCutoff == null) {
+            verifyPrimaryCreationMetadata(tc, dirs, model.Meta.keyByteSize, context::ensureActive, historyCutoff = ULong.MAX_VALUE)
         }
 
-        backfillUpdateHistoryIndex(tableDirectories, updateHistoryPrefix, transactionGuard)
-        runTransaction { tr ->
-            transactionGuard?.invoke(tr)
-            tr.set(markerKey, byteArrayOf(1))
+        var complete = true
+        val verifyRetainedRevisions = scope == null && dirs is HistoricTableDirectories
+        var matchedRevisions = 0L
+        var previousKey: Key<IsRootDataModel>? = null
+        val seenVersions = HashSet<ULong>()
+        fun checkRows(transaction: Transaction, rows: List<Pair<ByteArray, ByteArray>>): Int {
+            val existing = rows.map { (key, _) -> transaction.get(key) }
+            var matched = 0
+            var repaired = false
+            for ((index, row) in rows.withIndex()) {
+                val actual = existing[index].awaitResult()
+                if (actual != null && (scope != null && row.second.isEmpty() || actual.contentEquals(row.second))) {
+                    matched++
+                } else if (repair) {
+                    transaction.set(row.first, row.second)
+                    repaired = true
+                }
+            }
+            if (repaired) {
+                transaction.set(packKey(dirs.modelPrefix, UpdateHistoryErasureRevisionKey.bytes), Uuid.random().toByteArray())
+            }
+            return matched
         }
-        updateHistoryReadyModelIds.update { it + dbIndex }
+        val pendingRows = ArrayList<Pair<ByteArray, ByteArray>>(UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE)
+        fun flushRows() {
+            if (pendingRows.isEmpty()) return
+            val matched = runTransaction { transaction ->
+                guard(transaction)
+                checkRows(transaction, pendingRows)
+            }
+            if (backupCutoff == null && matched != pendingRows.size) complete = false
+            if (verifyRetainedRevisions) matchedRevisions += if (repair) pendingRows.size else matched
+            pendingRows.clear()
+        }
+        backfillUpdateHistoryIndex(dirs, history, guard, scope, backupCutoff) { key, versions ->
+            if (verifyRetainedRevisions && previousKey != key) {
+                previousKey = key
+                seenVersions.clear()
+            }
+            for (version in versions.distinct()) {
+                if (backupCutoff != null && version > backupCutoff || scope?.includes(key.bytes, version) == false ||
+                    verifyRetainedRevisions && !seenVersions.add(version)
+                ) continue
+                pendingRows += packKey(history, version.toReversedVersionBytes(), key.bytes) to EMPTY_BYTEARRAY
+                if (pendingRows.size == UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE) flushRows()
+            }
+        }
+        flushRows()
+        if (verifyRetainedRevisions) {
+            // Count only ordinary events from surviving record lifetimes. Native
+            // hard-delete markers and rows from erased lifetimes aren't primary revisions.
+            var remaining = matchedRevisions
+            var start = if (backupCutoff == null) history else packKey(history, backupCutoff.toReversedVersionBytes())
+            val end = history.nextByteInSameLength()
+            while (true) {
+                val (next, count) = runTransaction { transaction ->
+                    guard(transaction)
+                    val rows = transaction.getRange(Range(start, end), UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE).asList().awaitResult()
+                    val candidates = rows.filter { it.key.size == history.size + ULong.SIZE_BYTES + model.Meta.keyByteSize && it.value.isEmpty() }
+                    val creations = candidates.map { row ->
+                        val key = row.key.copyOfRange(history.size + ULong.SIZE_BYTES, row.key.size)
+                        transaction.get(packKey(dirs.keysPrefix, key))
+                    }
+                    val count = candidates.indices.count { index ->
+                        val creation = creations[index].awaitResult()?.readHLCTimestampIfExact()
+                        creation != null && creation <= candidates[index].key.readReversedVersionBytes(history.size)
+                    }
+                    rows.lastOrNull()?.let { it.key + nextKeySuffix } to count
+                }
+                remaining -= count
+                if (remaining < 0L) {
+                    if (repair) throw StorageException("Update-history index for ${model.Meta.name} refers to revisions missing from primary history")
+                    complete = false
+                    break
+                }
+                start = next ?: break
+            }
+        }
+        if (backupCutoff != null) return complete
+        fun checkMetadata(
+            prefix: ByteArray, isTombstone: Boolean = false, marker: (Transaction, ByteArray, ULong) -> ByteArray?,
+        ) {
+            val scopedKey = scope?.key?.let { packKey(prefix, it) }
+            var start = scopedKey ?: prefix
+            val end = scopedKey?.let { it + nextKeySuffix } ?: prefix.nextByteInSameLength()
+            while (true) {
+                val (next, present) = runTransaction { transaction ->
+                    guard(transaction)
+                    val rows = transaction.getRange(Range(start, end), UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE).asList().awaitResult()
+                    var validMetadata = true
+                    val expected = rows.mapNotNull { row ->
+                        if (row.key.size != prefix.size + model.Meta.keyByteSize) return@mapNotNull null
+                        val key = row.key.copyOfRange(prefix.size, row.key.size)
+                        val version = row.value.readHLCTimestampIfExact()
+                        if (version == null) {
+                            if (isTombstone && scope == null) {
+                                if (repair) throw StorageException("Invalid FoundationDB replication tombstone version for ${Bytes(key)}")
+                                validMetadata = false
+                            }
+                            return@mapNotNull null
+                        }
+                        if (scope?.includes(key, version) == false) return@mapNotNull null
+                        val payload = marker(transaction, key, version) ?: return@mapNotNull null
+                        packKey(history, version.toReversedVersionBytes(), key) to payload
+                    }
+                    rows.lastOrNull()?.let { it.key + nextKeySuffix } to
+                        (validMetadata && checkRows(transaction, expected) == expected.size)
+                }
+                complete = complete && present
+                start = next ?: break
+            }
+        }
+        // A current creation timestamp also attests to a revision if the historic owner rows are gone.
+        if (scope != null) checkMetadata(dirs.keysPrefix) { _, _, _ -> EMPTY_BYTEARRAY }
+        checkMetadata(dirs.replicationTombstonePrefix, isTombstone = true) { transaction, key, version ->
+            val anchor = if (scope != null && dirs is HistoricTableDirectories) dirs.historicTablePrefix else dirs.keysPrefix
+            val creation = transaction.get(packKey(anchor, key)).awaitResult()?.readHLCTimestampIfExact()
+            if (creation == null || creation > version) byteArrayOf(1) else null
+        }
+        return complete
     }
 
     private fun backfillUpdateHistoryIndex(
         tableDirectories: IsTableDirectories,
         updateHistoryPrefix: ByteArray,
         transactionGuard: ((Transaction) -> Unit)? = null,
+        scope: UpdateHistoryVerificationScope? = null,
+        backupCutoff: ULong? = null,
+        visit: (Key<IsRootDataModel>, List<ULong>) -> Unit = { key, versions ->
+            writeUpdateHistoryVersions(updateHistoryPrefix, key, versions, transactionGuard)
+        },
     ) {
-        var nextStart = tableDirectories.keysPrefix
-        val end = tableDirectories.keysPrefix.nextByteInSameLength()
+        val anchorPrefix = if (scope != null && tableDirectories is HistoricTableDirectories) {
+            tableDirectories.historicTablePrefix
+        } else tableDirectories.keysPrefix
+        val scopedKey = scope?.key?.let { packKey(anchorPrefix, it) }
+        var nextStart = scopedKey ?: anchorPrefix
+        val end = (scopedKey ?: anchorPrefix).nextByteInSameLength()
+        val keySize = dataModelsById.getValue(tableDirectories.modelId).Meta.keyByteSize
+        val anchorSize = anchorPrefix.size + keySize
+        var previousScopedOwner: ByteArray? = null
         val batchSize = 128
         while (true) {
             val batch = runTransaction { tr ->
@@ -1621,81 +2336,94 @@ class FoundationDBDataStore private constructor(
             }
             if (batch.isEmpty()) break
 
-            batch.forEach { (packedKey, storedValue) ->
-                // Backfill only handles key-table rows with created-version values.
-                if (storedValue.size != ULong.SIZE_BYTES) {
-                    nextStart = packedKey + nextKeySuffix
-                    return@forEach
+            nextStart = batch.last().first + nextKeySuffix
+            val owners = batch.mapNotNull { (packedKey, storedValue) ->
+                val isAnchor = packedKey.size == anchorSize
+                if (packedKey.size < anchorSize || scope == null && !isAnchor) return@mapNotNull null
+                val creation = if (isAnchor) storedValue.readHLCTimestampIfExact() else null
+                if (backupCutoff != null && creation != null && creation > backupCutoff) return@mapNotNull null
+                val key = packedKey.copyOfRange(anchorPrefix.size, anchorSize)
+                if (scope != null) {
+                    if (previousScopedOwner.contentEquals(key)) return@mapNotNull null
+                    previousScopedOwner = key
                 }
-
-                val keyBytes = packedKey.copyOfRange(tableDirectories.keysPrefix.size, packedKey.size)
-                val key = Key<IsRootDataModel>(keyBytes)
-
-                if (keepAllVersions && tableDirectories is HistoricTableDirectories) {
-                    writeSingleUpdateHistoryVersion(updateHistoryPrefix, key, HLC.fromStorageBytes(storedValue).timestamp, transactionGuard)
-
-                    val historicPrefix = packKey(tableDirectories.historicTablePrefix, key.bytes)
-                    val historicEnd = historicPrefix.nextByteInSameLength()
-                    var historicStart = historicPrefix
-                    while (true) {
-                        val (versions, nextHistoricStart) = runTransaction { tr ->
-                            transactionGuard?.invoke(tr)
-                            val historicIterator = tr.getRange(
-                                Range(historicStart, historicEnd),
-                                UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE,
-                                false
-                            ).iterator()
-                            val versions = ArrayList<ULong>(UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE)
-                            var lastKey: ByteArray? = null
-                            while (historicIterator.hasNext()) {
-                                val historicEntry = historicIterator.nextBlocking()
-                                val historicKey = historicEntry.key
-                                lastKey = historicKey
-                                if (historicKey.size <= tableDirectories.historicTablePrefix.size + key.size + VERSION_BYTE_SIZE) continue
-
-                                val versionOffset = historicKey.size - VERSION_BYTE_SIZE
-                                val separatorIndex = versionOffset - 1
-                                if (separatorIndex < 0 || historicKey[separatorIndex] != 0.toByte()) continue
-
-                                versions += historicKey.readReversedVersionBytes(versionOffset)
-                            }
-                            versions to lastKey?.let { it + nextKeySuffix }
-                        }
-                        if (versions.isNotEmpty()) {
-                            writeUpdateHistoryVersions(updateHistoryPrefix, key, versions, transactionGuard)
-                        }
-                        historicStart = nextHistoricStart ?: break
-                    }
-
-                    val softDeleteVersion = runTransaction { tr ->
-                        transactionGuard?.invoke(tr)
-                        tr.get(packKey(tableDirectories.tablePrefix, key.bytes + SOFT_DELETE_INDICATOR))
-                            .awaitResult()
-                            ?.takeIf { it.size == ULong.SIZE_BYTES + 1 }
-                            ?.readHLCTimestampIfPresent()
-                    }
-                    softDeleteVersion?.let {
-                        writeSingleUpdateHistoryVersion(updateHistoryPrefix, key, it, transactionGuard)
-                    }
-                } else {
-                    val lastVersion = runTransaction { tr ->
-                        transactionGuard?.invoke(tr)
-                        tr.get(packKey(tableDirectories.tablePrefix, key.bytes)).awaitResult()
-                            ?.readHLCTimestampIfExact()
-                    } ?: run {
-                        nextStart = packedKey + nextKeySuffix
-                        continue
-                    }
-                    runTransaction { tr ->
-                        transactionGuard?.invoke(tr)
-                        tr.set(
-                            packKey(updateHistoryPrefix, lastVersion.toReversedVersionBytes(), key.bytes),
-                            EMPTY_BYTEARRAY
-                        )
-                    }
+                Key<IsRootDataModel>(key) to creation
+            }
+            if (keepAllVersions && tableDirectories is HistoricTableDirectories) {
+                visitRetainedHistory(tableDirectories, transactionGuard, scope, owners, visit)
+            } else if (owners.isNotEmpty()) {
+                val versions = runTransaction { tr ->
+                    transactionGuard?.invoke(tr)
+                    owners.map { (key, _) -> tr.get(packKey(tableDirectories.tablePrefix, key.bytes)) }
+                        .map { it.awaitResult()?.readHLCTimestampIfExact() }
                 }
+                for ((index, owner) in owners.withIndex()) {
+                    if (owner.second == null) continue
+                    versions[index]?.let { visit(owner.first, listOf(it)) }
+                }
+            }
+            if (scope?.key != null && owners.isNotEmpty()) return
+            if (scope != null) previousScopedOwner?.let { owner ->
+                val nextOwner = packKey(anchorPrefix, owner).nextByteInSameLength()
+                if (nextOwner > nextStart) nextStart = nextOwner
+            }
+        }
+    }
 
-                nextStart = packedKey + nextKeySuffix
+    private fun visitRetainedHistory(
+        dirs: HistoricTableDirectories,
+        guard: ((Transaction) -> Unit)?,
+        scope: UpdateHistoryVerificationScope?,
+        owners: List<Pair<Key<IsRootDataModel>, ULong?>>,
+        visit: (Key<IsRootDataModel>, List<ULong>) -> Unit,
+    ) {
+        // Bound fan-out and the rows fetched per range before awaiting any of the reads.
+        val openingPageSize = 16
+        for (batch in owners.chunked(16)) {
+            val prefixes = batch.map { (key, _) -> packKey(dirs.historicTablePrefix, key.bytes) }
+            val firstPages = runTransaction { tr ->
+                guard?.invoke(tr)
+                val ranges = prefixes.map { prefix ->
+                    tr.getRange(Range(prefix, prefix.nextByteInSameLength()), openingPageSize).asList()
+                }
+                val softDeletes = batch.map { (key, _) ->
+                    tr.get(packKey(dirs.tablePrefix, key.bytes + SOFT_DELETE_INDICATOR))
+                }
+                ranges.indices.map { i -> ranges[i].awaitResult() to softDeletes[i].awaitResult() }
+            }
+            for ((i, owner) in batch.withIndex()) {
+                val (key, currentCreation) = owner
+                val (firstRows, softDelete) = firstPages[i]
+                val prefix = prefixes[i]
+                val creation = currentCreation ?: if (scope == null) {
+                    firstRows.firstOrNull()?.takeIf { it.key.contentEquals(prefix) }?.value?.readHLCTimestampIfExact()
+                } else null
+                if (creation == null && scope == null) continue
+                if (creation != null) visit(key, listOf(creation))
+                fun includes(version: ULong) = scope?.includesRetainedVersion(key.bytes, version, creation)
+                    ?: (creation != null && version >= creation)
+                fun visitRows(rows: List<KeyValue>) {
+                    val versions = rows.mapNotNull { row ->
+                        val offset = row.key.size - VERSION_BYTE_SIZE
+                        if (offset <= prefix.size || row.key[offset - 1] != 0.toByte()) null
+                        else row.key.readReversedVersionBytes(offset).takeIf(::includes)
+                    }
+                    if (versions.isNotEmpty()) visit(key, versions)
+                }
+                visitRows(firstRows)
+                var last = firstRows.lastOrNull()?.key?.takeIf { firstRows.size == openingPageSize }
+                val end = prefix.nextByteInSameLength()
+                while (last != null) {
+                    val start = last + nextKeySuffix
+                    val rows = runTransaction { tr ->
+                        guard?.invoke(tr)
+                        tr.getRange(Range(start, end), UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE).asList().awaitResult()
+                    }
+                    visitRows(rows)
+                    last = rows.lastOrNull()?.key?.takeIf { rows.size == UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE }
+                }
+                softDelete?.takeIf { it.size == ULong.SIZE_BYTES + 1 }?.readHLCTimestampIfPresent()
+                    ?.takeIf(::includes)?.let { visit(key, listOf(it)) }
             }
         }
     }
@@ -1717,35 +2445,26 @@ class FoundationDBDataStore private constructor(
         }
     }
 
-    private fun writeSingleUpdateHistoryVersion(
-        updateHistoryPrefix: ByteArray,
-        key: Key<IsRootDataModel>,
-        version: ULong,
-        transactionGuard: ((Transaction) -> Unit)? = null,
-    ) {
-        runTransaction { tr ->
-            transactionGuard?.invoke(tr)
-            tr.set(
-                packKey(updateHistoryPrefix, version.toReversedVersionBytes(), key.bytes),
-                EMPTY_BYTEARRAY
-            )
-        }
-    }
-
     private fun backfillReplicationTombstones(
         modelId: UInt,
         tableDirectories: IsTableDirectories,
+        transactionGuard: (Transaction) -> Unit,
     ) {
         val updateHistoryPrefix = tableDirectories.updateHistoryPrefix ?: return
         val markerKey = packKey(tableDirectories.modelPrefix, modelReplicationTombstoneBackfillCompleteKey)
-        if (runTransaction(modelId) { tr -> tr.get(markerKey).awaitResult() != null }) return
+        val alreadyBackfilled = runTransaction { tr ->
+            transactionGuard(tr)
+            tr.get(markerKey).awaitResult() != null
+        }
+        if (alreadyBackfilled) return
 
         var nextStart = updateHistoryPrefix
         val end = updateHistoryPrefix.nextByteInSameLength()
         val expectedHistoryKeySize = updateHistoryPrefix.size + ULong.SIZE_BYTES +
             dataModelsById.getValue(modelId).Meta.keyByteSize
         while (true) {
-            val next = runTransaction(modelId) { tr ->
+            val next = runTransaction { tr ->
+                transactionGuard(tr)
                 val iterator = tr.getRange(
                     Range(nextStart, end),
                     UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE,
@@ -1762,6 +2481,10 @@ class FoundationDBDataStore private constructor(
                     ) continue
                     val version = entry.key.readReversedVersionBytes(updateHistoryPrefix.size)
                     val key = entry.key.copyOfRange(updateHistoryPrefix.size + ULong.SIZE_BYTES, entry.key.size)
+                    // A retained deletion from an earlier lifetime belongs in history, not in
+                    // the replication guard of a record that exists in this snapshot.
+                    if (tr.get(packKey(tableDirectories.keysPrefix, key)).awaitResult() != null) continue
+                    requireAbsentRecord(tr, tableDirectories, key)
                     val tombstoneKey = packKey(tableDirectories.replicationTombstonePrefix, key)
                     val current = tr.get(tombstoneKey).awaitResult()?.readHLCTimestampIfExact()
                     if (current == null || version > current) {
@@ -1772,7 +2495,10 @@ class FoundationDBDataStore private constructor(
             } ?: break
             nextStart = next
         }
-        runTransaction(modelId) { tr -> tr.set(markerKey, byteArrayOf(1)) }
+        runTransaction { tr ->
+            transactionGuard(tr)
+            tr.set(markerKey, byteArrayOf(1))
+        }
     }
 
     internal fun getTableDirs(dataModel: IsRootDataModel) =
@@ -1793,7 +2519,75 @@ class FoundationDBDataStore private constructor(
 
     override val supportsStateBackup = true
 
+    override suspend fun readHistoryAllocations(
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        creationVersion: ULong,
+        toVersion: ULong,
+        maxVersions: UInt,
+    ): HistoryBackupAllocations = execute(HistoryAllocationsRequest(model, key, creationVersion, toVersion, maxVersions)).allocations
+
     override val supportsVersionedRestore = true
+
+    private fun primaryHistoryPrefix(dirs: IsTableDirectories): ByteArray? =
+        (dirs as? HistoricTableDirectories)?.historicTablePrefix ?: dormantPrimaryTablePrefixes[dirs.modelId]
+
+    private fun Transaction.readPrimaryRows(table: ByteArray, key: ByteArray) =
+        getRange(Range.startsWith(packKey(table, key)), 1).asList()
+
+    private fun readPrimaryRecordRows(
+        transaction: Transaction,
+        dirs: IsTableDirectories,
+        key: ByteArray,
+    ) = listOfNotNull(dirs.tablePrefix, primaryHistoryPrefix(dirs)).map { transaction.readPrimaryRows(it, key) }
+
+    private fun creationForDeletionEvidence(transaction: Transaction, dirs: IsTableDirectories, key: ByteArray): ULong? {
+        val creation = transaction.readCreationVersion(dirs, key, ULong.MAX_VALUE)
+        if (creation == null) requireAbsentRecord(transaction, dirs, key)
+        return creation
+    }
+
+    internal fun requireAbsentRecord(transaction: Transaction, dirs: IsTableDirectories, key: ByteArray) {
+        val reads = readPrimaryRecordRows(transaction, dirs, key)
+        try {
+            checkRecordDirectory(key, directoryPresent = false, { reads.any { it.awaitResult().isNotEmpty() } })
+        } finally {
+            reads.forEach { it.cancel() }
+        }
+    }
+
+    internal suspend fun hasPrimaryRecordRows(
+        transaction: Transaction,
+        dirs: IsTableDirectories,
+        key: ByteArray,
+    ): Boolean {
+        val reads = readPrimaryRecordRows(transaction, dirs, key)
+        return try {
+            reads.any { it.await().isNotEmpty() }
+        } finally {
+            reads.forEach { it.cancel() }
+        }
+    }
+
+    private fun verifyAbsentRestoreKeys(transaction: Transaction, dirs: IsTableDirectories, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
+        // Pipeline bounded requests. Include the exact head as well as its qualifier rows.
+        for (batch in keys.chunked(32)) {
+            val tombstones = batch.map { transaction.get(packKey(dirs.replicationTombstonePrefix, it.bytes)) }
+            val reads = batch.map { key -> key to readPrimaryRecordRows(transaction, dirs, key.bytes) }
+            try {
+                for ((index, key) in batch.withIndex()) {
+                    val deletion = tombstones[index].awaitResult()?.readReplicationTombstoneVersion()
+                    checkRestoreCreationVersion(key, creations[key], deletion)
+                }
+                for ((key, rows) in reads) {
+                    checkRecordDirectory(key.bytes, directoryPresent = false, { rows.any { it.awaitResult().isNotEmpty() } })
+                }
+            } finally {
+                tombstones.forEach { it.cancel() }
+                reads.forEach { (_, rows) -> rows.forEach { it.cancel() } }
+            }
+        }
+    }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) = withContext(Dispatchers.IO) {
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
@@ -1810,13 +2604,15 @@ class FoundationDBDataStore private constructor(
             )
             atomicTransactions.update { it + transaction }
             try {
-                runBlocking(parentJob + atomic + FoundationDBRestoreContext(this@FoundationDBDataStore)) {
+                runBlocking(parentJob + atomic + FoundationDBRestoreContext(this@FoundationDBDataStore) + RestoreCreationContext(request)) {
                     applyRestoreVersion(request,
                         read = { model, key ->
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                             val getRequest = model.get(key, filterSoftDeleted = false)
                             processGetRequest(StoreAction(getRequest, response), Cache.forRequest(getRequest), readContext)
-                            response.await().values.singleOrNull()
+                            response.await().values.singleOrNull().also { current ->
+                                if (current == null) verifyAbsentRestoreKeys(transaction, getTableDirs(getDataModelId(model)), listOf(key))
+                            }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
                             val id = getDataModelId(claim.model)
@@ -1846,11 +2642,17 @@ class FoundationDBDataStore private constructor(
                             }
                             setUniqueIndexValue(transaction, dirs, claim.qualifier + candidates.first(), HLC.toStorageBytes(HLC(request.version)), claim.key.bytes)
                         } },
+                        installHistoryAllocations = { allocations ->
+                            allocations.forEachHistoryAllocation { model, key, reference, maximum ->
+                                val dirs = getTableDirs(model)
+                                writeIncrementingMapMaximum(transaction, dirs, key.bytes, reference, allocationVersionBytes(request.version), maximum.bytes, fromArchive = true)
+                            }
+                        },
                     )
                 }
                 for ((key, firstVersion) in request.stateCreationVersions) {
                     val dirs = getTableDirs(request.dataModel)
-                    setCreatedVersion(transaction, dirs, key.bytes, HLC.toStorageBytes(HLC(firstVersion)))
+                    setCreationMetadata(transaction, dirs, key.bytes, HLC.toStorageBytes(HLC(firstVersion)))
                     val collector = StateBackupAllocationCollector(request.dataModel)
                     for ((reference, maximum) in request.stateAllocations[key].orEmpty()) {
                         val metadataKey = packKey(dirs.modelPrefix, incrementingMapWatermarkPrefix(dirs.modelId, key.bytes), reference.bytes)
@@ -1868,7 +2670,9 @@ class FoundationDBDataStore private constructor(
             }
         }
         observeCommittedVersion(request.version)
-        publishCommittedTransactionUpdates { updates.forEach { emitFlowUpdate(it) } }
+        if (clusterUpdateLog == null) {
+            publishCommittedTransactionUpdates { updates.forEach { emitFlowUpdate(it) } }
+        }
     }
 
     override suspend fun processAtomicRequest(request: AtomicRequest, version: HLC): AtomicResponse =
@@ -1898,7 +2702,7 @@ class FoundationDBDataStore private constructor(
                 // reuse record reads: later members must see earlier mutations.
                 val bulkAdd = if (request.initialStateChecks && request.requests.all { it is AddRequest<*> })
                     FoundationDBBulkAddContext(this@FoundationDBDataStore) else null
-                val pendingReads = mutableListOf<FdbFuture<ByteArray?>>()
+                val pendingReads = mutableListOf<FdbFuture<*>>()
                 val recordReads = mutableListOf<FoundationDBAtomicRecordReads>()
                 try {
                     for ((model, keys) in request.mutationKeys()) {
@@ -1912,22 +2716,26 @@ class FoundationDBDataStore private constructor(
                             val existing = bulkAdd?.let {
                                 transaction.get(packKey(dirs.keysPrefix, key.bytes)).also { pendingReads += it }
                             }
-                            recordReads += FoundationDBAtomicRecordReads(id, key, current, tombstone, existing)
+                            val primary = if (bulkAdd == null) emptyList() else readPrimaryRecordRows(transaction, dirs, key.bytes)
+                            pendingReads.addAll(primary)
+                            recordReads += FoundationDBAtomicRecordReads(id, key, current, tombstone, existing, primary)
                         }
                     }
                     for (read in recordReads) {
                         val current = read.current.awaitResult()?.readHLCTimestampIfExact() ?: 0uL
-                        val tombstone = read.tombstone.awaitResult()?.readHLCTimestampIfExact()
+                        val tombstone = read.tombstone.awaitResult()?.readReplicationTombstoneVersion()
                         observedVersion = maxOf(observedVersion, current, tombstone ?: 0uL)
                         read.existing?.let { existing ->
-                            bulkAdd!!.initialRecords[read.modelId to read.key] = FoundationDBInitialAddState(existing.awaitResult(), tombstone)
+                            val directory = existing.awaitResult()
+                            val hasPrimaryRows = directory == null && read.primary.any { it.awaitResult().isNotEmpty() }
+                            bulkAdd!!.initialRecords[read.modelId to read.key] = FoundationDBInitialAddState(directory, tombstone, hasPrimaryRows)
                         }
                     }
                 } finally {
                     pendingReads.filterNot { it.isDone }.forEach { it.cancel() }
                 }
-                val executionVersion = if (request.commit) nextMutationClock(version, maxOf(observedVersion, request.stagingVersion ?: 0uL))
-                    else HLC(request.stagingVersion ?: nextMutationClock(version, observedVersion).timestamp)
+                val executionVersion = if (request.commit) nextTransactionClock(version, maxOf(observedVersion, request.stagingVersion ?: 0uL))
+                    else HLC(request.stagingVersion ?: nextTransactionClock(version, observedVersion).timestamp)
                 val atomic = AtomicMutationContext(this@FoundationDBDataStore, transaction)
                 val readContext = FoundationDBReadContext(
                     transaction.getReadVersion().awaitResult(), transaction,
@@ -1963,7 +2771,7 @@ class FoundationDBDataStore private constructor(
             committed = true
             val affectedIds = request.requests.map { getDataModelId(it.dataModel) }.toSet()
             uniqueIndicesByDataModelIndex.update { it - affectedIds }
-            publishCommittedTransactionUpdates { updates.forEach { emitUpdate(it) } }
+            publishCommittedTransactionUpdates { updates.forEach { emitCommittedUpdate(it) } }
             result
         } catch (error: Throwable) {
             error.rethrowIfFatal()
@@ -1991,6 +2799,7 @@ class FoundationDBDataStore private constructor(
 
     internal val afterDeleteUpdatePrepared = atomic<((Transaction) -> Unit)?>(null)
     internal val beforeUpdateEmission = atomic<(suspend () -> Unit)?>(null)
+    internal val beforeBulkUpdatePublication = atomic<(suspend () -> Unit)?>(null)
 
     internal suspend fun emitUpdate(update: Update<*>?) {
         if (update == null) return
@@ -1999,8 +2808,14 @@ class FoundationDBDataStore private constructor(
             it.updates += update
             return
         }
+        publishCommittedTransactionUpdates { emitCommittedUpdate(update) }
+    }
+
+    private suspend fun emitCommittedUpdate(update: Update<*>) {
         durableVersionFloor.update { maxOf(it, update.version) }
         observeCommittedVersion(update.version)
+        // Local and peer writes share the shard's native commit order.
+        if (clusterUpdateLog != null) return
         val flowUpdate = prepareFlowUpdate(update)
         beforeUpdateEmission.value?.invoke()
         emitFlowUpdate(flowUpdate)
@@ -2028,6 +2843,7 @@ class FoundationDBDataStore private constructor(
         // HLC storage bytes are fixed-width unsigned big-endian, so byte ordering
         // matches timestamp ordering. Avoid a read dependency on this shared bucket.
         transaction.mutate(MutationType.BYTE_MAX, watermarkKey, versionBytes)
+        if (!keepAllVersions) transaction.set(packKey(tableDirectories.modelPrefix, modelHistoryGapKey), byteArrayOf(1))
         // Only accepted data mutations advance the application revision. Reads,
         // failed validations and unchanged values must leave suspended scopes valid.
         advanceTransactionRevision(transaction)
@@ -2117,21 +2933,39 @@ class FoundationDBDataStore private constructor(
     ]
 
     override suspend fun compactReplicationTombstones(upToVersionInclusive: ULong) {
+        check(currentTransaction(this) == null) { "Tombstone compaction cannot run inside a transaction" }
         for ((modelId, tableDirectories) in directoriesByDataModelIndex) {
-            var nextStart = tableDirectories.replicationTombstonePrefix
-            val end = tableDirectories.replicationTombstonePrefix.nextByteInSameLength()
+            val prefix = tableDirectories.replicationTombstonePrefix
+            val keySize = dataModelsById.getValue(modelId).Meta.keyByteSize
+            var nextStart = prefix
+            val end = prefix.nextByteInSameLength()
             while (true) {
                 val next = runTransaction(modelId) { tr ->
                     val iterator = tr.getRange(Range(nextStart, end), 256, false).iterator()
                     var lastKey: ByteArray? = null
-                    while (iterator.hasNext()) {
-                        val entry = iterator.nextBlocking()
-                        lastKey = entry.key
-                        val version = entry.value.readHLCTimestampIfExact()
-                        if (version != null && version <= upToVersionInclusive) {
+                    var changed = false
+                    try {
+                        while (iterator.hasNext()) {
+                            val entry = iterator.nextBlocking()
+                            lastKey = entry.key
+                            if (entry.key.size != prefix.size + keySize) continue
+                            val version = entry.value.readReplicationTombstoneVersion()
+                            if (version > upToVersionInclusive) continue
+                            val key = entry.key.copyOfRange(prefix.size, entry.key.size)
+                            val creation = tr.readCreationVersion(tableDirectories, key, toVersion = null)
+                            if (creation == null) requireAbsentRecord(tr, tableDirectories, key)
+                            if ((tableDirectories.updateHistoryPrefix != null || tableDirectories is HistoricTableDirectories) &&
+                                (creation == null || creation > version)
+                            ) {
+                                tr.recordHardDelete(tableDirectories, version, key, repair = true)
+                            }
                             tr.clear(entry.key)
+                            changed = true
                         }
+                    } finally {
+                        iterator.cancel()
                     }
+                    if (changed) advanceTransactionRevision(tr)
                     lastKey?.let { it + nextKeySuffix }
                 } ?: break
                 nextStart = next
@@ -2607,7 +3441,7 @@ class FoundationDBDataStore private constructor(
          *   This enables `executeFlow` listeners to observe updates made by other processes connected to the same FDB cluster + `directoryPath`.
          * - `clusterUpdateLogConfiguration.clusterUpdateLogConsumerId`: identifies the tailer cursor location. Must be unique per node/process if multiple nodes tail the same store root.
          *   Required when `clusterUpdateLogConfiguration.enableClusterUpdateLog = true`.
-         * - `clusterUpdateLogConfiguration.clusterUpdateLogOriginId`: defaults to consumer id; used to suppress echo of updates written by this node.
+         * - `clusterUpdateLogConfiguration.clusterUpdateLogOriginId`: defaults to consumer id and labels entries written by this node.
          * - `clusterUpdateLogConfiguration.clusterUpdateLogRetention`: time window to keep update entries; old entries cleared by time-based range clears.
          * - `migrationConfiguration`: contains migration hooks, retry policy, startup budget, audit settings, and optional custom lease.
          * - `migrationLeaseConfiguration`: configures FoundationDB's default distributed migration lease heartbeat + timeout.
@@ -2762,6 +3596,7 @@ private data class FoundationDBAtomicRecordReads(
     val current: FdbFuture<ByteArray?>,
     val tombstone: FdbFuture<ByteArray?>,
     val existing: FdbFuture<ByteArray?>?,
+    val primary: List<FdbFuture<List<KeyValue>>>,
 )
 
 internal class OrdinaryMutationResult<T>(val value: T)
@@ -2770,3 +3605,8 @@ internal class OrdinaryMutationResult<T>(val value: T)
 private val watermarkBucketSuffixes = Array(256) { byteArrayOf(modelHlcWatermarkPrefix[0], 1, it.toByte()) }
 
 private val ordinaryMutationReceiptValue = byteArrayOf(1)
+
+private const val REPLICATION_TOMBSTONES_BACKFILLED = 2
+private const val HISTORY_GAP_MESSAGE = "Model has writes without retained history and requires a new history baseline"
+private val UPDATE_HISTORY_COVERAGE_READY = byteArrayOf(2)
+private val SecondaryIndexCoverageKey = "maryk.storage/secondary-index-coverage".encodeToByteArray()

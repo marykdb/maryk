@@ -92,11 +92,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         projectionQualifiers,
                         cacheReader
                     )?.let { values ->
-                        if (scanRequest.toVersion == null && scanRequest.select?.properties?.isEmpty() != true) {
+                        if (scanRequest.toVersion == null) {
                             values
                         } else {
-                            val deleted = softDeleteCache.get(key.bytes, 0, key.size)
-                            if (values.isDeleted == deleted) values else values.copy(isDeleted = deleted)
+                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes))
                         }
                     }
                     if (valuesWithMeta.size.toUInt() < scanRequest.limit && valuesWithMetaData != null) {
@@ -118,6 +117,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                                 valueBytes.convertToValue(it, offset, length)
                             }
                     }
+                    true
                 }
 
                 storeAction.response.complete(

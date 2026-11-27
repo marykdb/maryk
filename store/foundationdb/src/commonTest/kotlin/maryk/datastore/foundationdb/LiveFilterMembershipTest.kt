@@ -8,11 +8,17 @@ import maryk.datastore.test.assertGeoParentFilterChanges
 import maryk.datastore.test.LiveSearchFilter
 import maryk.datastore.test.assertNamedFilterChanges
 import maryk.datastore.test.assertReferencedFilterAddition
+import maryk.datastore.test.assertSubmittedFilterMembership
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 
 class LiveFilterMembershipTest {
+    @Test
+    fun submittedFiltersRemainStableDuringOpeningAndDelivery() = runTest(timeout = 3.minutes) {
+        for (getQuery in listOf(false, true)) withStore { assertSubmittedFilterMembership(it, getQuery) }
+    }
+
     private suspend fun withStore(block: suspend (IsDataStore) -> Unit) {
         val store = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",

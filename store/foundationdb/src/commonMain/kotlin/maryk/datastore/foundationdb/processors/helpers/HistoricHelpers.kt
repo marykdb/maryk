@@ -1,7 +1,10 @@
 package maryk.datastore.foundationdb.processors.helpers
 
 import maryk.core.extensions.bytes.invert
+import maryk.foundationdb.KeyValue
+import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
+import maryk.foundationdb.async.CloseableAsyncIterator
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 
@@ -62,5 +65,34 @@ internal fun packHistoricTableKey(
         encodeZeroFreeUsing01Into(qualifier, 0, qualifier.size, packed, qualifierOffset)
         version.copyInto(packed, versionOffset)
         packed.invert(versionOffset)
+    }
+}
+
+/** A zero separator isolates this qualifier. Inverted versions put the newest eligible row first. */
+internal fun historicQualifierRange(
+    encodedPrefix: ByteArray,
+    reversedToVersion: ByteArray,
+    reversedVersionBeforeFrom: ByteArray? = null,
+): Range = Range(
+    packKey(encodedPrefix, byteArrayOf(0), reversedToVersion),
+    if (reversedVersionBeforeFrom == null) packKey(encodedPrefix, byteArrayOf(1))
+    else packKey(encodedPrefix, byteArrayOf(0), reversedVersionBeforeFrom),
+)
+
+internal inline fun Transaction.firstHistoricEntry(
+    encodedPrefix: ByteArray,
+    toVersion: ULong,
+    accept: (KeyValue) -> Boolean = { true },
+): KeyValue? {
+    val range = historicQualifierRange(encodedPrefix, toVersion.toReversedVersionBytes())
+    val iterator = getRange(range).iterator()
+    try {
+        while (iterator.hasNext()) {
+            val entry = iterator.nextBlocking()
+            if (entry.key.size == encodedPrefix.size + 1 + VERSION_BYTE_SIZE && accept(entry)) return entry
+        }
+        return null
+    } finally {
+        if (iterator is CloseableAsyncIterator<KeyValue>) iterator.close() else iterator.cancel()
     }
 }

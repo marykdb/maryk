@@ -4,7 +4,6 @@ import maryk.core.exceptions.RequestException
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
-import maryk.lib.extensions.compare.compareToRange
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
 import maryk.rocksdb.ReadOptions
@@ -19,6 +18,7 @@ internal fun getKeyByUniqueValue(
     reference: ByteArray,
     keySize: Int,
     toVersion: ULong?,
+    referenceSize: Int,
     processKey: (() -> Byte, ULong) -> Unit
 ): Boolean {
     if (toVersion == null) {
@@ -39,43 +39,21 @@ internal fun getKeyByUniqueValue(
             throw RequestException("Cannot use toVersion on a non historic table")
         }
 
-        val versionBytes = toVersion.toReversedVersionBytes()
-
+        val prefix = historicUniquePrefix(reference.copyOfRange(0, referenceSize), reference.copyOfRange(referenceSize, reference.size))
         dbAccessor.getIterator(readOptions, columnFamilies.historic.unique).use { iterator ->
-            val toSeek = reference + versionBytes
-            iterator.seek(toSeek)
+            iterator.seek(prefix + toVersion.toReversedVersionBytes())
             while (iterator.isValid()) {
                 val key = iterator.key()
-
-                // Only continue if still same keyAndReference
-                if (key.matchesRangePart(0, reference)) {
-                    val versionOffset = key.size - versionBytes.size
-                    if (versionOffset != reference.size) {
-                        iterator.next()
-                        continue
+                if (!key.matchesRangePart(0, prefix)) break
+                if (key.size == prefix.size + VERSION_BYTE_SIZE) {
+                    val owner = iterator.value()
+                    if (owner.contentEquals(HistoricUniqueRelease)) return false
+                    if (owner.size == keySize + 1 && owner[0] == HISTORIC_UNIQUE_CLAIM) {
+                        var offset = 1
+                        processKey({ owner[offset++] }, key.readReversedVersionBytes(prefix.size))
+                        return true
                     }
-                    // Only match if version is valid, else read next version
-                    if (versionBytes.compareToRange(key, versionOffset) <= 0) {
-                        val result = iterator.value()
-
-                        if (result.size == keySize) {
-                            var readIndex = 0
-                            val resultReader = { result[readIndex++] }
-                            val version = key.readReversedVersionBytes(versionOffset)
-                            processKey(resultReader, version)
-                            return true
-                        }
-
-                        if (result.isEmpty()) {
-                            break
-                        }
-
-                        // Keep scanning older versions for the latest visible value before toVersion.
-                        iterator.next()
-                        continue
-                    }
-                } else break
-
+                }
                 iterator.next()
             }
         }

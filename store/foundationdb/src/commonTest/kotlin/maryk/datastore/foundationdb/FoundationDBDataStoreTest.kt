@@ -28,6 +28,7 @@ import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.responses.UpdateResponse
@@ -256,6 +257,9 @@ class FoundationDBDataStoreTest {
                 keepAllVersions = false,
             )
             test.replayStaleAdd(dataStore)
+            test.scanReconcilesRetainedDeletion(dataStore)
+            test.getReturnsRetainedDeletion(dataStore)
+            test.scanDoesNotInventADeletionOutsideTheWindow(dataStore)
         } finally {
             dataStore.close()
         }
@@ -281,6 +285,8 @@ class FoundationDBDataStoreTest {
         val dataStore = FoundationDBDataStore.open(
             directoryPath = listOf("maryk", "test", "compound-check-atomicity", Uuid.random().toString()),
             dataModelsById = dataModelsForTests,
+            keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
 
         try {
@@ -298,20 +304,21 @@ class FoundationDBDataStoreTest {
                 ).statuses.single()
             ).key
 
+            val before = dataStore.execute(TestMarykModel.get(key)).values.single()
+            val history = dataStore.execute(TestMarykModel.getUpdateHistory(key)).updates
             assertIs<ValidationFail<*>>(
                 dataStore.execute(
                     TestMarykModel.change(
                         key.change(
+                            Change(TestMarykModel.ref { int } with 7),
                             Check(TestMarykModel.ref { list } with listOf(3)),
                             Change(TestMarykModel.ref { string } with "happier"),
                         )
                     )
                 ).statuses.single()
             )
-            assertEquals(
-                "happy",
-                dataStore.execute(TestMarykModel.get(key)).values.single().values { string }
-            )
+            assertEquals(before, dataStore.execute(TestMarykModel.get(key)).values.single())
+            assertEquals(history, dataStore.execute(TestMarykModel.getUpdateHistory(key)).updates)
         } finally {
             dataStore.close()
         }
@@ -351,7 +358,10 @@ class FoundationDBDataStoreTest {
 
                     store.afterDeleteUpdatePrepared.value = {
                         store.runTransaction { conflictingTransaction ->
-                            conflictingTransaction.clear(packKey(store.getTableDirs(SimpleMarykModel).keysPrefix, key.bytes))
+                            val dirs = store.getTableDirs(SimpleMarykModel) as HistoricTableDirectories
+                            conflictingTransaction.clear(packKey(dirs.keysPrefix, key.bytes))
+                            conflictingTransaction.clear(Range.startsWith(packKey(dirs.tablePrefix, key.bytes)))
+                            conflictingTransaction.clear(Range.startsWith(packKey(dirs.historicTablePrefix, key.bytes)))
                         }
                     }
 
@@ -504,11 +514,13 @@ class FoundationDBDataStoreTest {
             directoryPath = listOf("maryk", "test", "backup-source", Uuid.random().toString()),
             dataModelsById = models,
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
         val target = FoundationDBDataStore.open(
             directoryPath = listOf("maryk", "test", "backup-target", Uuid.random().toString()),
-            dataModelsById = models,
+            dataModelsById = mapOf(8u to SimpleMarykModel),
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
 
         try {

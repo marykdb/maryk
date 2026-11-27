@@ -1,5 +1,9 @@
 package maryk.datastore.rocksdb
 
+import maryk.datastore.rocksdb.metadata.writeStoreMetaFile
+import maryk.datastore.rocksdb.metadata.StoreMeta
+import maryk.datastore.rocksdb.metadata.ModelMeta
+import maryk.datastore.rocksdb.metadata.LEGACY_INDEX_KEY_FORMAT_VERSION
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -22,10 +26,6 @@ import maryk.core.properties.types.Key
 import maryk.datastore.rocksdb.processors.deleteCompleteIndexContents
 import maryk.datastore.rocksdb.processors.helpers.createIndexKey
 import maryk.datastore.rocksdb.processors.processChange
-import maryk.datastore.rocksdb.metadata.LEGACY_INDEX_KEY_FORMAT_VERSION
-import maryk.datastore.rocksdb.metadata.ModelMeta
-import maryk.datastore.rocksdb.metadata.StoreMeta
-import maryk.datastore.rocksdb.metadata.writeStoreMetaFile
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueModel.email
@@ -110,6 +110,9 @@ class RocksDBDataStoreTest {
                 keepAllVersions = false,
             )
             test.replayStaleAdd(dataStore)
+            test.scanReconcilesRetainedDeletion(dataStore)
+            test.getReturnsRetainedDeletion(dataStore)
+            test.scanDoesNotInventADeletionOutsideTheWindow(dataStore)
         } finally {
             dataStore.close()
             deleteFolder(folder)
@@ -132,6 +135,7 @@ class RocksDBDataStoreTest {
             deleteFolder(folder)
         }
     }
+
 
     @Test
     fun legacyUniqueRebuildSkipsSoftDeletedRecords() = runTest {
@@ -341,11 +345,13 @@ class RocksDBDataStoreTest {
             relativePath = sourceFolder,
             dataModelsById = models,
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
         val target = RocksDBDataStore.open(
             relativePath = targetFolder,
-            dataModelsById = models,
+            dataModelsById = mapOf(8u to SimpleMarykModel),
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
 
         try {

@@ -57,6 +57,11 @@ import kotlinx.io.readByteArray
 import maryk.core.inject.Inject
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.models.IsRootDataModel
+import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.delete
+import maryk.core.query.responses.IsResponse
+import maryk.datastore.shared.IsDataStore
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.types.invoke
@@ -640,6 +645,22 @@ class RemoteDataStoreTest {
             engine.stop(500, 500)
             store.close()
         }
+    }
+
+    @Test
+    fun rejectedBatchLeavesModelBindingsAvailableForAValidRead() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
+        val port = ServerSocket(0).use { it.localPort }
+        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        try {
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+            try {
+                assertFailsWith<IllegalArgumentException> {
+                    remote.execute(Requests(FirstConflictingModel.SimpleMarykModel.get(), SecondConflictingModel.SimpleMarykModel.get()))
+                }
+                assertEquals(SimpleMarykModel, remote.execute(SimpleMarykModel.get()).dataModel)
+            } finally { remote.close() }
+        } finally { server.stop(0, 1000); store.close() }
     }
 
     @Test
@@ -1407,8 +1428,15 @@ class RemoteDataStoreTest {
                 2u to ReferencesModel,
             )
         )
+        val executeCalls = AtomicInteger()
+        val observed = object : IsDataStore by store {
+            override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                executeCalls.incrementAndGet()
+                return store.execute(request)
+            }
+        }
         val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(observed).start("127.0.0.1", port, wait = false)
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {
@@ -1465,6 +1493,34 @@ class RemoteDataStoreTest {
                     .map { it.values { value } }
                     .toSet(),
             )
+
+            fun missingReferenceBatch(includeMutation: Boolean) = Requests.create(context = context) {
+                val missingKey = ReferencesModel.key(ByteArray(ReferencesModel.Meta.keyByteSize) { 127 })
+                val dependent = GetRequest.create(context = context) {
+                    from with SimpleMarykModel
+                    keys with Inject("missingKeys", ValuesResponse.ref {
+                        values.at(0u) { values.withModel(ReferencesModel) { this.references } }
+                    })
+                }
+                val requests = buildList {
+                    add(RequestType.Collect(CollectRequest("missingKeys", ReferencesModel.get(missingKey))))
+                    add(RequestType.Get(dependent))
+                    if (includeMutation) add(RequestType.Delete(SimpleMarykModel.delete(first.key, hardDelete = true)))
+                    else add(RequestType.Get(SimpleMarykModel.get(first.key)))
+                }
+                this.requests -= requests
+            }
+            val beforeMutation = executeCalls.get()
+            val rejected = assertFailsWith<RemoteHttpStatusException> { remote.execute(missingReferenceBatch(includeMutation = true)) }
+            assertEquals(HttpStatusCode.BadRequest, rejected.status)
+            assertEquals(beforeMutation, executeCalls.get())
+            assertEquals(1, remote.execute(SimpleMarykModel.get(first.key)).values.size)
+            val beforeRead = executeCalls.get()
+            val failedRead = assertFailsWith<RemoteBatchOutcomeUnknownException> {
+                remote.execute(missingReferenceBatch(includeMutation = false))
+            }
+            assertEquals(1, failedRead.completedRequestCount)
+            assertEquals(beforeRead + 1, executeCalls.get())
         } finally {
             remote.close()
             engine.stop(500, 500)
@@ -2549,6 +2605,7 @@ private fun Application.sameVersionReconnectFlowModule(connections: AtomicIntege
                     writeFully(payload)
                     flush()
                 }
+                if (connection > 1) awaitCancellation()
             }
         }
     }

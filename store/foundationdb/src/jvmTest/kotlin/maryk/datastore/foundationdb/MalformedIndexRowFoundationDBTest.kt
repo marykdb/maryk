@@ -2,6 +2,7 @@ package maryk.datastore.foundationdb
 
 import kotlinx.coroutines.test.runTest
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.models.graph
 import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
@@ -18,6 +19,7 @@ import maryk.test.models.Person
 import maryk.test.models.Person.firstName
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
@@ -191,10 +193,11 @@ class MalformedIndexRowFoundationDBTest {
                 firstName with "A"
                 surname with "Able"
             })).statuses.single())
-            val secondStatus = assertIs<AddSuccess<Person>>(store.execute(Person.add(Person.create {
+            val secondPerson = Person.create {
                 firstName with "B"
                 surname with "Baker"
-            })).statuses.single())
+            }
+            val secondStatus = assertIs<AddSuccess<Person>>(store.execute(Person.add(secondPerson)).statuses.single())
 
             val tableDirs = store.getTableDirs(Person) as HistoricTableDirectories
             val historicSurnameKey = packVersionedKey(
@@ -208,21 +211,30 @@ class MalformedIndexRowFoundationDBTest {
                 tr.set(historicSurnameKey, byteArrayOf(0xff.toByte()))
             }
 
-            val scanResponse = store.execute(
-                Person.scan(
-                    startKey = secondStatus.key,
-                    toVersion = secondStatus.version,
-                    order = Orders(
-                        Person.ref { surname }.ascending(),
-                        Person.ref { firstName }.ascending()
-                    ),
-                    select = Person.graph { listOf(firstName) }
-                )
+            val request = Person.scan(
+                startKey = secondStatus.key,
+                toVersion = secondStatus.version,
+                order = Orders(
+                    Person.ref { surname }.ascending(),
+                    Person.ref { firstName }.ascending()
+                ),
+                select = Person.graph { listOf(firstName) }
             )
 
+            val scanResponse = store.execute(request)
             assertIs<FetchByIndexScan>(scanResponse.dataFetchType)
             assertEquals(listOf(secondStatus.key), scanResponse.values.map { it.key })
             assertEquals(listOf("B"), scanResponse.values.map { it.values { firstName } })
+
+            // With both historical sources damaged, a current index entry cannot locate a past page.
+            val index = Person.Meta.indexes!!.single()
+            val entry = index.toStorageByteArraysForIndex(secondPerson, secondStatus.key.bytes).single()
+            val historicEntry = packVersionedKey(
+                tableDirs.historicIndexPrefix, encodeZeroFreeUsing01(index.referenceStorageByteArray.bytes + entry),
+                version = HLC.toStorageBytes(HLC(secondStatus.version))
+            )
+            store.runTransaction { tr -> tr.clear(historicEntry) }
+            assertFailsWith<StorageException> { store.execute(request) }
         } finally {
             store.close()
         }

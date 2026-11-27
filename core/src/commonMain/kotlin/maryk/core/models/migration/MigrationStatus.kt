@@ -17,7 +17,7 @@ sealed class MigrationStatus {
     /** The model is up-to-date and needs no migration */
     object UpToDate: MigrationStatus()
 
-    /** The model only has additions which do not need a migration */
+    /** The model has compatible changes that only require publishing its definition. */
     class OnlySafeAdds(
         override val storedDataModel: IsStorableDataModel<*>,
     ): MigrationStatus(), ModelChangeStatus

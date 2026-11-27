@@ -25,7 +25,7 @@ internal fun setValue(
     version: ByteArray,
     value: ByteArray
 ) {
-    rememberIncrementingMapKeys(transaction, columnFamilies, keyBytes, reference, value)
+    rememberIncrementingMapKeys(transaction, columnFamilies, keyBytes, reference, version, value)
     transaction.put(
         columnFamilies.table,
         keyBytes + reference,

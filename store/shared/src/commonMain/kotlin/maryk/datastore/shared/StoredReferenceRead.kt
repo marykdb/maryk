@@ -9,6 +9,7 @@ import maryk.core.processors.datastore.readStorageToValues
 import maryk.core.properties.definitions.IsCollectionDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
+import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.references.AnyPropertyReference
@@ -77,10 +78,13 @@ fun requiresStorageParentMarker(reference: AnyPropertyReference): Boolean = refe
     requiresStoredReferenceStructure(reference)
 
 fun requiresStoredReferenceStructure(reference: AnyPropertyReference): Boolean =
-    reference.comparablePropertyDefinition.let { if (it is IsDefinitionWrapper<*, *, *, *>) it.definition else it }.let { definition ->
-        definition is IsEmbeddedValuesDefinition<*, *> || definition is IsCollectionDefinition<*, *, *, *> ||
-            definition is IsMapDefinition<*, *, *> || definition is IsMultiTypeDefinition<*, *, *>
-    }
+    reference.comparablePropertyDefinition.requiresStoredStructure()
+
+fun IsPropertyDefinition<*>.requiresStoredStructure(): Boolean {
+    val definition = (this as? IsDefinitionWrapper<*, *, *, *>)?.definition ?: this
+    return definition is IsEmbeddedValuesDefinition<*, *> || definition is IsCollectionDefinition<*, *, *, *> ||
+        definition is IsMapDefinition<*, *, *> || definition is IsMultiTypeDefinition<*, *, *>
+}
 
 /** Decode only the requested subtree and its actual ancestor markers; no defaults are synthesized. */
 fun IsRootDataModel.readStoredReferenceValue(reference: AnyPropertyReference, rows: List<Pair<ByteArray, ByteArray>>): Any? {

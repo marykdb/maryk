@@ -18,6 +18,16 @@ import kotlin.test.assertFailsWith
 
 class ReplicationChangesTest {
     @Test
+    fun duplicateAllocatedKeysCannotDiscardAnItemDuringReplay() {
+        val reference = TestMarykModel.ref { incMap }
+        assertFailsWith<RequestException> {
+            normalizeReplicationChanges(listOf(
+                IncMapAddition(IncMapKeyAdditions(reference, listOf(42u, 42u), listOf("first", "second"))),
+            ))
+        }
+    }
+
+    @Test
     fun initialCreationInitializesMissingMapsAndPreservesExplicitLaterValues() {
         val reference = TestMarykModel.ref { incMap }
         val resolved = normalizeReplicationChanges(listOf(

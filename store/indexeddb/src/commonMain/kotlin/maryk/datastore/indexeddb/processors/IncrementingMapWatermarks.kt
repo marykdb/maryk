@@ -10,6 +10,9 @@ import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.shared.IncrementingMapMaximum
+import maryk.datastore.shared.ALLOCATION_COVERAGE_VERSION
+import maryk.datastore.shared.allocationVersionBytes
+import maryk.datastore.shared.incrementingMapHistoryPrefix
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
 import maryk.datastore.shared.encodeIncrementingMapMaximum
 import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
@@ -52,19 +55,32 @@ internal suspend fun prepareIncrementingMapWatermarks(
     modelId: UInt,
     keyBytes: ByteArray,
     maxima: List<IncrementingMapMaximum>,
+    version: ULong?,
+    fromArchive: Boolean = false,
     originalMaxima: List<IncrementingMapMaximum> = emptyList(),
 ): IncrementingMapWatermarkWrites {
     val originalByReference = originalMaxima.associateBy { Bytes(it.reference.toStorageByteArray()) }
     val operations = mutableListOf<IndexedDbWriteOperation>()
     var advanced = false
-    for (maximum in maxima) {
+    val maximumByReference = maxima.groupBy { Bytes(it.reference.toStorageByteArray()) }
+    for ((qualifier, candidates) in maximumByReference) {
+        val maximum = candidates.maxBy { it.key }
         val reference = maximum.reference
         val previous = readIncrementingMapMaximum(byteStore, modelId, keyBytes, reference)
-        val original = originalByReference[Bytes(reference.toStorageByteArray())]?.key
+        val original = originalByReference[qualifier]?.key
         val effectivePrevious = listOfNotNull(previous, original).maxOrNull()
         if (effectivePrevious == null || maximum.key > effectivePrevious) advanced = true
-        if (previous == null || maximum.key > previous) {
-            operations.put("meta", incrementingMapWatermarkPrefix(modelId, keyBytes) + reference.toStorageByteArray(), encodeIncrementingMapMaximum(maximum))
+        val advances = previous == null || maximum.key > previous
+        val encoded = encodeIncrementingMapMaximum(maximum)
+        if (advances) {
+            operations.put("meta", incrementingMapWatermarkPrefix(modelId, keyBytes) + qualifier.bytes, encoded)
+        }
+        if (version != null && (advances || fromArchive)) {
+            val history = incrementingMapHistoryPrefix(modelId, keyBytes)
+            if (previous == null) operations.put("meta", history + allocationVersionBytes(ALLOCATION_COVERAGE_VERSION) + qualifier.bytes, byteArrayOf(1))
+            val event = history + allocationVersionBytes(version) + qualifier.bytes
+            val sameVersion = byteStore.get("meta", event)?.let { reference.propertyDefinition.definition.keyDefinition.fromStorageBytes(it) }
+            if (sameVersion == null || maximum.key > sameVersion) operations.put("meta", event, encoded)
         }
     }
     return IncrementingMapWatermarkWrites(operations, advanced)
@@ -76,8 +92,9 @@ internal suspend fun deleteIncrementingMapWatermarks(
     modelId: UInt,
     keyBytes: ByteArray,
 ) {
-    val prefix = incrementingMapWatermarkPrefix(modelId, keyBytes)
     operations.delete("meta", legacyIncrementingMapProofKey(modelId, keyBytes))
-    byteStore.scan("meta", startKey = prefix, endKey = keyPrefixUpperBound(prefix), includeEnd = false)
-        .forEach { (key, _) -> operations.delete("meta", key) }
+    for (prefix in listOf(incrementingMapWatermarkPrefix(modelId, keyBytes), incrementingMapHistoryPrefix(modelId, keyBytes))) {
+        byteStore.scan("meta", startKey = prefix, endKey = keyPrefixUpperBound(prefix), includeEnd = false)
+            .forEach { (key, _) -> operations.delete("meta", key) }
+    }
 }

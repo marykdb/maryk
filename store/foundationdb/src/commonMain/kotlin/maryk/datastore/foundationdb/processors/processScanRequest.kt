@@ -92,13 +92,14 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             readContext = readContext,
             scanComplete = ::drain,
         ) { tr, key, creationVersion, orderKey ->
-            val read = if (scanRequest.select?.properties?.isEmpty() == true) null else {
+            val read = if (scanRequest.toVersion != null && scanRequest.select?.properties?.isEmpty() == true) null else {
                 scanRequest.dataModel.prepareRecordRead(
                     tr, tableDirs, key.bytes, scanRequest.select, scanRequest.toVersion, readContext.readBudget,
                 )
             }
             pending += PendingScanRecord(key, creationVersion, orderKey, read)
             if (pending.size == 8) drain(tr)
+            true
         }
     } finally {
         pending.forEach { it.read?.release() }

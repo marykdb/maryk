@@ -22,6 +22,7 @@ internal data class ClusterLogAddition(
     override val version: ULong,
     val values: Values<*>,
     val isDeleted: Boolean = false,
+    val firstVersion: ULong = version,
 ) : ClusterLogUpdate {
     override val type: Byte = ClusterLogUpdate.TYPE_ADDITION
 }

@@ -9,12 +9,12 @@ internal fun Transaction.readCreationVersion(
     keyBytes: ByteArray,
     toVersion: ULong?
 ): ULong? {
-    if (toVersion != null && tableDirs is HistoricTableDirectories) {
+    val historicCreation = if (toVersion != null && tableDirs is HistoricTableDirectories) {
         get(packKey(tableDirs.historicTablePrefix, keyBytes)).awaitResult()
             ?.readHLCTimestampIfExact()
-            ?.let { return it }
-    }
+    } else null
 
-    return get(packKey(tableDirs.keysPrefix, keyBytes)).awaitResult()
+    val creation = historicCreation ?: get(packKey(tableDirs.keysPrefix, keyBytes)).awaitResult()
         ?.readHLCTimestampIfExact()
+    return creation?.takeIf { toVersion == null || it <= toVersion }
 }

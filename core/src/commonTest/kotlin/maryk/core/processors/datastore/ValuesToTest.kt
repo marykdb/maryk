@@ -77,6 +77,7 @@ val valuesAsStorablesWithNulls = arrayOf(
     "540300ae46" to "twelve",
     "66" to Unit,
     "6609" to "test",
+    "6616" to Unit,
     "661609" to null,
     "7a" to 1,
     "7a00000000" to "v1",

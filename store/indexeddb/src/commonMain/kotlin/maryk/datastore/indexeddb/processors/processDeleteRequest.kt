@@ -9,15 +9,21 @@ import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.properties.exceptions.InvalidValueException
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.IndexedDbTransactionMode
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
+import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.indexeddb.getBatch
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.updates.Update
+import maryk.lib.extensions.compare.matchesRangePart
+import kotlin.uuid.Uuid
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequest(
     version: HLC,
@@ -56,8 +62,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
 
     for (key in request.keys) {
         byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
-            val tombstoneVersion = byteStore.get(hardDeleteStoreName, key.bytes)?.readTrailingVersion()
+            val tombstoneVersion = byteStore.get(hardDeleteStoreName, key.bytes)?.readTombstoneVersion()
             val currentMeta = byteStore.get(keyStoreName, key.bytes)?.let(::decodeRecordMeta)
+            checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, key.bytes) }) {
+                statuses += ServerFail(it)
+                return@transaction
+            }
             if (request.lastVersion != null && currentMeta == null) {
                 statuses += DoesNotExist(key)
                 return@transaction
@@ -69,7 +79,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 }
             }
             if (ignoreIfVersionNotNewer) {
-                val lastAppliedVersion = listOfNotNull(currentMeta?.lastVersion, tombstoneVersion).maxOrNull()
+                val lastAppliedVersion = currentMeta?.lastVersion ?: tombstoneVersion
                 if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
                     statuses += DeleteSuccess(lastAppliedVersion)
                     return@transaction
@@ -121,29 +131,53 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
             }
 
             if (request.hardDelete) {
+                operations.put("meta", updateHistoryErasureRevisionKey(modelId), Uuid.random().toByteArray())
+                operations.delete("meta", updateHistoryLifetimeKey(modelId, key.bytes))
                 deleteIncrementingMapWatermarks(byteStore, operations, modelId, key.bytes)
                 operations.put(hardDeleteStoreName, key.bytes, version.timestamp.toBigEndianBytes())
                 operations.delete(keyStoreName, key.bytes)
                 for ((rowKey, _) in scanTableRows(tableStoreName, key.bytes)) {
                     operations.delete(tableStoreName, rowKey)
                 }
+                val revisionRowSize = createObjectRowKeyPrefix(key.bytes).size + ULong.SIZE_BYTES
+                val erasedRevisions = if (keepUpdateHistoryIndex) mutableSetOf<ULong>() else null
                 if (keepAllVersions) {
                     for ((rowKey, _) in byteStore.scanObjectScopedRows(historicTableStoreName, key.bytes)) {
                         operations.delete(historicTableStoreName, rowKey)
+                        if (rowKey.size == revisionRowSize) {
+                            erasedRevisions?.add(ULong.MAX_VALUE - rowKey.readTrailingVersion())
+                        }
                     }
                     for ((cleanupRowKey, historicRowKey) in byteStore.historicCleanupRowsForKey(historicIndexCleanupStoreName, key.bytes)) {
-                        operations.delete(historicIndexStoreName, historicRowKey)
+                        val ownerOffset = historicRowKey.size - ULong.SIZE_BYTES - key.size
+                        if (ownerOffset > 0 && historicRowKey.matchesRangePart(ownerOffset, key.bytes)) {
+                            operations.delete(historicIndexStoreName, historicRowKey)
+                        }
                         operations.delete(historicIndexCleanupStoreName, cleanupRowKey)
                     }
-                    for ((cleanupRowKey, historicRowKey) in byteStore.historicCleanupRowsForKey(historicUniqueCleanupStoreName, key.bytes)) {
-                        operations.delete(historicUniqueStoreName, historicRowKey)
+                    val uniqueCleanupRows = byteStore.historicCleanupRowsForKey(historicUniqueCleanupStoreName, key.bytes)
+                    val owners = byteStore.getBatch(historicUniqueStoreName, uniqueCleanupRows.map { it.second })
+                    for ((index, row) in uniqueCleanupRows.withIndex()) {
+                        val (cleanupRowKey, historicRowKey) = row
+                        // A different record can claim the same unique value at exactly this revision.
+                        val owner = owners[index]
+                        if (owner != null && (owner.contentEquals(key.bytes) || owner.isEmpty() &&
+                            byteStore.ownsHistoricUniqueRelease(historicUniqueStoreName, historicRowKey, key.bytes))) {
+                            operations.delete(historicUniqueStoreName, historicRowKey)
+                        }
                         operations.delete(historicUniqueCleanupStoreName, cleanupRowKey)
                     }
                 }
                 for ((rowKey, _) in byteStore.scanObjectScopedRows(changeStoreName, key.bytes)) {
                     operations.delete(changeStoreName, rowKey)
+                    if (rowKey.size == revisionRowSize) {
+                        erasedRevisions?.add(rowKey.readTrailingVersion())
+                    }
                 }
-                if (keepUpdateHistoryIndex) {
+                if (erasedRevisions != null) {
+                    for (erasedVersion in erasedRevisions) {
+                        operations.delete(updateHistoryStoreName, createUpdateHistoryRowKey(erasedVersion, key.bytes))
+                    }
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), byteArrayOf(1))
                     operations.put(hardDeleteHistoryStoreName, createHardDeleteHistoryRowKey(key.bytes, version.timestamp), byteArrayOf(1))
                 }

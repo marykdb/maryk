@@ -2,7 +2,11 @@ package maryk.datastore.shared
 
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
+import maryk.core.extensions.bytes.calculateVarByteLength
+import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
+import maryk.core.processors.datastore.matchers.IndexPartialSizeToMatch
+import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
@@ -19,9 +23,56 @@ import maryk.core.query.filters.Matches
 import maryk.core.query.filters.MatchesPrefix
 import maryk.core.query.filters.MatchesRegEx
 import maryk.core.query.filters.Or
+import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
+import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.requests.IsScanRequest
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
+
+/** Report the outer bounds in traversal order for all the disjoint primary-key ranges. */
+fun KeyScanRanges.tableScanFetchType(direction: Direction) = if (direction == ASC) {
+    FetchByTableScan(direction, ranges.firstOrNull()?.getAscendingStartKey(startKey, includeStart),
+        ranges.lastOrNull()?.getDescendingStartKey())
+} else {
+    FetchByTableScan(direction, ranges.lastOrNull()?.getDescendingStartKey(startKey, includeStart),
+        ranges.firstOrNull()?.getAscendingStartKey())
+}
+
+/** A point lookup must apply the same start boundary and key predicates as a table scan. */
+fun KeyScanRanges.matchesScanKey(key: ByteArray, direction: Direction): Boolean {
+    val outsideStart = if (direction == ASC) keyBeforeStart(key) else keyAfterStart(key)
+    return !outsideStart && keyWithinRanges(key, 0) && matchesPartials(key)
+}
+
+fun IsScanRequest<*, *>.planTableScan(
+    tableScan: TableScan,
+    ranges: KeyScanRanges,
+    allowTableScan: Boolean = this.allowTableScan,
+): ScanType {
+    if (!filterSoftDeleted) return dataModel.checkTableScanAllowed(tableScan, ranges, allowTableScan)
+    // A search token or geographic cell orders candidates independently of their primary keys.
+    return dataModel.optimizeTableScan(tableScan, ranges, where.takeIf { order == null }, allowTableScan)
+}
+
+/** Seek within a fully equality-bound index using the requested primary key, even if the record is absent. */
+fun IsScanRequest<*, *>.primaryStartInEqualityIndex(indexScan: IndexScan, ranges: IndexableScanRanges): ByteArray? {
+    val key = startKey ?: return null
+    if (ranges.keyScanRange.equalPairs.isEmpty() ||
+        dataModel.orderToScanType(order, ranges.keyScanRange.equalPairs) !is TableScan ||
+        indexScan.index is AnyOf || indexScan.index is GeoHash) return null
+    val range = ranges.ranges.singleOrNull() ?: return null
+    if (!range.startInclusive || !range.endInclusive || !range.start.contentEquals(range.end)) return null
+    val parts = ranges.partialMatches.orEmpty().filterIsInstance<IndexPartialSizeToMatch>().sortedBy { it.indexableIndex }
+    if (parts.size != indexScan.index.indexPartCount || parts.indices.any { parts[it].indexableIndex != it }) return null
+
+    // The range already contains the encoded components. Index rows append their sizes in reverse order, then the primary key.
+    val result = range.start.copyOf(range.start.size + parts.sumOf { it.size.calculateVarByteLength() } + key.size)
+    var offset = range.start.size
+    for (part in parts.asReversed()) part.size.writeVarBytes { result[offset++] = it }
+    key.writeBytes { result[offset++] = it }
+    return result
+}
 
 /**
  * Try to find index scans for Table Scan since they can make the scan a lot shorter
@@ -48,31 +99,31 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
                             continue@indexWalk // no equal pair found so continue
                         }
                     }
-                    return IndexScan(indexable, ASC)
+                    return IndexScan(indexable, tableScan.direction)
                 }
                 is Reversed<*> -> {
                     if (!equalPairs.any { indexable.isForPropertyReference(it.reference) }) {
                         continue@indexWalk // no equal pair found so continue
                     }
-                    return IndexScan(indexable, ASC)
+                    return IndexScan(indexable, tableScan.direction)
                 }
                 is IsIndexablePropertyReference<*> -> {
                     if (!equalPairs.any { indexable.isForPropertyReference(it.reference) }) {
                         continue@indexWalk // no equal pair found so continue
                     }
-                    return IndexScan(indexable, ASC)
+                    return IndexScan(indexable, tableScan.direction)
                 }
                 is AnyOf -> {
                     if (!hasSupportedSearchMatch(indexable, filter)) {
                         continue@indexWalk
                     }
-                    return IndexScan(indexable, ASC)
+                    return IndexScan(indexable, tableScan.direction)
                 }
                 is GeoHash -> {
                     if (!hasSupportedGeoMatch(indexable, filter)) {
                         continue@indexWalk
                     }
-                    return IndexScan(indexable, ASC)
+                    return IndexScan(indexable, tableScan.direction)
                 }
                 is Split -> continue@indexWalk
                 else -> throw TypeException("Indexable type of $indexable is not supported")
@@ -112,6 +163,6 @@ private fun hasSupportedSearchMatch(indexable: AnyOf, filter: IsFilter?): Boolea
     is MatchesPrefix -> filter.nameValuePairs.any { (name, _) -> indexable.name == name }
     is MatchesRegEx -> filter.nameRegexPairs.any { (name, _) -> indexable.name == name }
     is And -> filter.filters.any { hasSupportedSearchMatch(indexable, it) }
-    is Or -> filter.filters.any { hasSupportedSearchMatch(indexable, it) }
+    is Or -> filter.filters.isNotEmpty() && filter.filters.all { hasSupportedSearchMatch(indexable, it) }
     else -> false
 }

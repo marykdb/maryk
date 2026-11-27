@@ -30,7 +30,11 @@ internal fun Transaction.matchQualifierPresence(
         }
         if (referenced == null) {
             var index = 0
-            val actualReference = if (reference is SimpleTypedValueReference<*, *, *>) reference else
+            val localReference = when (qualifierMatcher) {
+                is QualifierExactMatcher -> qualifierMatcher.reference
+                is QualifierFuzzyMatcher -> qualifierMatcher.reference
+            }
+            val actualReference = if (localReference is SimpleTypedValueReference<*, *, *>) localReference else
                 tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId).getPropertyReferenceByStorageBytes(qualifierBytes.size, { qualifierBytes[index++] })
             if (!hasActiveStoredType(tableDirs, key, actualReference, toVersion, decryptValue)) return false
             return getValue(tableDirs, toVersion, qualifier, keyLength = key.size) { bytes, offset, length ->

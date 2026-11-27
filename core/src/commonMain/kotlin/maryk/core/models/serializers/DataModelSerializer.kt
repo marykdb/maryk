@@ -1,5 +1,7 @@
 package maryk.core.models.serializers
 
+import maryk.core.properties.definitions.isScalarProtoBufAssignment
+
 import maryk.core.inject.Inject
 import maryk.core.inject.InjectWithReference
 import maryk.core.models.IsObjectDataModel
@@ -175,6 +177,9 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
         values: MutableValueItems,
         context: CX?
     ) {
+        // A reference-mapped object's field name has already supplied its target.
+        val suppliedFields = if (values.size == 0) emptySet() else values.mapTo(mutableSetOf()) { it.index }
+        val seenFields = if (context is RequestContext && context.requireKnownJsonFields) mutableSetOf<UInt>() else null
         walker@ do {
             val token = reader.currentToken
             when (token) {
@@ -192,8 +197,14 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
 
                     val definition = model[fieldName]
                     if (definition == null) {
+                        if (seenFields != null) {
+                            throw ParseException("Unknown field `$fieldName` cannot be decoded without data loss")
+                        }
                         reader.skipUntilNextField()
                         continue@walker
+                    }
+                    if (definition.index in suppliedFields || seenFields?.add(definition.index) == false) {
+                        throw ParseException("Duplicate value for field `${definition.name}`")
                     }
                     reader.nextToken()
 
@@ -463,6 +474,11 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
             skipUnknownField(key, byteReader, remainingLength)
         } else {
             if (key.tag in emptyCollections) throw ParseException("Empty collection marker conflicts with another value")
+            if (context is RequestContext && context.rejectUnknownProtoBufFields &&
+                propertyDefinition.isScalarProtoBufAssignment() && values[key.tag] != null
+            ) {
+                throw ParseException("Duplicate scalar value for property '${dataObjectPropertyDefinition.name}'")
+            }
             seenFields.add(key.tag)
             if (!propertyDefinition.acceptsProtoBufWireType(key.wireType, context)) {
                 throw ParseException("Unexpected wire type ${key.wireType} for property '${dataObjectPropertyDefinition.name}'")

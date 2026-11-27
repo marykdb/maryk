@@ -13,8 +13,8 @@ class Key<out P : IsValuesDataModel>(bytes: ByteArray) : Bytes(bytes) {
 }
 
 internal fun IsRootDataModel.validateKey(key: Key<*>) {
-    if (key.bytes.size != Meta.keyByteSize) {
-        throw RequestException("Invalid key byte length ${key.bytes.size}; expected ${Meta.keyByteSize} for ${Meta.name}")
+    if (key.size != Meta.keyByteSize) {
+        throw RequestException("Invalid key byte length ${key.size}; expected ${Meta.keyByteSize} for ${Meta.name}")
     }
 }
 

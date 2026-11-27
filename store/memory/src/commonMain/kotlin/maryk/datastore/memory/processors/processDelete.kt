@@ -34,6 +34,10 @@ internal suspend fun <DM : IsRootDataModel> processDelete(
             if (lastVersion != null && objectToDelete.lastVersion.timestamp != lastVersion) {
                 return ValidationFail<DM>(InvalidValueException(null, "Expected version $lastVersion, found ${objectToDelete.lastVersion}"))
             }
+            // Resolve model-defined indexes before releasing any ownership.
+            val indexEntries = dataModel.Meta.indexes?.map { indexable ->
+                indexable.referenceStorageByteArray.bytes to indexable.toStorageByteArraysForIndex(objectToDelete, key.bytes)
+            }
             dataStore.removeFromUniqueIndices(
                 objectToDelete,
                 version,
@@ -41,9 +45,7 @@ internal suspend fun <DM : IsRootDataModel> processDelete(
             )
 
             // Delete indexed values
-            dataModel.Meta.indexes?.forEach { indexable ->
-                val oldValues = indexable.toStorageByteArraysForIndex(objectToDelete, objectToDelete.key.bytes)
-                val indexRef = indexable.referenceStorageByteArray.bytes
+            indexEntries?.forEach { (indexRef, oldValues) ->
                 oldValues.forEach { oldValue ->
                     if (hardDelete && !dataStore.keepAllVersions) {
                         dataStore.deleteHardFromIndex(indexRef, oldValue, objectToDelete)
@@ -61,7 +63,7 @@ internal suspend fun <DM : IsRootDataModel> processDelete(
             if (hardDelete) {
                 dataStore.recordHardDelete(key.bytes, version)
                 if (dataStore.keepAllVersions) {
-                    dataStore.hardDeletedRecords.add(
+                    dataStore.archive(
                         DataStore.HardDeletedRecord(
                             record = objectToDelete,
                             deletedAtVersion = version

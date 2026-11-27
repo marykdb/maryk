@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.invert
 import maryk.core.models.graph
 import maryk.core.query.orders.Orders
@@ -19,10 +20,12 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexKey
 import maryk.datastore.rocksdb.processors.helpers.createHistoricIndexKey
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.deleteFolder
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.test.models.Person
 import maryk.test.models.Person.firstName
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class MalformedIndexRowRocksDBTest {
@@ -124,6 +127,37 @@ class MalformedIndexRowRocksDBTest {
             assertEquals(listOf(person), scanResponse.values.map { it.values })
 
             store.close()
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun shorterHistoricQualifierDoesNotHideItsValidNeighbor() = runTest {
+        val folder = createTestDBFolder("historic-prefix-neighbor")
+        val model = AnyValueSetIndexModel
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, keepAllVersions = true, dataModelsById = mapOf(1u to model))
+            try {
+                val values = model.create {
+                    name with "member"
+                    setValues with setOf("\u0002member")
+                }
+                val added = assertIs<AddSuccess<AnyValueSetIndexModel>>(store.execute(model.add(values)).statuses.single())
+                val index = model.Meta.indexes!!.single()
+                val entry = index.toStorageByteArraysForIndex(values, added.key.bytes).single()
+                // The third byte can serve as a length of two in a truncated index entry.
+                assertEquals(2, entry[2].toInt())
+                val shorter = entry.copyOf(3 + added.key.size)
+                val historic = (store.getColumnFamilies(model) as HistoricTableColumnFamilies).historic.index
+                store.db.put(historic, createHistoricIndexKey(index.referenceStorageByteArray.bytes, shorter,
+                    added.version.toReversedVersionBytes()), byteArrayOf(0))
+                val scan = store.execute(model.scan(toVersion = added.version, order = model.ref { setValues.any() }.ascending()))
+                assertIs<FetchByIndexScan>(scan.dataFetchType)
+                assertEquals(listOf(added.key), scan.values.map { it.key })
+            } finally {
+                store.close()
+            }
         } finally {
             deleteFolder(folder)
         }
@@ -305,10 +339,11 @@ class MalformedIndexRowRocksDBTest {
                 firstName with "A"
                 surname with "Able"
             })).statuses.single())
-            val secondStatus = assertIs<AddSuccess<Person>>(store.execute(Person.add(Person.create {
+            val secondPerson = Person.create {
                 firstName with "B"
                 surname with "Baker"
-            })).statuses.single())
+            }
+            val secondStatus = assertIs<AddSuccess<Person>>(store.execute(Person.add(secondPerson)).statuses.single())
 
             val columnFamilies = store.getColumnFamilies(Person) as HistoricTableColumnFamilies
             val versionBytes = HLC.toStorageBytes(HLC(secondStatus.version))
@@ -321,21 +356,27 @@ class MalformedIndexRowRocksDBTest {
             }
             store.db.put(columnFamilies.historic.table, historicSurnameKey, byteArrayOf(0xff.toByte()))
 
-            val scanResponse = store.execute(
-                Person.scan(
-                    startKey = secondStatus.key,
-                    toVersion = secondStatus.version,
-                    order = Orders(
-                        Person.ref { surname }.ascending(),
-                        Person.ref { firstName }.ascending()
-                    ),
-                    select = Person.graph { listOf(firstName) }
-                )
+            val request = Person.scan(
+                startKey = secondStatus.key,
+                toVersion = secondStatus.version,
+                order = Orders(
+                    Person.ref { surname }.ascending(),
+                    Person.ref { firstName }.ascending()
+                ),
+                select = Person.graph { listOf(firstName) }
             )
 
+            val scanResponse = store.execute(request)
             assertIs<FetchByIndexScan>(scanResponse.dataFetchType)
             assertEquals(listOf(secondStatus.key), scanResponse.values.map { it.key })
             assertEquals(listOf("B"), scanResponse.values.map { it.values { firstName } })
+
+            // With both historical sources damaged, a current index entry cannot locate a past page.
+            val index = Person.Meta.indexes!!.single()
+            val entry = index.toStorageByteArraysForIndex(secondPerson, secondStatus.key.bytes).single()
+            val historicEntry = createHistoricIndexKey(index.referenceStorageByteArray.bytes, entry, secondStatus.version.toReversedVersionBytes())
+            store.db.delete(columnFamilies.historic.index, historicEntry)
+            assertFailsWith<StorageException> { store.execute(request) }
 
             store.close()
         } finally {

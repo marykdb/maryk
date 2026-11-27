@@ -13,6 +13,7 @@ import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUniqueKey
+import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
@@ -21,8 +22,8 @@ import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.ScanType.UpdateHistoryScan
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.checkTableScanAllowed
-import maryk.datastore.shared.optimizeTableScan
+import maryk.datastore.shared.matchesScanKey
+import maryk.datastore.shared.planTableScan
 import maryk.datastore.shared.orderToScanType
 
 /** Walk with [scanRequest] on [dataStore] and do [processRecord] */
@@ -32,7 +33,7 @@ internal fun <DM : IsRootDataModel> processScan(
     recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?,
     scanSetup: ((ScanType) -> Unit)? = null,
     allowTableScanOverride: Boolean = false,
-    processRecord: (DataRecord<DM>, ByteArray?) -> Unit
+    processRecord: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val continuation = (scanRequest as? ScanRequest<*>)?.resolveCursor()
     val keyScanRange = scanRequest.dataModel.createScanRange(
@@ -53,18 +54,18 @@ internal fun <DM : IsRootDataModel> processScan(
 
     when {
         // If hard key match then quit with direct record
-        keyScanRange.isSingleKey() -> {
+        scanIndex is TableScan && keyScanRange.isSingleKey() -> {
             val toVersion = scanRequest.toVersion?.let(::HLC)
             dataStore.getByKeyAtVersion(keyScanRange.ranges.first().start, toVersion)?.let {
-                if (shouldProcessRecord(it, scanRequest, keyScanRange, recordFetcher)) {
-                    processRecord(it, null)
+                if (shouldProcessRecord(it, scanRequest, keyScanRange, recordFetcher, scanIndex.direction)) {
+                    val _ = processRecord(it, null)
                 }
             }
             return FetchByKey
         }
         else -> {
             // Process uniques as a fast path
-            keyScanRange.uniques?.takeIf { scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let {
+            keyScanRange.uniques?.takeIf { scanIndex is TableScan && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let {
                 // Only process the first unique since it has to match every found unique matcher
                 // and if first is set it can go to direct key to match further
                 val firstReference = it.first()
@@ -81,22 +82,15 @@ internal fun <DM : IsRootDataModel> processScan(
                 )
 
                 record?.let {
-                    if (shouldProcessRecord(record, scanRequest, keyScanRange, recordFetcher)) {
-                        processRecord(record, null)
+                    if (shouldProcessRecord(record, scanRequest, keyScanRange, recordFetcher, scanIndex.direction)) {
+                        val _ = processRecord(record, null)
                     }
                 }
                 return FetchByUniqueKey(firstReference.reference)
             }
 
             val processedScanIndex = if (scanIndex is TableScan) {
-                if (!scanRequest.filterSoftDeleted) scanRequest.dataModel.checkTableScanAllowed(
-                    scanIndex, keyScanRange, allowTableScanOverride || scanRequest.allowTableScan,
-                ) else scanRequest.dataModel.optimizeTableScan(
-                    scanIndex,
-                    keyScanRange,
-                    filter = scanRequest.where,
-                    allowTableScan = allowTableScanOverride || scanRequest.allowTableScan
-                )
+                scanRequest.planTableScan(scanIndex, keyScanRange, allowTableScanOverride || scanRequest.allowTableScan)
             } else scanIndex
 
             scanSetup?.invoke(processedScanIndex)
@@ -133,13 +127,11 @@ internal fun <DM: IsRootDataModel> shouldProcessRecord(
     record: DataRecord<DM>,
     scanRequest: IsScanRequest<DM, *>,
     scanRange: KeyScanRanges,
-    recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?
+    recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?,
+    direction: Direction = ASC,
 ): Boolean {
     val recordKey = record.key.bytes
-    if (scanRange.keyBeforeStart(recordKey, 0)
-        || !scanRange.keyWithinRanges(recordKey, 0)
-        || !scanRange.matchesPartials(recordKey)
-    ) {
+    if (!scanRange.matchesScanKey(recordKey, direction)) {
         return false
     }
 

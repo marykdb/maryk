@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Key
@@ -11,19 +12,24 @@ import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.toAdditionUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
-import maryk.datastore.foundationdb.processors.helpers.awaitResult
-import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
-import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
+import maryk.datastore.shared.findHardDeleteRevisions
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.updates.appendPointOpening
 import maryk.datastore.shared.checkToVersion
 import maryk.foundationdb.Transaction
 
@@ -47,15 +53,21 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
     val expectedSize = getRequest.keys.size.coerceAtLeast(4)
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
+    val viewRows = ArrayList<ValuesWithMetaData<DM>>(expectedSize)
+    val includeHardDeletes = getRequest.where == null && getRequest.fromVersion > 0uL
+    val hardDeleteCandidates = mutableSetOf<Key<DM>>()
 
     var lastResponseVersion = 0uL
     var insertionIndex = -1
 
     this.runReadTransaction(readContext, dbIndex) { tr ->
-        keyWalk@ for (key in getRequest.keys) {
+        keyWalk@ for (key in getRequest.keys.distinct()) {
             var getSingleValues: ((ULong?) -> ValuesWithMetaData<DM>?)? = null
             val result = run {
                 val creationVersion = tr.readCreationVersion(tableDirs, key.bytes, getRequest.toVersion)
+                if (includeHardDeletes && (creationVersion == null || creationVersion > getRequest.fromVersion)) {
+                    hardDeleteCandidates += key
+                }
                 if (creationVersion == null) {
                     Pair<ULong?, DataObjectVersionedChange<DM>?>(null, null)
                 } else {
@@ -72,12 +84,6 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
                     ) {
                         Pair<ULong?, DataObjectVersionedChange<DM>?>(null, null)
                     } else {
-                        // Determine last known version for ordered response metadata
-                        val last = tr.get(packKey(tableDirs.tablePrefix, key.bytes)).awaitResult()
-                            ?.readHLCTimestampIfExact()
-                            ?: getRequest.toVersion
-                            ?: return@run Pair<ULong?, DataObjectVersionedChange<DM>?>(null, null)
-
                         val cacheReader =
                             { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                                 cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -96,6 +102,19 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
                                 decryptValue = valueDecryptor,
                                 readBudget = readContext.readBudget,
                             )?.withSoftDeleteState(tr, tableDirs, key.bytes, readVersion)
+                        }
+
+                        val snapshot = getSingleValues.invoke(getRequest.toVersion)
+                            ?: throw StorageException("Missing primary record $key during point update read")
+                        viewRows += snapshot
+                        val last = snapshot.lastVersion
+                        if (storeAction.isFlowSnapshotRead || getRequest.toVersion == null && last < getRequest.fromVersion) {
+                            return@run Pair(last, null)
+                        }
+
+                        if (tableDirs !is HistoricTableDirectories && getRequest.fromVersion > 0uL) {
+                            updates += snapshot.toAdditionUpdate(last, matchingKeys.size)
+                            return@run Pair(last, null)
                         }
 
                         val objChanges = getRequest.dataModel.readTransactionIntoObjectChanges(
@@ -165,28 +184,42 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
                 }
             }
         }
-
-        // Sort all updates on version ascending
-        updates.sortBy { it.version }
-
-        lastResponseVersion = minOf(getRequest.toVersion ?: ULong.MAX_VALUE, lastResponseVersion)
-
-        updates.add(
-            0,
-            OrderedKeysUpdate(
-                version = lastResponseVersion,
-                keys = matchingKeys
-            )
-        )
-
-        storeAction.response.complete(
-            UpdatesResponse(
-                dataModel = getRequest.dataModel,
-                updates = updates,
-                dataFetchType = FetchByKey,
-            )
-        )
     }
+    if (hardDeleteCandidates.isNotEmpty()) {
+        val deletions = runReadTransaction(readContext, dbIndex) { tr ->
+            findHardDeleteRevisions(
+                hardDeleteCandidates, getRequest.fromVersion, getRequest.toVersion,
+                readLatest = { key -> tr.readPointHardDelete(tableDirs, key.bytes) },
+                visitHistory = { visit ->
+                    visitHardDeleteHistory(getRequest, tableDirs, readContext, visit = visit)
+                },
+                visitRetainedHistory = if (tableDirs.updateHistoryPrefix == null) { visit ->
+                    visitHardDeleteHistory(getRequest, tableDirs, readContext, retainedIndex = true, visit = visit)
+                } else null,
+            )
+        }
+        for ((key, version) in deletions) {
+            updates += RemovalUpdate(key, version, HardDelete)
+            lastResponseVersion = maxOf(lastResponseVersion, version)
+        }
+    }
+
+    updates.sortChronologicalUpdates()
+    lastResponseVersion = getRequest.responseCheckpoint(lastResponseVersion)
+    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, lastResponseVersion)
+    updates.add(0, OrderedKeysUpdate(
+        version = lastResponseVersion,
+        keys = matchingKeys,
+    ))
+
+    storeAction.response.complete(
+        UpdatesResponse(
+            dataModel = getRequest.dataModel,
+            updates = updates,
+            dataFetchType = FetchByKey,
+            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(lastResponseVersion, viewRows),
+        )
+    )
 }
 
 private fun GetUpdatesRequest<*>.needsSoftDeleteFallback() =

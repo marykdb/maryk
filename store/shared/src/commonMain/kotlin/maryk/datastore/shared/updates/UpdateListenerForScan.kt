@@ -117,12 +117,14 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
     private val continuation = (request as? ScanRequest<DM>)?.resolveCursor()
 
     internal val indexScanRange = (scanType as? IndexScan)?.index?.createScanRange(request.where, scanRange)
-    private val indexStartBoundary = when (response) {
-        is UpdatesResponse<DM> -> (response.dataFetchType as? FetchByIndexScan)?.startKey
-        is ValuesResponse<DM> -> (response.dataFetchType as? FetchByIndexScan)?.startKey
-        is ChangesResponse<DM> -> (response.dataFetchType as? FetchByIndexScan)?.startKey
+    private val indexFetch = when (response) {
+        is UpdatesResponse<DM> -> response.dataFetchType as? FetchByIndexScan
+        is ValuesResponse<DM> -> response.dataFetchType as? FetchByIndexScan
+        is ChangesResponse<DM> -> response.dataFetchType as? FetchByIndexScan
         else -> null
-    }?.takeUnless { it.isEmpty() }
+    }
+    private val indexStartBoundary = indexFetch?.startKey?.takeUnless { it.isEmpty() }
+    private val indexStartIsExclusive = indexFetch?.startKeyExclusive == true
 
     // Source versions determine history order even when listener reads overtake
     // queued commits or independent writers commit in a different HLC order.
@@ -217,14 +219,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                     when {
                         indexPosition < 0 -> {
                             val newPos = indexPosition * -1 - 1
-                            val beforeStartKey = indexStartBoundary?.let { boundary ->
-                                when (scanType.direction) {
-                                    ASC -> indexKey compareTo boundary < 0
-                                    DESC -> indexKey compareTo boundary > 0
-                                }
-                            } == true
-
-                            if (!beforeStartKey && newPos.toUInt() < request.limit) {
+                            if (isWithinIndexStartBoundary(indexKey) && newPos.toUInt() < request.limit) {
                                 sortedValues?.value = buildList {
                                     addAll(sortedValues.value)
                                     add(newPos, indexKey)
@@ -427,14 +422,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                                             // Don't add items which are moved to after the limit
                                             changedHandler(null, false)
                                         } else {
-                                            val beforeStartKey = indexStartBoundary?.let { boundary ->
-                                                when (scanType.direction) {
-                                                    ASC -> indexKey compareTo boundary < 0
-                                                    DESC -> indexKey compareTo boundary > 0
-                                                }
-                                            } == true
-
-                                            if (beforeStartKey) {
+                                            if (!isWithinIndexStartBoundary(indexKey)) {
                                                 // Remove items which are before the first start key/range
                                                 changedHandler(null, false)
                                             } else {
@@ -515,9 +503,10 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
 
     private fun isWithinIndexStartBoundary(indexKey: ByteArray): Boolean =
         indexStartBoundary?.let { boundary ->
+            val comparison = indexKey compareTo boundary
             when (scanType.direction) {
-                ASC -> indexKey compareTo boundary >= 0
-                DESC -> indexKey compareTo boundary <= 0
+                ASC -> comparison > 0 || (comparison == 0 && !indexStartIsExclusive)
+                DESC -> comparison < 0 || (comparison == 0 && !indexStartIsExclusive)
             }
         } ?: true
 

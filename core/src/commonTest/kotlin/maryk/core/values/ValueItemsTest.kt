@@ -6,12 +6,29 @@ import maryk.test.models.EmbeddedMarykModel
 import maryk.test.models.SimpleMarykTypeEnum
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ValueItemsTest {
+    @Test
+    fun typedDeletionOfAnAbsentFieldDoesNotCreateAValue() {
+        val items = MutableValueItems()
+        items += ValueItem(2u, TypedValue(SimpleMarykTypeEnum.S3, Unit))
+        assertFalse(items.contains(2u))
+    }
+
+    @Test
+    fun bulkItemsHaveTheSameLookupAndIterationOrderAsIndividualWrites() {
+        val items = MutableValueItems(ValueItem(7u, "seven"), ValueItem(1u, "one"), ValueItem(3u, "three"))
+        items[2u] = "two"
+        assertEquals(listOf(1u, 2u, 3u, 7u), items.map { it.index })
+        for (item in items) assertEquals(item, items.getValueItem(item.index))
+        assertFailsWith<IllegalArgumentException> { ValueItems(ValueItem(1u, "one"), ValueItem(1u, "ambiguous")) }
+    }
+
     @Test
     fun oversizedIndexDoesNotWrapInSearch() {
         val items = ValueItems(

@@ -86,7 +86,7 @@ fun <DM : IsRootDataModel> ScanRequest<DM>.createCursor(
 ): ScanCursor = ScanCursor.create(
     modelName = dataModel.Meta.name,
     queryFingerprint = queryFingerprint(),
-    schemaFingerprint = dataModel.schemaFingerprint(),
+    schemaFingerprint = dataModel.schemaFingerprint(bindIndexOrder = orderKey != null),
     key = key.bytes,
     orderKey = orderKey,
 )
@@ -103,7 +103,7 @@ fun ScanRequest<*>.resolveCursor(): ScanContinuation? {
     if (payload.queryFingerprint != queryFingerprint()) {
         throw RequestException("Scan cursor does not match this query")
     }
-    if (payload.schemaFingerprint != dataModel.schemaFingerprint()) {
+    if (payload.schemaFingerprint != dataModel.schemaFingerprint(bindIndexOrder = payload.orderKey != null)) {
         throw RequestException("Scan cursor does not match this model schema")
     }
     if (payload.key.size != dataModel.Meta.keyByteSize) {
@@ -145,12 +145,17 @@ private fun ScanRequest<*>.queryFingerprint(): ULong {
         context,
     )
     check(written == length)
-    return hash
+    // Filtered and explicitly ordered scans can acquire a different access path or direction.
+    // Bare table scans retain their original fingerprint and primary-key boundary.
+    return if (where == null && order == null) hash else (hash xor SCAN_PLAN_REVISION) * FNV_PRIME
 }
 
-internal fun IsRootDataModel.schemaFingerprint(): ULong {
+internal fun IsRootDataModel.schemaFingerprint(bindIndexOrder: Boolean = false): ULong {
     val encoder = ScanLayoutEncoder()
-    encoder.writeByte(SCAN_LAYOUT_FINGERPRINT_VERSION)
+    // A secondary boundary contains bytes from the first matching index. Two layouts can
+    // support the same query and assign different meanings to those bytes.
+    val usePlannerOrder = bindIndexOrder && Meta.indexes.orEmpty().size > 1
+    encoder.writeByte(if (usePlannerOrder) ORDERED_INDEX_FINGERPRINT_VERSION else SCAN_LAYOUT_FINGERPRINT_VERSION)
     encoder.writeBytes(
         encodeIndexLayout(
             Meta.keyDefinition,
@@ -164,7 +169,7 @@ internal fun IsRootDataModel.schemaFingerprint(): ULong {
                 LayoutTraversal(rootModelStack = mutableListOf(Meta.name)),
             )
         }
-        .sortedWith(Comparator(::compareLayoutBytes))
+        .let { if (usePlannerOrder) it else it.sortedWith(Comparator(::compareLayoutBytes)) }
     encoder.writeUInt(indexLayouts.size.toUInt())
     indexLayouts.forEach(encoder::writeBytes)
     return encoder.fingerprint()
@@ -461,6 +466,8 @@ private const val CURSOR_FORMAT_VERSION: Byte = 2
 private const val CURSOR_HEADER_SIZE = 4 + 1 + 2 + ULong.SIZE_BYTES * 2 + 2 + Int.SIZE_BYTES
 // Version 2 includes ordered index components and the unified floating-point codec.
 private const val SCAN_LAYOUT_FINGERPRINT_VERSION: Byte = 2
+private const val ORDERED_INDEX_FINGERPRINT_VERSION: Byte = 3
+private const val SCAN_PLAN_REVISION = 1uL
 private const val LAYOUT_CYCLE: Byte = 0
 private const val LAYOUT_VALUE: Byte = 1
 private const val TYPE_REFERENCE_LAYOUT: UInt = 0u

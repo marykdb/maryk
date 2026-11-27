@@ -86,11 +86,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetRequest(
                             key.bytes,
                             getRequest.toVersion
                         )) ?: run { records?.put(key, null); continue@keyWalk }
-                        val deleted = if (getRequest.toVersion != null || getRequest.filterSoftDeleted) {
-                            softDeleteCache.get(key.bytes, 0, key.size)
-                        } else {
-                            null
-                        }
                         if (
                             getRequest.shouldBeFiltered(
                                 dbAccessor,
@@ -131,11 +126,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetRequest(
                             projectionQualifiers,
                             cacheReader
                         )?.let { values ->
-                            if (getRequest.toVersion == null && getRequest.select?.properties?.isEmpty() != true) {
+                            if (getRequest.toVersion == null) {
                                 values
                             } else {
-                                val cachedDeleted = deleted ?: softDeleteCache.get(key.bytes, 0, key.size)
-                                if (values.isDeleted == cachedDeleted) values else values.copy(isDeleted = cachedDeleted)
+                                values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes))
                             }
                         }?.also { records?.put(key, it) }
                     }

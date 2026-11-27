@@ -225,14 +225,18 @@ internal fun generateKotlinNumberValue(definition: NumberDefinition<*>, value: A
 }
 
 private fun Float.kotlinLiteral() = when {
-    isNaN() -> "Float.NaN"
+    isNaN() -> toRawBits().let { bits ->
+        if (bits == Float.NaN.toRawBits()) "Float.NaN" else "Float.fromBits($bits)"
+    }
     this == Float.POSITIVE_INFINITY -> "Float.POSITIVE_INFINITY"
     this == Float.NEGATIVE_INFINITY -> "Float.NEGATIVE_INFINITY"
     else -> "${this}f"
 }
 
 private fun Double.kotlinLiteral() = when {
-    isNaN() -> "Double.NaN"
+    isNaN() -> toRawBits().let { bits ->
+        if (bits == Double.NaN.toRawBits()) "Double.NaN" else "Double.fromBits(${bits}L)"
+    }
     this == Double.POSITIVE_INFINITY -> "Double.POSITIVE_INFINITY"
     this == Double.NEGATIVE_INFINITY -> "Double.NEGATIVE_INFINITY"
     else -> toString()

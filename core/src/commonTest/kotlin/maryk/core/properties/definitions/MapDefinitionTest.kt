@@ -13,10 +13,15 @@ import maryk.core.properties.types.numeric.UInt32
 import maryk.core.protobuf.ProtoBuf
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCache
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.RequestContext
+import maryk.core.yaml.MarykYamlReader
 import maryk.json.JsonReader
 import maryk.json.JsonWriter
 import maryk.lib.exceptions.ParseException
 import maryk.test.ByteCollector
+import maryk.yaml.YamlWriter
+import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -160,6 +165,49 @@ internal class MapDefinitionTest {
     }
 
     @Test
+    fun strictDecodersRejectDuplicateMapKeys() {
+        val context = RequestContext(DefinitionsContext()).also {
+            it.requireKnownJsonFields = true
+            it.rejectUnknownProtoBufFields = true
+        }
+        val json = JsonReader("{\"12\":\"#first\",\"12\":\"#second\"}")
+        json.nextToken()
+        assertFailsWith<ParseException> { def.readJson(json, context) }
+
+        val existing = mutableMapOf(12 to "#first")
+        val entry = byteArrayOf(0x08, 0x18, 0x12, 0x01, '#'.code.toByte())
+        var offset = 0
+        assertFailsWith<ParseException> { def.readTransportBytes(entry.size, { entry[offset++] }, context, existing) }
+        assertEquals(mapOf(12 to "#first"), existing)
+    }
+
+    @Test
+    fun strictMapDecoderRejectsARepeatedScalarValueBeforePublishingTheEntry() {
+        val context = RequestContext(DefinitionsContext()).also { it.rejectUnknownProtoBufFields = true }
+        val entry = byteArrayOf(0x08, 0x18, 0x12, 0x01, 0x61, 0x12, 0x01, 0x62)
+        val existing = mutableMapOf(1 to "#first")
+        var offset = 0
+        assertFailsWith<ParseException> {
+            def.readTransportBytes(entry.size, { entry[offset++] }, context, existing)
+        }
+        assertEquals(mapOf(1 to "#first"), existing)
+        offset = 0
+        assertEquals(mapOf(12 to "b"), def.readTransportBytes(entry.size, { entry[offset++] }, null, null))
+    }
+
+    @Test
+    fun strictProtoBufRejectsDuplicateScalarRecordFields() {
+        val model = SimpleMarykModel
+        val strict = RequestContext(DefinitionsContext(), model).also { it.rejectUnknownProtoBufFields = true }
+        val bytes = byteArrayOf(0x0a, 0x02, 0x68, 0x61, 0x0a, 0x02, 0x68, 0x62)
+        var offset = 0
+        assertFailsWith<ParseException> { model.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, strict) }
+        offset = 0
+        val permissive = model.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, null)
+        assertEquals("hb", permissive { value })
+    }
+
+    @Test
     fun rejectsMalformedTransportLength() {
         assertFailsWith<ParseException> {
             def.readTransportBytes(0, { 0 }, null, null)
@@ -261,6 +309,21 @@ internal class MapDefinitionTest {
         assertFailsWith<ParseException> {
             def.readTransportBytes(bytes.size, { bytes[index++] }, null, null)
         }
+    }
+
+    @Test
+    fun yamlRetainsStringKeyTypesWithoutQuotingNumericMapKeys() {
+        val strings = MapDefinition(keyDefinition = StringDefinition(), valueDefinition = StringDefinition())
+        val keys = listOf("true", "TRUE", "yes", "null", "~", "1", "01", "0o7", "12:55", "2012-12-12")
+        val entries = keys.associateWith { "value" }
+        val yaml = buildString { strings.writeJsonValue(entries, YamlWriter(::append)) }
+        for (key in keys) assertTrue("'$key': value" in yaml, yaml)
+        val reader = MarykYamlReader(yaml)
+        reader.nextToken()
+        assertEquals(entries, strings.readJson(reader))
+
+        val numericYaml = buildString { def.writeJsonValue(mapOf(12 to "value"), YamlWriter(::append)) }
+        assertEquals("12: value\n", numericYaml)
     }
 
     @Test

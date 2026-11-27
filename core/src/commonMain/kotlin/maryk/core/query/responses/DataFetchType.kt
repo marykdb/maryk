@@ -5,6 +5,7 @@ import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.models.SimpleQueryModel
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.FlexBytesDefinition
+import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.wrapper.FlexBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
@@ -81,7 +82,11 @@ class FetchByIndexScan(
     val direction: Direction,
     startKey: ByteArray?,
     stopKey: ByteArray?,
+    val startKeyExclusive: Boolean,
 ): DataFetchType() {
+    constructor(index: ByteArray?, direction: Direction, startKey: ByteArray?, stopKey: ByteArray?) :
+        this(index, direction, startKey, stopKey, startKeyExclusive = false)
+
     private val indexBytes = index?.copyOf()
     private val startKeyBytes = startKey?.copyOf()
     private val stopKeyBytes = stopKey?.copyOf()
@@ -100,7 +105,7 @@ class FetchByIndexScan(
         direction: Direction = this.direction,
         startKey: ByteArray? = this.startKey,
         stopKey: ByteArray? = this.stopKey,
-    ) = FetchByIndexScan(index, direction, startKey, stopKey)
+    ) = FetchByIndexScan(index, direction, startKey, stopKey, startKeyExclusive)
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -110,6 +115,7 @@ class FetchByIndexScan(
         if (direction != other.direction) return false
         if (!startKeyBytes.contentEquals(other.startKeyBytes)) return false
         if (!stopKeyBytes.contentEquals(other.stopKeyBytes)) return false
+        if (startKeyExclusive != other.startKeyExclusive) return false
 
         return true
     }
@@ -119,23 +125,25 @@ class FetchByIndexScan(
         result = 31 * result + direction.hashCode()
         result = 31 * result + (startKeyBytes?.contentHashCode() ?: 0)
         result = 31 * result + (stopKeyBytes?.contentHashCode() ?: 0)
-        return result
+        return 31 * result + startKeyExclusive.hashCode()
     }
 
     override fun toString() =
-        "FetchByIndexScan(index=${indexBytes?.contentToString()}, direction=$direction, startKey=${startKeyBytes?.contentToString()}, stopKey=${stopKeyBytes?.contentToString()})"
+        "FetchByIndexScan(index=${indexBytes?.contentToString()}, direction=$direction, startKey=${startKeyBytes?.contentToString()}, stopKey=${stopKeyBytes?.contentToString()}, startKeyExclusive=$startKeyExclusive)"
 
     internal companion object : SimpleQueryModel<FetchByIndexScan>() {
         val index by byteArray(1u, FetchByIndexScan::index, required = false)
         val direction by enum(2u, FetchByIndexScan::direction, Direction)
         val startKey by byteArray(3u, FetchByIndexScan::startKey, required = false)
         val stopKey by byteArray(4u, FetchByIndexScan::stopKey, required = false)
+        val startKeyExclusive by boolean(5u, { it.startKeyExclusive.takeIf { exclusive -> exclusive } }, required = false)
 
         override fun invoke(values: SimpleObjectValues<FetchByIndexScan>) = FetchByIndexScan(
             index = values(index.index),
             direction = values(direction.index),
             startKey = values(startKey.index),
             stopKey = values(stopKey.index),
+            startKeyExclusive = values(startKeyExclusive.index) ?: false,
         )
     }
 }

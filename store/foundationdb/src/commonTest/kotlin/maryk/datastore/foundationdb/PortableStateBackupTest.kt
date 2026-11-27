@@ -1,6 +1,8 @@
 package maryk.datastore.foundationdb
 
 import maryk.datastore.test.assertDeletedStateAllocations
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,6 +33,22 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
 class PortableStateBackupTest {
+    @Test
+    fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runTest {
+        for (missingFooter in listOf(false, true)) {
+            val target = FoundationDBDataStore.open(
+                directoryPath = listOf("maryk", "test", "state-restore-prefix", Uuid.random().toString()),
+                dataModelsById = mapOf(1u to StateAllocationRecord),
+                keepAllVersions = false,
+            )
+            try {
+                assertInterruptedStateRestoreKeepsCommittedPrefix(target, missingFooter)
+            } finally {
+                target.close()
+            }
+        }
+    }
+
     @Test
     fun closeCancelsCapturesWithAndWithoutRegisteredModels() = runTest(timeout = 3.minutes) {
         for (models in listOf(mapOf(1u to SimpleMarykModel), emptyMap())) {

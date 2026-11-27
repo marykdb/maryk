@@ -13,14 +13,32 @@ import maryk.rocksdb.rocksDBNotFound
 /**
  * Get last version for given key to compare with. Object should exist, or it throws an exception.
  */
-internal fun <DM: IsRootDataModel> getLastVersion(dbAccessor: DBAccessor, columnFamilies: TableColumnFamilies, readOptions: ReadOptions, key: Key<DM>): ULong {
+internal fun <DM : IsRootDataModel> getLastVersion(
+    dbAccessor: DBAccessor,
+    columnFamilies: TableColumnFamilies,
+    readOptions: ReadOptions,
+    key: Key<DM>,
+    creationVersion: ULong,
+): ULong {
     val latestKey = key.bytes + LAST_VERSION_INDICATOR
     val valueLength = dbAccessor.get(columnFamilies.table, readOptions, latestKey, recyclableByteArray)
 
     if (valueLength == rocksDBNotFound) {
-        throw StorageException("Can only retrieve last versions of existing objects")
+        throw StorageException("Latest version is missing for $key")
     }
 
-    return recyclableByteArray.readVersionBytesIfExact(valueLength)
-        ?: throw StorageException("Invalid stored latest version: $valueLength bytes")
+    return recyclableByteArray.requireStoredLatestVersion(key, creationVersion, valueLength)
+}
+
+internal fun ByteArray.requireStoredLatestVersion(
+    key: Key<*>,
+    creationVersion: ULong,
+    valueLength: Int = size,
+): ULong {
+    val latestVersion = readVersionBytesIfExact(valueLength)
+        ?: throw StorageException("Invalid stored latest version for $key: $valueLength bytes")
+    if (latestVersion < creationVersion) {
+        throw StorageException("Stored latest version $latestVersion precedes creation version $creationVersion for $key")
+    }
+    return latestVersion
 }

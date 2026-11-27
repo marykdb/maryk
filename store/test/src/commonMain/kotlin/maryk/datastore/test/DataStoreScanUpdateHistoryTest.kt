@@ -1,8 +1,13 @@
 package maryk.datastore.test
 
 import kotlinx.datetime.LocalDateTime
+import maryk.core.models.IsRootDataModel
 import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.StorageException
+import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.graph
+import maryk.core.models.key
+import maryk.core.query.filters.Equals
 import maryk.core.query.filters.Exists
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.Change
@@ -14,22 +19,182 @@ import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.requests.scanUpdateHistory
+import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
+import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.UpdateHistoryIndexMaintenance
+import maryk.core.values.Values
 import maryk.test.models.TestMarykModel
+import maryk.test.models.Log
+import maryk.test.models.Severity
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import maryk.lib.extensions.compare.compareTo
+
+suspend fun <S : IsDataStore> assertTombstoneBackfillKeepsLiveScanOrder(
+    open: suspend (Boolean) -> S,
+    addContradictoryTombstone: suspend (S, Key<Log>, ULong) -> Unit,
+) {
+    val previous = open(false)
+    val newest = try {
+        val older = assertIs<AddSuccess<Log>>(previous.execute(Log.add(Log("older"))).statuses.single())
+        val newest = assertIs<AddSuccess<Log>>(previous.execute(Log.add(Log("newest", severity = Severity.ERROR))).statuses.single())
+        addContradictoryTombstone(previous, older.key, newest.version + 1uL)
+        newest
+    } finally {
+        previous.close()
+    }
+    val indexed = open(true)
+    try {
+        val page = indexed.execute(Log.scanUpdates(limit = 1u))
+        assertIs<FetchByUpdateHistoryIndex>(page.dataFetchType)
+        assertEquals(listOf(newest.key), assertIs<OrderedKeysUpdate<Log>>(page.updates.first()).keys)
+    } finally {
+        indexed.close()
+    }
+}
+
+suspend fun assertMalformedUpdateHistoryMarkersCannotForgeEvents(
+    store: IsDataStore,
+    injectMarker: suspend (Key<Log>, ULong) -> Unit,
+) {
+    val first = assertIs<AddSuccess<Log>>(store.execute(Log.add(
+        Log("older", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 0)),
+    )).statuses.single())
+    val second = assertIs<AddSuccess<Log>>(store.execute(Log.add(
+        Log("newer", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 1)),
+    )).statuses.single())
+    val absentKey = Log.key(first.key.bytes.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() })
+    injectMarker(absentKey, second.version + 2uL)
+    injectMarker(first.key, second.version + 1uL)
+    injectMarker(first.key, first.version)
+
+    val history = store.execute(Log.scanUpdateHistory(limit = 2u))
+    assertEquals(listOf(second.key, first.key), history.updates.map { assertIs<AdditionUpdate<Log>>(it).key })
+    val window = store.execute(Log.scanUpdates(limit = 1u))
+    assertIs<FetchByUpdateHistoryIndex>(window.dataFetchType)
+    assertEquals(listOf(second.key), window.updates.filterIsInstance<OrderedKeysUpdate<*>>().single().keys)
+    assertTrue(window.updates.none { it is RemovalUpdate<*> })
+    val full = store.execute(Log.scanUpdates(limit = 2u))
+    assertEquals(listOf(second.key, first.key), full.updates.filterIsInstance<OrderedKeysUpdate<*>>().single().keys)
+}
+
+suspend fun assertStaleDeletionMarkersDoNotRankLiveRecords(
+    store: IsDataStore,
+    injectMarker: suspend (Key<Log>, ULong) -> Unit,
+) {
+    val older = Log("older", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 0))
+    val newer = Log("newer", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 1))
+    val olderKey = Log.key(older)
+    val newerKey = Log.key(newer)
+    suspend fun add(key: Key<Log>, version: ULong, values: Values<Log>) {
+        store.processUpdate(UpdateResponse(Log, AdditionUpdate(key, version, version, 0, false, values)))
+    }
+    suspend fun revise(key: Key<Log>, version: ULong) {
+        store.processUpdate(UpdateResponse(Log, ChangeUpdate(key, version, 0, listOf(Change(Log.ref { message } with "revision $version")))))
+    }
+    add(olderKey, 10uL, older)
+    add(newerKey, 20uL, newer)
+    revise(olderKey, 40uL)
+    revise(newerKey, 45uL)
+
+    injectMarker(olderKey, 50uL) // Beyond the primary head.
+    injectMarker(olderKey, 40uL) // The real head remains usable with a damaged marker.
+
+    suspend fun checkWindow(limit: UInt, expected: List<Pair<Key<Log>, ULong>>) {
+        val page = store.execute(Log.scanUpdates(limit = limit))
+        assertIs<FetchByUpdateHistoryIndex>(page.dataFetchType)
+        val keys = assertIs<OrderedKeysUpdate<Log>>(page.updates.first())
+        assertEquals(expected.map { it.first }, keys.keys)
+        assertEquals(expected.map { it.second.toByteArray().toList() }, keys.sortingKeys?.map { it.bytes.toList() })
+        assertTrue(page.updates.none { it is RemovalUpdate<*> })
+    }
+    checkWindow(1u, listOf(newerKey to 45uL))
+    checkWindow(2u, listOf(newerKey to 45uL, olderKey to 40uL))
+
+    val maintenance = assertIs<UpdateHistoryIndexMaintenance>(store)
+    assertFalse(maintenance.verifyUpdateHistoryIndex(1u))
+    maintenance.repairUpdateHistoryIndex(1u)
+    assertTrue(maintenance.verifyUpdateHistoryIndex(1u))
+    checkWindow(2u, listOf(newerKey to 45uL, olderKey to 40uL))
+}
+
+suspend fun assertScanUpdatesRejectsAStaleIndexEntryForTheLiveHead(
+    store: IsDataStore,
+    remove: suspend (Key<Log>, ULong) -> Unit,
+) {
+    val old = Log("edited", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 0))
+    val newer = Log("other record", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 1))
+    val editedKey = Log.key(old)
+    val otherKey = Log.key(newer)
+    store.processUpdate(UpdateResponse(Log, AdditionUpdate(editedKey, 10uL, 10uL, 0, false, old)))
+    store.processUpdate(UpdateResponse(Log, AdditionUpdate(otherKey, 20uL, 20uL, 0, false, newer)))
+    store.processUpdate(UpdateResponse(Log, ChangeUpdate(editedKey, 30uL, 0, listOf(Change(Log.ref { message } with "head")))))
+
+    val scan = Log.scanUpdates(limit = 2u)
+    suspend fun keys() = assertIs<OrderedKeysUpdate<Log>>(store.execute(scan).updates.first()).keys
+    val expected = listOf(editedKey, otherKey)
+    assertEquals(expected, keys())
+    remove(editedKey, 30uL)
+    assertFailsWith<StorageException> { keys() }
+
+    assertIs<UpdateHistoryIndexMaintenance>(store).repairUpdateHistoryIndex(1u)
+    assertEquals(expected, keys())
+}
+
+suspend fun <DM : IsRootDataModel> assertReplayMovesHistoryWindow(
+    store: IsDataStore,
+    model: DM,
+    key: Key<DM>,
+    previousTop: Key<DM>,
+    version: ULong,
+    writer: IsDataStore = store,
+) {
+    val request = model.scanUpdates(limit = 1u)
+    val initial = store.execute(request)
+    assertIs<FetchByUpdateHistoryIndex>(initial.dataFetchType)
+    updateListenerTester(store, request, initial.updates.size + 2) { responses ->
+        assertEquals(listOf(previousTop), assertIs<OrderedKeysUpdate<DM>>(responses[0].await()).keys)
+        writer.processUpdate(UpdateResponse(model, ChangeUpdate(key, version, 0, emptyList())))
+        val fresh = store.execute(request).updates.first()
+        assertEquals(listOf(key), assertIs<OrderedKeysUpdate<DM>>(fresh).keys)
+        var removed = false
+        var added = false
+        for (response in responses.drop(1)) {
+            val update = response.await()
+            if (update.version != version) continue
+            when (update) {
+                is RemovalUpdate -> {
+                    assertEquals(previousTop, update.key)
+                    assertEquals(NotInRange, update.reason)
+                    removed = true
+                }
+                is AdditionUpdate -> {
+                    assertEquals(key, update.key)
+                    added = true
+                }
+                else -> error("Unexpected history window update: $update")
+            }
+            if (removed && added) break
+        }
+        assertTrue(removed && added)
+    }
+}
 
 class DataStoreScanUpdateHistoryTest(
     val dataStore: IsDataStore
@@ -282,6 +447,15 @@ class DataStoreScanUpdateHistoryTest(
         ))
         assertEquals(deleteVersion, assertIs<RemovalUpdate<TestMarykModel>>(oldDelete.updates.single()).version)
         assertNull(oldDelete.nextCursor)
+        for ((version, reason) in listOf(deleteVersion to HardDelete, recreatedVersion to NotInRange)) {
+            val excluded = dataStore.execute(TestMarykModel.scanUpdates(
+                where = Equals(TestMarykModel.ref { string } with "ha outside the query"),
+                fromVersion = deleteVersion,
+                toVersion = version,
+                orderedKeys = listOf(key),
+            ))
+            assertEquals(reason, excluded.updates.filterIsInstance<RemovalUpdate<TestMarykModel>>().single().reason)
+        }
     }
 
     private suspend fun executeHistoryCursorRejectsChangedQuery() {

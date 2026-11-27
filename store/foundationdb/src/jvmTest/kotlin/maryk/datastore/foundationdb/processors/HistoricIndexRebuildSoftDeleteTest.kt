@@ -23,6 +23,7 @@ import maryk.test.models.Option
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
@@ -55,16 +56,28 @@ class HistoricIndexRebuildSoftDeleteTest {
             )
 
             val indexable = TestMarykModel.ref { int }
+            val invalidKey = addStatus.key.bytes + byteArrayOf(99)
+            val valueReference = indexable.toStorageByteArray()
+            val invalidIndexEntry = indexable.toStorageByteArraysForIndex(TestMarykModel.create { int with 5 }, invalidKey).single()
+
             val tableDirs = assertIs<HistoricTableDirectories>(store.getTableDirs(TestMarykModel))
             val keyRow = packKey(tableDirs.keysPrefix, addStatus.key.bytes)
 
             store.runTransaction { tr ->
                 val current = tr.get(keyRow).awaitResult()!!
                 tr.set(keyRow, current + byteArrayOf(1))
+                tr.set(packKey(tableDirs.keysPrefix, invalidKey), current)
+                tr.set(packKey(tableDirs.tablePrefix, invalidKey), current)
+                tr.set(packKey(tableDirs.tablePrefix, invalidKey, valueReference),
+                    tr.get(packKey(tableDirs.tablePrefix, addStatus.key.bytes, valueReference)).awaitResult()!!)
+
             }
 
             deleteCompleteIndexContents(store.tc, tableDirs, indexable)
             walkDataRecordsAndFillIndex(store.tc, tableDirs, listOf(indexable), TestMarykModel)
+            val invalidIndexRow = packKey(tableDirs.indexPrefix, indexable.referenceStorageByteArray.bytes, invalidIndexEntry)
+            assertNull(store.runTransaction { tr -> tr.get(invalidIndexRow).awaitResult() })
+
 
             val currentScan = store.execute(
                 TestMarykModel.scan(

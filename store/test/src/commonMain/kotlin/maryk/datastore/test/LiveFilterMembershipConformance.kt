@@ -17,6 +17,8 @@ import maryk.core.properties.definitions.geoPoint
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
+import maryk.core.query.filters.And
+import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.GeoWithinBox
 import maryk.core.query.filters.GeoWithinRadius
@@ -26,6 +28,7 @@ import maryk.core.query.filters.Matches
 import maryk.core.query.filters.MatchesPrefix
 import maryk.core.query.filters.MatchesRegEx
 import maryk.core.query.filters.Not
+import maryk.core.query.filters.ValueIn
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
@@ -34,6 +37,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.RemovalUpdate
@@ -186,3 +190,40 @@ suspend fun assertReferencedFilterAddition(store: IsDataStore, getQuery: Boolean
         updates.close()
     }
 }
+
+/** The caller may reuse its collections after submitting a subscription. */
+suspend fun assertSubmittedFilterMembership(store: IsDataStore, getQuery: Boolean) =
+    withContext(Dispatchers.Default.limitedParallelism(1)) {
+        val model = LiveReferencedRecord
+        val active = assertIs<AddSuccess<LiveReferencedRecord>>(store.execute(model.add(model.create {
+            name with "active"
+        })).statuses.single()).key
+        val excluded = assertIs<AddSuccess<LiveReferencedRecord>>(store.execute(model.add(model.create {
+            name with "excluded"
+        })).statuses.single()).key
+        val allowedNames = mutableSetOf("active", "continued")
+        val reference = model.ref { name }
+        val predicates = mutableListOf<IsFilter>(ValueIn(reference with allowedNames))
+        val filter = And(predicates)
+        val flow = if (getQuery) store.executeFlow(model.get(active, excluded, where = filter))
+        else store.executeFlow(model.scan(where = filter, allowTableScan = true))
+
+        predicates[0] = Equals(reference with "excluded")
+        val events = Channel<IsUpdateResponse<LiveReferencedRecord>>(Channel.UNLIMITED)
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) { flow.collect { events.send(it) } }
+        try {
+            val opening = assertIs<InitialValuesUpdate<LiveReferencedRecord>>(withTimeout(10.seconds) { events.receive() })
+            assertEquals(listOf(active), opening.values.map { it.key })
+
+            allowedNames.remove("continued")
+            val changed = assertIs<ChangeSuccess<LiveReferencedRecord>>(store.execute(model.change(
+                active.change(Change(reference with "continued")),
+            )).statuses.single())
+            val update = assertIs<ChangeUpdate<LiveReferencedRecord>>(withTimeout(10.seconds) { events.receive() })
+            assertEquals(active, update.key)
+            assertEquals(changed.version, update.version)
+        } finally {
+            collector.cancelAndJoin()
+            events.close()
+        }
+    }

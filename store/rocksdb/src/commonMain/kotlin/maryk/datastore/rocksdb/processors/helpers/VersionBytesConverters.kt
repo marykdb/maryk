@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors.helpers
 
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.initULong
 import maryk.core.extensions.bytes.toULong
 import maryk.core.extensions.bytes.writeBytes
@@ -53,3 +54,6 @@ internal fun ByteArray.readReversedVersionBytes(offset: Int = 0): ULong {
         this[readIndex++] xor -1
     }, VERSION_BYTE_SIZE)
 }
+
+internal fun ByteArray.readReplicationTombstoneVersion(): ULong =
+    readVersionBytesIfExact() ?: throw StorageException("Invalid RocksDB replication tombstone version")

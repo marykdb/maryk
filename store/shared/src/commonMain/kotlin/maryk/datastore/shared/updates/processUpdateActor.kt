@@ -64,7 +64,8 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                 is AddPendingUpdateListenerAction -> {
                     if (update.listener.isCancelled()) {
                         update.completion?.completeExceptionally(
-                            IllegalStateException("Pending update listener was cancelled before registration")
+                            update.listener.failureCause()
+                                ?: IllegalStateException("Pending update listener was cancelled before registration")
                         )
                     } else {
                         val dataModelListeners =
@@ -88,21 +89,22 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                     if (pendingIndex < 0) {
                         update.listener.close()
                         update.completion?.completeExceptionally(
-                            IllegalStateException("Pending update listener was removed before activation")
+                            update.pendingListener.failureCause()
+                                ?: IllegalStateException("Pending update listener was removed before activation")
                         )
                     } else {
                         try {
                             val pendingUpdates = update.pendingListener.takeUpdates()
-                            val registration = createListenerRegistration(update.listener, this@startProcessUpdateFlow)
+                            val registration = createListenerRegistration(
+                                update.listener, this@startProcessUpdateFlow, update.snapshotBoundary,
+                            )
                             dataModelListeners!![pendingIndex] = registration
                             update.pendingListener.activate(update.listener)
-                            pendingUpdates
-                                .asSequence()
-                                .forEach { bufferedUpdate ->
-                                    if (!bufferedUpdate.isIncludedIn(update.snapshotBoundary) && !registration.add(bufferedUpdate)) {
-                                        throw UpdateListenerOverflowException(bufferedUpdate.update.dataModel.Meta.name)
-                                    }
+                            for (bufferedUpdate in pendingUpdates) {
+                                if (!registration.add(bufferedUpdate)) {
+                                    throw UpdateListenerOverflowException(bufferedUpdate.update.dataModel.Meta.name)
                                 }
+                            }
                             update.onActivated?.invoke()
                             update.completion?.complete(Unit)
                         } catch (error: Throwable) {
@@ -183,6 +185,7 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
 private fun CoroutineScope.createListenerRegistration(
     originalListener: UpdateListener<*, *>,
     dataStore: IsDataStore,
+    snapshotBoundary: FlowSnapshotBoundary? = null,
 ): ActiveListenerRegistration {
     @Suppress("UNCHECKED_CAST")
     val listener = originalListener as UpdateListener<IsRootDataModel, *>
@@ -203,7 +206,7 @@ private fun CoroutineScope.createListenerRegistration(
             listener.close(UpdateListenerProcessingException(listener.request.dataModel.Meta.name, error))
         }
     }
-    return ActiveListenerRegistration(originalListener, listener, updates, job)
+    return ActiveListenerRegistration(originalListener, listener, updates, job, snapshotBoundary)
 }
 
 private sealed interface ListenerRegistration {
@@ -218,8 +221,10 @@ private class ActiveListenerRegistration(
     val listener: UpdateListener<IsRootDataModel, *>,
     private val updates: Channel<Update<IsRootDataModel>>,
     private val job: Job,
+    private val snapshotBoundary: FlowSnapshotBoundary?,
 ) : ListenerRegistration {
     override fun add(update: FlowUpdate): Boolean {
+        if (snapshotBoundary?.let(update::isIncludedIn) == true) return true
         val result = updates.trySend(update.update)
         if (result.isFailure && !result.isClosed) {
             cancel(UpdateListenerOverflowException(update.update.dataModel.Meta.name))
@@ -248,6 +253,6 @@ private class PendingListenerRegistration(
         return true
     }
     override fun matches(listener: Any) = this.listener === listener
-    override fun cancel(cause: Throwable?) = listener.cancel()
+    override fun cancel(cause: Throwable?) = listener.cancel(cause)
     override suspend fun join() = Unit
 }

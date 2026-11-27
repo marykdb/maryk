@@ -4,6 +4,7 @@ import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.DefNotFoundException
+import maryk.datastore.shared.helpers.readFuzzyScalarValue
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.properties.definitions.index.toStorageByteArrayForIndexValue
 import maryk.core.properties.IsPropertyContext
@@ -94,8 +95,10 @@ internal class HistoricStoreIndexValuesWalker(
         val parentReference = indexable.parentReference ?: return
         @Suppress("UNCHECKED_CAST")
         val typedIndexable = indexable as MapAnyKeyReference<Any, Any, *>
+        val matcher = typedIndexable.toQualifierMatcher()
         val encodedParent = encodeZeroFreeUsing01(parentReference.toStorageByteArray())
-        val prefix = packKey(tableDirs.historicTablePrefix, key, encodedParent)
+        val recordPrefix = packKey(tableDirs.historicTablePrefix, key)
+        val prefix = packKey(recordPrefix, encodedParent)
         val iterator = tr.getRange(Range.startsWith(prefix)).iterator()
         var currentMapKey: Any? = null
         var candidateVersion: ULong? = null
@@ -128,12 +131,8 @@ internal class HistoricStoreIndexValuesWalker(
                 val sepIndex = versionOffset - 1
                 if (sepIndex < prefix.size || historicKey[sepIndex] != 0.toByte()) continue
 
-                val mapKeyBytes = decodeZeroFreeUsing01OrNull(historicKey, prefix.size, sepIndex - prefix.size) ?: continue
-
-                var readIndex = 0
-                val mapKeyLength = initIntByVar { mapKeyBytes[readIndex++] }
-                val mapKey = typedIndexable.readStorageBytes(mapKeyLength) { mapKeyBytes[readIndex++] }
-                if (readIndex != mapKeyBytes.size) continue
+                val qualifier = decodeZeroFreeUsing01OrNull(historicKey, recordPrefix.size, sepIndex - recordPrefix.size) ?: continue
+                val mapKey = readFuzzyScalarValue(matcher, typedIndexable, qualifier, 0, qualifier.size) ?: continue
 
                 if (currentMapKey != null && currentMapKey != mapKey) {
                     flushCandidate(currentMapKey)

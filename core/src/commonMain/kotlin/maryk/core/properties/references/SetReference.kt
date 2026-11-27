@@ -7,7 +7,6 @@ import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsSimpleValueDefinition
 import maryk.core.properties.definitions.wrapper.SetDefinitionWrapper
 import maryk.core.properties.references.ReferenceType.SET
-import maryk.core.protobuf.ProtoBuf
 import maryk.core.values.AbstractValues
 import maryk.lib.exceptions.ParseException
 
@@ -52,30 +51,8 @@ open class SetReference<T : Any, CX : IsPropertyContext> internal constructor(
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?): AnyPropertyReference {
-        val protoKey = ProtoBuf.readReferenceKey(reader)
-        return when (protoKey.tag) {
-            0u -> {
-                SetItemReference(
-                    this.propertyDefinition.definition.valueDefinition.readTransportBytes(
-                        ProtoBuf.getLength(protoKey.wireType, reader),
-                        reader,
-                        context as CX?
-                    ),
-                    propertyDefinition.definition,
-                    this
-                )
-            }
-            1u -> {
-                SetAnyValueReference(
-                    propertyDefinition.definition,
-                    this
-                )
-            }
-            else -> throw ParseException("Unknown Set reference type $protoKey")
-        }
-    }
+    override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?): AnyPropertyReference =
+        requireNotNull(readCollectionReference(reader, context, propertyDefinition.definition))
 
     override fun getEmbeddedStorageRef(
         reader: () -> Byte,

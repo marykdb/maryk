@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.IsSimpleValueDefinition
 import maryk.core.properties.definitions.IsValueDefinition
+import maryk.core.properties.definitions.canonicalStoredMember
 import maryk.core.properties.definitions.toCollectionQualifierBytes
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.definitions.validateCollectionStorageIdentities
@@ -30,7 +31,8 @@ fun <T : IsPropertyDefinition<*>> writeSetToStorage(
     )
 
     // Process Set Values
-    val setValueDefinition = (definition as IsSetDefinition<*, *>).valueDefinition as IsSimpleValueDefinition<Any, *>
+    val setDefinition = definition as IsSetDefinition<Any, *>
+    val setValueDefinition = setDefinition.valueDefinition as IsSimpleValueDefinition<Any, *>
     val items = (set as Set<Any>).map { it to setValueDefinition.toCollectionQualifierBytes(it) }.sortedBy { Bytes(it.second) }
     items.forEach { (setItem, encodedItem) ->
         val setItemByteSize = encodedItem.size
@@ -45,7 +47,7 @@ fun <T : IsPropertyDefinition<*>> writeSetToStorage(
                 encodedItem.forEach(writer)
             },
             setValueDefinition,
-            setItem,
+            setDefinition.canonicalStoredMember(setItem),
             valueWriter as ValueWriter<IsValueDefinition<*, *>>
         )
     }

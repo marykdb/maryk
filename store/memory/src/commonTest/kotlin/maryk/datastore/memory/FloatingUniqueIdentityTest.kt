@@ -4,15 +4,18 @@ import kotlinx.coroutines.test.runTest
 import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.EmbeddedValuesDefinition
+import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.set
 import maryk.core.properties.references.dsl.at
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
@@ -46,7 +49,33 @@ private object RawUniqueRecord : RootDataModel<RawUniqueRecord>() {
     val children by map(4u, keyDefinition = StringDefinition(), valueDefinition = EmbeddedValuesDefinition(dataModel = { RawUniqueDetails }), required = false)
 }
 
+private object UniqueSetMembers : RootDataModel<UniqueSetMembers>() {
+    val members by set(1u, final = true, valueDefinition = NumberDefinition(type = Float64, unique = true))
+}
+
 class FloatingUniqueIdentityTest {
+    @Test
+    fun addingAnExistingSetMemberPreservesItsValueVersionAndOwnership() = runTest {
+        val model = UniqueSetMembers
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val original = Double.fromBits(0x7ff8000000000001L)
+            val equalMember = Double.fromBits(0x7ff8000000000002L)
+            val values = model.create { members with setOf(original) }
+            val added = assertIs<AddSuccess<UniqueSetMembers>>(store.execute(model.add(values)).statuses.single())
+            val before = store.execute(model.get(added.key)).values.single()
+            assertIs<ChangeSuccess<UniqueSetMembers>>(store.execute(model.change(added.key.change(
+                SetChange(model.ref { members }.change(addValues = setOf(equalMember)))
+            ))).statuses.single())
+            val row = store.execute(model.get(added.key)).values.single()
+            assertEquals(added.version, row.lastVersion)
+            assertEquals(before.values { members }!!.single().toRawBits(), row.values { members }!!.single().toRawBits())
+            assertIs<ValidationFail<UniqueSetMembers>>(store.execute(model.add(values)).statuses.single())
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun float64UniqueClaimsRetainRawPayloadsThroughTheirLifecycle() = runTest {
         for (doubles in distinctFloat64Fixtures) exerciseLifecycle(doubles,

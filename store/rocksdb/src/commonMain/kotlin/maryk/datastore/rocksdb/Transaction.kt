@@ -16,8 +16,8 @@ import maryk.rocksdb.getRequiredSize
 import maryk.rocksdb.getStatus
 import maryk.rocksdb.rocksDBNotFound
 
-internal val TransactionRevisionKey = "maryk.storage/transaction-revision".encodeToByteArray()
 internal val LegacyTransactionRevisionKey = "maryk.transaction/revision".encodeToByteArray()
+internal val TransactionRevisionKey = "maryk.storage/transaction-revision".encodeToByteArray()
 internal val TransactionReceiptPrefix = "maryk.transaction/".encodeToByteArray()
 private const val DELETE_RANGE_BATCH_SIZE = 1024
 
@@ -68,17 +68,25 @@ class Transaction(val rocksDBDataStore: RocksDBDataStore): DBAccessor(rocksDBDat
         } while (keysToDelete.size == DELETE_RANGE_BATCH_SIZE)
     }
 
-    fun deletePrefix(columnFamilyHandle: ColumnFamilyHandle, prefix: ByteArray) {
+    fun deletePrefix(columnFamilyHandle: ColumnFamilyHandle, prefix: ByteArray) =
+        deletePrefix(columnFamilyHandle, prefix, exactKeySize = null)
+
+    internal fun deletePrefix(columnFamilyHandle: ColumnFamilyHandle, prefix: ByteArray, exactKeySize: Int?) {
         val transaction = currentTransaction()
+        // Versioned families compare the final eight bytes separately. The seek key
+        // must carry that suffix to start at the first revision for the full prefix.
+        val seekKey = exactKeySize?.let(prefix::copyOf) ?: prefix
         do {
             val keysToDelete = ArrayList<ByteArray>(DELETE_RANGE_BATCH_SIZE)
             transaction.getIterator(rocksDBDataStore.sequentialReadOptions, columnFamilyHandle).use { iterator ->
-                iterator.seek(prefix)
+                iterator.seek(seekKey)
                 while (iterator.isValid() && keysToDelete.size < DELETE_RANGE_BATCH_SIZE) {
                     val key = iterator.key()
                     if (!key.matchesRangePart(0, prefix)) break
-                    budget(key.size)
-                    keysToDelete.add(key)
+                    if (exactKeySize == null || key.size == exactKeySize) {
+                        budget(key.size)
+                        keysToDelete.add(key)
+                    }
                     iterator.next()
                 }
                 iterator.status()

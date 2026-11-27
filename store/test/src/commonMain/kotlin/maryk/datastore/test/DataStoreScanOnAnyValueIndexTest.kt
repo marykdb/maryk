@@ -7,21 +7,32 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IndexChange
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
+import maryk.core.query.orders.IsOrder
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.descending
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.ScanCursor
+import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
+import maryk.core.query.requests.getChanges
+import maryk.core.query.requests.getUpdateHistory
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.FetchByIndexScan
+import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
@@ -32,10 +43,15 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.SecondaryIndexMaintenance
+import maryk.datastore.shared.executeAtomic
 import maryk.test.models.AnyValueIncMapIndexModel
 import maryk.test.models.AnyValueMapIndexModel
 import maryk.test.models.AnyValueSetIndexModel
+import kotlin.random.Random
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.expect
@@ -48,6 +64,7 @@ class DataStoreScanOnAnyValueIndexTest(
     private val setKeys = mutableListOf<Key<AnyValueSetIndexModel>>()
 
     override val allTests = mapOf(
+        "crossModelAtomicWritesKeepCollectionIndexReplayComplete" to ::crossModelAtomicWritesKeepCollectionIndexReplayComplete,
         "executeScanOnMapRefToAnyIndexRequest" to ::executeScanOnMapRefToAnyIndexRequest,
         "executeScanOnIncMapRefToAnyIndexRequest" to ::executeScanOnIncMapRefToAnyIndexRequest,
         "executeScanOnSetRefToAnyIndexRequest" to ::executeScanOnSetRefToAnyIndexRequest,
@@ -58,7 +75,10 @@ class DataStoreScanOnAnyValueIndexTest(
         "executeInitialAddIndexesAllSetValues" to ::executeInitialAddIndexesAllSetValues,
         "executeScanOnSetRefToAnyIndexRequestDoesNotDuplicateMultiValueObject" to ::executeScanOnSetRefToAnyIndexRequestDoesNotDuplicateMultiValueObject,
         "executeCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject" to ::executeCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject,
+        "executeCursorPagingWithWildcardEquals" to ::executeCursorPagingWithWildcardEquals,
         "executeDescendingCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject" to ::executeDescendingCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject,
+        "historicCursorPagingKeepsEveryRecordOnce" to ::historicCursorPagingKeepsEveryRecordOnce,
+        "paginatedMultiEntryPlanMatchesPrimary" to { assertPaginatedMultiEntryPlanMatchesPrimary(dataStore) },
         "executeOrderedScanOnAnyValueIndexUsesMatchedStartKey" to ::executeOrderedScanOnAnyValueIndexUsesMatchedStartKey,
         "executeFilteredOrderedScanKeepsBoundaryWhenStartKeyDoesNotMatchFilter" to ::executeFilteredOrderedScanKeepsBoundaryWhenStartKeyDoesNotMatchFilter,
         "executeOrderedScanUpdatesUsesMatchedAnyValueSortingKey" to ::executeOrderedScanUpdatesUsesMatchedAnyValueSortingKey,
@@ -69,6 +89,7 @@ class DataStoreScanOnAnyValueIndexTest(
         "executeChangeUpdatesMapRefToAnyIndexRequest" to ::executeChangeUpdatesMapRefToAnyIndexRequest,
         "executeChangeUpdatesIncMapRefToAnyIndexRequest" to ::executeChangeUpdatesIncMapRefToAnyIndexRequest,
         "executeChangeUpdatesSetRefToAnyIndexRequest" to ::executeChangeUpdatesSetRefToAnyIndexRequest,
+        "secondaryIndexMatchesPrimaryThroughVisibilityAndKeyReuse" to { assertSecondaryIndexMutationAgreement(dataStore) },
     )
 
     private val mapObjects = arrayOf(
@@ -116,6 +137,104 @@ class DataStoreScanOnAnyValueIndexTest(
         },
     )
 
+    private suspend fun crossModelAtomicWritesKeepCollectionIndexReplayComplete() {
+        val mapModel = AnyValueMapIndexModel
+        val setModel = AnyValueSetIndexModel
+        val mapOrder = mapModel.ref { mapValues.anyKey() }.ascending()
+        val setOrder = setModel.ref { setValues.any() }.descending()
+        val maps = dataStore.execute(mapModel.get(*mapKeys.toTypedArray())).values.associateBy { it.key }.toMutableMap()
+        val sets = dataStore.execute(setModel.get(*setKeys.toTypedArray())).values.associateBy { it.key }.toMutableMap()
+        assertEquals(mapKeys.toSet(), maps.keys)
+        assertEquals(setKeys.toSet(), sets.keys)
+        val random = Random(741)
+        val requestPrefix = "collection-replay-${mapKeys.first()}"
+
+        suspend fun <DM : IsRootDataModel> verify(
+            model: DM,
+            order: IsOrder,
+            expected: List<ValuesWithMetaData<DM>>,
+            cached: List<ValuesWithMetaData<DM>>,
+            fromVersion: ULong,
+            step: Int,
+        ): List<ValuesWithMetaData<DM>> {
+            val scan = dataStore.execute(model.scan(order = order))
+            assertIs<FetchByIndexScan>(scan.dataFetchType)
+            assertEquals(expected, scan.values, "collection scan at step $step")
+            val response = dataStore.execute(model.scanUpdates(
+                order = order, orderedKeys = cached.map { it.key }, fromVersion = fromVersion,
+            ))
+            return processUpdateResponse(response, cached).also {
+                assertEquals(expected, it, "collection replay at step $step")
+            }
+        }
+
+        fun orderedMaps() = maps.values.sortedBy { it.values { mapValues }!!.keys.min() }
+        fun orderedSets() = sets.values.sortedByDescending { it.values { setValues }!!.max() }
+
+        var mapCache = verify(mapModel, mapOrder, orderedMaps(), emptyList(), 0uL, 0)
+        var setCache = verify(setModel, setOrder, orderedSets(), emptyList(), 0uL, 0)
+        var checkpoint = maxOf(maps.values.maxOf { it.lastVersion }, sets.values.maxOf { it.lastVersion })
+        repeat(24) { step ->
+            val mapIndex = random.nextInt(mapKeys.size)
+            val setIndex = random.nextInt(setKeys.size)
+            val oldMap = maps.getValue(mapKeys[mapIndex])
+            val oldSet = sets.getValue(setKeys[setIndex])
+            val replacementMap = mapOf("a-$step-$mapIndex" to "low", "z-$step-$mapIndex" to "high")
+            val replacementSet = setOf("a-$step-$setIndex", "z-$step-$setIndex")
+            val mapChange = Change(mapModel.ref { mapValues } with replacementMap)
+            val setChange = Change(setModel.ref { setValues } with replacementSet)
+            val result = dataStore.executeAtomic(AtomicRequest(
+                "$requestPrefix-$step",
+                mapModel.change(oldMap.key.change(mapChange, lastVersion = oldMap.lastVersion)),
+                setModel.change(oldSet.key.change(setChange, lastVersion = oldSet.lastVersion)),
+            ))
+            assertEquals(AtomicStatus.Committed, result.status)
+            val version = assertIs<ChangeSuccess<*>>(assertIs<ChangeResponse<*>>(result.responses[0]).statuses.single()).version
+            assertEquals(version, assertIs<ChangeSuccess<*>>(assertIs<ChangeResponse<*>>(result.responses[1]).statuses.single()).version)
+            maps[oldMap.key] = oldMap.copy(values = oldMap.values.copy { mapValues with replacementMap }, lastVersion = version)
+            sets[oldSet.key] = oldSet.copy(values = oldSet.values.copy { setValues with replacementSet }, lastVersion = version)
+            assertEquals(maps.getValue(oldMap.key), dataStore.execute(mapModel.get(oldMap.key)).values.single())
+            assertEquals(sets.getValue(oldSet.key), dataStore.execute(setModel.get(oldSet.key)).values.single())
+            val mapPoint = dataStore.execute(mapModel.getUpdates(oldMap.key, fromVersion = version))
+            val setPoint = dataStore.execute(setModel.getUpdates(oldSet.key, fromVersion = version))
+            assertEquals(listOf(maps.getValue(oldMap.key)), processUpdateResponse(mapPoint, listOf(oldMap)),
+                "point map replay at step $step")
+            assertEquals(listOf(sets.getValue(oldSet.key)), processUpdateResponse(setPoint, listOf(oldSet)),
+                "point set replay at step $step")
+            if (dataStore.keepAllVersions) {
+                val mapDelta = dataStore.execute(mapModel.getChanges(oldMap.key, fromVersion = version)).changes.single()
+                val setDelta = dataStore.execute(setModel.getChanges(oldSet.key, fromVersion = version)).changes.single()
+                assertEquals(oldMap.key, mapDelta.key)
+                assertEquals(oldSet.key, setDelta.key)
+                assertEquals(maps.getValue(oldMap.key).values, oldMap.values.change(mapDelta.changes.single().changes))
+                assertEquals(sets.getValue(oldSet.key).values, oldSet.values.change(setDelta.changes.single().changes))
+            }
+            if (dataStore.keepAllVersions && dataStore.keepUpdateHistoryIndex) {
+                val mapHistory = dataStore.execute(mapModel.getUpdateHistory(oldMap.key, fromVersion = version)).updates.single()
+                val setHistory = dataStore.execute(setModel.getUpdateHistory(oldSet.key, fromVersion = version)).updates.single()
+                assertEquals(version, mapHistory.version)
+                assertEquals(version, setHistory.version)
+                val mapUpdate = assertIs<ChangeUpdate<AnyValueMapIndexModel>>(mapHistory)
+                val setUpdate = assertIs<ChangeUpdate<AnyValueSetIndexModel>>(setHistory)
+                assertEquals(oldMap.key, mapUpdate.key)
+                assertEquals(oldSet.key, setUpdate.key)
+                assertEquals(maps.getValue(oldMap.key).values, oldMap.values.change(mapUpdate.changes))
+                assertEquals(sets.getValue(oldSet.key).values, oldSet.values.change(setUpdate.changes))
+            }
+            val partialMaps = mapCache.filterIndexed { index, _ -> (step + index) % 4 != 0 }
+            val partialSets = setCache.filterIndexed { index, _ -> (step + index) % 5 != 0 }
+            mapCache = verify(mapModel, mapOrder, orderedMaps(), partialMaps, checkpoint + 1uL, step + 1)
+            setCache = verify(setModel, setOrder, orderedSets(), partialSets, checkpoint + 1uL, step + 1)
+            checkpoint = version
+        }
+        (dataStore as? SecondaryIndexMaintenance)?.let { maintenance ->
+            for (model in listOf(mapModel, setModel)) {
+                val report = maintenance.verifySecondaryIndexes(dataStore.dataModelIdsByString.getValue(model.Meta.name))
+                assertEquals(true, report.isComplete, "${model.Meta.name}: $report")
+            }
+        }
+    }
+
     override suspend fun initData() {
         dataStore.execute(AnyValueMapIndexModel.add(*mapObjects)).statuses.forEach { status ->
             mapKeys.add(assertStatusIs<AddSuccess<AnyValueMapIndexModel>>(status).key)
@@ -147,6 +266,17 @@ class DataStoreScanOnAnyValueIndexTest(
         mapKeys.clear()
         incMapKeys.clear()
         setKeys.clear()
+    }
+
+    private suspend fun executeCursorPagingWithWildcardEquals() {
+        val reference = AnyValueSetIndexModel.ref { setValues.any() }
+        val filter = Equals(reference with "s2")
+        val order = reference.ascending()
+        val page = dataStore.execute(AnyValueSetIndexModel.scan(where = filter, order = order, limit = 1u))
+        assertEquals(listOf(setKeys[2]), page.values.map { it.key })
+        val cursor = assertNotNull(page.nextCursor)
+        val next = dataStore.execute(AnyValueSetIndexModel.scan(where = filter, order = order, cursor = cursor, limit = 1u))
+        assertEquals(emptyList(), next.values)
     }
 
     private suspend fun executeScanOnMapRefToAnyIndexRequest() {
@@ -306,6 +436,43 @@ class DataStoreScanOnAnyValueIndexTest(
         assertIs<FetchByIndexScan>(scanResponse.dataFetchType)
         expect(listOf("d", "b", "c", "a")) {
             scanResponse.values.map { it.values { name } }
+        }
+    }
+
+    private suspend fun historicCursorPagingKeepsEveryRecordOnce() {
+        if (!dataStore.keepAllVersions) return
+        val model = AnyValueSetIndexModel
+        val added = assertStatusIs<AddSuccess<AnyValueSetIndexModel>>(dataStore.execute(model.add(model.create {
+            name with "d"
+            setValues with setOf("s0", "s4")
+        })).statuses.single())
+        setKeys += added.key
+
+        assertStatusIs<ChangeSuccess<AnyValueSetIndexModel>>(dataStore.execute(model.change(
+            setKeys[2].change(SetChange(model.ref { setValues }.change(addValues = setOf("s-1", "s9")))),
+        )).statuses.single())
+
+        val reference = model.ref { setValues.any() }
+        val afterMatchedEntry = dataStore.execute(model.scan(
+            order = reference.ascending(), where = Equals(reference with "s4"),
+            startKey = added.key, includeStart = false, toVersion = added.version,
+        ))
+        expect(emptyList()) { afterMatchedEntry.values }
+
+        for ((order, expected) in listOf(
+            reference.ascending() to listOf("d", "b", "c", "a"),
+            reference.descending() to listOf("d", "a", "c", "b"),
+        )) {
+            var cursor: ScanCursor? = null
+            val names = mutableListOf<String>()
+            for (pageIndex in 0..expected.size) {
+                val page = dataStore.execute(model.scan(order = order, toVersion = added.version, cursor = cursor, limit = 1u))
+                names += page.values.map { requireNotNull(it.values { name }) }
+                cursor = page.nextCursor
+                if (cursor == null) break
+            }
+            expect(expected) { names }
+            expect(null) { cursor }
         }
     }
 

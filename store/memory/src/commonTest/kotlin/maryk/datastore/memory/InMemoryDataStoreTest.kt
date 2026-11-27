@@ -1,5 +1,7 @@
 package maryk.datastore.memory
 
+import maryk.datastore.test.DurableReplicationTombstoneTest
+
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -38,6 +40,7 @@ import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
+import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
@@ -50,6 +53,7 @@ import maryk.core.query.changes.change
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.numeric.UInt32
 import maryk.datastore.test.dataModelsForTests
+import maryk.datastore.test.assertReplayMovesHistoryWindow
 import maryk.datastore.test.runDataStoreTests
 import maryk.datastore.test.runDataStoreTestsIsolated
 import maryk.datastore.test.NullableUniqueModel
@@ -225,12 +229,69 @@ class InMemoryDataStoreTest {
     }
 
     @Test
+    fun currentOnlyUpdateIndexTracksReplicatedWatermark() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to Log), keepUpdateHistoryIndex = true)
+        try {
+            val first = assertIs<AddSuccess<Log>>(store.execute(Log.add(
+                Log("earlier", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 0)),
+            )).statuses.single())
+            val second = assertIs<AddSuccess<Log>>(store.execute(Log.add(
+                Log("later", timestamp = LocalDateTime(2026, 1, 1, 0, 0, 1)),
+            )).statuses.single())
+            assertReplayMovesHistoryWindow(store, Log, first.key, second.key, second.version + 2uL)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun getFlowUsesFinalSoftDeleteState() = runTest(timeout = 1.minutes) {
         val dataStore = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
         try {
             runDataStoreTests(dataStore, "executeGetFlowUsesFinalSoftDeleteState")
         } finally {
             dataStore.close()
+        }
+    }
+
+    @Test
+    fun unindexedCatchUpUsesRetainedDeletionRevision() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
+        try {
+            val fixture = DurableReplicationTombstoneTest()
+            fixture.writeHardDelete(store)
+            fixture.scanReconcilesRetainedDeletion(store)
+            fixture.getReturnsRetainedDeletion(store)
+            fixture.scanDoesNotInventADeletionOutsideTheWindow(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun replicatedDeletionAtRevisionZeroStillBlocksStaleCreation() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
+        val key = SimpleMarykModel.key(validUuidV4Bytes(50))
+        try {
+            store.processUpdate(UpdateResponse(SimpleMarykModel, RemovalUpdate(key, 0uL, HardDelete)))
+            store.processUpdate(UpdateResponse(SimpleMarykModel, AdditionUpdate(
+                key, 0uL, 0uL, 0, false, SimpleMarykModel.create { value with "haha stale" },
+            )))
+            assertEquals(emptyList(), store.execute(SimpleMarykModel.get(key)).values)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun indexedCatchUpEmitsAReconciledDeletionOnlyOnce() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests, keepUpdateHistoryIndex = true)
+        try {
+            val fixture = DurableReplicationTombstoneTest()
+            fixture.writeHardDelete(store)
+            fixture.scanReconcilesRetainedDeletion(store, fromVersion = 0uL)
+        } finally {
+            store.close()
         }
     }
 
@@ -1273,6 +1334,72 @@ class InMemoryDataStoreTest {
     }
 
     @Test
+    fun reusedKeyUpdateStreamsCanReplayEveryLifetimeInOrder() = runTest {
+        val models = mapOf(1u to SimpleMarykModel)
+        val source = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
+        val key = SimpleMarykModel.key(validUuidV4Bytes(49))
+        val latest = SimpleMarykModel.create { value with "haha latest" }
+        try {
+            source.execute(SimpleMarykModel.add(key to SimpleMarykModel.create { value with "haha older" }))
+            source.execute(SimpleMarykModel.delete(key, hardDelete = true))
+            source.execute(SimpleMarykModel.add(key to latest))
+            val replies = listOf(
+                source.execute(SimpleMarykModel.getUpdates(key)),
+                source.execute(SimpleMarykModel.scanUpdates()),
+            )
+            val results = replies.map { reply ->
+                val target = InMemoryDataStore.open(dataModelsById = models)
+                try {
+                    for (update in reply.updates.drop(1)) target.processUpdate(UpdateResponse(SimpleMarykModel, update))
+                    target.execute(SimpleMarykModel.get(key)).values.single().values
+                } finally {
+                    target.close()
+                }
+            }
+            assertEquals(listOf(latest, latest), results)
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test
+    fun pinnedHistoryOfReusedKeySurvivesLaterDeleteAndReplacement() = runTest {
+        val model = SimpleMarykModel
+        val key = model.key(validUuidV4Bytes(43))
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        try {
+            suspend fun add(label: String) = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(model.add(key to model.create { value with "ha $label" })).statuses.single()
+            ).version
+            suspend fun erase() = assertIs<DeleteSuccess<SimpleMarykModel>>(
+                store.execute(model.delete(key, hardDelete = true)).statuses.single()
+            ).version
+
+            val first = add("first lifetime")
+            val deletion = erase()
+            val second = add("second lifetime")
+            suspend fun checkHistory() {
+                val expected = listOf(first, deletion, second)
+                val point = store.execute(model.getUpdates(key, toVersion = second)).updates.drop(1)
+                val scan = store.execute(model.scanUpdates(toVersion = second)).updates.drop(1)
+                assertEquals(expected, point.map { it.version })
+                assertEquals(point, scan)
+                assertEquals(listOf(first, second), store.execute(model.getChanges(key, toVersion = second))
+                    .changes.single().changes.map { it.version })
+                assertEquals(listOf(first, second), store.execute(model.scanChanges(toVersion = second))
+                    .changes.single().changes.map { it.version })
+            }
+            checkHistory()
+            erase()
+            checkHistory()
+            add("third lifetime")
+            checkHistory()
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun getUpdatesIncludesArchivedLifecycleWhenKeyIsReused() = runTest(timeout = 1.minutes) {
         val key = SimpleMarykModel.key(validUuidV4Bytes(44))
         val dataStore = InMemoryDataStore.open(
@@ -1298,7 +1425,8 @@ class InMemoryDataStoreTest {
             assertEquals(listOf(key), orderedKeys.keys)
 
             val firstAddition = updatesResponse.updates[1] as AdditionUpdate<SimpleMarykModel>
-            val secondAddition = updatesResponse.updates[2] as AdditionUpdate<SimpleMarykModel>
+            assertEquals(HardDelete, assertIs<RemovalUpdate<SimpleMarykModel>>(updatesResponse.updates[2]).reason)
+            val secondAddition = updatesResponse.updates[3] as AdditionUpdate<SimpleMarykModel>
             assertEquals("ha first updates value", firstAddition.values { value })
             assertEquals("ha second updates value", secondAddition.values { value })
         } finally {
@@ -1333,7 +1461,8 @@ class InMemoryDataStoreTest {
             assertEquals(listOf(key), orderedKeys.keys)
 
             val firstAddition = updatesResponse.updates[1] as AdditionUpdate<SimpleMarykModel>
-            val secondAddition = updatesResponse.updates[2] as AdditionUpdate<SimpleMarykModel>
+            assertEquals(HardDelete, assertIs<RemovalUpdate<SimpleMarykModel>>(updatesResponse.updates[2]).reason)
+            val secondAddition = updatesResponse.updates[3] as AdditionUpdate<SimpleMarykModel>
             assertEquals("ha first scan updates value", firstAddition.values { value })
             assertEquals("ha second scan updates value", secondAddition.values { value })
         } finally {
@@ -1461,10 +1590,11 @@ class InMemoryDataStoreTest {
                 SimpleMarykModel.getUpdates(key, maxVersions = 1u)
             )
 
-            assertEquals(4, updatesResponse.updates.size)
+            assertEquals(5, updatesResponse.updates.size)
             val firstAddition = updatesResponse.updates[1] as AdditionUpdate<SimpleMarykModel>
-            val secondAddition = updatesResponse.updates[2] as AdditionUpdate<SimpleMarykModel>
-            val latestChange = updatesResponse.updates[3] as ChangeUpdate<SimpleMarykModel>
+            assertEquals(HardDelete, assertIs<RemovalUpdate<SimpleMarykModel>>(updatesResponse.updates[2]).reason)
+            val secondAddition = updatesResponse.updates[3] as AdditionUpdate<SimpleMarykModel>
+            val latestChange = updatesResponse.updates[4] as ChangeUpdate<SimpleMarykModel>
 
             assertEquals("ha first get updates value", firstAddition.values { value })
             assertEquals("ha second get updates value", secondAddition.values { value })
@@ -1509,10 +1639,11 @@ class InMemoryDataStoreTest {
                 SimpleMarykModel.scanUpdates(maxVersions = 1u)
             )
 
-            assertEquals(4, updatesResponse.updates.size)
+            assertEquals(5, updatesResponse.updates.size)
             val firstAddition = updatesResponse.updates[1] as AdditionUpdate<SimpleMarykModel>
-            val secondAddition = updatesResponse.updates[2] as AdditionUpdate<SimpleMarykModel>
-            val latestChange = updatesResponse.updates[3] as ChangeUpdate<SimpleMarykModel>
+            assertEquals(HardDelete, assertIs<RemovalUpdate<SimpleMarykModel>>(updatesResponse.updates[2]).reason)
+            val secondAddition = updatesResponse.updates[3] as AdditionUpdate<SimpleMarykModel>
+            val latestChange = updatesResponse.updates[4] as ChangeUpdate<SimpleMarykModel>
 
             assertEquals("ha first scan updates limited value", firstAddition.values { value })
             assertEquals("ha second scan updates limited value", secondAddition.values { value })

@@ -4,10 +4,16 @@ import maryk.core.models.key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
+import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalReason.NotInRange
+import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.test.models.SimpleMarykModel
+import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -26,12 +32,98 @@ internal class ProcessUpdateResponseTest {
         ),
         ValuesWithMetaData(
             key = key2,
-            firstVersion = 12345uL,
-            lastVersion = 23456uL,
+            firstVersion = 3456uL,
+            lastVersion = 4000uL,
             values = SimpleMarykModel.create { value with "v2" },
             isDeleted = false
         )
     )
+
+    @Test
+    fun orderedResponseCanChangeMembershipAndOrderWithoutRowEvents() {
+        val response = UpdatesResponse(SimpleMarykModel, listOf(
+            OrderedKeysUpdate(listOf(key2, key1), version = 30000uL),
+        ))
+        assertEquals(initialItems.reversed(), processUpdateResponse(response, initialItems))
+        val narrowed = response.copy(updates = listOf(OrderedKeysUpdate(listOf(key2), version = 30000uL)))
+        assertEquals(listOf(initialItems.last()), processUpdateResponse(narrowed, initialItems))
+        assertFailsWith<NoSuchElementException> { processUpdateResponse(response, initialItems.take(1)) }
+    }
+
+    @Test
+    fun legacyResponseCanReplaceAnUncachedEarlierLifetime() {
+        val patch = ChangeUpdate(key1, 2uL, 0, listOf(Change(SimpleMarykModel.ref { value } with "old edit")))
+        val deletion = RemovalUpdate(key1, 4uL, HardDelete)
+        val completedRow = initialItems.first().copy(firstVersion = 5uL, lastVersion = 5uL)
+        val replacement = AdditionUpdate(key1, 5uL, 5uL, 0, false, completedRow.values)
+        val header = OrderedKeysUpdate(listOf(key1), version = 5uL)
+        val legacy = UpdatesResponse(SimpleMarykModel, listOf(header, patch, deletion, replacement))
+
+        assertEquals(listOf(completedRow), processUpdateResponse(legacy, emptyList()))
+        assertEquals(emptyList(), processUpdateResponse(
+            legacy.copy(updates = listOf(header.copy(keys = emptyList()), patch, deletion)), emptyList(),
+        ))
+        assertFailsWith<NoSuchElementException> {
+            processUpdateResponse(legacy.copy(updates = listOf(header, patch)), emptyList())
+        }
+    }
+
+    @Test
+    fun finiteReplaySkipsCoveredEditsAndAppliesNewTiedEdits() {
+        val model = TestMarykModel
+        val key = model.key(ByteArray(model.Meta.keyByteSize))
+        val initial = model.create { listOfString with listOf("first") }
+        val cached = ValuesWithMetaData(key,
+            model.create { listOfString with listOf("first", "cached") }, 1uL, 3uL, false)
+        fun append(version: ULong, item: String) = ChangeUpdate(key, version, 0, listOf(
+            ListChange(model.ref { listOfString }.change(addValuesToEnd = listOf(item))),
+        ))
+        val response = UpdatesResponse(model, listOf(
+            OrderedKeysUpdate(listOf(key), version = 5uL),
+            AdditionUpdate(key, 1uL, 1uL, 0, false, initial),
+            append(3uL, "cached"),
+            append(5uL, "next"),
+            append(5uL, "tied"),
+        ))
+        val rows = processUpdateResponse(response, listOf(cached))
+        assertEquals(listOf("first", "cached", "next", "tied"), rows.single().values { listOfString })
+        assertEquals(5uL, rows.single().lastVersion)
+
+        val withoutCreation = response.copy(updates = response.updates.filterNot { it is AdditionUpdate })
+        assertEquals(rows, processUpdateResponse(withoutCreation, listOf(cached)))
+
+        val separateRecordVersion = response.copy(updates = listOf(
+            response.updates.first(),
+            AdditionUpdate(key, 3uL, 1uL, 0, false, initial, recordVersion = 1uL),
+        ) + response.updates.drop(2))
+        assertEquals(rows, processUpdateResponse(separateRecordVersion, listOf(cached)))
+    }
+
+    @Test
+    fun orderedSnapshotCanRefillSlotsOccupiedByRetainedHardDeletes() {
+        val deleted = SimpleMarykModel.key("0ruQCs38S2QaByYof-IJgA")
+        val checkpoint = 30000uL
+        val header = OrderedKeysUpdate(listOf(key1), version = checkpoint)
+        val removal = RemovalUpdate(deleted, checkpoint, HardDelete)
+        val response = UpdatesResponse(
+            dataModel = SimpleMarykModel,
+            updates = listOf(header, removal),
+            dataFetchType = null,
+            orderedView = InitialValuesUpdate(checkpoint, initialItems),
+        )
+
+        assertEquals(initialItems, processUpdateResponse(response, emptyList()))
+        for (invalid in listOf(
+            listOf(header),
+            listOf(header.copy(keys = listOf(key2)), removal),
+            listOf(header.copy(version = checkpoint - 1uL), removal),
+            listOf(header.copy(keys = emptyList()), removal, removal),
+        )) {
+            assertFailsWith<IllegalArgumentException> {
+                processUpdateResponse(response.copy(updates = invalid), emptyList())
+            }
+        }
+    }
 
     @Test
     fun testInitialValues() {
@@ -262,5 +354,52 @@ internal class ProcessUpdateResponseTest {
         assertEquals(1, newItems.size)
 
         assertEquals(key2, newItems[0].key)
+    }
+
+    @Test
+    fun anOldHardDeletePreservesTheNewLifetime() {
+        assertPreviousLifetimeEventIsIgnored(RemovalUpdate(key1, version = 5000uL, reason = HardDelete))
+    }
+
+    @Test
+    fun anOldSoftDeletePreservesTheNewLifetime() {
+        assertPreviousLifetimeEventIsIgnored(RemovalUpdate(key1, version = 5000uL, reason = SoftDelete))
+    }
+
+    @Test
+    fun anOldChangeCannotEditOrMoveTheNewLifetime() {
+        val change = ChangeUpdate(
+            key1, version = 5000uL, index = 0,
+            changes = listOf(Change(SimpleMarykModel.ref { value } with "old edit"), ObjectSoftDeleteChange(true)),
+        )
+        assertPreviousLifetimeEventIsIgnored(change)
+        assertPreviousLifetimeEventIsIgnored(change.copy(index = 5))
+    }
+
+    @Test
+    fun anOldAdditionCannotReplaceTheNewLifetime() {
+        assertPreviousLifetimeEventIsIgnored(AdditionUpdate(
+            key = key1, firstVersion = 4000uL, version = 8000uL, insertionIndex = 5,
+            isDeleted = false, values = SimpleMarykModel.create { value with "old incarnation" },
+            recordVersion = 5000uL,
+        ))
+    }
+
+    @Test
+    fun membershipRemovalUsesTheQueryCheckpoint() {
+        val removal = RemovalUpdate(key1, version = 10uL, reason = NotInRange)
+        assertEquals(initialItems.drop(1), processUpdateResponse(removal, initialItems))
+    }
+
+    private fun assertPreviousLifetimeEventIsIgnored(event: IsUpdateResponse<SimpleMarykModel>) {
+        val replacement = initialItems.first().copy(firstVersion = 6000uL, lastVersion = 7000uL)
+        val repeated = listOf(replacement, initialItems.last(), replacement)
+        assertEquals(repeated, processUpdateResponse(event, repeated))
+
+        val response = UpdatesResponse(SimpleMarykModel, listOf(
+            OrderedKeysUpdate(repeated.map { it.key }, version = maxOf(event.version, repeated.maxOf { it.lastVersion })),
+            event,
+        ))
+        assertEquals(repeated, processUpdateResponse(response, repeated))
     }
 }

@@ -23,12 +23,25 @@ class UpdateHistoryCursor private constructor(val token: Bytes) {
     }
 
     companion object {
-        internal fun create(request: IsUpdateHistoryRequest<*>, upperVersion: ULong, version: ULong, key: ByteArray): UpdateHistoryCursor {
+        internal fun create(request: IsUpdateHistoryRequest<*>, upperVersion: ULong, version: ULong, key: ByteArray): UpdateHistoryCursor =
+            create(request, upperVersion, version, key, null)
+
+        internal fun create(
+            request: IsUpdateHistoryRequest<*>, upperVersion: ULong, version: ULong, key: ByteArray, verificationId: Bytes?,
+            readFence: Bytes? = null,
+        ): UpdateHistoryCursor {
             val name = request.dataModel.Meta.name.encodeToByteArray()
             require(name.size <= UShort.MAX_VALUE.toInt() && key.size <= UShort.MAX_VALUE.toInt())
-            val bytes = ByteArray(HEADER_SIZE + name.size + key.size)
+            require(verificationId == null || verificationId.size == VERIFICATION_ID_SIZE)
+            require(readFence == null || (verificationId == null && readFence.size in 2..MAX_FENCE_SIZE))
+            val suffix = verificationId ?: readFence
+            val bytes = ByteArray(HEADER_SIZE + name.size + key.size + (suffix?.size ?: 0))
             MAGIC.copyInto(bytes)
-            bytes[4] = 1
+            bytes[4] = when {
+                verificationId != null -> 2
+                readFence != null -> 3
+                else -> 1
+            }
             writeSize(bytes, 5, name.size)
             writeSize(bytes, 7, key.size)
             writeVersion(bytes, 9, request.historyQueryFingerprint())
@@ -37,6 +50,7 @@ class UpdateHistoryCursor private constructor(val token: Bytes) {
             writeVersion(bytes, 33, version)
             name.copyInto(bytes, HEADER_SIZE)
             key.copyInto(bytes, HEADER_SIZE + name.size)
+            suffix?.bytes?.copyInto(bytes, HEADER_SIZE + name.size + key.size)
             return UpdateHistoryCursor(Bytes(bytes))
         }
     }
@@ -47,17 +61,31 @@ class UpdateHistoryContinuation internal constructor(
     val upperVersion: ULong,
     val version: ULong,
     val key: Bytes,
-)
+    val verificationId: Bytes?,
+    val readFence: Bytes?,
+) {
+    internal constructor(upperVersion: ULong, version: ULong, key: Bytes, verificationId: Bytes?) :
+        this(upperVersion, version, key, verificationId, null)
+    internal constructor(upperVersion: ULong, version: ULong, key: Bytes) : this(upperVersion, version, key, null)
+}
 
 fun IsUpdateHistoryRequest<*>.resolveHistoryCursor(): UpdateHistoryContinuation? {
     val bytes = cursor?.token?.bytes ?: return null
     fun invalid(reason: String): Nothing = throw RequestException("Invalid update history cursor: $reason")
-    if (bytes.size < HEADER_SIZE || !bytes.copyOfRange(0, 4).contentEquals(MAGIC) || bytes[4] != 1.toByte()) {
+    if (bytes.size < HEADER_SIZE || !bytes.copyOfRange(0, 4).contentEquals(MAGIC)) {
         invalid("unknown or truncated format")
     }
     val nameSize = readSize(bytes, 5)
     val keySize = readSize(bytes, 7)
-    if (bytes.size != HEADER_SIZE + nameSize + keySize) invalid("invalid payload length")
+    val keyEnd = HEADER_SIZE + nameSize + keySize
+    val suffixSize = bytes.size - keyEnd
+    val validSize = when (bytes[4]) {
+        1.toByte() -> suffixSize == 0
+        2.toByte() -> suffixSize == VERIFICATION_ID_SIZE
+        3.toByte() -> suffixSize in 2..MAX_FENCE_SIZE
+        else -> invalid("unknown format")
+    }
+    if (!validSize) invalid("invalid payload length")
     val modelName = bytes.copyOfRange(HEADER_SIZE, HEADER_SIZE + nameSize).decodeToString()
     if (modelName != dataModel.Meta.name) invalid("model does not match")
     if (readVersion(bytes, 9) != historyQueryFingerprint()) invalid("query does not match")
@@ -68,7 +96,11 @@ fun IsUpdateHistoryRequest<*>.resolveHistoryCursor(): UpdateHistoryContinuation?
     if (version > upperVersion || version < fromVersion || (toVersion != null && upperVersion > toVersion!!)) {
         invalid("version is outside the query bounds")
     }
-    return UpdateHistoryContinuation(upperVersion, version, Bytes(bytes.copyOfRange(HEADER_SIZE + nameSize, bytes.size)))
+    return UpdateHistoryContinuation(
+        upperVersion, version, Bytes(bytes.copyOfRange(HEADER_SIZE + nameSize, keyEnd)),
+        if (bytes[4] == 2.toByte()) Bytes(bytes.copyOfRange(keyEnd, bytes.size)) else null,
+        if (bytes[4] == 3.toByte()) Bytes(bytes.copyOfRange(keyEnd, bytes.size)) else null,
+    )
 }
 
 fun <DM : IsRootDataModel> IsUpdateHistoryRequest<DM>.createHistoryCursor(
@@ -76,6 +108,22 @@ fun <DM : IsRootDataModel> IsUpdateHistoryRequest<DM>.createHistoryCursor(
     version: ULong,
     key: Key<DM>,
 ) = UpdateHistoryCursor.create(this, upperVersion, version, key.bytes)
+
+/** Associates the continuation with a store's verified index ranges. */
+fun <DM : IsRootDataModel> IsUpdateHistoryRequest<DM>.createHistoryCursor(
+    upperVersion: ULong,
+    version: ULong,
+    key: Key<DM>,
+    verificationId: Bytes,
+) = UpdateHistoryCursor.create(this, upperVersion, version, key.bytes, verificationId)
+
+/** Records the backend history fence observed while reading an ordinary page. */
+fun <DM : IsRootDataModel> IsUpdateHistoryRequest<DM>.createFencedHistoryCursor(
+    upperVersion: ULong,
+    version: ULong,
+    key: Key<DM>,
+    readFence: Bytes,
+) = UpdateHistoryCursor.create(this, upperVersion, version, key.bytes, null, readFence)
 
 private fun IsUpdateHistoryRequest<*>.historyQueryFingerprint(): ULong {
     val context = RequestContext(
@@ -107,6 +155,8 @@ private fun IsUpdateHistoryRequest<*>.historyQueryFingerprint(): ULong {
 
 private val MAGIC = byteArrayOf(0x4d, 0x4b, 0x55, 0x48)
 private const val HEADER_SIZE = 41
+private const val VERIFICATION_ID_SIZE = 16
+private const val MAX_FENCE_SIZE = 66
 private fun writeSize(bytes: ByteArray, offset: Int, value: Int) {
     bytes[offset] = (value ushr 8).toByte()
     bytes[offset + 1] = value.toByte()

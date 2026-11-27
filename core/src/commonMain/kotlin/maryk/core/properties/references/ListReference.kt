@@ -2,14 +2,11 @@ package maryk.core.properties.references
 
 import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.initUInt
-import maryk.core.extensions.bytes.initUIntByVar
 import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.ListDefinition
 import maryk.core.properties.definitions.wrapper.IsListDefinitionWrapper
 import maryk.core.properties.references.ReferenceType.LIST
-import maryk.core.protobuf.ProtoBuf
 import maryk.core.values.AbstractValues
 import maryk.lib.exceptions.ParseException
 
@@ -45,21 +42,8 @@ open class ListReference<T : Any, CX : IsPropertyContext> internal constructor(
         }
     }
 
-    override fun getEmbeddedRef(
-        reader: () -> Byte,
-        context: IsPropertyContext?
-    ): IsPropertyReference<*, IsPropertyDefinition<*>, *> {
-        val protoKey = ProtoBuf.readReferenceKey(reader)
-        val index = protoKey.tag
-        return when (index) {
-            0u ->
-                ListItemReference(initUIntByVar(reader), propertyDefinition.definition, this)
-            1u ->
-                ListAnyItemReference(propertyDefinition.definition, this)
-            else ->
-                throw ParseException("Unknown List reference type $index")
-        }
-    }
+    override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?): AnyPropertyReference =
+        requireNotNull(readCollectionReference(reader, context, propertyDefinition.definition))
 
     override fun getEmbeddedStorageRef(
         reader: () -> Byte,

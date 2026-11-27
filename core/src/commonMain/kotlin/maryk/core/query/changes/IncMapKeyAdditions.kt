@@ -15,6 +15,7 @@ import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ObjectValues
+import maryk.core.values.copyValueWithOwnedContent
 import maryk.json.IsJsonLikeReader
 import maryk.lib.exceptions.ParseException
 
@@ -86,18 +87,29 @@ data class IncMapKeyAdditions<K : Comparable<K>, V : Any>(
             values: MutableValueItems,
             context: RequestContext?
         ) {
-            if (values[addedValues.index] == null) {
-                val _ = context?.getCollectedIncMapChanges()?.find { incMapChange ->
-                    val foundValueChange = incMapChange.valueChanges.find {
-                        it.reference == context.reference
-                    }?.also {
-                        values[addedValues.index] = it.addValues ?: emptyList<Any>()
+            val keys = values[addedKeys.index] as? List<*>
+            if (values[addedValues.index] == null && context != null) {
+                val target = values[reference.index] as? IncMapReference<*, *, *>
+                var candidate: List<*>? = null
+                var foundTarget = false
+                for (change in context.getCollectedIncMapChanges()) {
+                    for (input in change.valueChanges) {
+                        if (input.reference != target || input.reference.propertyDefinition !== target.propertyDefinition) continue
+                        foundTarget = true
+                        val operands = input.addValues.orEmpty()
+                        if (keys != null && operands.size != keys.size) continue
+                        if (candidate != null && candidate != operands) {
+                            throw ParseException("Ambiguous incrementing-map inputs for $target")
+                        }
+                        candidate = operands
                     }
-
-                    foundValueChange != null
                 }
+                if (foundTarget && candidate == null) {
+                    throw ParseException("Incrementing-map added keys and values must have the same size")
+                }
+                if (candidate != null) values[addedValues.index] = copyValueWithOwnedContent(candidate)
             }
-            validateSizes(values[addedKeys.index] as? List<*>, values[addedValues.index] as? List<*>)
+            validateSizes(keys, values[addedValues.index] as? List<*>)
         }
 
         private fun validateSizes(keys: List<*>?, values: List<*>?) {

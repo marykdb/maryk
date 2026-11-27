@@ -4,7 +4,6 @@ import maryk.core.exceptions.DefNotFoundException
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.initUInt
-import maryk.core.extensions.bytes.initUIntByVarWithExtraInfo
 import maryk.core.models.IsDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
@@ -59,7 +58,7 @@ import maryk.core.properties.references.ReferenceType.VALUE
 import maryk.core.properties.references.SetItemReference
 import maryk.core.properties.references.TypedPropertyReference
 import maryk.core.properties.references.TypedValueReference
-import maryk.core.properties.references.referenceStorageTypeOf
+import maryk.core.properties.references.decodeStorageIndex
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IsChange
@@ -387,8 +386,8 @@ private fun <DM : IsDataModel> DM.readQualifier(
 ) {
     var currentOffset = offset
 
-    initUIntByVarWithExtraInfo({ qualifierReader(currentOffset++) }) { index, type ->
-        when (val refStoreType = referenceStorageTypeOf(type)) {
+    decodeStorageIndex({ qualifierReader(currentOffset++) }) { index, refStoreType ->
+        when (refStoreType) {
             DELETE -> {
                 if (qualifierLength == 1) {
                     readValueFromStorage(ObjectDelete, ObjectDeleteReference) { version, value ->
@@ -399,6 +398,9 @@ private fun <DM : IsDataModel> DM.readQualifier(
                 } else Unit
             }
             else -> {
+                if (index in (this as? IsValuesDataModel)?.Meta?.reservedIndices.orEmpty()) {
+                    return@decodeStorageIndex
+                }
                 val definition = this[index]
                     ?: throw DefNotFoundException("No definition for $index in $this at $index")
 
@@ -809,7 +811,7 @@ private fun readTypedValue(
             }
         }
     } else {
-        initUIntByVarWithExtraInfo({ qualifierReader(qIndex1++) }) { typeIndex, _ ->
+        decodeStorageIndex({ qualifierReader(qIndex1++) }) { typeIndex, _ ->
             valueDefinition.readComplexTypedValue(
                 qualifierReader,
                 qualifierLength,

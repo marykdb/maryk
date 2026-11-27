@@ -112,8 +112,8 @@ class ProjectionRangeReadTest {
             ))).statuses.single())
             val current = store.execute(model.get(added.key, select = selection)).values.single()
             val historical = store.execute(model.get(added.key, select = selection, toVersion = unrelated.version)).values.single()
+            assertEquals(unrelated.version, historical.lastVersion)
             assertEquals(historical, current)
-            assertEquals(changed.version, current.lastVersion)
             assertEquals("footer", current.values { footer })
             val deleted = assertIs<DeleteSuccess<ProjectionRangeRecord>>(store.execute(model.delete(added.key)).statuses.single())
             val hidden = store.execute(model.get(added.key, select = selection, filterSoftDeleted = false)).values.single()
@@ -141,7 +141,7 @@ class ProjectionRangeReadTest {
             val snapshots = listOf(
                 Expected(added.version, null, added.version),
                 Expected(changed.version, "footer", changed.version),
-                Expected(unrelated.version, "footer", changed.version),
+                Expected(unrelated.version, "footer", unrelated.version),
                 Expected(deleted.version, "footer", deleted.version, true),
                 Expected(restored.version, "footer", restored.version),
                 Expected(removed.version, null, removed.version),
@@ -172,7 +172,7 @@ class ProjectionRangeReadTest {
             assertEquals("title", archived.values { title })
             assertEquals("footer", archived.values { footer })
             assertEquals(added.version, archived.firstVersion)
-            assertEquals(changed.version, archived.lastVersion)
+            assertEquals(unrelated.version, archived.lastVersion)
             val archivedScan = store.execute(model.scan(select = selection, toVersion = unrelated.version,
                 allowTableScan = true, limit = 10u)).values.single()
             assertEquals(archived, archivedScan)

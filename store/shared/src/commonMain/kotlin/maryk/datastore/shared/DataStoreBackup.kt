@@ -1,25 +1,35 @@
 package maryk.datastore.shared
 
+import dev.whyoleg.cryptography.CryptographyProvider
+import dev.whyoleg.cryptography.algorithms.SHA256
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
+import maryk.core.extensions.bytes.toByteArray
+import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
+import maryk.core.processors.datastore.StorageTypeEnum
+import maryk.core.processors.datastore.writeToStorage
+import maryk.core.properties.definitions.IsSimpleValueDefinition
+import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
+import maryk.core.properties.types.TypedValue
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.VersionedChanges
-import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.MAX_ATOMIC_OPERATIONS
 import maryk.core.query.requests.get
-import maryk.core.query.requests.getChanges
-import maryk.core.query.requests.scan
-import maryk.core.query.responses.AddOrChangeResponse
 import maryk.core.query.responses.UpdateResponse
-import maryk.core.query.responses.statuses.AddSuccess
-import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.InitialChangesUpdate
+import maryk.core.values.Values
+import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
+import maryk.lib.bytes.combineToByteArray
 
-const val DATA_STORE_BACKUP_FORMAT_VERSION = 3u
+const val DATA_STORE_BACKUP_FORMAT_VERSION = 4u
 /** Maximum complete version history retained for one record during backup or export. */
 const val DEFAULT_HISTORY_VERSIONS_PER_RECORD = 10_000u
 
@@ -37,7 +47,18 @@ data class DataStoreBackupManifest(
 data class DataStoreBackupChunk(
     val modelName: String,
     val records: List<DataObjectVersionedChange<IsRootDataModel>>,
-)
+    /** Required for every record of a model with incrementing maps, even when empty. */
+    val allocations: Map<Key<IsRootDataModel>, HistoryBackupAllocations>,
+) {
+    constructor(modelName: String, records: List<DataObjectVersionedChange<IsRootDataModel>>) :
+        this(modelName, records, emptyMap())
+
+    @Deprecated("Use the copy overload with allocation metadata", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        modelName: String = this.modelName,
+        records: List<DataObjectVersionedChange<IsRootDataModel>> = this.records,
+    ): DataStoreBackupChunk = DataStoreBackupChunk(modelName, records, allocations)
+}
 
 /**
  * Streaming destination. Implementations can write files, object storage, or a network stream.
@@ -117,58 +138,98 @@ suspend fun IsDataStore.backup(
 
     val effectiveSnapshotVersion = snapshotVersion ?: captureSnapshotVersion()
     val models = dataModelsById.entries.sortedBy { it.key }.map { it.value }
+    val allocationSource = (this as? HistoryBackupAllocationSource)?.takeIf { it.supportsHistoryAllocations }
+    if (allocationSource == null && models.any { it.hasLegacyIncrementingMapStorage() }) {
+        throw RequestException("This datastore cannot export versioned incrementing-map watermarks")
+    }
     val manifest = DataStoreBackupManifest(
         snapshotVersion = effectiveSnapshotVersion,
         modelNames = models.map { it.Meta.name },
         modelMajorVersions = models.associate { it.Meta.name to it.Meta.version.major },
     )
-    writer.begin(manifest)
-
-    for (model in models) {
-        // Discovery needs identities only; complete values are read from history below.
-        val identitiesOnly = model.graph { emptyList() }
-        var cursor: ScanCursor? = null
-        while (true) {
-            val page = execute(
-                model.scan(
-                    cursor = cursor,
-                    limit = batchSize,
-                    toVersion = effectiveSnapshotVersion,
-                    select = identitiesOnly,
-                    filterSoftDeleted = false,
-                    allowTableScan = true,
-                )
-            )
-            if (page.values.isEmpty()) break
-
-            val records = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
-            for (value in page.values) {
-                readCompleteChanges(
-                    model,
-                    value.key,
-                    effectiveSnapshotVersion,
-                    maxHistoryVersionsPerRecord,
-                ).let(records::add)
-            }
-            if (records.isNotEmpty()) {
+    if (effectiveSnapshotVersion == 0uL || models.isEmpty()) {
+        currentCoroutineContext().ensureActive()
+        writer.begin(manifest)
+        currentCoroutineContext().ensureActive()
+        writer.complete()
+        return manifest
+    }
+    // The backup boundary is exclusive. Scan and GetChanges both take an inclusive end.
+    val lastIncludedVersion = effectiveSnapshotVersion - 1uL
+    val codec = RestoreCodec(models.associateBy { it.Meta.name })
+    withVerifiedRecordInventory {
+        currentCoroutineContext().ensureActive()
+        writer.begin(manifest)
+        for (model in models) {
+            verifyHistoryCoverage(model, lastIncludedVersion)
+            val tracksAllocations = model.hasLegacyIncrementingMapStorage()
+            scanWithEvidence(model, lastIncludedVersion, batchSize, filterSoftDeleted = false,
+                select = model.graph { emptyList() },
+                materialize = { value ->
+                    val history = readCompleteRecordHistory(model, value.key, lastIncludedVersion, maxHistoryVersionsPerRecord)
+                        ?: throw RequestException("Backup record ${value.key} is missing its history")
+                    val record = verifyBackupHistoryAtCutoff(model, history, lastIncludedVersion, maxHistoryVersionsPerRecord)
+                    if (record.changes.first().version != value.firstVersion) {
+                        throw RequestException("Backup record creation version differs from the scanned record")
+                    }
+                    val allocations = if (tracksAllocations) {
+                        requireNotNull(allocationSource).readHistoryAllocations(
+                            model, record.key, record.changes.first().version, lastIncludedVersion, maxHistoryVersionsPerRecord,
+                        )
+                    } else null
+                    record to allocations
+                },
+                encodeEvidence = { (record, allocations) ->
+                    codec.historyBackupEvidence(model.Meta.name, record, allocations.orEmpty())
+                },
+            ) { captured ->
+                val records = captured.map { it.first }
+                val allocations = buildMap {
+                    for ((record, evidence) in captured) if (evidence != null) put(record.key, evidence)
+                }
                 validateBackupRecords(model.Meta.name, records, effectiveSnapshotVersion)
-                writer.write(DataStoreBackupChunk(model.Meta.name, records))
+                writer.write(DataStoreBackupChunk(model.Meta.name, records, allocations))
             }
-            cursor = page.nextCursor ?: break
         }
     }
-
     writer.complete()
     return manifest
+}
+
+private suspend fun RestoreCodec.historyBackupEvidence(
+    modelName: String,
+    record: DataObjectVersionedChange<IsRootDataModel>,
+    allocations: HistoryBackupAllocations,
+): ByteArray {
+    val hasher = CryptographyProvider.Default.get(SHA256).hasher()
+    var digest = ByteArray(32)
+    // Serialize one revision at a time so a long history needs no second full copy.
+    for (revision in record.changes) {
+        currentCoroutineContext().ensureActive()
+        val bytes = encode(modelName, record.copy(changes = listOf(revision)), Int.MAX_VALUE)
+        digest = hasher.hash(combineToByteArray(digest, byteArrayOf(0), bytes))
+    }
+    for ((version, entries) in allocations.entries.sortedBy { it.key }) {
+        val fields = mutableListOf(digest, byteArrayOf(1), version.toByteArray(), entries.size.toVarBytes())
+        for ((reference, maximum) in entries.entries.sortedBy { it.key }) {
+            fields += reference.size.toVarBytes()
+            fields += reference.bytes
+            fields += maximum.size.toVarBytes()
+            fields += maximum.bytes
+        }
+        digest = hasher.hash(combineToByteArray(*fields.toTypedArray()))
+    }
+    return digest
 }
 
 /**
  * Restores versioned backup chunks through the normal replication path.
  *
  * By default the addressed models must be empty, avoiding accidental merges.
+ * Merging rejects a revision that would overwrite a different lifetime of a record key.
  * Restore validates input before replaying bounded requests in global version order. It uses
  * bounded serialized staging so every reader is consumed exactly once before replay.
- * Restore into an empty disposable store and publish it only after this function succeeds.
+ * Keep the target isolated from other writers and publish it only after this function succeeds.
  */
 suspend fun IsDataStore.restore(
     reader: DataStoreBackupReader,
@@ -185,7 +246,7 @@ suspend fun IsDataStore.restore(
         throw RequestException("Portable backup restore requires keepAllVersions")
     }
     val manifest = reader.manifest
-    if (manifest.formatVersion != DATA_STORE_BACKUP_FORMAT_VERSION) {
+    if (manifest.formatVersion !in 3u..DATA_STORE_BACKUP_FORMAT_VERSION) {
         throw RequestException("Unsupported backup format version ${manifest.formatVersion}")
     }
     if (!manifest.includesVersionHistory) {
@@ -214,34 +275,63 @@ suspend fun IsDataStore.restore(
         }
     }
 
+    if (manifest.formatVersion == 3u && models.values.any { it.hasLegacyIncrementingMapStorage() }) {
+        throw RequestException("History backup format 3 omits incrementing-map allocation evidence. Restore requires a format 4 backup.")
+    }
+
     val target = (this as? VersionedRestoreDataStore)?.takeIf { it.restoreCapabilities != null }
         ?: throw RequestException("This datastore does not support atomic version-group restore")
 
+    if (models.values.any { it.hasLegacyIncrementingMapStorage() } &&
+        (this as? HistoryBackupAllocationSource)?.supportsHistoryAllocations != true
+    ) throw RequestException("This datastore cannot restore versioned incrementing-map watermarks")
+
     if (requireEmpty) {
-        for ((name, model) in models) {
-            if (execute(model.scan(limit = 1u, filterSoftDeleted = false, allowTableScan = true)).values.isNotEmpty()) {
-                throw RequestException("Restore target model `$name` is not empty")
-            }
-        }
+        for (model in models.values) verifyEmptyRestoreTarget(model)
     }
 
     val codec = RestoreCodec(dataModelsById.values.associateBy { it.Meta.name })
     val staged = StagedBackupReader(codec, options)
+    val creationVerifier = (restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)
+        ?.takeIf { requireEmpty && it.supportsRestoreTargetCreation }
     var restored = 0uL
     reader.read { chunk ->
-        if (chunk.modelName !in models) {
-            throw RequestException("Backup chunk references undeclared model `${chunk.modelName}`")
-        }
+        currentCoroutineContext().ensureActive()
+        val model = models[chunk.modelName]
+            ?: throw RequestException("Backup chunk references undeclared model `${chunk.modelName}`")
         validateBackupRecords(chunk.modelName, chunk.records, manifest.snapshotVersion)
+        val expectedAllocationKeys = if (model.hasLegacyIncrementingMapStorage()) chunk.records.map { it.key }.toSet() else emptySet()
+        if (chunk.allocations.keys != expectedAllocationKeys) throw RequestException("Backup has incomplete or unexpected incrementing-map allocation records")
+        var stagedCount = 0
         for (record in chunk.records) {
-            staged.add(chunk.modelName, record)
-            restored++
+            staged.add(model, record, chunk.allocations[record.key].orEmpty(), manifest.snapshotVersion)
+            stagedCount++
+        }
+        restored += stagedCount.toULong()
+        if (!requireEmpty) {
+            verifyHistoryMergeLifetimes(model, staged.snapshotLastChunk(chunk.modelName, stagedCount))
+        } else if (creationVerifier != null) {
+            val stagedChunk = staged.snapshotLastChunk(chunk.modelName, stagedCount)
+            for (batch in stagedChunk.records.chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
+                creationVerifier.verifyRestoreTargetCreation(model, batch.associate { it.key to it.changes.first().version })
+            }
         }
     }
+    currentCoroutineContext().ensureActive()
     val groups = staged.orderedEvents().groupBy { it.version }.values.map { events ->
+        currentCoroutineContext().ensureActive()
         val byModel = events.groupBy { it.modelName }
         val updates = byModel.map { (name, records) ->
-            UpdateResponse(models.getValue(name), InitialChangesUpdate(manifest.snapshotVersion, records.map { it.record }))
+            val model = models.getValue(name)
+            val changes = records.map { it.record }
+            for (record in changes) {
+                val revision = record.changes.single().changes
+                if (ObjectCreate in revision) {
+                    val values = model.fromReplicationChanges(null, normalizeReplicationChanges(revision))
+                    validateBackupRecord(record.key, values)
+                }
+            }
+            UpdateResponse(model, InitialChangesUpdate(manifest.snapshotVersion, changes))
         }
         var upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
             byModel.entries.sumOf { (name, records) -> codec.replayByteUpperBound(name, records) }
@@ -256,15 +346,129 @@ suspend fun IsDataStore.restore(
                 size.toLong()
             }
         }
-        if (records > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS) || upperBound > byteLimit) {
+        val allocations = byModel.mapNotNull { (name, modelEvents) ->
+            val allocatedRecords = modelEvents.mapNotNull { event -> event.allocations?.let { event.record.key to it } }.toMap()
+            if (allocatedRecords.isEmpty()) null else models.getValue(name) to allocatedRecords
+        }.toMap()
+        val allocationBytes = allocations.values.sumOf { records ->
+            records.entries.sumOf { (key, allocation) -> historyRestoreAllocationBytes(key, allocation) }
+        }
+        if (records > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS) || upperBound + allocationBytes > byteLimit) {
             throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
         }
-        updates to upperBound
+        Triple(updates, upperBound, allocations)
     }
-    for ((group, upperBound) in groups) target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(group, upperBound))
+    for ((updates, upperBound, allocations) in groups) {
+        currentCoroutineContext().ensureActive()
+        target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(updates, upperBound).also {
+            it.setHistoryAllocations(allocations)
+        })
+    }
 
     return DataStoreRestoreResult(models.size, restored)
 }
+
+/** A stale archive is harmless, but a newer revision can only update its own record lifetime. */
+private suspend fun IsDataStore.verifyHistoryMergeLifetimes(model: IsRootDataModel, chunk: DataStoreBackupChunk) {
+    val identitiesOnly = model.graph { emptyList() }
+    val absenceVerifier = restoreTargetAbsenceVerifier
+    for (batch in chunk.records.chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
+        val sourceByKey = batch.associateBy { it.key }
+        val existing = execute(model.get(
+            *sourceByKey.keys.toTypedArray(), select = identitiesOnly, filterSoftDeleted = false,
+        ))
+        if (absenceVerifier != null && existing.values.size != sourceByKey.size) {
+            if (!absenceVerifier.supportsRestoreTargetAbsence) {
+                throw RequestException("Restore target cannot verify missing records before a history merge")
+            }
+            val found = existing.values.mapTo(HashSet()) { it.key }
+            val absent = sourceByKey.keys.filterNot(found::contains)
+            if (absenceVerifier is RestoreTargetCreationVerifier && absenceVerifier.supportsRestoreTargetCreation) {
+                absenceVerifier.verifyRestoreTargetCreation(model, absent.associateWith { sourceByKey.getValue(it).changes.first().version })
+            } else {
+                absenceVerifier.verifyRestoreTargetAbsence(model, absent)
+            }
+        }
+        for (record in existing.values) {
+            val archived = sourceByKey.getValue(record.key)
+            val allocations = chunk.allocations[record.key].orEmpty()
+            val lastVersion = maxOf(archived.changes.last().version, allocations.keys.maxOrNull() ?: 0uL)
+            val archivedCreationVersion = archived.changes.first().version
+            fun lifetimeConflict(): Nothing =
+                throw RequestException("History restore conflicts with another lifetime for `${model.Meta.name}` record ${record.key}")
+
+            if (archivedCreationVersion != record.firstVersion) {
+                // Only an archive entirely before the current lifetime can be skipped.
+                if (lastVersion < record.firstVersion) continue
+                lifetimeConflict()
+            }
+
+            // A projected read may omit the revisions of unselected fields.
+            val head = execute(model.get(record.key, filterSoftDeleted = false)).values.singleOrNull()
+            if (head == null || head.key != record.key || head.firstVersion != record.firstVersion) lifetimeConflict()
+            verifyOverlappingHistory(model, archived, allocations, head)
+        }
+    }
+}
+
+/** A newer head can supersede writes, but it cannot attest an earlier revision of the same lifetime. */
+private suspend fun IsDataStore.verifyOverlappingHistory(
+    model: IsRootDataModel,
+    archived: DataObjectVersionedChange<IsRootDataModel>,
+    allocations: HistoryBackupAllocations,
+    head: ValuesWithMetaData<IsRootDataModel>,
+) {
+    var expected: Values<IsRootDataModel>? = null
+    var deleted = false
+    for (revision in archived.changes) {
+        if (revision.version > head.lastVersion) break
+        val changes = normalizeReplicationChanges(revision.changes)
+        if (changes.isNotEmpty() || expected == null) {
+            val previous = expected
+            expected = model.fromReplicationChanges(null, if (previous == null) changes else previous.toChanges().toList() + changes)
+        }
+        changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.let { deleted = it.isDeleted }
+        val actual = if (revision.version == head.lastVersion) head else {
+            execute(model.get(head.key, toVersion = revision.version, filterSoftDeleted = false)).values.singleOrNull()
+        }
+        if (actual == null || actual.key != head.key || actual.firstVersion != head.firstVersion ||
+            actual.lastVersion != revision.version || actual.isDeleted != deleted ||
+            actual.values.storedHistoryCells() != expected.storedHistoryCells()) {
+            throw RequestException("History restore cannot verify revision ${revision.version} for `${model.Meta.name}` record ${head.key}")
+        }
+    }
+
+    val overlappingAllocations = allocations.filterKeys { it <= head.lastVersion }
+    if (overlappingAllocations.isNotEmpty()) {
+        val target = (this as HistoryBackupAllocationSource).readHistoryAllocations(
+            model, head.key, head.firstVersion, overlappingAllocations.keys.max(), UInt.MAX_VALUE,
+        )
+        if (overlappingAllocations.any { (version, maxima) -> target[version] != maxima }) {
+            throw RequestException("History restore conflicts with allocation history for `${model.Meta.name}` record ${head.key}")
+        }
+    }
+}
+
+/** Compare complete stored qualifiers independent of map iteration order and floating-point equality. */
+@Suppress("UNCHECKED_CAST")
+private fun Values<IsRootDataModel>.storedHistoryCells() = buildMap {
+    writeToStorage { type, qualifier, definition, value ->
+        val payload = when (type) {
+            StorageTypeEnum.Value -> Bytes(StorageTypeEnum.Value.castDefinition(definition).toStorageBytes(value))
+            StorageTypeEnum.TypeValue -> if (value is TypedValue<*, *>) {
+                val enum = value.type
+                val branch = StorageTypeEnum.TypeValue.castDefinition(definition).definition(enum) as IsSimpleValueDefinition<Any, *>
+                enum.index to Bytes(branch.toStorageBytes(value.value))
+            } else (value as TypeEnum<*>).index
+            else -> value
+        }
+        put(Bytes(qualifier), type to payload)
+    }
+}
+
+/** Compare two replay snapshots by persisted qualifiers and encoded values. */
+fun Values<IsRootDataModel>.hasSameHistoryBackupValues(other: Values<IsRootDataModel>): Boolean =
+    storedHistoryCells() == other.storedHistoryCells()
 
 private fun validateBackupRecords(
     modelName: String,
@@ -280,8 +484,11 @@ private fun validateBackupRecords(
         ) {
             throw RequestException("Backup record for `$modelName` has invalid creation history")
         }
-        if (record.changes.any { it.version >= snapshotVersion }) {
-            throw RequestException("Backup record for `$modelName` exceeds its snapshot version")
+        for (change in record.changes) {
+            requireSafeUpdateVersion(change.version)
+            if (change.version >= snapshotVersion) {
+                throw RequestException("Backup record for `$modelName` exceeds its snapshot version")
+            }
         }
         if (record.changes.zipWithNext().any { (previous, next) -> previous.version >= next.version }) {
             throw RequestException("Backup record for `$modelName` has unordered or duplicate versions")
@@ -289,105 +496,60 @@ private fun validateBackupRecords(
     }
 }
 
-private suspend fun IsDataStore.readCompleteChanges(
+/**
+ * Validate already-collected history against the requested inclusive cutoff, or the live head
+ * when [toVersion] is null. Preserve a newer watermark only when both snapshots agree.
+ */
+suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
     model: IsRootDataModel,
-    key: Key<IsRootDataModel>,
-    snapshotVersion: ULong,
-    maxHistoryVersions: UInt,
+    record: DataObjectVersionedChange<IsRootDataModel>,
+    toVersion: ULong?,
+    maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
 ): DataObjectVersionedChange<IsRootDataModel> {
-    val changesByVersion = mutableMapOf<ULong, VersionedChanges>()
-    var toVersion = snapshotVersion
-    val codec by lazy { RestoreCodec(dataModelsById.values.associateBy { it.Meta.name }) }
-
-    while (true) {
-        val response = execute(
-            model.getChanges(
-                key,
-                toVersion = toVersion,
-                maxVersions = BACKUP_HISTORY_PAGE_SIZE,
-                filterSoftDeleted = false,
-            )
-        )
-        val record = response.changes.firstOrNull() ?: break
-        if (response.changes.size != 1 || record.key != key) {
-            throw RequestException("Unexpected history identity for backup record")
-        }
-        if (record.changes.isEmpty()) break
-        if (record.changes.zipWithNext().any { (previous, next) -> previous.version >= next.version }) {
-            throw RequestException("Backup history response has unordered or duplicate versions")
-        }
-        if (record.changes.any { it.version > toVersion || it.version >= snapshotVersion }) {
-            throw RequestException("Backup history response exceeds its requested version boundary")
-        }
-        val nonCreationChanges = record.changes.filterNot { ObjectCreate in it.changes }
-        // Only the newest window is complete when the source limits each qualifier independently.
-        // Older sparse versions may be returned without the dense fields belonging to that version.
-        val oldestCompleteVersion = if (nonCreationChanges.size >= BACKUP_HISTORY_PAGE_SIZE.toInt()) {
-            nonCreationChanges[nonCreationChanges.size - BACKUP_HISTORY_PAGE_SIZE.toInt()].version
-        } else null
-        val previousSize = changesByVersion.size
-        record.changes.forEach { change ->
-            val isCreation = ObjectCreate in change.changes
-            if (!isCreation && oldestCompleteVersion != null && change.version < oldestCompleteVersion) return@forEach
-            val previous = changesByVersion[change.version]
-            if (previous != null && !isCreation) {
-                val before = codec.encode(model.Meta.name,
-                    DataObjectVersionedChange(key, changes = listOf(previous)), Int.MAX_VALUE)
-                val after = codec.encode(model.Meta.name,
-                    DataObjectVersionedChange(key, changes = listOf(change)), Int.MAX_VALUE)
-                if (!before.contentEquals(after)) {
-                    throw RequestException("Backup history changed between pages at version ${change.version}")
-                }
-            }
-            changesByVersion[change.version] = change
-            if (changesByVersion.size.toUInt() > maxHistoryVersions) {
-                throw RequestException(
-                    "Backup record history exceeds the configured limit of $maxHistoryVersions versions"
-                )
-            }
-        }
-        if (nonCreationChanges.size < BACKUP_HISTORY_PAGE_SIZE.toInt()) break
-
-        // Persistent engines cap history per qualifier. A sparse property's older
-        // change can coexist with a full page from another property, whose older
-        // versions are still hidden. Advance through only the newest complete
-        // page of distinct record versions, rather than skipping to that sparse row.
-        val oldestVersion = requireNotNull(oldestCompleteVersion)
-        if (oldestVersion >= toVersion && changesByVersion.size == previousSize) break
-        toVersion = oldestVersion
+    val creation = record.changes.firstOrNull()
+        ?.takeIf { ObjectCreate in it.changes }
+        ?: throw RequestException("Backup record is missing its creation history")
+    val latestArchivedVersion = record.changes.last().version
+    if (toVersion != null && latestArchivedVersion > toVersion) {
+        throw RequestException("Backup history exceeds its requested cutoff")
     }
 
-    val creationVersion = changesByVersion.values
-        .firstOrNull { ObjectCreate in it.changes }
-        ?.version
-    if (changesByVersion.values.count { ObjectCreate in it.changes } > 1) {
-        throw RequestException("Backup cannot represent hard-deleted and recreated records")
+    val key = record.key
+    // A live head is evidence only while it still belongs to this lifetime and cutoff.
+    val live = execute(model.get(key, filterSoftDeleted = false))
+    val matchingLive = live.values.singleOrNull()?.takeIf {
+        live.dataModel == model && it.key == key && it.firstVersion == creation.version &&
+            it.lastVersion >= latestArchivedVersion && (toVersion == null || it.lastVersion <= toVersion)
     }
-    if (creationVersion == null) {
-        throw RequestException("Backup record is missing its creation history")
-    } else {
-        val creation = execute(
-            model.get(
-                key,
-                toVersion = creationVersion,
-                filterSoftDeleted = false,
-            )
-        ).values.singleOrNull()
-            ?: throw RequestException("Could not read creation values for backup record")
-        if (creation.key != key || creation.firstVersion != creationVersion || creation.lastVersion != creationVersion) {
-            throw RequestException("Creation values do not match the backup history identity and version")
+    val snapshot = if (matchingLive == null && toVersion != null) {
+        val response = execute(model.get(key, toVersion = toVersion, filterSoftDeleted = false))
+        response.values.singleOrNull()?.takeIf {
+            response.dataModel == model && it.key == key && it.firstVersion == creation.version &&
+                it.lastVersion in latestArchivedVersion..toVersion
         }
-        changesByVersion[creationVersion] = VersionedChanges(
-            creationVersion,
-            buildList {
-                add(ObjectCreate)
-                addAll(creation.values.toChanges())
-                if (creation.isDeleted) add(ObjectSoftDeleteChange(true))
-            },
-        )
+    } else matchingLive
+    val head = snapshot ?: throw RequestException("Backup record does not match its history at the requested cutoff")
+    val changes = record.changes.flatMap { revision ->
+        currentCoroutineContext().ensureActive()
+        normalizeReplicationChanges(revision.changes)
     }
+    val isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted == true
+    val restoredCells = model.fromReplicationChanges(null, changes).storedHistoryCells()
+    if (isDeleted != head.isDeleted || restoredCells != head.values.storedHistoryCells()) {
+        throw RequestException("Backup history does not reproduce the record at the requested cutoff")
+    }
+    if (head.lastVersion == latestArchivedVersion) return record
 
-    return DataObjectVersionedChange(key = key, changes = changesByVersion.values.sortedBy { it.version })
+    // A replicated no-op can advance the head without leaving a change row.
+    val response = execute(model.get(key, toVersion = latestArchivedVersion, filterSoftDeleted = false))
+    val archived = response.values.singleOrNull()
+    if (response.dataModel != model || archived == null || archived.key != key ||
+        archived.firstVersion != head.firstVersion || archived.lastVersion != latestArchivedVersion ||
+        archived.isDeleted != isDeleted || archived.values.storedHistoryCells() != restoredCells) {
+        throw RequestException("Backup history is missing a revision required for the requested cutoff")
+    }
+    if (record.changes.size.toUInt() >= maxHistoryVersions) {
+        throw RequestException("Backup record history exceeds the configured limit of $maxHistoryVersions versions")
+    }
+    return record.copy(changes = record.changes + VersionedChanges(head.lastVersion, emptyList()))
 }
-
-private const val BACKUP_HISTORY_PAGE_SIZE = 1000u

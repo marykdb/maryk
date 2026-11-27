@@ -57,7 +57,7 @@ class LegacyNormalize(
                     keepAsValues = true,
                 ),
             ),
-            toSerializable = { value, _ -> value?.let { TypedValue(it.indexKeyPartType, it) } },
+            toSerializable = { value, _ -> value?.let { TypedValue(it.descriptorKeyPartType, it) } },
             fromSerializable = { it?.toStringIndexablePropertyReference() },
         )
 

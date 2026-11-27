@@ -16,4 +16,5 @@ internal class FoundationDBBulkAddContext(val owner: FoundationDBDataStore) :
 internal data class FoundationDBInitialAddState(
     val existing: ByteArray?,
     val tombstoneVersion: ULong?,
+    val hasPrimaryRows: Boolean,
 )

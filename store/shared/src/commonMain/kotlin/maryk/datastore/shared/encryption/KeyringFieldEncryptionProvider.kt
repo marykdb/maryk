@@ -11,12 +11,31 @@ import kotlin.text.CharacterCodingException
  * values use contextual MKE2 encryption, [legacyProvider] must also implement
  * [ContextualFieldEncryptionProvider].
  */
-class KeyringFieldEncryptionProvider(
+class KeyringFieldEncryptionProvider private constructor(
     val activeKeyId: String,
     providers: Map<String, FieldEncryptionProvider>,
-    private val legacyProvider: FieldEncryptionProvider? = providers[activeKeyId],
-    tokenReadKeyIds: List<String> = providers.keys.toList(),
+    private val legacyProvider: FieldEncryptionProvider?,
+    tokenReadKeyIds: List<String>,
+    private val stableTokenProvider: SensitiveIndexTokenProvider?,
 ) : ContextualFieldEncryptionProvider, SensitiveIndexTokenProvider {
+    constructor(
+        activeKeyId: String,
+        providers: Map<String, FieldEncryptionProvider>,
+        legacyProvider: FieldEncryptionProvider? = providers[activeKeyId],
+        tokenReadKeyIds: List<String> = providers.keys.toList(),
+    ) : this(activeKeyId, providers, legacyProvider, tokenReadKeyIds, null)
+
+    /**
+     * Rotates field encryption independently of lookup tokens. Use the same token provider
+     * across all writers and rotations of [activeKeyId].
+     */
+    constructor(
+        tokenProvider: SensitiveIndexTokenProvider,
+        activeKeyId: String,
+        providers: Map<String, FieldEncryptionProvider>,
+        legacyProvider: FieldEncryptionProvider? = providers[activeKeyId],
+    ) : this(activeKeyId, providers, legacyProvider, emptyList(), tokenProvider)
+
     private val providers = providers.toMap()
     private val tokenReadKeyIds = tokenReadKeyIds.toList()
 
@@ -30,7 +49,7 @@ class KeyringFieldEncryptionProvider(
                 "Key ids must encode to 1..$MAX_KEY_ID_BYTES bytes"
             }
         }
-        require(this.tokenReadKeyIds.isNotEmpty()) { "tokenReadKeyIds cannot be empty" }
+        require(stableTokenProvider != null || this.tokenReadKeyIds.isNotEmpty()) { "tokenReadKeyIds cannot be empty" }
         require(this.tokenReadKeyIds.all(this.providers::containsKey)) { "Every token read key must be registered" }
     }
 
@@ -147,17 +166,18 @@ class KeyringFieldEncryptionProvider(
         value: ByteArray,
         offset: Int,
         length: Int,
-    ): List<ByteArray> = buildList {
-        (listOf(activeKeyId) + tokenReadKeyIds).distinct().forEach { keyId ->
-            val provider = providers.getValue(keyId) as? SensitiveIndexTokenProvider
-                ?: throw IllegalStateException("Provider for token key `$keyId` does not derive deterministic tokens")
-            val token = provider.deriveDeterministicToken(modelId, reference, value, offset, length)
-            if (none(token::contentEquals)) add(token)
+    ): List<ByteArray> = stableTokenProvider?.deriveDeterministicTokenCandidates(modelId, reference, value, offset, length)
+        ?: buildList {
+            (listOf(activeKeyId) + tokenReadKeyIds).distinct().forEach { keyId ->
+                val provider = providers.getValue(keyId) as? SensitiveIndexTokenProvider
+                    ?: throw IllegalStateException("Provider for token key `$keyId` does not derive deterministic tokens")
+                val token = provider.deriveDeterministicToken(modelId, reference, value, offset, length)
+                if (none(token::contentEquals)) add(token)
+            }
         }
-    }
 
     private fun activeTokenProvider(): SensitiveIndexTokenProvider =
-        providers.getValue(activeKeyId) as? SensitiveIndexTokenProvider
+        stableTokenProvider ?: providers.getValue(activeKeyId) as? SensitiveIndexTokenProvider
             ?: throw IllegalStateException("Active provider does not derive deterministic tokens")
 
     private fun decodeKeyId(value: ByteArray, start: Int, end: Int): String? = try {

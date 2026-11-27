@@ -88,12 +88,15 @@ data class ListChange internal constructor(
                             null -> mutableListOf()
                             else -> throw RequestException("Unsupported value type: $newValue for ref: $currentRef")
                         }
-                        listValueChanges.deleteValues?.forEach { list.remove(it) }
+                        listValueChanges.removeFrom(list)
+                        val itemDefinition = (listValueChanges.reference.comparablePropertyDefinition as IsListDefinition<*, *>).valueDefinition
                         listValueChanges.addValuesAtIndex?.forEach { (index, value) ->
-                            list.add(index.toListIndex(), mutableValueCreator(value, preserveValues = true) ?: value)
+                            val stored = itemDefinition.withStoredValues(value)
+                            list.add(index.toListIndex(), mutableValueCreator(stored, preserveValues = true) ?: stored)
                         }
                         listValueChanges.addValuesToEnd?.forEach { value ->
-                            list.add(mutableValueCreator(value, preserveValues = true) ?: value)
+                            val stored = itemDefinition.withStoredValues(value)
+                            list.add(mutableValueCreator(stored, preserveValues = true) ?: stored)
                         }
                         if (newValue == null && list.isNotEmpty()) list else null
                     } else {

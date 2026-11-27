@@ -10,6 +10,9 @@ import java.time.ZoneOffset
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import maryk.core.properties.exceptions.OutOfRangeException
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Decimal
 import maryk.core.properties.types.GeoPoint
@@ -26,11 +29,16 @@ import maryk.core.properties.types.numeric.UInt8
 import maryk.core.properties.types.numeric.UInt16
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.lib.exceptions.ParseException
 import maryk.test.models.Option
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestValueObject
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 
 /** JDK encoders and arbitrary-width integer arithmetic are independent codec oracles. */
 class ScalarStorageDifferentialTest {
@@ -70,6 +78,40 @@ class ScalarStorageDifferentialTest {
             }
             assertContentEquals(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(double).array(), NumberDefinition(type = Float64).toTransportByteArray(double))
             assertContentEquals(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(float).array(), NumberDefinition(type = Float32).toTransportByteArray(float))
+        }
+    }
+
+    @Test
+    fun dateStorageAndTransportRespectTheSignedEpochDayWidth() {
+        val definition = DateDefinition()
+        for (day in listOf(Int.MIN_VALUE, Int.MAX_VALUE)) {
+            val date = LocalDate.fromEpochDays(day)
+            definition.validateWithRef(null, date) { null }
+            val storage = definition.toStorageBytes(date).iterator()
+            assertEquals(date, definition.readStorageBytes(4, storage::nextByte))
+            val transport = definition.toTransportByteArray(date)
+            assertEquals(date, definition.readTransportBytes(transport.size, transport.iterator()::nextByte))
+        }
+        for (day in listOf(Int.MIN_VALUE.toLong() - 1, Int.MAX_VALUE.toLong() + 1)) {
+            val date = LocalDate.fromEpochDays(day)
+            assertFailsWith<OutOfRangeException> { definition.validateWithRef(null, date) { null } }
+            assertFailsWith<ParseException> { definition.toStorageBytes(date) }
+            assertFailsWith<ParseException> { definition.toTransportByteArray(date) }
+        }
+    }
+
+    @Test
+    fun millisecondDateTimeTransportRejectsSaturationWhileStorageRetainsTheFullValue() {
+        val definition = DateTimeDefinition(precision = TimePrecision.MILLIS)
+        for ((endpoint, step) in listOf(Long.MIN_VALUE to -1, Long.MAX_VALUE to 1)) {
+            val instant = Instant.fromEpochMilliseconds(endpoint)
+            val boundary = instant.toLocalDateTime(TimeZone.UTC)
+            val transport = definition.toTransportByteArray(boundary)
+            assertEquals(boundary, definition.readTransportBytes(transport.size, transport.iterator()::nextByte))
+
+            val outside = (instant + step.milliseconds).toLocalDateTime(TimeZone.UTC)
+            assertFailsWith<ParseException> { definition.toTransportByteArray(outside) }
+            assertEquals(outside, definition.fromStorageBytes(definition.toStorageBytes(outside)))
         }
     }
 

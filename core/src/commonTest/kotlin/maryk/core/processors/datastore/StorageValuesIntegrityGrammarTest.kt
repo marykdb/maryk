@@ -2,6 +2,8 @@ package maryk.core.processors.datastore
 
 import maryk.checkJsonConversion
 import maryk.checkYamlConversion
+import maryk.core.exceptions.StorageException
+import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.models.RootDataModel
 import maryk.core.models.fromChanges
 import maryk.core.models.graph
@@ -22,7 +24,11 @@ import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.multiType
 import maryk.core.properties.graph.RootPropRefGraph
+import maryk.core.properties.graph.get
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.references.ReferenceType
+import maryk.core.properties.references.decodeStorageIndex
+import maryk.core.properties.references.dsl.at
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.invoke
@@ -43,6 +49,7 @@ import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.core.values.Values
 import maryk.core.yaml.MarykYamlReader
 import maryk.lib.exceptions.ParseException
+import maryk.lib.extensions.compare.matchesRangePart
 import maryk.test.models.EmbeddedMarykModel
 import maryk.test.models.MarykTypeEnum
 import maryk.test.models.SimpleMarykTypeEnum.S1
@@ -72,6 +79,111 @@ private object IntegrityGrammarModel : RootDataModel<IntegrityGrammarModel>() {
 
 /** A bounded grammar, deliberately shared by transport, storage, references and creation replay. */
 class StorageValuesIntegrityGrammarTest {
+    @Test
+    fun storedQualifierTagsRequireTheirCanonicalWidth() {
+        val boundaries = listOf(0u, 15u, 16u, 2047u, 2048u, 262143u, 262144u,
+            33554431u, 33554432u, UInt.MAX_VALUE)
+        for (type in ReferenceType.entries) {
+            for (index in boundaries) {
+                val bytes = buildList { index.writeVarIntWithExtraInfo(type.value, ::add) }.toByteArray()
+                val input = bytes + 0x55.toByte()
+                var offset = 0
+                assertEquals(index to type, decodeStorageIndex({ input[offset++] }, ::Pair))
+                assertEquals(bytes.size, offset)
+                val last = bytes.last()
+                bytes[bytes.lastIndex] = (last.toInt() or 0x80).toByte()
+                offset = 0
+                assertFailsWith<ParseException> { decodeStorageIndex({ bytes[offset++] }, ::Pair) }
+                offset = 0
+                assertFailsWith<ParseException> { decodeStorageIndex({ (bytes + 0.toByte())[offset++] }, ::Pair) }
+            }
+        }
+    }
+
+    @Test
+    fun overlongNamedAndTypedTagsCannotAliasStoredValues() {
+        val values = IntegrityGrammarModel.create(setDefaults = false) {
+            embedded with { value with "stored" }
+            typed with MarykTypeEnum.T3(EmbeddedMarykModel.create(setDefaults = false) { value with "typed" })
+        }
+        val canonical = rows(values)
+        val typedRoot = IntegrityGrammarModel.typed.ref().toStorageByteArray()
+        val embeddedRoot = IntegrityGrammarModel.embedded.ref().toStorageByteArray()
+        val typedChild = canonical.indexOfFirst {
+            it.qualifier.size > typedRoot.size && it.qualifier.copyOf(typedRoot.size).contentEquals(typedRoot)
+        }
+        val embedded = canonical.indexOfFirst { it.qualifier.contentEquals(embeddedRoot) }
+        for ((rowIndex, offset) in listOf(embedded to 0, typedChild to typedRoot.size)) {
+            val row = canonical[rowIndex]
+            val overlong = row.qualifier.copyOfRange(0, offset) +
+                (row.qualifier[offset].toInt() or 0x80).toByte() + 0.toByte() +
+                row.qualifier.copyOfRange(offset + 1, row.qualifier.size)
+            val corrupted = canonical.toMutableList().also { it[rowIndex] = row.copy(qualifier = overlong) }
+            assertFailsWith<ParseException> { read(corrupted) }
+            assertFailsWith<ParseException> { deltaHistory(corrupted) }
+            var position = 0
+            assertFailsWith<ParseException> {
+                IntegrityGrammarModel.getPropertyReferenceByStorageBytes(overlong.size, { overlong[position++] })
+            }
+        }
+    }
+
+    @Test
+    fun completeSelectedCollectionsCheckTheirOwnCounts() {
+        val model = IntegrityGrammarModel
+        val values = model.create(setDefaults = false) {
+            lists with mapOf("damaged" to listOf("kept", "removed"), "intact" to listOf("visible"))
+        }
+        val missing = model.ref { lists.at("damaged") { this at 1u } }.toStorageByteArray()
+        val stored = rows(values).filterNot { it.qualifier.matchesRangePart(0, missing) }
+
+        assertFailsWith<StorageException> { read(stored, model.graph { listOf(lists) }) }
+        assertFailsWith<StorageException> { read(stored, model.graph { listOf(lists["damaged"]) }) }
+        val projected = read(stored, model.graph { listOf(lists["intact"]) })
+        assertEquals(mapOf("intact" to listOf("visible")), projected { lists })
+    }
+
+    @Test
+    fun liveNestedListItemsRequireTheirParentCount() {
+        val model = IntegrityGrammarModel
+        val source = model.create(setDefaults = false) {
+            lists with mapOf("orphan" to listOf("first", "last"), "intact" to listOf("other"))
+        }
+        val missing = model.ref { lists at "orphan" }.toStorageByteArray()
+        val stored = rows(source).filterNot { it.qualifier.contentEquals(missing) }
+        assertFailsWith<StorageException> { read(stored, model.graph { listOf(lists["orphan"]) }) }
+        val intact = read(stored, model.graph { listOf(lists["intact"]) })
+        assertEquals(mapOf("intact" to listOf("other")), intact { lists })
+    }
+
+    @Test
+    fun embeddedBranchesRequireTheirStoredExistenceMarkers() {
+        val model = IntegrityGrammarModel
+        val leaf = EmbeddedMarykModel.create(setDefaults = false) { value with "stored child" }
+        val source = model.create(setDefaults = false) {
+            embedded with leaf
+            embeddedList with listOf(leaf)
+            embeddedMap with mapOf("first" to leaf)
+            typed with MarykTypeEnum.T3(leaf)
+        }
+        val canonical = rows(source)
+        assertEquals(source, read(canonical))
+        val markers = canonical.filter { it.value == Unit }
+        assertEquals(4, markers.size)
+        for (marker in markers) {
+            assertFailsWith<StorageException>(marker.qualifier.toHexString()) {
+                read(canonical - marker)
+            }
+        }
+
+        val projected = model.graph { listOf(typed) }
+        val root = markers.single { it.qualifier.contentEquals(model.embedded.ref().toStorageByteArray()) }
+        val intact = read(canonical - root, projected)
+        assertEquals(source { typed }, intact { typed })
+        val removed = read(canonical.map { if (it == root) it.copy(value = null) else it })
+        assertNull(removed { embedded })
+    }
+
     private fun embeddedCases(): List<Values<EmbeddedMarykModel>> {
         val empty = EmbeddedMarykModel.create(setDefaults = false) {}
         return listOf(

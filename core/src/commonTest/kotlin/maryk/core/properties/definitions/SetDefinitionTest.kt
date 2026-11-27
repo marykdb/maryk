@@ -25,6 +25,17 @@ import kotlin.test.assertTrue
 import kotlin.test.expect
 
 internal class SetDefinitionTest {
+    @Test
+    fun legacyUniqueFloatingMemberIdentityRequiresMigration() {
+        val current = SetDefinition(valueDefinition = NumberDefinition(type = Float64, unique = true))
+        val json = checkJsonConversion(current, SetDefinition.Model)
+        val legacyJson = json.replace(Regex(",\\s*\"canonicalUniqueMembers\"\\s*:\\s*true"), "")
+        val legacy = SetDefinition.Model.Serializer.readJson(JsonReader(legacyJson)).toDataObject()
+        assertTrue(current.canonicalUniqueMembers)
+        assertFalse(legacy.canonicalUniqueMembers)
+        assertFalse(current.compatibleWith(legacy))
+    }
+
     private val subDef = StringDefinition(
         regEx = "T.*"
     )

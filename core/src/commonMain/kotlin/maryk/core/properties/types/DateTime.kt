@@ -1,5 +1,6 @@
 package maryk.core.properties.types
 
+import kotlinx.datetime.DateTimeArithmeticException
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -12,6 +13,7 @@ import maryk.core.properties.definitions.DateTimeDefinition
 import maryk.core.properties.types.TimePrecision.MILLIS
 import maryk.core.properties.types.TimePrecision.NANOS
 import maryk.core.properties.types.TimePrecision.SECONDS
+import maryk.lib.exceptions.ParseException
 import kotlin.time.Instant
 
 fun LocalDateTime.writeBytes(precision: TimePrecision, writer: (byte: Byte) -> Unit) {
@@ -38,7 +40,7 @@ fun DateTimeDefinition.Companion.byteSize(precision: TimePrecision) = when (prec
 }
 
 fun LocalDateTime.Companion.fromByteReader(length: Int, reader: () -> Byte) = when (length) {
-    7 -> Instant.fromEpochSeconds(
+    7 -> localDateTimeFromEpochSeconds(
         initLong(reader, 7)
     )
     9 -> {
@@ -47,7 +49,7 @@ fun LocalDateTime.Companion.fromByteReader(length: Int, reader: () -> Byte) = wh
         require(milliseconds in 0..999) {
             "Invalid millisecond fraction for DateTime conversion: $milliseconds"
         }
-        Instant.fromEpochSeconds(epochSeconds, milliseconds * 1000000)
+        localDateTimeFromEpochSeconds(epochSeconds, milliseconds * 1000000)
     }
     11 -> {
         val epochSeconds = initLong(reader, 7)
@@ -55,8 +57,22 @@ fun LocalDateTime.Companion.fromByteReader(length: Int, reader: () -> Byte) = wh
         require(nanosecond <= 999_999_999u) {
             "Invalid nanosecond fraction for DateTime conversion: $nanosecond"
         }
-        Instant.fromEpochSeconds(epochSeconds, nanosecond.toInt())
+        localDateTimeFromEpochSeconds(epochSeconds, nanosecond.toInt())
     }
     else ->
         throw IllegalArgumentException("Invalid length for bytes for DateTime conversion: $length")
-}.toLocalDateTime(TimeZone.UTC)
+}
+
+
+/** The instant constructor can saturate seconds that the platform cannot represent. */
+internal fun localDateTimeFromEpochSeconds(seconds: Long, nanos: Int = 0): LocalDateTime {
+    val instant = Instant.fromEpochSeconds(seconds, nanos)
+    if (instant.epochSeconds != seconds || instant.nanosecondsOfSecond != nanos) {
+        throw ParseException("DateTime exceeds the supported epoch range")
+    }
+    return try {
+        instant.toLocalDateTime(TimeZone.UTC)
+    } catch (cause: DateTimeArithmeticException) {
+        throw ParseException("DateTime exceeds the supported calendar range", cause)
+    }
+}

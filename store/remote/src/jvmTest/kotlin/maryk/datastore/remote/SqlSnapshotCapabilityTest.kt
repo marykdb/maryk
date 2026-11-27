@@ -1,6 +1,7 @@
 package maryk.datastore.remote
 
-import java.net.ServerSocket
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
 import kotlinx.coroutines.flow.toList
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
@@ -18,9 +19,10 @@ class SqlSnapshotCapabilityTest {
         for (hasProvider in listOf(false, true)) {
             val store = InMemoryDataStore.open(dataModelsById = sqlConformanceModels, keepAllVersions = true)
             val backend = if (hasProvider) store else object : IsDataStore by store {}
-            val port = ServerSocket(0).use { it.localPort }
-            val server = RemoteStoreServer(backend).start("127.0.0.1", port, wait = false)
+            val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) { remoteStoreModule(backend) }
             try {
+                server.start(wait = false)
+                val port = server.engine.resolvedConnectors().single().port
                 val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
                 try {
                     val sql = MarykSql.create(remote, options = SqlOptions(allowTableScan = true))

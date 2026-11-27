@@ -4,6 +4,7 @@ import maryk.core.clock.HLC
 import maryk.core.extensions.bytes.invert
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
+import maryk.core.properties.types.Bytes
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
@@ -15,19 +16,28 @@ import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.Transaction
+import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.deleteCurrentUniqueIndexEntryForKeyByScan
 import maryk.datastore.rocksdb.processors.helpers.deleteIndexValue
+import maryk.datastore.rocksdb.processors.helpers.HistoricUniqueRelease
+import maryk.datastore.rocksdb.processors.helpers.historicUniquePrefix
+import maryk.datastore.rocksdb.processors.helpers.isHistoricUniqueOwner
 import maryk.datastore.rocksdb.processors.helpers.deleteUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.getLastVersion
+import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.recordUnretainedWrite
 import maryk.datastore.rocksdb.processors.helpers.requireVersionedValueSize
 import maryk.datastore.rocksdb.processors.helpers.setLatestVersion
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.rocksdb.withTransaction
+import maryk.datastore.shared.checkRecordDirectory
+import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
 import maryk.datastore.shared.currentAtomicContext
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
+import maryk.datastore.shared.incrementingMapHistoryPrefix
 import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.updates.Update.Deletion
@@ -36,6 +46,8 @@ import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
 import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.rocksDBNotFound
+import kotlin.uuid.Uuid
+import maryk.datastore.shared.updateHistoryLifetimeKey
 
 internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
     dataModel: DM,
@@ -51,32 +63,32 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
 ): IsDeleteResponseStatus<DM> = try {
     val reader = currentAtomicContext(this)?.transaction as? Transaction ?: DBAccessor(this)
     val mayExist = reader is Transaction || db.keyMayExist(columnFamilies.keys, key.bytes, null)
+    val history = historicStoreIndexValuesWalker?.columnFamilies
 
-    val exists = if (mayExist) {
+    val creationVersion = if (mayExist) {
         val valueLength = reader.get(columnFamilies.keys, defaultReadOptions, key.bytes, recyclableByteArray)
-        recyclableByteArray.readVersionBytesIfExact(valueLength) != null
-    } else false
+        recyclableByteArray.readVersionBytesIfExact(valueLength)
+    } else null
 
+    checkRecordDirectory(key.bytes, creationVersion != null, { hasPrimaryRecordRows(reader, columnFamilies, key.bytes) }) {
+        return ServerFail(it)
+    }
+
+    val replayCurrentVersion = if (ignoreIfVersionNotNewer && creationVersion != null) {
+        getLastVersion(reader, columnFamilies, defaultReadOptions, key, creationVersion)
+    } else null
     if (ignoreIfVersionNotNewer) {
-        val currentVersion = if (exists) {
-            getLastVersion(reader, columnFamilies, defaultReadOptions, key)
-        } else null
-        val tombstoneVersion = reader.get(
-            columnFamilies.replicationTombstones,
-            defaultReadOptions,
-            key.bytes,
-        )?.readVersionBytesIfExact()
-        val lastAppliedVersion = listOfNotNull(currentVersion, tombstoneVersion).maxOrNull()
+        val lastAppliedVersion = replayCurrentVersion
+            ?: reader.get(columnFamilies.replicationTombstones, defaultReadOptions, key.bytes)?.readReplicationTombstoneVersion()
         if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
             return DeleteSuccess(lastAppliedVersion)
         }
-        if (!exists && hardDelete) {
+        if (creationVersion == null && hardDelete) {
             withTransaction { transaction ->
                 val versionBytes = HLC.toStorageBytes(version)
                 transaction.put(columnFamilies.replicationTombstones, key.bytes, versionBytes)
-                columnFamilies.updateHistory?.let {
-                    transaction.put(it, version.timestamp.toReversedVersionBytes() + key.bytes, byteArrayOf(1))
-                }
+                recordUnretainedWrite(transaction, columnFamilies)
+                transaction.recordHardDelete(columnFamilies, version.timestamp, key.bytes)
                 transaction.commit()
             }
             emitUpdate(Deletion(dataModel, key, version.timestamp, true))
@@ -85,13 +97,12 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
     }
 
     when {
-        exists -> {
+        creationVersion != null -> {
             val status: IsDeleteResponseStatus<DM> = withTransaction { transaction ->
-                if (lastVersion != null) {
-                    val currentVersion = getLastVersion(transaction, columnFamilies, defaultReadOptions, key)
-                    if (currentVersion != lastVersion) {
-                        return@withTransaction ValidationFail<DM>(InvalidValueException(null, "Expected version $lastVersion, found $currentVersion"))
-                    }
+                val currentVersion = replayCurrentVersion
+                    ?: getLastVersion(transaction, columnFamilies, defaultReadOptions, key, creationVersion)
+                if (lastVersion != null && currentVersion != lastVersion) {
+                    return@withTransaction ValidationFail<DM>(InvalidValueException(null, "Expected version $lastVersion, found $currentVersion"))
                 }
                 // Create version bytes
                 val versionBytes = HLC.toStorageBytes(version)
@@ -151,7 +162,6 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                                     uniqueValue.size,
                                     versionBytes,
                                     hardDelete,
-                                    key.bytes
                                 )
                             }
                         }
@@ -169,12 +179,12 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                     }
 
                     // Delete it from history if it is a hard delete
-                    if (hardDelete && columnFamilies is HistoricTableColumnFamilies) {
+                    if (history != null) {
                         hardDeleteHistoricalUniqueValues(
                             this,
                             dbIndex,
                             transaction,
-                            columnFamilies,
+                            history,
                             defaultReadOptions,
                             referenceAndKey,
                             reference,
@@ -202,30 +212,31 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                             )
                         }
 
-                        // Delete all historic values if historicStoreIndexValuesWalker was set
-                        // This is only the case with hard deletes
-                        historicStoreIndexValuesWalker?.walkHistoricalValuesForIndexKeys(
-                            key.bytes,
-                            transaction,
-                            indexable
-                        ) { historicReference ->
-                            transaction.delete(
-                                historicStoreIndexValuesWalker.columnFamilies.historic.index,
-                                historicReference
-                            )
+                        historicStoreIndexValuesWalker?.let { walker ->
+                            val erasedHistory = mutableSetOf<Bytes>()
+                            walker.walkHistoricalValuesForIndexKeys(key.bytes, transaction, indexable) { historicReference ->
+                                // The value and record key identify every version, including removal markers.
+                                val prefix = historicReference.copyOf(historicReference.size - VERSION_BYTE_SIZE)
+                                if (erasedHistory.add(Bytes(prefix))) {
+                                    transaction.deletePrefix(walker.columnFamilies.historic.index,
+                                        prefix, exactKeySize = historicReference.size)
+                                }
+                            }
                         }
                     }
                 }
 
                 if (hardDelete) {
+                    transaction.put(columnFamilies.model, UpdateHistoryErasureRevisionKey.bytes, Uuid.random().toByteArray())
+                    transaction.delete(columnFamilies.model, updateHistoryLifetimeKey(key.bytes))
                     transaction.put(columnFamilies.replicationTombstones, key.bytes, versionBytes)
+                    recordUnretainedWrite(transaction, columnFamilies)
                     transaction.deletePrefix(columnFamilies.model, incrementingMapWatermarkPrefix(columnFamilies.modelId, key.bytes))
+                    transaction.deletePrefix(columnFamilies.model, incrementingMapHistoryPrefix(columnFamilies.modelId, key.bytes))
                     transaction.delete(columnFamilies.model, legacyIncrementingMapProofKey(columnFamilies.modelId, key.bytes))
                     transaction.delete(columnFamilies.keys, key.bytes)
                     transaction.deletePrefix(columnFamilies.table, key.bytes)
-                    if (columnFamilies is HistoricTableColumnFamilies) {
-                        transaction.deletePrefix(columnFamilies.historic.table, key.bytes)
-                    }
+                    history?.let { transaction.deletePrefix(it.historic.table, key.bytes) }
                 } else {
                     setLatestVersion(transaction, columnFamilies, key, versionBytes)
 
@@ -249,8 +260,10 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                     }
 
                 }
-                columnFamilies.updateHistory?.let {
-                    transaction.put(it, version.timestamp.toReversedVersionBytes() + key.bytes, if (hardDelete) byteArrayOf(1) else EMPTY_ARRAY)
+                if (hardDelete) {
+                    transaction.recordHardDelete(columnFamilies, version.timestamp, key.bytes)
+                } else columnFamilies.updateHistory?.let {
+                    transaction.put(it, version.timestamp.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
                 }
                 transaction.commit()
                 DeleteSuccess(version.timestamp)
@@ -271,6 +284,16 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
 } catch (e: Throwable) {
     e.rethrowIfFatal()
     ServerFail(e.toString(), e)
+}
+
+internal fun Transaction.recordHardDelete(families: TableColumnFamilies, version: ULong, key: ByteArray, repair: Boolean = false) {
+    val historyKey = version.toReversedVersionBytes() + key
+    val updateHistory = families.updateHistory
+    val table = updateHistory ?: if (families is HistoricTableColumnFamilies) families.model else return
+    val row = if (updateHistory == null) modelPendingHistoryDeletePrefix + historyKey else historyKey
+    if (!repair || get(table, rocksDBDataStore.defaultReadOptions, row)?.singleOrNull() != 1.toByte()) {
+        put(table, row, byteArrayOf(1))
+    }
 }
 
 /** Take care of hard deleting the historical unique values */
@@ -299,7 +322,7 @@ private fun hardDeleteHistoricalUniqueValues(
                         transaction,
                         columnFamilies,
                         readOptions,
-                        reference + uniqueValue,
+                        historicUniquePrefix(reference, uniqueValue),
                         key,
                     )
                 }
@@ -321,12 +344,28 @@ private fun deleteHistoricUniqueEntriesForKey(
 ) {
     transaction.getIterator(readOptions, columnFamilies.historic.unique).use { iterator ->
         iterator.seek(uniqueReference)
+        val releases = mutableListOf<ByteArray>()
+        var removedClaim: ByteArray? = null
         while (iterator.isValid()) {
             val historicReference = iterator.key()
             if (!historicReference.matchesRangePart(0, uniqueReference)) break
 
-            if (iterator.value().contentEquals(key)) {
-                transaction.delete(columnFamilies.historic.unique, historicReference)
+            val event = iterator.value()
+            if (event.contentEquals(HistoricUniqueRelease)) {
+                releases.add(historicReference)
+                removedClaim = null
+            } else {
+                if (event.isHistoricUniqueOwner(key)) {
+                    transaction.delete(columnFamilies.historic.unique, historicReference)
+                    releases.forEach { transaction.delete(columnFamilies.historic.unique, it) }
+                    removedClaim = historicReference
+                } else {
+                    // A transfer stores one claim for the new owner. Keep the old owner's
+                    // interval closed when purging the new owner's record history.
+                    removedClaim?.let { transaction.put(columnFamilies.historic.unique, it, HistoricUniqueRelease) }
+                    removedClaim = null
+                }
+                releases.clear()
             }
             iterator.next()
         }

@@ -33,6 +33,7 @@ internal fun readAtomicReceipt(transaction: Transaction, prefix: ByteArray, id: 
 }
 
 internal fun writeAtomicReceipt(transaction: Transaction, prefix: ByteArray, id: String, receipt: ByteArray) {
+    if (receipt.isEmpty() || receipt.size > maxReceiptBytes) throw StorageException("Invalid atomic receipt length")
     // Manifest, chunks, data and history are committed in the same native transaction.
     for (offset in receipt.indices step RECEIPT_CHUNK_BYTES) {
         transaction.set(prefix + Tuple.from(id, (offset / RECEIPT_CHUNK_BYTES).toLong()).pack(),

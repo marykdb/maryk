@@ -34,7 +34,7 @@ class EmbeddedObjectPropertyRef<
             ?: throw DefNotFoundException("Embedded Definition with $name not found")
 
     override fun getEmbeddedRef(reader: () -> Byte, context: IsPropertyContext?) =
-        this.propertyDefinition.resolveReference(reader, parentReference)
+        this.propertyDefinition.resolveReference(reader, this)
 
     override fun getEmbeddedStorageRef(
         reader: () -> Byte,
@@ -42,7 +42,7 @@ class EmbeddedObjectPropertyRef<
         referenceType: ReferenceType,
         isDoneReading: () -> Boolean
     ): AnyPropertyReference =
-        this.propertyDefinition.resolveReferenceFromStorage(reader, parentReference, context, isDoneReading)
+        this.propertyDefinition.resolveReferenceFromStorage(reader, this, context, isDoneReading)
 
     override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit) {
         this.propertyDefinition.index.writeVarIntWithExtraInfo(EMBED.value, writer)

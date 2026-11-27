@@ -1,14 +1,26 @@
 package maryk.datastore.foundationdb
 
 import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01
+import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01OrNull
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ZeroFreeEncodingTest {
+    @Test
+    fun overflowingSliceEndIsRejected() {
+        val bytes = byteArrayOf(2, 3)
+        assertNull(decodeZeroFreeUsing01OrNull(bytes, offset = 1, length = Int.MAX_VALUE))
+        assertFailsWith<IllegalArgumentException> {
+            encodeZeroFreeUsing01(bytes, offset = 1, length = Int.MAX_VALUE)
+        }
+        assertContentEquals(byteArrayOf(), decodeZeroFreeUsing01(bytes, offset = bytes.size, length = 0))
+    }
+
     @Test
     fun roundTripSimpleCases() {
         val cases = listOf(

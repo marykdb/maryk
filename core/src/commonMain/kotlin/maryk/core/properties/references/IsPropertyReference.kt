@@ -119,7 +119,14 @@ interface IsPropertyReference<T : Any, out D : IsPropertyDefinition<T>, V : Any>
         var writeIndex = 0
         while (ref !== lastRef) {
             if (ref is IsFuzzyReference) {
-                if(bytes.isNotEmpty()) {
+                val member = when (ref) {
+                    is MapAnyKeyReference<*, *, *> -> ref.mapDefinition.valueDefinition
+                    is MapAnyValueReference<*, *, *> -> ref.mapDefinition.valueDefinition
+                    is ListAnyItemReference<*, *> -> ref.propertyDefinition.valueDefinition
+                    else -> null
+                }
+                member?.anonymousCollectionReferenceType()?.let { bytes.add(0, it.value) }
+                if (bytes.isNotEmpty() || fuzzyMatchers.isNotEmpty()) {
                     byteArrays.add(0, bytes.toByteArray())
                     bytes.clear()
                 }
@@ -147,15 +154,19 @@ interface IsPropertyReference<T : Any, out D : IsPropertyDefinition<T>, V : Any>
             byteArrays.add(0, bytes.toByteArray())
         }
 
+        // Resolve type checks and structural ancestors in the record owning this qualifier.
+        val localReference = referenceRef?.let { link ->
+            link.propertyDefinition.dataModel.getPropertyReferenceByName(completeName.removePrefix(link.completeName + "."))
+        } ?: this
         val resultingMatcher = if (fuzzyMatchers.isEmpty()) {
             QualifierExactMatcher(
-                reference = this,
+                reference = localReference,
                 qualifier = bytes.toByteArray(),
                 referencedQualifierMatcher = childMatcher
             )
         } else {
             QualifierFuzzyMatcher(
-                reference = this,
+                reference = localReference,
                 qualifierParts = byteArrays,
                 fuzzyMatchers = fuzzyMatchers,
                 referencedQualifierMatcher = childMatcher
@@ -167,4 +178,31 @@ interface IsPropertyReference<T : Any, out D : IsPropertyDefinition<T>, V : Any>
             ReferencedQualifierMatcher(referenceRef, resultingMatcher)
         ) ?: resultingMatcher
     }
+}
+
+/** Keep an intermediate collection intact for its next selector. Terminal projections collect their results. */
+internal fun AnyPropertyReference.resolvePath(start: Any, flattenTerminalCollections: Boolean = false): Any? {
+    var current: Any = start
+    var collecting = false
+    val path = unwrap()
+    for ((index, part) in path.withIndex()) {
+        if (collecting) {
+            val items = current as Collection<*>
+            current = buildList {
+                for (item in items) {
+                    val resolved = item?.let { part.resolve(it) } ?: continue
+                    val flattenTerminal = index == path.lastIndex && (resolved is List<*> || flattenTerminalCollections)
+                    if (resolved is Collection<*> && (part is IsFuzzyReference || flattenTerminal)) {
+                        resolved.filterNotNullTo(this)
+                    } else {
+                        add(resolved)
+                    }
+                }
+            }
+        } else {
+            current = part.resolve(current) ?: return null
+            collecting = part is IsFuzzyReference
+        }
+    }
+    return current
 }

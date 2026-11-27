@@ -1,6 +1,9 @@
 package maryk.datastore.memory
 
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertHistoryAllocationRoundTrip
+import maryk.datastore.test.assertSameRequestAllocationWatermark
 import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.MapDefinition
@@ -44,6 +47,32 @@ private object LifetimeAllocatedRecord : RootDataModel<LifetimeAllocatedRecord>(
 }
 
 class IncrementingMapLifetimeTest {
+    @Test
+    fun sameRequestKeepsIssuedWatermark() = runTest {
+        for (history in listOf(false, true)) {
+            val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to StateAllocationRecord), keepAllVersions = history)
+            try {
+                assertSameRequestAllocationWatermark(store)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun historyBackupPreservesSameRevisionAllocationAndEarlierCutoff() = runTest {
+        val models = mapOf(1u to StateAllocationRecord)
+        suspend fun openHistoryStore(label: String) = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
+        val source = openHistoryStore("source")
+        val target = openHistoryStore("target")
+        try {
+            assertHistoryAllocationRoundTrip(source, target)
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
     @Test
     fun stateBackupMustPreserveDeletedAllocationMaxima() = runTest {
         val models = mapOf(1u to LifetimeAllocatedRecord)

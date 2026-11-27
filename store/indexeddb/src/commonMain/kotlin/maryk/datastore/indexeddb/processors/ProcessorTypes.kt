@@ -51,9 +51,6 @@ internal data class ScanUpdateRows<DM : IsRootDataModel>(
     val dataFetchType: DataFetchType,
 )
 
-internal fun ScanUpdatesRequest<*>.canUseUpdateHistoryIndex() =
-    order == null && startKey == null && includeStart && maxVersions == 1u
-
 internal data class CurrentStateStoragePlan(
     val tableRows: List<Pair<ByteArray, ByteArray>>,
     val indexRows: List<ByteArray>,

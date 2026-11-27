@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
 import maryk.core.query.filters.singleReferenceInFilter
+import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.requests.IsFlowRequest
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
@@ -27,6 +28,8 @@ import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.updates.Update.Change
 
+private const val MAX_TRACKED_DEPARTED_KEYS = 1_024
+
 /** Listener for updates on a data store */
 abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     val request: RQ,
@@ -40,16 +43,39 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
 
     internal open fun containsKey(key: Key<DM>): Boolean = key in matchingKeys.value
 
-    // A follow-up read can overtake queued commits. Its complete row already
-    // includes those revisions, so their deltas must not be applied a second time.
+    private val creationVersions = mutableMapOf<Key<DM>, ULong>()
+    // A delayed creation payload cannot establish membership after a departure.
+    private var departedKeys: MutableSet<Key<DM>>? = mutableSetOf()
+
+    internal fun needsAdditionSnapshot(key: Key<DM>): Boolean = departedKeys?.contains(key) ?: true
+
+    internal fun rememberDeparture(key: Key<DM>) {
+        if (request.where != null) return
+        val tracked = departedKeys ?: return
+        tracked.add(key)
+        if (tracked.size >= MAX_TRACKED_DEPARTED_KEYS) {
+            // Read all additions once individual departure markers no longer fit.
+            departedKeys = null
+        }
+    }
+
+    internal fun remembersLaterLifetime(update: Update<DM>): Boolean =
+        creationVersions[update.key]?.let { update.version < it } == true
+
+    internal fun hasCreationAtOrAfter(key: Key<DM>, revision: ULong): Boolean =
+        creationVersions[key]?.let { revision <= it } == true
+
+    internal fun rememberCreation(key: Key<DM>, firstVersion: ULong) {
+        creationVersions[key] = firstVersion
+        departedKeys?.remove(key)
+    }
+
+    // Later notifications do not prove that every covered delta has arrived.
+    // Retain the highest complete snapshot revision while the key is cached.
     private val snapshotVersions = mutableMapOf<Key<DM>, ULong>()
 
-    internal fun includesInSnapshot(update: Update<DM>): Boolean {
-        val snapshotVersion = snapshotVersions[update.key] ?: return false
-        if (update.version <= snapshotVersion) return true
-        snapshotVersions.remove(update.key)
-        return false
-    }
+    internal fun includesInSnapshot(update: Update<DM>): Boolean =
+        snapshotVersions[update.key]?.let { update.version <= it } == true
 
     internal fun includeSnapshot(key: Key<DM>, version: ULong) {
         snapshotVersions[key] = maxOf(snapshotVersions[key] ?: 0uL, version)
@@ -60,10 +86,30 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
             is UpdatesResponse<DM> -> {
                 matchingKeys = atomic((response.updates.firstOrNull() as? OrderedKeysUpdate<DM>)?.keys ?: listOf())
                 responseVersion = response.updates.maxOfOrNull { it.version } ?: 0uL
+                val openingKeys = matchingKeys.value.toHashSet()
+                val view = response.orderedView
+                if (view != null) {
+                    for (row in view.values) {
+                        if (row.key in openingKeys) rememberCreation(row.key, row.firstVersion)
+                    }
+                } else {
+                    for (update in response.updates) {
+                        when (update) {
+                            is AdditionUpdate<DM> -> if (update.key in openingKeys) {
+                                rememberCreation(update.key, update.firstVersion)
+                            }
+                            is InitialValuesUpdate<DM> -> for (row in update.values) {
+                                if (row.key in openingKeys) rememberCreation(row.key, row.firstVersion)
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
             }
             is ValuesResponse<DM> -> {
                 matchingKeys = atomic(response.values.map { it.key })
                 responseVersion = response.values.maxByOrNull { it.lastVersion }?.lastVersion ?: 0uL
+                for (row in response.values) rememberCreation(row.key, row.firstVersion)
             }
             is ChangesResponse<DM> -> {
                 matchingKeys = atomic(response.changes.map { it.key })
@@ -95,9 +141,11 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     /** Remove [key] from local index */
     open fun removeKey(key: Key<DM>): Int {
         val index = matchingKeys.value.indexOf(key)
+        creationVersions.remove(key)
+        snapshotVersions.remove(key)
+        rememberDeparture(key)
 
         if (index >= 0) {
-            snapshotVersions.remove(key)
             matchingKeys.value = matchingKeys.value.filterIndexed { i, _ -> i != index }
         }
         return index
@@ -127,16 +175,12 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     fun getFlow() = channelFlow {
         when (response) {
             is UpdatesResponse<DM> -> {
-                if (response.dataFetchType is FetchByUpdateHistoryIndex) {
-                    for (update in response.updates) {
-                        if (update !is AdditionUpdate<*>) {
-                            send(update)
-                        }
-                    }
-                } else {
-                    for (update in response.updates) {
-                        send(update)
-                    }
+                // Without a client key list, newest-first subscriptions announce the window
+                // and then deliver live changes. An explicit list requests reconciliation.
+                val announceWindow = response.dataFetchType is FetchByUpdateHistoryIndex &&
+                    (request as? ScanUpdatesRequest<*>)?.orderedKeys == null
+                for (update in response.updates) {
+                    if (!announceWindow || update !is AdditionUpdate<*>) send(update)
                 }
             }
             is ValuesResponse<DM> -> send(

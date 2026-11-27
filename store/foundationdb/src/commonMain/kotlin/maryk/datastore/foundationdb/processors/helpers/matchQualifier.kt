@@ -68,8 +68,9 @@ internal fun <T : Any> Transaction.matchQualifier(
             return when (val referencedMatcher = qualifierMatcher.referencedQualifierMatcher) {
                 null -> {
                     var index = 0
-                    val actualReference = if (reference is TypeReference<*, *, *> || reference is SimpleTypedValueReference<*, *, *>) {
-                        reference
+                    val localReference = qualifierMatcher.reference
+                    val actualReference = if (localReference is TypeReference<*, *, *> || localReference is SimpleTypedValueReference<*, *, *>) {
+                        localReference
                     } else tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId).getPropertyReferenceByStorageBytes(
                         qualifierMatcher.qualifier.size, { qualifierMatcher.qualifier[index++] }
                     )
@@ -128,7 +129,7 @@ internal fun <T : Any> Transaction.matchQualifier(
                         val matches = when (val referencedMatcher = qualifierMatcher.referencedQualifierMatcher) {
                             null -> {
                                 @Suppress("UNCHECKED_CAST")
-                                val value = (readFuzzyValue(reference, referenceBytes, refOffset, refLength) as T?)
+                                val value = (readFuzzyValue(qualifierMatcher.reference, actualReference) as T?)
                                     ?: if (requiresStoredReferenceStructure(actualReference)) {
                                         readFilterStructure(tableDirs, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, decryptValue) as T?
                                     } else getValue(tableDirs, toVersion,

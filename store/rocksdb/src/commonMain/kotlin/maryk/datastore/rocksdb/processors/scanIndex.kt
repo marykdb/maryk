@@ -19,6 +19,7 @@ import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.requests.ScanContinuation
 import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByIndexScan
+import maryk.core.values.IsValuesGetter
 import maryk.datastore.rocksdb.bytewisePrefixLimit
 import maryk.datastore.rocksdb.withBoundedIterator
 import maryk.datastore.rocksdb.DBAccessor
@@ -36,6 +37,8 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexKeyWithPrefix
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.shared.primaryStartInEqualityIndex
+import maryk.datastore.shared.requiredIndexReadSelection
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.rethrowIfFatal
@@ -59,7 +62,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     defaultReadOptions: ReadOptions,
     softDeleteCache: RequestKeySoftDeleteCache? = null,
     historicalReader: HistoricalTableReader? = null,
-    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Unit
+    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
     val indexKeyPrefix = createIndexKeyPrefix(indexReference)
@@ -70,12 +73,26 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
 
     val startKey = continuation?.let {
         it.orderKey?.bytes ?: throw RequestException("Scan cursor has no index ordering boundary")
-    } ?: scanRequest.startKey?.let { startKey ->
+    } ?: scanRequest.primaryStartInEqualityIndex(indexScan, indexScanRange) ?: scanRequest.startKey?.let { startKey ->
         DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { startValuesGetter ->
-            startValuesGetter.moveToKey(startKey.bytes, dbAccessor, scanRequest.toVersion)
             try {
+                val toVersion = scanRequest.toVersion
+                val model = scanRequest.dataModel
+                val getter = if (toVersion != null && model.requiredIndexReadSelection(indexScan.index) == null) {
+                    val historic = columnFamilies as HistoricTableColumnFamilies
+                    val creationVersion = readCreationVersion(dbAccessor, historic, defaultReadOptions, startKey.bytes, toVersion)
+                        ?: return@use null
+                    dbAccessor.getIterator(defaultReadOptions, historic.historic.table).use { iterator ->
+                        model.readTransactionIntoValuesWithMetaData(
+                            iterator, this, creationVersion, historic, startKey, select = null, toVersion = toVersion,
+                            cachedRead = { _, _, read -> read() },
+                        )?.values
+                    } ?: return@use null
+                } else {
+                    startValuesGetter.also { it.moveToKey(startKey.bytes, dbAccessor, toVersion) }
+                }
                 selectIndexKeyForScan(
-                    valuesGetter = startValuesGetter,
+                    valuesGetter = getter,
                     index = indexScan.index,
                     direction = indexScan.direction,
                     keyBytes = startKey.bytes,
@@ -86,18 +103,20 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                 if (!error.isSkippableDataError()) {
                     throw error
                 }
-                scanRequest.toVersion?.let { toVersion ->
+                val toVersion = scanRequest.toVersion
+                if (toVersion != null) {
                     findHistoricIndexEntryForKey(
                         dbAccessor = dbAccessor,
-                        columnFamilies = columnFamilies as? HistoricTableColumnFamilies ?: return@let null,
+                        columnFamilies = columnFamilies as HistoricTableColumnFamilies,
                         readOptions = defaultReadOptions,
                         indexReference = indexReference,
+                        indexPartCount = indexScan.index.indexPartCount,
                         key = startKey.bytes,
                         toVersion = toVersion,
                         direction = indexScan.direction,
                         includeSoftDeleted = !scanRequest.filterSoftDeleted
-                    )
-                } ?: findCurrentIndexEntryForKey(
+                    ) ?: throw StorageException("Cannot recover the index scan boundary at version $toVersion", error)
+                } else findCurrentIndexEntryForKey(
                     dbAccessor = dbAccessor,
                     columnFamily = columnFamilies.index,
                     readOptions = defaultReadOptions,
@@ -172,27 +191,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                     } ||
                     !indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, qualifierSize)
                 ) {
-                    skipCurrentHistoricIndexQualifier(iterator, indexRecord, qualifierSize)
+                    skipCurrentHistoricIndexQualifier(iterator, indexRecord)
                     continue
                 }
 
-                var resolvedVisibleState: ByteArray? = null
-
-                while (
-                    iterator.isValid() &&
-                    iterator.key().size >= qualifierSize &&
-                    iterator.key().matchesRangePart(0, indexRecord, sourceLength = qualifierSize, offset = 0, length = qualifierSize)
-                ) {
-                    val candidateRecord = iterator.key()
-                    val candidateVersion = candidateRecord.readReversedVersionBytes(qualifierSize)
-                    if (candidateVersion > toVersion) {
-                        iterator.next()
-                        continue
-                    }
-
-                    resolvedVisibleState = iterator.value()
-                    break
-                }
+                val resolvedVisibleState = readHistoricIndexState(iterator, indexRecord, toVersion)
 
                 if (resolvedVisibleState != null && isHistoricIndexVisible(resolvedVisibleState, !scanRequest.filterSoftDeleted)) {
                     if (
@@ -211,7 +214,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                             !scanRequest.filterSoftDeleted
                         )
                     ) {
-                        skipCurrentHistoricIndexQualifier(iterator, indexRecord, qualifierSize)
                         continue
                     }
 
@@ -261,8 +263,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         }
                     }
                 }
-
-                skipCurrentHistoricIndexQualifier(iterator, indexRecord, qualifierSize)
             }
         }
 
@@ -290,12 +290,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                 continue
             }
 
-            processStoreValue(
-                Key<DM>(result.keyBytes),
-                result.createdVersion,
-                if (includeSortingKey) result.sort else null
-            )
-            currentSize++
+            if (processStoreValue(
+                    Key<DM>(result.keyBytes),
+                    result.createdVersion,
+                    if (includeSortingKey) result.sort else null,
+                )
+            ) currentSize++
         }
 
         return FetchByIndexScan(
@@ -420,7 +420,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
 }
 
 private fun selectIndexKeyForScan(
-    valuesGetter: DBAccessorStoreValuesGetter,
+    valuesGetter: IsValuesGetter,
     index: maryk.core.properties.definitions.index.IsIndexable,
     direction: Direction,
     keyBytes: ByteArray,
@@ -444,18 +444,31 @@ private fun selectIndexKeyForScan(
         }
 }
 
-private fun skipCurrentHistoricIndexQualifier(
-    iterator: DBIterator,
-    indexRecord: ByteArray,
-    qualifierSize: Int
-) {
-    while (
-        iterator.isValid() &&
-        iterator.key().size >= qualifierSize &&
-        iterator.key().matchesRangePart(0, indexRecord, sourceLength = qualifierSize, offset = 0, length = qualifierSize)
-    ) {
+// The historical comparator groups complete qualifiers before ordering their versions.
+private fun ByteArray.hasSameHistoricQualifier(first: ByteArray) =
+    size == first.size && size >= VERSION_BYTE_SIZE &&
+        matchesRangePart(0, first, length = size - VERSION_BYTE_SIZE)
+
+private fun skipCurrentHistoricIndexQualifier(iterator: DBIterator, first: ByteArray) {
+    do {
         iterator.next()
-    }
+    } while (iterator.isValid() && iterator.key().hasSameHistoricQualifier(first))
+}
+
+/** Consume exactly one qualifier and return its newest state at or before the requested version. */
+private fun readHistoricIndexState(iterator: DBIterator, first: ByteArray, toVersion: ULong): ByteArray? {
+    val versionOffset = first.size - VERSION_BYTE_SIZE
+    var key = first
+    var state: ByteArray? = null
+    do {
+        if (state == null && key.readReversedVersionBytes(versionOffset) <= toVersion) {
+            state = iterator.value().takeIf(ByteArray::isHistoricIndexMarker)
+        }
+        iterator.next()
+        if (!iterator.isValid()) break
+        key = iterator.key()
+    } while (key.hasSameHistoricQualifier(first))
+    return state
 }
 
 private fun findCurrentIndexEntryForKey(
@@ -498,6 +511,7 @@ private fun findHistoricIndexEntryForKey(
     columnFamilies: HistoricTableColumnFamilies,
     readOptions: ReadOptions,
     indexReference: ByteArray,
+    indexPartCount: Int,
     key: ByteArray,
     toVersion: ULong,
     direction: Direction,
@@ -517,29 +531,13 @@ private fun findHistoricIndexEntryForKey(
             }
 
             val qualifierSize = indexRecord.size - VERSION_BYTE_SIZE
-            if (qualifierSize <= indexKeyPrefix.size + key.size) {
+            if (findIndexValueSize(indexRecord, indexKeyPrefix.size, qualifierSize, key.size, indexPartCount) < 0) {
                 iterator.next()
                 continue
             }
 
             val keyOffset = qualifierSize - key.size
-            var resolvedVisibleState: ByteArray? = null
-
-            while (
-                iterator.isValid() &&
-                iterator.key().size >= qualifierSize &&
-                iterator.key().matchesRangePart(0, indexRecord, sourceLength = qualifierSize, offset = 0, length = qualifierSize)
-            ) {
-                val candidateRecord = iterator.key()
-                val candidateVersion = candidateRecord.readReversedVersionBytes(qualifierSize)
-                if (candidateVersion > toVersion) {
-                    iterator.next()
-                    continue
-                }
-
-                resolvedVisibleState = iterator.value()
-                break
-            }
+            val resolvedVisibleState = readHistoricIndexState(iterator, indexRecord, toVersion)
 
             if (
                 resolvedVisibleState != null &&
@@ -550,14 +548,6 @@ private fun findHistoricIndexEntryForKey(
                 if (direction == ASC) {
                     break
                 }
-            }
-
-            while (
-                iterator.isValid() &&
-                iterator.key().size >= qualifierSize &&
-                iterator.key().matchesRangePart(0, indexRecord, sourceLength = qualifierSize, offset = 0, length = qualifierSize)
-            ) {
-                iterator.next()
             }
         }
     }
@@ -595,7 +585,7 @@ fun createVersionChecker(
                             continue
                         }
 
-                        if (!newKey.matchesRangePart(0, indexKey, newKey.size, 0, indexKeyVersionOffset)) {
+                        if (!newKey.hasSameHistoricQualifier(indexKey)) {
                             iterator.prev() // Go back to last key, so it can be processed next
                             break // Key does not match anymore so break out
                         }
@@ -604,8 +594,12 @@ fun createVersionChecker(
                             // Continue to older version since key was too new for request
                             iterator.next()
                         } else {
-                            validResult = isHistoricIndexVisible(iterator.value(), includeSoftDeleted)
-                            break
+                            val marker = iterator.value()
+                            if (marker.isHistoricIndexMarker()) {
+                                validResult = isHistoricIndexVisible(marker, includeSoftDeleted)
+                                break
+                            }
+                            iterator.next()
                         }
                     }
                     // Return if a valid non deleted result was found
@@ -627,14 +621,15 @@ fun createVersionChecker(
                             continue
                         }
                         // Check if new key matches expected key and otherwise skips out
-                        if (!newKey.matchesRangePart(0, indexKey, newKeyVersionOffset, 0, indexKeyVersionOffset)) {
+                        if (!newKey.hasSameHistoricQualifier(indexKey)) {
                             iterator.next() // Move back iterator so next call will start at right key
                             break
                         }
 
                         // Continue to newer versions until key is not of a valid version
                         if (versionBytesToMatch.compareToRange(newKey, newKeyVersionOffset) <= 0) {
-                            validResult = isHistoricIndexVisible(iterator.value(), includeSoftDeleted)
+                            val marker = iterator.value()
+                            if (marker.isHistoricIndexMarker()) validResult = isHistoricIndexVisible(marker, includeSoftDeleted)
                             iterator.prev()
                         } else {
                             break
@@ -660,12 +655,12 @@ private fun <DM : IsRootDataModel> createGotoNext(
     if (scanRequest.toVersion == null) {
         { _, _, _ -> next() }
     } else {
-        { key, keyOffset, keyLength ->
+        { key, _, _ ->
             if (iterator.isValid()) {
                 next()
             }
             // Skip all same index/value/key since they are different versions of the same
-            while (iterator.isValid() && iterator.key().let { it.matchesRangePart(0, key, it.size, 0, keyOffset + keyLength) }) {
+            while (iterator.isValid() && iterator.key().hasSameHistoricQualifier(key)) {
                 next()
             }
         }
@@ -690,7 +685,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
     excludedKey: ByteArray?,
     canonicalizeCursorEntries: Boolean,
     emitted: UInt,
-    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Unit,
+    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean,
     isPastRange: (ByteArray, Int) -> Boolean,
     checkVersion: (ByteArray) -> Boolean,
     seenKeys: MutableSet<ByteArrayKey>,
@@ -790,13 +785,12 @@ private fun <DM : IsRootDataModel> checkAndProcess(
                         continue
                     }
 
-                    processStoreValue(
+                    val emittedRecord = processStoreValue(
                         Key<DM>(keyBytes),
                         createdVersion,
                         if (includeSortingKey) indexRecord.copyOfRange(valueOffset, indexRecord.size) else null
                     )
-
-                    if (++currentSize == scanRequest.limit) break
+                    if (emittedRecord && ++currentSize == scanRequest.limit) break
                 }
             }
 
@@ -863,7 +857,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
                     softDeleteCache = softDeleteCache
                 )
             ) {
-                (softDeleteCache?.getCreationVersion(keyBytes)
+                val emittedRecord = (softDeleteCache?.getCreationVersion(keyBytes)
                     ?: readCreationVersion(
                         dbAccessor,
                         columnFamilies,
@@ -878,8 +872,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
                     )
                 }
 
-                // Break when limit is found
-                if (++currentSize == scanRequest.limit) break
+                if (emittedRecord == true && ++currentSize == scanRequest.limit) break
             }
         }
 
@@ -968,7 +961,8 @@ private fun hasMatchingExactValue(
                     continue
                 }
                 if (versionBytes.compareToRange(key, versionOffset) <= 0) {
-                    return isHistoricIndexVisible(iterator.value(), includeSoftDeleted)
+                    val marker = iterator.value()
+                    if (marker.isHistoricIndexMarker()) return isHistoricIndexVisible(marker, includeSoftDeleted)
                 }
                 iterator.next()
             }
@@ -992,7 +986,6 @@ private fun hasMatchingPrefixValue(
     includeSoftDeleted: Boolean
 ): Boolean {
     val prefixWithReference = combineToByteArray(indexKeyPrefix, prefix)
-    val versionBytes = toVersion?.toReversedVersionBytes()
 
     dbAccessor.withBoundedIterator(
         readOptions, indexColumnHandle,
@@ -1001,103 +994,6 @@ private fun hasMatchingPrefixValue(
     ) { iterator ->
         iterator.seek(prefixWithReference)
 
-        if (versionBytes != null) {
-            while (iterator.isValid()) {
-                val firstKey = iterator.key()
-                if (firstKey.size < prefixWithReference.size) {
-                    iterator.next()
-                    continue
-                }
-                if (prefixWithReference.compareDefinedRange(firstKey, 0, prefixWithReference.size) > 0) {
-                    iterator.next()
-                    continue
-                }
-                if (!firstKey.matchesRangePart(0, prefixWithReference, length = prefixWithReference.size)) {
-                    return false
-                }
-
-                val qualifierEnd = firstKey.size - VERSION_BYTE_SIZE
-                val qualifierLength = qualifierEnd - indexKeyPrefix.size
-                if (qualifierLength < keySize) {
-                    iterator.next()
-                    continue
-                }
-                val qualifierOffset = indexKeyPrefix.size
-                val recordKeyInQualifierOffset = qualifierLength - keySize
-                var foundVisibleVersion = false
-                while (iterator.isValid()) {
-                    val indexRecord = iterator.key()
-                    if (indexRecord.size < prefixWithReference.size) {
-                        iterator.next()
-                        continue
-                    }
-                    if (!indexRecord.matchesRangePart(0, prefixWithReference, length = prefixWithReference.size)) {
-                        return false
-                    }
-
-                    if (indexRecord.size < indexKeyPrefix.size + qualifierLength) {
-                        iterator.next()
-                        continue
-                    }
-                    if (!indexRecord.matchesRangePart(indexKeyPrefix.size, firstKey, qualifierLength, qualifierOffset, qualifierLength)) {
-                        break
-                    }
-
-                    val versionOffset = indexRecord.size - VERSION_BYTE_SIZE
-                    if (versionOffset < qualifierLength + indexKeyPrefix.size) {
-                        iterator.next()
-                        continue
-                    }
-                    if (versionBytes.compareToRange(indexRecord, versionOffset) <= 0) {
-                        foundVisibleVersion = true
-                        if (
-                            isHistoricIndexVisible(iterator.value(), includeSoftDeleted) &&
-                            indexRecord.matchesRangePart(
-                                indexKeyPrefix.size + recordKeyInQualifierOffset,
-                                recordKeySource,
-                                recordKeyLength,
-                                recordKeyOffset,
-                                recordKeyLength
-                            )
-                        ) {
-                            return true
-                        }
-                        break
-                    }
-
-                    iterator.next()
-                }
-
-                if (!foundVisibleVersion) {
-                    continue
-                }
-
-                while (iterator.isValid()) {
-                    val indexRecord = iterator.key()
-                    if (indexRecord.size < prefixWithReference.size) {
-                        iterator.next()
-                        continue
-                    }
-                    if (!indexRecord.matchesRangePart(0, prefixWithReference, length = prefixWithReference.size)) {
-                        return false
-                    }
-                    if (indexRecord.size < indexKeyPrefix.size + qualifierLength) {
-                        iterator.next()
-                        continue
-                    }
-                    if (!indexRecord.matchesRangePart(indexKeyPrefix.size, firstKey, qualifierLength, qualifierOffset, qualifierLength)) {
-                        break
-                    }
-                    iterator.next()
-                }
-            }
-
-            return false
-        }
-
-        var settledValueAndKeyBytes: ByteArray? = null
-        var settledValueAndKeyOffset = 0
-        var settledValueAndKeyLength = 0
         while (iterator.isValid()) {
             val indexRecord = iterator.key()
             if (indexRecord.size < prefixWithReference.size) {
@@ -1112,43 +1008,30 @@ private fun hasMatchingPrefixValue(
                 return false
             }
 
-            val valueSize = findIndexValueSize(indexRecord, indexKeyPrefix.size, indexRecord.size, keySize, indexPartCount)
-            if (valueSize < 0) {
+            val qualifierEnd = if (toVersion == null) indexRecord.size else indexRecord.size - VERSION_BYTE_SIZE
+            if (findIndexValueSize(indexRecord, indexKeyPrefix.size, qualifierEnd, keySize, indexPartCount) < 0) {
                 iterator.next()
                 continue
             }
-            val keyOffset = indexRecord.size - keySize
-            val valueAndKeyOffset = indexKeyPrefix.size
-            val valueAndKeyLength = valueSize + keySize
-
-            if (
-                settledValueAndKeyBytes != null &&
-                settledValueAndKeyLength == valueAndKeyLength &&
-                indexRecord.matchesRangePart(
-                    valueAndKeyOffset,
-                    settledValueAndKeyBytes,
-                    valueAndKeyLength,
-                    settledValueAndKeyOffset,
-                    settledValueAndKeyLength
-                )
-            ) {
+            val matchesKey = indexRecord.matchesRangePart(
+                qualifierEnd - keySize, recordKeySource, recordKeyLength, recordKeyOffset, recordKeyLength
+            )
+            if (toVersion == null) {
+                if (matchesKey) return true
                 iterator.next()
-                continue
-            }
-
-            if (indexRecord.matchesRangePart(keyOffset, recordKeySource, recordKeyLength, recordKeyOffset, recordKeyLength)) {
-                return true
+            } else if (matchesKey) {
+                val state = readHistoricIndexState(iterator, indexRecord, toVersion)
+                if (state != null && isHistoricIndexVisible(state, includeSoftDeleted)) return true
             } else {
-                settledValueAndKeyBytes = indexRecord
-                settledValueAndKeyOffset = valueAndKeyOffset
-                settledValueAndKeyLength = valueAndKeyLength
+                skipCurrentHistoricIndexQualifier(iterator, indexRecord)
             }
-            iterator.next()
         }
 
         return false
     }
 }
+
+private fun ByteArray.isHistoricIndexMarker() = isEmpty() || contentEquals(FALSE_ARRAY) || contentEquals(TRUE_ARRAY)
 
 private fun isHistoricIndexVisible(value: ByteArray, includeSoftDeleted: Boolean) = when {
     value.isEmpty() -> true
@@ -1181,7 +1064,7 @@ private fun isKeyInIndexRange(
     return indexReferenceUpperBound?.compareDefinedRange(key)?.let { it > 0 } != false
 }
 
-private fun findIndexValueSize(
+internal fun findIndexValueSize(
     indexRecord: ByteArray,
     valueOffset: Int,
     sourceEnd: Int,

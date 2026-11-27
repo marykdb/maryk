@@ -31,6 +31,8 @@ class MapKeyReferenceTest {
         )
 
         expect(LocalTime(12, 0, 1)) { this.keyReference.resolveFromAny(map) }
+        expect(LocalTime(12, 0, 1)) { keyReference.resolve(map) }
+        expect(null) { keyReference.resolve(emptyMap()) }
 
         assertFailsWith<UnexpectedValueException> {
             this.keyReference.resolveFromAny("wrongInput")

@@ -13,11 +13,13 @@ internal fun readCreationVersion(
     key: ByteArray,
     toVersion: ULong? = null
 ): ULong? {
-    if (toVersion != null && columnFamilies is HistoricTableColumnFamilies) {
+    val historicCreation = if (toVersion != null && columnFamilies is HistoricTableColumnFamilies) {
         val historicValueLength = dbAccessor.get(columnFamilies.historic.table, readOptions, key, recyclableByteArray)
-        recyclableByteArray.readVersionBytesIfExact(historicValueLength)?.let { return it }
+        recyclableByteArray.readVersionBytesIfExact(historicValueLength)
+    } else null
+    val creation = historicCreation ?: run {
+        val length = dbAccessor.get(columnFamilies.keys, readOptions, key, recyclableByteArray)
+        recyclableByteArray.readVersionBytesIfExact(length)
     }
-
-    val valueLength = dbAccessor.get(columnFamilies.keys, readOptions, key, recyclableByteArray)
-    return recyclableByteArray.readVersionBytesIfExact(valueLength)
+    return creation?.takeIf { toVersion == null || it <= toVersion }
 }

@@ -25,6 +25,7 @@ import maryk.core.properties.references.SetItemReference
 import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.references.TypedValueReference
 import maryk.core.properties.references.TypeReference
+import maryk.core.properties.references.getRetainedPropertyReference
 import maryk.core.properties.types.Key
 import maryk.core.query.ValueRange
 import maryk.core.query.ValuesWithMetaData
@@ -116,10 +117,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectCurrentUni
     for ((rowKey, rowValue) in tableRows ?: scanTableRows(tableStoreName, keyBytes)) {
         val qualifier = tableQualifierFromRowKey(rowKey, keyBytes)
         var index = 0
-        val reference = dataModel.getPropertyReferenceByStorageBytes(
-            length = qualifier.size,
-            reader = { qualifier[index++] }
-        )
+        val reference = dataModel.getRetainedPropertyReference(qualifier.size) { qualifier[index++] } ?: continue
         val definition = reference.comparablePropertyDefinition
         if (definition is IsComparableDefinition<*, *> && definition.unique) {
             val encodedValue = sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, rowValue)
@@ -236,12 +234,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readHistoricRecor
     keyBytes: ByteArray,
     toVersion: ULong,
     select: RootPropRefGraph<DM>?,
+    requireExactVersion: Boolean = false,
 ): ValuesWithMetaData<DM>? = byteStore.readHistoricRecord(
     dataModel,
     storeName,
     keyBytes,
     toVersion,
     select,
+    requireExactVersion,
 ) { qualifier, value ->
     sensitiveFields.decryptValueIfNeeded(getDataModelId(dataModel), keyBytes, qualifier, value)
 }
@@ -418,7 +418,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.matchPropertyRefe
     val qualifierMatcher = propertyReference.toQualifierMatcher()
     val referencedMatcher = qualifierMatcher.referencedMatcher()
     if (referencedMatcher != null) {
-        return matchReferencedProperty(values, referencedMatcher, toVersion, valueMatcher)
+        return matchReferencedProperty(values, referencedMatcher, toVersion) { value ->
+            valueMatcher(if (propertyReference is MapKeyReference<*, *, *> && value != null) propertyReference.key else value)
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -439,17 +441,20 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.matchReferencedPr
 ): Boolean {
     val reference = referencedMatcher.reference
     @Suppress("UNCHECKED_CAST")
-    val referencedKey = values[reference as IsPropertyReference<Any, *, *>] as? Key<*> ?: return false
-    val referencedDataModel = reference.propertyDefinition.definition.dataModel
-    val rows = readStorageRows(referencedDataModel, referencedKey.bytes, toVersion) ?: return false
+    val keys = values[reference as IsPropertyReference<Any, *, *>]
+    return when (keys) {
+        is Key<*> -> matchReferencedKey(keys, referencedMatcher, toVersion, valueMatcher)
+        is Collection<*> -> keys.any { it is Key<*> && matchReferencedKey(it, referencedMatcher, toVersion, valueMatcher) }
+        else -> false
+    }
+}
 
-    return matchQualifierOnRows(
-        modelId = getDataModelId(referencedDataModel),
-        keyBytes = referencedKey.bytes,
-        rows = rows,
-        qualifierMatcher = referencedMatcher.qualifierMatcher,
-        valueMatcher = valueMatcher,
-    )
+private suspend fun IndexedDbDataStore.matchReferencedKey(
+    key: Key<*>, referencedMatcher: ReferencedQualifierMatcher, toVersion: ULong?, valueMatcher: (Any?) -> Boolean,
+): Boolean {
+    val model = referencedMatcher.reference.propertyDefinition.definition.dataModel
+    val rows = readStorageRows(model, key.bytes, toVersion) ?: return false
+    return matchQualifierOnRows(getDataModelId(model), key.bytes, rows, referencedMatcher.qualifierMatcher, toVersion, valueMatcher)
 }
 
 internal suspend fun IndexedDbDataStore.readStorageRows(
@@ -479,6 +484,7 @@ internal suspend fun IndexedDbDataStore.matchQualifierOnRows(
     keyBytes: ByteArray,
     rows: List<Pair<ByteArray, ByteArray>>,
     qualifierMatcher: IsQualifierMatcher,
+    toVersion: ULong? = null,
     valueMatcher: (Any?) -> Boolean,
 ): Boolean {
     val reference = qualifierMatcher.referenceForMatch() ?: return false
@@ -545,7 +551,10 @@ internal suspend fun IndexedDbDataStore.matchQualifierOnRows(
                 decrypted(qualifier, valueBytes).convertToValueOrNull(reference as IsPropertyReference<Any, *, *>)
             }
         }
-        if (valueMatcher(value)) return true
+        val next = qualifierMatcher.referencedMatcher()
+        if (next != null) {
+            if (value is Key<*> && matchReferencedKey(value, next, toVersion, valueMatcher)) return true
+        } else if (valueMatcher(value)) return true
     }
     return false
 }

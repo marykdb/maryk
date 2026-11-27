@@ -2,8 +2,19 @@ package maryk.datastore.shared
 
 import kotlinx.datetime.LocalDateTime
 import maryk.core.exceptions.RequestException
+import maryk.core.models.RootDataModel
+import maryk.core.models.key
+import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.properties.definitions.decimal
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.number
+import maryk.core.properties.types.numeric.SInt32
+import maryk.core.properties.types.toDecimal
+import maryk.core.query.ValueRange
+import maryk.core.query.filters.GreaterThan
+import maryk.core.query.filters.LessThan
+import maryk.core.query.filters.Range
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.orders.Order.Companion.ascending
@@ -14,11 +25,23 @@ import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
+import maryk.lib.extensions.compare.compareTo
 import maryk.test.models.Option.V1
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.test.expect
+
+private object DescendingStorageModel : RootDataModel<DescendingStorageModel>(
+    keyDefinition = { DescendingStorageModel.id.ref() },
+    indexes = {
+        DescendingStorageModel.run { listOf(Multiple(price.ref(), Reversed(quantity.ref())), price.ref()) }
+    },
+) {
+    val id by number(1u, type = SInt32, final = true, reversedStorage = true)
+    val price by decimal(2u, scale = 0u, reversedStorage = true)
+    val quantity by number(3u, type = SInt32, reversedStorage = true)
+}
 
 class OrderToScanIndexKtTest {
     private val multipleIndex = TestMarykModel.run {
@@ -27,6 +50,93 @@ class OrderToScanIndexKtTest {
             enum.ref(),
             int.ref()
         )
+    }
+
+    @Test
+    fun distinguishesPhysicalOrderFromReversedPropertyOrder() = DescendingStorageModel.run {
+        val index = Meta.indexes!!.first()
+        expect(TableScan(ASC)) { orderToScanType(ascending, emptyList()) }
+        expect(TableScan(DESC)) { orderToScanType(id.ref().ascending(), emptyList()) }
+        expect(IndexScan(index, DESC)) { orderToScanType(price.ref().ascending(), emptyList()) }
+        expect(IndexScan(index, ASC)) {
+            orderToScanType(Orders(price.ref().descending(), quantity.ref().ascending()), emptyList())
+        }
+        expect(IndexScan(index, DESC)) {
+            orderToScanType(Orders(price.ref().ascending(), quantity.ref().descending()), emptyList())
+        }
+    }
+
+    @Test
+    fun primaryTieBreakRequiresEveryRemainingSecondaryPartToBeFixed() {
+        TestMarykModel.run {
+            val order = Orders(dateTime.ref().descending(), ascending)
+            assertFailsWith<RequestException> { orderToScanType(order, emptyList()) }
+            expect(IndexScan(multipleIndex, ASC)) {
+                orderToScanType(order, listOf(enum.ref() with V1, int.ref() with 4))
+            }
+            expect(TableScan(ASC)) { orderToScanType(Orders(uint.ref().ascending(), ascending), emptyList()) }
+        }
+        DescendingStorageModel.run {
+            // The first candidate has a varying quantity before its primary key. The scalar index is eligible.
+            expect(IndexScan(price.ref(), DESC)) {
+                orderToScanType(Orders(price.ref().ascending(), descending), emptyList())
+            }
+        }
+    }
+
+    @Test
+    fun fixedMiddleComponentPreservesLogicalPriceAndPhysicalPrimaryTieBreak() = DescendingStorageModel.run {
+        val requested = Orders(price.ref().ascending(), descending)
+        val index = Meta.indexes!!.first()
+        val plan = orderToScanType(requested, listOf(quantity.ref() with 7))
+        expect(IndexScan(index, DESC)) { plan }
+
+        val source = listOf(9 to 2, 4 to 2, 8 to -1, 2 to -1, 1 to 3, 7 to 2)
+        val encoded = source.mapIndexed { indexOfRow, (idValue, amount) ->
+            val values = create {
+                id with idValue
+                price with amount.toDecimal()
+                quantity with if (indexOfRow == 5) 8 else 7
+            }
+            idValue to index.toStorageByteArrayForIndex(values, key(values).bytes)!!
+        }
+        // The id has reversed storage and the requested native key direction is descending.
+        val expected = source.take(5).sortedWith(compareBy<Pair<Int, Int>> { it.second }.thenBy { it.first }).map { it.first }
+        expect(expected) {
+            encoded.take(5).sortedWith { left, right -> right.second compareTo left.second }.map { it.first }
+        }
+    }
+
+    @Test
+    fun reversedStorageRangesMatchLogicalValues() = DescendingStorageModel.run {
+        val candidates = 1..5
+        val idRef = id.ref()
+        val keyRanges = createScanRange(GreaterThan(idRef with 2), null)
+        expect(listOf(3, 4, 5)) {
+            candidates.filter { n ->
+                val bytes = key(create { id with n }).bytes
+                keyRanges.ranges.any { !it.keyBeforeStart(bytes) && !it.keyOutOfRange(bytes) }
+            }
+        }
+        val priceRef = price.ref()
+        val amount = 3.toDecimal()
+        for (index in listOf(priceRef, Reversed(priceRef))) {
+            for ((filter, expected) in listOf(
+                LessThan(priceRef with amount) to listOf(1, 2),
+                Range(priceRef with ValueRange(2.toDecimal(), 4.toDecimal(), inclusiveTo = false)) to listOf(2, 3),
+            )) {
+                val ranges = index.createScanRange(filter, createScanRange(null, null))
+                expect(expected) {
+                    candidates.filter { n ->
+                        val values = create { id with n; price with n.toDecimal() }
+                        val row = index.toStorageByteArrayForIndex(values, key(values).bytes)!!
+                        val size = price.definition.byteSize
+                        ranges.ranges.any { !it.keyBeforeStart(row, length = size) && !it.keyOutOfRange(row, length = size) } &&
+                            ranges.matchesPartials(row, length = size)
+                    }
+                }
+            }
+        }
     }
 
     @Test

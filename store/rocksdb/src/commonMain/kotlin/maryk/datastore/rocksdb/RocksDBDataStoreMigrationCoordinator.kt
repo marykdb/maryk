@@ -23,7 +23,6 @@ import maryk.core.models.migration.MigrationStatus.NeedsMigration
 import maryk.core.models.migration.StoredRootDataModelDefinition
 import maryk.core.models.migration.canTransitionTo
 import maryk.core.models.migration.nextRuntimePhaseOrNull
-import maryk.core.models.migration.normalizedRuntimePhase
 import maryk.datastore.shared.migration.nextMigrationAttemptOrNull
 import maryk.datastore.rocksdb.model.RocksDBMigrationStateStore
 import kotlin.time.Duration.Companion.milliseconds
@@ -124,7 +123,7 @@ internal suspend fun RocksDBDataStore.handleRequiredMigration(
         }
 
     suspend fun executeStep(previousState: MigrationState?, attempt: UInt): Pair<MigrationPhase, MigrationOutcome> {
-        val phase = previousState?.phase?.normalizedRuntimePhase() ?: MigrationPhase.Expand
+        val phase = previousState?.phase ?: MigrationPhase.Expand
         migrationConfiguration.migrationRetryPolicy.maxAttempts?.let { maxAttempts ->
             if (attempt > maxAttempts) {
                 return phase to MigrationOutcome.Fatal("Retry policy exceeded max attempts $maxAttempts")
@@ -170,7 +169,7 @@ internal suspend fun RocksDBDataStore.handleRequiredMigration(
     suspend fun executeNextStep(previousState: MigrationState?): Pair<UInt, Pair<MigrationPhase, MigrationOutcome>> {
         val attempt = nextMigrationAttemptOrNull(previousState?.attempt)
         if (attempt == null) {
-            val phase = previousState?.phase?.normalizedRuntimePhase() ?: MigrationPhase.Expand
+            val phase = previousState?.phase ?: MigrationPhase.Expand
             return UInt.MAX_VALUE to (phase to MigrationOutcome.Fatal("Migration attempt counter overflow"))
         }
         return attempt to executeStep(previousState, attempt)

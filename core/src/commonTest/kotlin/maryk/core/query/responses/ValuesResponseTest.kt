@@ -17,6 +17,7 @@ import maryk.core.query.requests.scan
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.SimpleMarykObject
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.expect
 
 class ValuesResponseTest {
@@ -101,12 +102,14 @@ class ValuesResponseTest {
         listOf(
             FetchByTableScan(Direction.ASC, byteArrayOf(1), byteArrayOf(2)),
             FetchByIndexScan(byteArrayOf(3), Direction.DESC, byteArrayOf(4), byteArrayOf(5)),
+            FetchByIndexScan(byteArrayOf(3), Direction.DESC, byteArrayOf(4), byteArrayOf(5), startKeyExclusive = true),
             FetchByUpdateHistoryIndex(),
             FetchByUniqueKey(byteArrayOf(6)),
         ).forEach { dataFetchType ->
             val response = objectsResponse.copy(dataFetchType = dataFetchType)
             checkProtoBufConversion(response, ValuesResponse, { context })
-            checkJsonConversion(response, ValuesResponse, { context })
+            val json = checkJsonConversion(response, ValuesResponse, { context })
+            assertEquals((dataFetchType as? FetchByIndexScan)?.startKeyExclusive == true, "\"startKeyExclusive\"" in json)
             checkYamlConversion(response, ValuesResponse, { context })
         }
     }

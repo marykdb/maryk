@@ -9,6 +9,7 @@ import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.filters.And
@@ -94,7 +95,9 @@ internal fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.toCreationChanges(
     if (firstVersion < fromVersion) return emptyList()
     if (toVersion != null && firstVersion > toVersion) return emptyList()
 
-    val changes = (listOf(ObjectCreate) + values.toChanges().toList()).mapNotNull { change ->
+    val creationChanges = listOf(ObjectCreate) + values.toChanges().toList() +
+        if (isDeleted) listOf(ObjectSoftDeleteChange(true)) else emptyList()
+    val changes = creationChanges.mapNotNull { change ->
         if (select == null) change else change.filterWithSelect(select)
     }
     if (changes.isEmpty()) return emptyList()

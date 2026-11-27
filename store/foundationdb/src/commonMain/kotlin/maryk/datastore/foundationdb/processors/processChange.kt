@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import kotlinx.coroutines.currentCoroutineContext
 import maryk.core.properties.definitions.validateValueWithRef
 import maryk.core.properties.definitions.validateValueType
@@ -31,6 +32,7 @@ import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
+import maryk.core.properties.definitions.canonicalStoredMember
 import maryk.core.properties.definitions.IsStorageBytesEncodable
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.IsIndexable
@@ -104,7 +106,9 @@ import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readMapByReference
 import maryk.datastore.foundationdb.processors.helpers.readSetByReference
+import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
+import maryk.datastore.foundationdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.foundationdb.processors.helpers.requireVersionedValue
 import maryk.datastore.foundationdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.foundationdb.processors.helpers.setIndexValue
@@ -114,7 +118,9 @@ import maryk.datastore.foundationdb.processors.helpers.setValue
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.unsetNonChangedValues
 import maryk.datastore.foundationdb.processors.helpers.unwrapFdb
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.diffIndexValues
+import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.foundationdb.processors.helpers.withCountUpdate
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricTable
@@ -134,6 +140,7 @@ import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.CurrentUniqueClaim
 import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
@@ -208,13 +215,17 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                 latestRead = tr.get(packKey(tableDirs.tablePrefix, keyBytes))
                 createdBytes = requireNotNull(createdRead).await()
                 latest = requireNotNull(latestRead).await()
-                tombstoneVersion = tombstoneRead?.await()?.readHLCTimestampIfExact()
+                tombstoneVersion = tombstoneRead?.await()?.readReplicationTombstoneVersion()
             } finally {
                 createdRead?.cancel()
                 latestRead?.cancel()
                 tombstoneRead?.cancel()
             }
-            if (createdBytes?.readHLCTimestampIfExact() == null) {
+            val creationVersion = createdBytes?.readHLCTimestampIfExact()
+            checkRecordDirectory(keyBytes, creationVersion != null, { latest != null || hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
+                return@runRequestTransaction ServerFail(it)
+            }
+            if (creationVersion == null) {
                 return@runRequestTransaction if (tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
                     ChangeSuccess(tombstoneVersion, emptyList())
                 } else {
@@ -222,12 +233,9 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                 }
             }
 
-            // Validate expected last version if provided
-            if (latest == null) return@runRequestTransaction DoesNotExist(key)
-            val latestVersion = latest.readHLCTimestampIfExact() ?: return@runRequestTransaction DoesNotExist(key)
-            val lastAppliedVersion = maxOf(latestVersion, tombstoneVersion ?: 0uL)
-            if (ignoreIfVersionNotNewer && version.timestamp <= lastAppliedVersion) {
-                return@runRequestTransaction ChangeSuccess(lastAppliedVersion, emptyList())
+            val latestVersion = latest.requireStoredLatestVersion(key, creationVersion)
+            if (ignoreIfVersionNotNewer && version.timestamp <= latestVersion) {
+                return@runRequestTransaction ChangeSuccess(latestVersion, emptyList())
             }
             if (lastVersion != null && latestVersion != lastVersion) {
                 return@runRequestTransaction ValidationFail(
@@ -236,17 +244,29 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             }
 
             // Recompute inside each retry: another writer may have committed a newer record.
-            val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= lastAppliedVersion) {
-                HLC(lastAppliedVersion).increment()
+            val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= latestVersion) {
+                HLC(latestVersion).increment()
             } else version
+            requireSafeUpdateVersion(writeVersion.timestamp)
             val versionBytes = HLC.toStorageBytes(writeVersion)
+            fun advanceReplayWatermark() {
+                setLatestVersion(tr, tableDirs, keyBytes, versionBytes, retainWatermark = true)
+                persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+                updateToEmit = Update.Change(dataModel, key, writeVersion.timestamp, emptyList())
+                clusterUpdateLog?.append(
+                    tr = tr,
+                    modelId = dataModelId,
+                    update = ClusterLogChange(Bytes(keyBytes), writeVersion.timestamp, emptyList()),
+                    replayed = ignoreIfVersionNotNewer,
+                )
+            }
             val requestedChangedReferences = collectRequestedChangedReferences(changes)
             val currentIsDeleted = tr.getValue(
                 tableDirs,
                 null,
                 keyBytes + SOFT_DELETE_INDICATOR,
                 decryptValue = valueDecryptor
-            ) { bytes, offset, length -> length == 1 && bytes[offset] == TRUE } == true
+            ) { bytes, offset, length -> length == 1 && decodeStoredSoftDeleteFlag(bytes[offset]) } == true
             val targetIsDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: currentIsDeleted
             val allowUniqueOwnershipRepairScan = !restoring && !currentIsDeleted &&
                 changes.none { it is ObjectSoftDeleteChange && it.isDeleted }
@@ -323,6 +343,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                     return value
                 }
             }
+            val validateNestedKey = dataModel.Meta.keyDefinition.captureNestedKeyParts { storeGetter }
             val initialIndexValues: MutableMap<IsIndexable, List<ByteArray>> = mutableMapOf()
             indexesToMaintain?.forEach { idx ->
                 initialIndexValues[idx] = try {
@@ -379,8 +400,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                     throw EarlyStatus(ValidationFail<DM>(exceptions))
                 } else {
                     if (ignoreIfVersionNotNewer) {
-                        setLatestVersion(tr, tableDirs, keyBytes, versionBytes)
-                        persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+                        advanceReplayWatermark()
                         return@runRequestTransaction ChangeSuccess(writeVersion.timestamp, emptyList())
                     }
                     return@runRequestTransaction ChangeSuccess(latestVersion, emptyList())
@@ -436,7 +456,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                         is ObjectSoftDeleteChange -> {
                             val softDeleteKey = keyBytes + SOFT_DELETE_INDICATOR
                             val wasDeleted = tr.getValue(tableDirs, null, softDeleteKey, decryptValue = valueDecryptor) { b, o, l ->
-                                if (l == 1) b[o] == TRUE else false
+                                if (l == 1) decodeStoredSoftDeleteFlag(b[o]) else false
                             } == true
 
                             if (wasDeleted == change.isDeleted) {
@@ -761,7 +781,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                 val list = originalList.toMutableList()
                                 val originalCount = list.size
 
-                                listChange.deleteValues?.forEach { list.remove(it) }
+                                listChange.removeFrom(list)
                                 listChange.addValuesAtIndex?.forEach { (idx, v) -> list.add(idx.toListIndex(), v) }
                                 listChange.addValuesToEnd?.forEach { list.add(it) }
 
@@ -825,7 +845,9 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                                 countChange++
 
                                                 @Suppress("UNCHECKED_CAST")
-                                                val valueBytes = (setItemRef.propertyDefinition as IsStorageBytesEncodable<Any>).toStorageBytes(value, TypeIndicator.NoTypeIndicator.byte)
+                                                val valueBytes = (setItemRef.propertyDefinition as IsStorageBytesEncodable<Any>).toStorageBytes(
+                                                    setDef.canonicalStoredMember(value), TypeIndicator.NoTypeIndicator.byte,
+                                                )
                                                 setValue(tr, tableDirs, keyBytes, setItemRef.toStorageByteArray(), versionBytes, valueBytes)
                                                 setChanged(true)
                                             } catch (e: ValidationException) {
@@ -911,6 +933,10 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             if (earlyStatus != null) {
                 throw EarlyStatus(earlyStatus)
             }
+            if (isChanged && validationExceptions.isEmpty() && validateNestedKey != null) {
+                storeGetter.clearCache()
+                validateNestedKey(storeGetter)?.let(::addValidation)
+            }
             if (validationExceptions.isNotEmpty()) {
                 val status = when (validationExceptions.size) {
                     1 -> ValidationFail<DM>(validationExceptions.first())
@@ -922,8 +948,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             if (!isChanged) {
                 if (ignoreIfVersionNotNewer) {
                     // An accepted replication event fences older events even when its value is equal.
-                    setLatestVersion(tr, tableDirs, keyBytes, versionBytes)
-                    persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+                    advanceReplayWatermark()
                     return@runRequestTransaction ChangeSuccess(writeVersion.timestamp, outChanges)
                 }
                 return@runRequestTransaction ChangeSuccess(latestVersion, outChanges)
@@ -1029,6 +1054,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                 tr = tr,
                 modelId = dataModelId,
                 update = ClusterLogChange(Bytes(keyBytes), writeVersion.timestamp, finalChanges),
+                replayed = ignoreIfVersionNotNewer,
             )
 
             ChangeSuccess(writeVersion.timestamp, outChanges)

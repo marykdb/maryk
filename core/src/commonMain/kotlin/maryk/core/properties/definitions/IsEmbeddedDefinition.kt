@@ -8,7 +8,9 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.CanHaveComplexChildReference
 import maryk.core.properties.references.HasEmbeddedPropertyReference
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.references.requireNamedStorageType
 import maryk.core.properties.references.decodeStorageIndex
+import maryk.core.properties.references.missingPropertyReference
 
 /** Interface for property definitions containing embedded DataObjects of type [DM]. */
 interface IsEmbeddedDefinition<out DM : IsTypedDataModel<*>>: IsDefinitionWithDataModel<DM> {
@@ -19,7 +21,7 @@ interface IsEmbeddedDefinition<out DM : IsTypedDataModel<*>>: IsDefinitionWithDa
     ): IsPropertyReference<Any, *, *> {
         val index = initUIntByVar(reader)
         return this.dataModel[index]?.ref(parentReference)
-            ?: throw DefNotFoundException("Embedded Definition with $index not found")
+            ?: this.dataModel.missingPropertyReference(index, "Embedded Definition with $index not found")
     }
 
     /** Resolve a reference from storage from [reader] found on a [parentReference] */
@@ -31,8 +33,9 @@ interface IsEmbeddedDefinition<out DM : IsTypedDataModel<*>>: IsDefinitionWithDa
     ): AnyPropertyReference {
         return decodeStorageIndex(reader) { index, type ->
             val propertyReference = this.dataModel[index]?.ref(parentReference)
-                ?: throw DefNotFoundException("Embedded Definition with $index not found")
+                ?: this.dataModel.missingPropertyReference(index, "Embedded Definition with $index not found")
 
+            propertyReference.requireNamedStorageType(type)
             if (isDoneReading()) {
                 propertyReference
             } else {

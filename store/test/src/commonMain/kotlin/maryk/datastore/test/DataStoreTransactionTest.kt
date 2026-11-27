@@ -6,6 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -128,6 +129,57 @@ private suspend fun concurrentInsertionConflictsWithAnEmptyScan(store: IsDataSto
     assertEquals(baseline + 1, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
 }
 
+private suspend fun transactionalOpenRequiresARevision(store: IsDataStore) {
+    for (omitRevision in listOf(true, false)) {
+        val incomplete = object : IsDataStore by store, TransactionalDataStore {
+            override val transactionCapabilities get() = store.transactionCapabilities
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                val response = store.executeTransaction(request)
+                return if (omitRevision) response.copy(revision = null) else response.copy(version = null)
+            }
+        }
+        val failure = assertFailsWith<TransactionException> { incomplete.beginTransaction() }
+        assertEquals(AtomicFailureCode.InvalidState, failure.response.failure?.code)
+    }
+}
+
+private suspend fun crossModelWriteSkewConflicts(first: IsDataStore, second: IsDataStore) = coroutineScope {
+    val simple = SimpleMarykModel.create { value with "haha-independent-coverage" }
+    val person = Person.create { firstName with "Transaction"; surname with "Coverage" }
+    val simpleKey = SimpleMarykModel.key(simple)
+    val personKey = Person.key(person)
+    assertIs<AddSuccess<SimpleMarykModel>>(first.execute(SimpleMarykModel.add(simpleKey to simple)).statuses.single())
+    assertIs<AddSuccess<Person>>(first.execute(Person.add(personKey to person)).statuses.single())
+
+    val a = first.beginTransaction()
+    val b = second.beginTransaction()
+    val seenPerson = a.execute(Person.get(personKey)).response.values.single().values
+    assertEquals("Transaction", seenPerson { firstName })
+    assertEquals("Coverage", seenPerson { surname })
+    val seenSimple = b.execute(SimpleMarykModel.get(simpleKey)).response.values.single().values
+    assertEquals("haha-independent-coverage", seenSimple { value })
+    val seenSecondModel = b.execute(Person.get(personKey)).response.values.single().values
+    assertEquals("Coverage", seenSecondModel { surname })
+    a.execute(SimpleMarykModel.delete(simpleKey, hardDelete = true))
+    b.execute(Person.delete(personKey, hardDelete = true))
+    assertTrue(a.execute(SimpleMarykModel.get(simpleKey)).response.values.isEmpty())
+    assertTrue(b.execute(Person.get(personKey)).response.values.isEmpty())
+    assertEquals(1, first.execute(SimpleMarykModel.get(simpleKey)).values.size)
+    assertEquals(1, second.execute(Person.get(personKey)).values.size)
+
+    val firstCommit = async { a.commit() }
+    val secondCommit = async { b.commit() }
+    val left = firstCommit.await()
+    val right = secondCommit.await()
+    assertEquals(1, listOf(left, right).count { it.status == TransactionStatus.Committed })
+    val loser = listOf(left, right).single { it.status == TransactionStatus.Aborted }
+    assertEquals(AtomicFailureCode.Conflict, loser.failure?.code)
+    for (store in listOf(first, second)) {
+        assertEquals(left.status == TransactionStatus.Aborted, store.execute(SimpleMarykModel.get(simpleKey)).values.isNotEmpty())
+        assertEquals(right.status == TransactionStatus.Aborted, store.execute(Person.get(personKey)).values.isNotEmpty())
+    }
+}
+
 private suspend fun duplicateAfterEarlierWriteAbortsTheCompleteTransaction(store: IsDataStore) {
     val baseline = store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size
     val values = SimpleMarykModel.create { value with "haha-duplicate" }
@@ -160,6 +212,8 @@ suspend fun runTransactionDataStoreTests(store: IsDataStore) {
         "savepointReuse" to ::savepointRestoresWritesAndCanBeUsedAgain,
         "rollbackAndCallbackFailure" to ::rollbackAndBlockFailurePublishNothing,
         "phantomConflict" to ::concurrentInsertionConflictsWithAnEmptyScan,
+        "missingOpeningRevision" to ::transactionalOpenRequiresARevision,
+        "crossModelWriteSkew" to { crossModelWriteSkewConflicts(it, it) },
         "lateDuplicateRollback" to ::duplicateAfterEarlierWriteAbortsTheCompleteTransaction,
         "hardDeleteAndReinsert" to ::hardDeleteAndReinsertAreVisibleWithinTheTransaction,
         "readOnlyCommits" to ::readOnlyCommitsDoNotConflictWithEachOther,
@@ -181,6 +235,7 @@ suspend fun runTransactionDataStoreTests(store: IsDataStore) {
         "uniqueOwnershipAndRecovery" to ::transactionUniqueOwnershipAndRecovery,
         "collectionDeltasReplayOnce" to ::transactionCollectionDeltasReplayOnce,
         "generatedValuesSurviveCommitRecovery" to ::transactionGeneratedValuesSurviveCommitRecovery,
+        "rollbackThenLostCommitKeepsAllocationAndAppend" to ::rollbackThenLostCommitKeepsAllocationAndAppend,
         "duplicateTargetsWithinOneRequest" to ::transactionDuplicateTargetsWithinOneRequest,
         "replicationOnlyChangesRejected" to ::transactionCreationThroughChange,
     )
@@ -213,6 +268,7 @@ suspend fun testTransactionCompetingStores(first: IsDataStore, second: IsDataSto
     assertEquals(TransactionStatus.Aborted, rejected.status)
     assertEquals(AtomicFailureCode.Conflict, rejected.failure?.code)
     assertEquals("haha-winner", first.execute(SimpleMarykModel.get(key)).values.single().values[SimpleMarykModel.ref { value }])
+    crossModelWriteSkewConflicts(first, second)
 }
 
 suspend fun repeatedIndexedWritesRemoveIntermediateEntries(store: IsDataStore) {
@@ -390,6 +446,13 @@ private suspend fun transactionOperationLimitAndSavepointOwnership(store: IsData
         override suspend fun executeTransaction(request: TransactionRequest) = store.executeTransaction(request)
     }
     val tx = bounded.beginTransaction()
+    assertFailsWith<IllegalArgumentException> {
+        tx.savepoint {
+            it.execute(SimpleMarykModel.scan(allowTableScan = true))
+            throw IllegalArgumentException("discard the scoped work")
+        }
+    }
+    assertEquals(0, tx.operationCount)
     val point = tx.savepoint()
     assertEquals(AtomicFailureCode.LimitExceeded, assertFailsWith<TransactionException> { tx.savepoint() }.response.failure?.code)
     tx.execute(SimpleMarykModel.scan(allowTableScan = true))
@@ -587,19 +650,107 @@ private suspend fun transactionGeneratedValuesSurviveCommitRecovery(store: IsDat
     val tx = transport.beginTransaction()
     try {
         tx.execute(TestMarykModel.add(key to values))
-        tx.execute(TestMarykModel.change(key.change(IncMapChange(TestMarykModel.ref { incMap }.change(addValues = listOf("second"))))))
-        tx.execute(TestMarykModel.change(key.change(IncMapChange(TestMarykModel.ref { incMap }.change(addValues = listOf("third"))))))
+        val map = TestMarykModel.ref { incMap }
+        tx.execute(TestMarykModel.change(key.change(
+            IncMapChange(map.change(addValues = listOf("second", "third"))),
+            IncMapChange(map.change(addValues = listOf("fourth"))),
+        )))
+        tx.execute(TestMarykModel.change(key.change(IncMapChange(map.change(addValues = listOf("fifth"))))))
         assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
         val recovered = tx.resolveCommit()
         assertEquals(TransactionStatus.Committed, recovered.status)
-        val generated = recovered.responses.drop(1).map { response ->
+        val generated = recovered.responses.drop(1).flatMap { response ->
             val change = assertIs<ChangeResponse<*>>(response)
-            assertIs<ChangeSuccess<*>>(change.statuses.single()).changes!!.filterIsInstance<IncMapAddition>().single().additions.single().addedValues
+            assertIs<ChangeSuccess<*>>(change.statuses.single()).changes.orEmpty()
+                .filterIsInstance<IncMapAddition>().flatMap { it.additions }
         }
-        assertEquals(listOf(listOf("second"), listOf("third")), generated)
+        assertEquals<List<List<Any>?>>(listOf(listOf(2u, 3u), listOf(4u), listOf(5u)), generated.map { it.addedKeys })
+        assertEquals(listOf(listOf("second", "third"), listOf("fourth"), listOf("fifth")), generated.map { it.addedValues })
         assertEquals(committed, recovered)
-        assertEquals(mapOf(1u to "original", 2u to "second", 3u to "third"), store.execute(TestMarykModel.get(key)).values.single().values[TestMarykModel.ref { incMap }])
+        assertEquals(mapOf(1u to "original", 2u to "second", 3u to "third", 4u to "fourth", 5u to "fifth"),
+            store.execute(TestMarykModel.get(key)).values.single().values[map])
     } finally { store.execute(TestMarykModel.delete(key, hardDelete = true)) }
+}
+
+private suspend fun rollbackThenLostCommitKeepsAllocationAndAppend(store: IsDataStore) {
+    val model = TestMarykModel
+    val map = model.ref { incMap }
+    val list = model.ref { listOfString }
+    val values = model.create {
+        string with "haha-composed"
+        int with 1
+        uint with Random.nextInt().toUInt()
+        double with 1.0
+        dateTime with LocalDateTime(2026, 10, 11, 0, 0)
+        bool with false
+        incMap with mapOf(1u to "base")
+        listOfString with listOf("seed")
+    }
+    val key = model.key(values)
+    assertIs<AddSuccess<TestMarykModel>>(store.execute(model.add(key to values)).statuses.single())
+
+    var submitted: TransactionRequest? = null
+    var lost: TransactionResponse? = null
+    val transport = object : IsDataStore by store, TransactionalDataStore {
+        override val transactionCapabilities get() = store.transactionCapabilities
+        override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+            val response = store.executeTransaction(request)
+            if (request.commit && submitted == null) {
+                submitted = request
+                lost = response
+                error("Commit response was lost")
+            }
+            return response
+        }
+    }
+
+    fun allocation(item: String) = model.change(key.change(IncMapChange(map.change(addValues = listOf(item)))))
+    fun allocatedKey(response: ChangeResponse<*>): Comparable<Any> =
+        assertIs<ChangeSuccess<*>>(response.statuses.single()).changes.orEmpty()
+            .filterIsInstance<IncMapAddition>().single().additions.single().addedKeys!!.single()
+
+    try {
+        val tx = transport.beginTransaction()
+        val point = tx.savepoint()
+        val provisional = tx.execute(allocation("discard"))
+        assertEquals<Any>(2u, allocatedKey(provisional.response))
+        tx.execute(model.change(key.change(ListChange(list.change(addValuesToEnd = listOf("discard"))))))
+        tx.rollbackTo(point)
+        tx.release(point)
+        val reset = tx.execute(model.get(key)).response.values.single()
+        assertEquals(mapOf(1u to "base"), reset.values[map])
+        assertEquals(listOf("seed"), reset.values[list])
+
+        val kept = tx.execute(allocation("kept"))
+        assertEquals<Any>(2u, allocatedKey(kept.response))
+        val stagedVersion = assertIs<ChangeSuccess<*>>(kept.response.statuses.single()).version
+        tx.execute(model.change(key.change(
+            ListChange(list.change(addValuesToEnd = listOf("append"))),
+            lastVersion = stagedVersion,
+        )))
+        assertEquals(values, store.execute(model.get(key)).values.single().values)
+        assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+
+        val committed = store.execute(model.get(key)).values.single()
+        assertEquals(mapOf(1u to "base", 2u to "kept"), committed.values[map])
+        assertEquals(listOf("seed", "append"), committed.values[list])
+        assertEquals<Any>(3u, allocatedKey(store.execute(allocation("later"))))
+        val afterLaterWrite = store.execute(model.get(key)).values.single()
+
+        val receipt = tx.resolveCommit()
+        assertEquals(TransactionStatus.Committed, receipt.status)
+        assertEquals(lost, receipt)
+        assertEquals(receipt, store.executeTransaction(requireNotNull(submitted)))
+        val responses = receipt.responses.filterIsInstance<ChangeResponse<*>>()
+        assertEquals(2, responses.size)
+        assertEquals<Any>(2u, allocatedKey(responses.first()))
+        assertEquals(committed.lastVersion, assertIs<ChangeSuccess<*>>(responses.last().statuses.single()).version)
+        assertEquals(afterLaterWrite, store.execute(model.get(key)).values.single())
+        assertEquals(mapOf(1u to "base", 2u to "kept", 3u to "later"), afterLaterWrite.values[map])
+        assertEquals(listOf("seed", "append"), afterLaterWrite.values[list])
+    } finally {
+        store.execute(model.delete(key, hardDelete = true))
+    }
 }
 
 private suspend fun transactionDuplicateTargetsWithinOneRequest(store: IsDataStore) {

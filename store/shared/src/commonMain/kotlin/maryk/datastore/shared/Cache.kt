@@ -38,6 +38,7 @@ class Cache(
     private var cachePerDb: HashMap<UInt, DbCache>? = null
     private var requestValues: RequestValueCache? = null
     private var requestMaxBytes: Int? = null
+    private var invalidations = 0L
 
     companion object {
         /** A shared estimated byte budget across models/keys, owned by one request. Zero disables value caching. */
@@ -93,26 +94,24 @@ class Cache(
             return values.readValue(dbIndex, key, reference, version, valueReader)
         }
         val caches = cachePerDb ?: HashMap<UInt, DbCache>(4).also { cachePerDb = it }
-        val dbCache = caches.getOrPut(dbIndex) {
-            DbCache(maxKeys = maxKeysPerDb, maxSizeBytesPerKey = maxSizeBytesPerKey)
-        }
-        val value = dbCache.get(key)?.get(reference)
+        val value = caches[dbIndex]?.get(key)?.get(reference)
+        if (value != null && version == value.version) return copyCachedValue(value.value)
 
-        return if (value != null && version == value.version) {
-            value.value
-        } else {
-            valueReader().also { readValue ->
-                if (value == null || value.version < version) {
-                    val size = estimatedCacheValueBytes(readValue)
-                    if (size >= 0 && size <= maxSizeBytesPerKey) {
-                        dbCache.getOrCreate(key).put(reference, CacheEntry(version, readValue, size.toInt()))
-                    } else {
-                        // A newer uncacheable value must not retain its stale predecessor.
-                        dbCache.removeReference(key, reference)
-                    }
-                }
+        val beforeRead = invalidations
+        val readValue = valueReader()
+        if (beforeRead != invalidations) return readValue
+        // The reader can recursively decode a newer version of this field.
+        val current = caches[dbIndex]?.get(key)?.get(reference)
+        if (current == null || current.version < version) {
+            val size = estimatedCacheValueBytes(readValue)
+            if (size >= 0 && size <= maxSizeBytesPerKey) {
+                val dbCache = caches.getOrPut(dbIndex) { DbCache(maxKeysPerDb, maxSizeBytesPerKey) }
+                dbCache.getOrCreate(key).put(reference, CacheEntry(version, copyCachedValue(readValue), size.toInt()))
+            } else if (current != null) {
+                caches[dbIndex]?.removeReference(key, reference)
             }
         }
+        return readValue
     }
 
     /** Delete [key] from the table with [dbIndex] */
@@ -121,6 +120,7 @@ class Cache(
             requestValues?.delete(dbIndex, key)
             return
         }
+        invalidations++
         val caches = cachePerDb ?: return
         val dbCache = caches[dbIndex] ?: return
         dbCache.delete(key)
@@ -155,6 +155,19 @@ internal fun estimatedCacheValueBytes(value: Any?): Long = when (value) {
     is Enum<*>, is IndexedEnum, is LocalDate, is LocalTime, is LocalDateTime,
     is Instant, is Duration, is Uuid -> ENTRY_OVERHEAD_BYTES
     else -> -1L
+}
+
+/** Cached primitive arrays are owned by the cache. Each read exposes an independent array. */
+internal fun copyCachedValue(value: Any?): Any? = when (value) {
+    is ByteArray -> value.copyOf()
+    is BooleanArray -> value.copyOf()
+    is CharArray -> value.copyOf()
+    is ShortArray -> value.copyOf()
+    is IntArray -> value.copyOf()
+    is LongArray -> value.copyOf()
+    is FloatArray -> value.copyOf()
+    is DoubleArray -> value.copyOf()
+    else -> value
 }
 
 private class CacheEntry(val version: ULong, val value: Any?, val sizeBytes: Int)

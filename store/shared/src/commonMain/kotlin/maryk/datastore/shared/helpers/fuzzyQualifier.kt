@@ -1,7 +1,13 @@
 package maryk.datastore.shared.helpers
 
 import maryk.core.extensions.bytes.initIntByVar
-import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.processors.datastore.matchers.IsQualifierMatcher
+import maryk.core.processors.datastore.matchers.QualifierExactMatcher
+import maryk.core.processors.datastore.matchers.QualifierFuzzyMatcher
+import maryk.core.properties.definitions.IsStorageBytesEncodable
+import maryk.core.properties.references.AnyPropertyReference
+import maryk.core.properties.references.MapValueReference
+import maryk.core.properties.references.SetItemReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.MapAnyKeyReference
 import maryk.core.properties.references.SetAnyValueReference
@@ -38,13 +44,20 @@ fun readFuzzyValue(
     else -> null
 }
 
+/** The concrete row already contains the decoded identity, including any wildcard ancestors. */
+fun readFuzzyValue(reference: AnyPropertyReference?, matched: AnyPropertyReference): Any? = when {
+    reference is MapAnyKeyReference<*, *, *> && matched is MapValueReference<*, *, *> -> matched.key
+    reference is SetAnyValueReference<*, *> && matched is SetItemReference<*, *> -> matched.value
+    else -> null
+}
+
 /** Decode one key, rather than the list resolved by a wildcard map reference. */
 fun <K : Any> readFuzzyValue(
     reference: MapAnyKeyReference<K, *, *>,
     referenceBytes: ByteArray,
     refOffset: Int,
     refLength: Int
-): K? = readFuzzyScalarValue(reference, referenceBytes, refOffset, refLength)
+): K? = readFuzzyScalarValue(reference.toQualifierMatcher(), reference, referenceBytes, refOffset, refLength)
 
 /** Decode one element, rather than the list resolved by a wildcard set reference. */
 fun <T : Any> readFuzzyValue(
@@ -52,25 +65,34 @@ fun <T : Any> readFuzzyValue(
     referenceBytes: ByteArray,
     refOffset: Int,
     refLength: Int
-): T? = readFuzzyScalarValue(reference, referenceBytes, refOffset, refLength)
+): T? = readFuzzyScalarValue(reference.toQualifierMatcher(), reference, referenceBytes, refOffset, refLength)
 
-private fun <T : Any> readFuzzyScalarValue(
-    reference: IsIndexablePropertyReference<T>,
+/** Decode a scalar using a matcher compiled once for a range of stored qualifiers. */
+fun <T : Any> readFuzzyScalarValue(
+    matcher: IsQualifierMatcher,
+    definition: IsStorageBytesEncodable<T>,
     referenceBytes: ByteArray,
     refOffset: Int,
     refLength: Int
 ): T? {
-    val refEnd = refOffset + refLength
-
+    // The byte slice belongs to the terminal record when a filter follows links.
+    var terminal = matcher
+    while (true) {
+        val next = when (terminal) {
+            is QualifierExactMatcher -> terminal.referencedQualifierMatcher
+            is QualifierFuzzyMatcher -> terminal.referencedQualifierMatcher
+        } ?: break
+        terminal = next.qualifierMatcher
+    }
+    if (terminal !is QualifierFuzzyMatcher) return null
+    var readIndex = terminal.lastWildcardOffset(referenceBytes, refOffset, refLength) ?: return null
     return try {
-        val parentLength = reference.toQualifierStorageByteArray()?.size ?: 0
-        var readIndex = refOffset + parentLength
-        if (readIndex >= refEnd) return null
-
         val valueLength = initIntByVar { referenceBytes[readIndex++] }
-        if (readIndex + valueLength > refEnd) return null
-
-        reference.readStorageBytes(valueLength) { referenceBytes[readIndex++] }
+        val end = readIndex + valueLength // The matcher consumed this length inside the slice.
+        definition.readStorageBytes(valueLength) {
+            if (readIndex >= end) throw IndexOutOfBoundsException()
+            referenceBytes[readIndex++]
+        }.takeIf { readIndex == end }
     } catch (error: Throwable) {
         error.rethrowIfFatal()
         if (error.isSkippableDataError()) null else throw error

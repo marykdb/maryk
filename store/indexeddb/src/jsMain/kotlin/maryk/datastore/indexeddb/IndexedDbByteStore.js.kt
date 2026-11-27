@@ -73,11 +73,14 @@ private fun missingObjectStoreNames(database: dynamic, objectStoreNames: Set<Str
 private fun objectStoreNamesContains(database: dynamic, storeName: String): Boolean =
     database.objectStoreNames.contains(storeName).unsafeCast<Boolean>()
 
+internal actual fun IndexedDbByteStore.dataObjectStoreNames(): List<String> =
+    (this as BrowserIndexedDbByteStore).dataObjectStoreNames()
+
 private class BrowserIndexedDbByteStore(
     private val database: dynamic,
     private val databaseName: String,
     private val lockName: String,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore {
+) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -90,6 +93,12 @@ private class BrowserIndexedDbByteStore(
             database.close()
             closeListener?.invoke()
         }
+    }
+
+    fun dataObjectStoreNames(): List<String> {
+        val names = database.objectStoreNames
+        return List(names.length.unsafeCast<Int>()) { names.item(it).unsafeCast<String>() }
+            .filterNot { it == writeLeaseStoreName }
     }
 
     override fun setCloseListener(listener: (() -> Unit)?) {
@@ -222,10 +231,28 @@ private class BrowserIndexedDbByteStore(
         }
     }
 
-    override suspend fun getAllKeys(storeName: String): List<ByteArray> {
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?): Boolean =
+        suspendCancellableCoroutine { continuation ->
+            val transaction = database.transaction(stores.toTypedArray(), "readonly")
+            val range = createRange(start, true, endExclusive, false)
+            var found = false
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic -> if (continuation.isActive) continuation.resume(found) }
+            transaction.onabort = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB presence check aborted"))
+            }
+            for (store in stores) {
+                val request = transaction.objectStore(store).getKey(range)
+                request.onsuccess = { _: dynamic -> if (request.result != null) found = true }
+            }
+        }
+
+    override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?): List<ByteArray> {
+        if (startKey != null && endKey != null && startKey.compareIndexedDbKey(endKey) > 0) return emptyList()
         val transaction = database.transaction(arrayOf(storeName), "readonly")
         val keys = suspendCancellableCoroutine<dynamic> { continuation ->
-            val request = transaction.objectStore(storeName).getAllKeys()
+            val range = createRange(startKey, true, endKey, true)
+            val request = transaction.objectStore(storeName).getAllKeys(range ?: undefined)
             continuation.invokeOnCancellation { abortTransaction(transaction) }
             request.onsuccess = { _: dynamic -> if (continuation.isActive) continuation.resume(request.result) }
             request.onerror = { _: dynamic ->

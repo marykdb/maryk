@@ -23,13 +23,16 @@ import maryk.core.query.responses.FetchByUniqueKey
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.values.IsValuesGetter
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.scanTableRanges
+import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.indexeddb.scanInBatches
+import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.checkTableScanAllowed
-import maryk.datastore.shared.optimizeTableScan
+import maryk.datastore.shared.matchesScanKey
+import maryk.datastore.shared.planTableScan
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
@@ -71,7 +74,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
     val aggregator = request.aggregations?.let(::Aggregator)
     val values = ArrayList<ValuesWithMetaData<DM>>(request.limit.coerceIn(4u, 256u).toInt())
 
-    if (keyScanRange.isSingleKey()) {
+    if (requestedScanType is TableScan && keyScanRange.isSingleKey()) {
         if (continuation != null) {
             storeAction.response.complete(
                 ValuesResponse(
@@ -91,7 +94,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
                 ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
         }
         if (
-            record != null &&
+            record != null && keyScanRange.matchesScanKey(keyBytes, requestedScanType.direction) &&
             (!request.filterSoftDeleted || !record.isDeleted) &&
             valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)
         ) {
@@ -110,8 +113,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
         return
     }
 
-    keyScanRange.uniques?.takeIf { request.filterSoftDeleted }?.firstOrNull()?.let { uniqueToMatch ->
-        if (continuation != null) {
+    var uniqueLookupMissed = false
+    keyScanRange.uniques?.takeIf { requestedScanType is TableScan && request.filterSoftDeleted }?.firstOrNull()?.let { uniqueToMatch ->
+        if (continuation != null && !request.allowTableScan) {
             storeAction.response.complete(
                 ValuesResponse(
                     dataModel = request.dataModel,
@@ -131,23 +135,20 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
             uniqueToMatch.reference,
             uniqueValue,
         )
-        var keyBytes: ByteArray? = null
+        val toVersion = request.toVersion
+        val keySize = request.dataModel.Meta.keyByteSize
+        var foundOwner = false
         for (mappedUniqueValue in mappedUniqueValues) {
             val uniqueKey = createUniqueRowKey(uniqueToMatch.reference, mappedUniqueValue)
-            val resolvedKey = request.toVersion?.let { toVersion ->
-                byteStore.readHistoricUniqueKey(historicUniqueStoreName, uniqueKey, toVersion)
-            } ?: if (request.toVersion == null) {
-                byteStore.get(uniqueStoreName, uniqueKey)
+            val keyBytes = if (toVersion != null) {
+                byteStore.readHistoricUniqueKey(historicUniqueStoreName, uniqueKey, toVersion, keySize)
             } else {
-                null
-            }
-            if (resolvedKey != null) {
-                keyBytes = resolvedKey
-                break
-            }
-        }
-        if (keyBytes != null) {
-            val toVersion = request.toVersion
+                byteStore.get(uniqueStoreName, uniqueKey)
+            } ?: continue
+            if (keyBytes.size != keySize) continue
+            foundOwner = true
+            if (!keyScanRange.matchesScanKey(keyBytes, requestedScanType.direction)) continue
+
             val record = if (toVersion != null) {
                 readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
             } else {
@@ -161,29 +162,26 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
             ) {
                 values += record.copy(values = record.values.filterWithSelect(request.select))
                 aggregator?.aggregate { reference -> record.values[reference] }
+                break
             }
         }
 
-        storeAction.response.complete(
-            ValuesResponse(
-                dataModel = request.dataModel,
-                values = values,
-                aggregations = aggregator?.toResponse(),
-                dataFetchType = FetchByUniqueKey(uniqueToMatch.reference),
+        if (foundOwner || !request.allowTableScan) {
+            storeAction.response.complete(
+                ValuesResponse(
+                    dataModel = request.dataModel,
+                    values = values,
+                    aggregations = aggregator?.toResponse(),
+                    dataFetchType = FetchByUniqueKey(uniqueToMatch.reference),
+                )
             )
-        )
-        return
+            return
+        }
+        uniqueLookupMissed = true
     }
 
-    val scanType = if (requestedScanType is TableScan) {
-        if (!request.filterSoftDeleted) request.dataModel.checkTableScanAllowed(
-            requestedScanType, keyScanRange, request.allowTableScan,
-        ) else request.dataModel.optimizeTableScan(
-            requestedScanType,
-            keyScanRange,
-            filter = request.where,
-            allowTableScan = request.allowTableScan
-        )
+    val scanType = if (requestedScanType is TableScan && !uniqueLookupMissed) {
+        request.planTableScan(requestedScanType, keyScanRange)
     } else {
         requestedScanType
     }
@@ -208,102 +206,32 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
 
     require(scanType is TableScan)
 
-    val overallStartKey: ByteArray?
-    val overallEndKey: ByteArray?
     var processed = 0u
     var lastEmittedKey: Key<DM>? = null
-
-    when (scanType.direction) {
-        ASC -> {
-            overallStartKey = keyScanRange.ranges.first().getAscendingStartKey(keyScanRange.startKey, keyScanRange.includeStart)
-            overallEndKey = keyScanRange.ranges.last().getDescendingStartKey()
-
-            rangeLoop@ for (range in keyScanRange.ranges) {
-                val startKey = range.getAscendingStartKey(keyScanRange.startKey, keyScanRange.includeStart)
-                byteStore.scanInBatches(
-                    storeName = keyStoreName,
-                    startKey = startKey,
-                    endKey = range.end,
-                    includeEnd = range.endInclusive,
-                    targetLimit = UInt.MAX_VALUE,
-                ) { keyBytes, snapshotBytes ->
-                    if (range.keyOutOfRange(keyBytes)) return@scanInBatches false
-                    if (keyScanRange.keyBeforeStart(keyBytes)) return@scanInBatches true
-                    if (!keyScanRange.keyWithinRanges(keyBytes, 0) || !keyScanRange.matchesPartials(keyBytes, 0)) return@scanInBatches true
-
-                    val toVersion = request.toVersion
-                    val record = if (toVersion != null) {
-                        readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
-                    } else {
-                        decodeCurrentSnapshotRecord(
-                            request.dataModel,
-                            keyBytes,
-                            snapshotBytes,
-                            readSelect,
-                            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value) },
-                        )
-                            ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
-                    }
-                        ?: return@scanInBatches true
-                    if (request.filterSoftDeleted && record.isDeleted) return@scanInBatches true
-                    if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanInBatches true
-
-                    if (values.size.toUInt() < request.limit) {
-                        values += record.copy(values = record.values.filterWithSelect(request.select))
-                        lastEmittedKey = request.dataModel.key(keyBytes)
-                    }
-                    aggregator?.aggregate { reference -> record.values[reference] }
-                    ++processed < request.limit
-                }
-                if (processed == request.limit) break@rangeLoop
-            }
+    byteStore.scanTableRanges(keyStoreName, keyScanRange, scanType.direction) { keyBytes, snapshotBytes ->
+        val toVersion = request.toVersion
+        val record = if (toVersion != null) {
+            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
+        } else {
+            decodeCurrentSnapshotRecord(
+                request.dataModel,
+                keyBytes,
+                snapshotBytes,
+                readSelect,
+                decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value) },
+            )
+                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
         }
-        DESC -> {
-            overallStartKey = keyScanRange.ranges.first().getDescendingStartKey(keyScanRange.startKey, keyScanRange.includeStart)
-            overallEndKey = keyScanRange.ranges.last().getAscendingStartKey()
+            ?: return@scanTableRanges true
+        if (request.filterSoftDeleted && record.isDeleted) return@scanTableRanges true
+        if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanTableRanges true
 
-            rangeLoop@ for (range in keyScanRange.ranges.asReversed()) {
-                // Apply cursor exclusivity to rows so the minimum key remains a finite bound.
-                val upperKey = range.getDescendingStartKey(keyScanRange.startKey)
-                byteStore.scanInBatches(
-                    storeName = keyStoreName,
-                    startKey = range.start.takeUnless { it.isEmpty() },
-                    includeStart = range.startInclusive,
-                    endKey = upperKey,
-                    reverse = true,
-                    targetLimit = UInt.MAX_VALUE,
-                ) { keyBytes, snapshotBytes ->
-                    if (range.keyBeforeStart(keyBytes)) return@scanInBatches false
-                    if (keyScanRange.keyAfterStart(keyBytes)) return@scanInBatches true
-                    if (!keyScanRange.keyWithinRanges(keyBytes, 0) || !keyScanRange.matchesPartials(keyBytes, 0)) return@scanInBatches true
-
-                    val toVersion = request.toVersion
-                    val record = if (toVersion != null) {
-                        readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
-                    } else {
-                        decodeCurrentSnapshotRecord(
-                            request.dataModel,
-                            keyBytes,
-                            snapshotBytes,
-                            readSelect,
-                            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value) },
-                        )
-                            ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
-                    }
-                        ?: return@scanInBatches true
-                    if (request.filterSoftDeleted && record.isDeleted) return@scanInBatches true
-                    if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanInBatches true
-
-                    if (values.size.toUInt() < request.limit) {
-                        values += record.copy(values = record.values.filterWithSelect(request.select))
-                        lastEmittedKey = request.dataModel.key(keyBytes)
-                    }
-                    aggregator?.aggregate { reference -> record.values[reference] }
-                    ++processed < request.limit
-                }
-                if (processed == request.limit) break@rangeLoop
-            }
+        if (values.size.toUInt() < request.limit) {
+            values += record.copy(values = record.values.filterWithSelect(request.select))
+            lastEmittedKey = request.dataModel.key(keyBytes)
         }
+        aggregator?.aggregate { reference -> record.values[reference] }
+        ++processed < request.limit
     }
 
     storeAction.response.complete(
@@ -311,11 +239,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
             dataModel = request.dataModel,
             values = values,
             aggregations = aggregator?.toResponse(),
-            dataFetchType = FetchByTableScan(
-                direction = scanType.direction,
-                startKey = overallStartKey,
-                stopKey = overallEndKey,
-            ),
+            dataFetchType = keyScanRange.tableScanFetchType(scanType.direction),
             nextCursor = lastEmittedKey
                 ?.takeIf { values.size.toUInt() == request.limit }
                 ?.let { request.createCursor(it, null) },
@@ -377,7 +301,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
 
     val startIndexValue = continuation?.let {
         it.orderKey?.bytes ?: throw RequestException("Scan cursor has no index ordering boundary")
-    } ?: request.startKey?.let { startKey ->
+    } ?: request.primaryStartInEqualityIndex(indexScan, baseIndexRanges) ?: request.startKey?.let { startKey ->
         val startSelect = request.dataModel.requiredIndexReadSelection(indexScan.index)
         val toVersion = request.toVersion
         val record = if (toVersion != null) {
@@ -411,11 +335,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
         val endKey = createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction)
 
         val rows = request.toVersion?.let { toVersion ->
+            // The inclusive record boundary must also include its trailing historic version.
+            val includesBoundary = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart &&
+                endKey.contentEquals(createIndexKeyWithPrefix(indexPrefix, startIndexValue))
             byteStore.readHistoricIndexRows(
                 storeName = historicIndexStoreName,
                 startKey = startKey,
-                endKey = endKey,
-                includeEnd = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart,
+                endKey = if (includesBoundary) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
+                includeEnd = includesBoundary,
                 toVersion = toVersion,
                 reverse = indexScan.direction == DESC,
             )
@@ -441,7 +368,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
             if (continuation?.key?.bytes?.contentEquals(keyBytes) == true) return true
 
             val dedupe = Bytes(keyBytes)
-            if (!seenKeys.add(dedupe)) return true
+            if (dedupe in seenKeys) return true
 
             val toVersion = request.toVersion
             val record = (if (toVersion != null) {
@@ -459,12 +386,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
             if (request.filterSoftDeleted && record.isDeleted) return true
             if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion, indexScan.index)) return true
 
-            if (continuation != null) {
-                if (selectCanonicalIndexValue(record.values, keyBytes)?.contentEquals(valueAndKey) != true) {
-                    return true
-                }
+            val validOrderingEntry = if (continuation == null) {
+                indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)
+            } else {
+                selectCanonicalIndexValue(record.values, keyBytes)?.contentEquals(valueAndKey) == true
             }
+            if (!validOrderingEntry) return true
 
+            seenKeys.add(dedupe)
             if (values.size.toUInt() < request.limit) {
                 values += record.copy(values = record.values.filterWithSelect(request.select))
                 lastEmittedKey = request.dataModel.key(keyBytes)

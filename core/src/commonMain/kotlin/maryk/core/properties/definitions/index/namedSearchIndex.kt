@@ -11,20 +11,24 @@ fun IsRootDataModel.namedSearchIndex(name: String) =
 
 internal fun AnyOf.queryToStorageByteArrays(value: String, partial: Boolean = false): List<ByteArray> =
     references.flatMap { reference ->
-        reference.toQueryStrings(value).map { queryValue ->
-            ByteArray(reference.calculateStorageByteLength(queryValue)).also { byteArray ->
-                var writeIndex = 0
-                reference.writeStorageBytes(queryValue) { byteArray[writeIndex++] = it }
-            }.let { reference.encodeIndexComponent(it, partial) }
+        val storageReference = reference.searchStorageReference()
+        reference.searchTokens(value).map { token ->
+            reference.encodeIndexComponent(storageReference.toStorageBytes(token), partial)
         }
     }.distinctByContent()
 
-internal fun IsIndexablePropertyReference<String>.toQueryStrings(value: String): List<String> =
-    when (val transformed = this.directStringIndexTransform().apply(value)) {
-        is Collection<*> -> transformed.filterIsInstance<String>()
-        is String -> listOf(transformed)
-        else -> emptyList()
+private fun IsIndexablePropertyReference<String>.searchTokens(value: String): List<String> = when (this) {
+    is Normalize -> reference.searchTokens(value).map(::normalizeStringForIndex)
+    is Split -> when (val source = reference) {
+        // Split writes the tokens of Normalize's source and normalizes each token separately.
+        is Normalize -> source.reference.searchTokens(value)
+            .flatMap { splitStringForIndex(it, on) }
+            .map(::normalizeStringForIndex)
+        else -> source.searchTokens(value).flatMap { splitStringForIndex(it, on) }
     }
+    is LegacyNormalize -> reference.searchTokens(value)
+    else -> listOf(value)
+}
 
 fun IsRootDataModel.matchesNamedSearchIndex(
     name: String,
@@ -32,19 +36,11 @@ fun IsRootDataModel.matchesNamedSearchIndex(
     valueMatcher: (IsPropertyReference<*, *, *>, (Any?) -> Boolean) -> Boolean
 ): Boolean {
     val searchIndex = namedSearchIndex(name) ?: return false
-    val expectedValues = searchIndex.references.flatMap { it.toQueryStrings(value) }.distinct()
+    val expectedValues = searchIndex.references.flatMap { it.searchTokens(value) }.distinct()
     if (expectedValues.isEmpty()) return false
 
     return expectedValues.all { expectedValue ->
-        searchIndex.references.any { reference ->
-            valueMatcher(reference.toPropertyReference()) { actualValue ->
-                when (val transformed = reference.directStringIndexTransform().apply(actualValue as? String ?: return@valueMatcher false)) {
-                    is Collection<*> -> transformed.any { it == expectedValue }
-                    is String -> transformed == expectedValue
-                    else -> false
-                }
-            }
-        }
+        searchIndex.anySearchToken(valueMatcher) { it == expectedValue }
     }
 }
 
@@ -54,19 +50,11 @@ fun IsRootDataModel.matchesNamedSearchIndexPrefix(
     valueMatcher: (IsPropertyReference<*, *, *>, (Any?) -> Boolean) -> Boolean
 ): Boolean {
     val searchIndex = namedSearchIndex(name) ?: return false
-    val expectedPrefixes = searchIndex.references.flatMap { it.toQueryStrings(value) }.distinct()
+    val expectedPrefixes = searchIndex.references.flatMap { it.searchTokens(value) }.distinct()
     if (expectedPrefixes.isEmpty()) return false
 
     return expectedPrefixes.all { expectedPrefix ->
-        searchIndex.references.any { reference ->
-            valueMatcher(reference.toPropertyReference()) { actualValue ->
-                when (val transformed = reference.directStringIndexTransform().apply(actualValue as? String ?: return@valueMatcher false)) {
-                    is Collection<*> -> transformed.any { it is String && it.startsWith(expectedPrefix) }
-                    is String -> transformed.startsWith(expectedPrefix)
-                    else -> false
-                }
-            }
-        }
+        searchIndex.anySearchToken(valueMatcher) { it.startsWith(expectedPrefix) }
     }
 }
 
@@ -77,29 +65,30 @@ fun IsRootDataModel.matchesNamedSearchIndexRegex(
 ): Boolean {
     val searchIndex = namedSearchIndex(name) ?: return false
 
-    return searchIndex.references.any { reference ->
+    return searchIndex.anySearchToken(valueMatcher, regex::matches)
+}
+
+private fun AnyOf.anySearchToken(
+    valueMatcher: (IsPropertyReference<*, *, *>, (Any?) -> Boolean) -> Boolean,
+    predicate: (String) -> Boolean,
+): Boolean =
+    references.any { reference ->
         valueMatcher(reference.toPropertyReference()) { actualValue ->
-            when (val transformed = reference.directStringIndexTransform().apply(actualValue as? String ?: return@valueMatcher false)) {
-                is Collection<*> -> transformed.any { it is String && regex.matches(it) }
-                is String -> regex.matches(transformed)
-                else -> false
-            }
+            val text = actualValue as? String ?: return@valueMatcher false
+            reference.searchTokens(text).any(predicate)
         }
     }
+
+private tailrec fun IsIndexablePropertyReference<String>.searchStorageReference(): IsIndexablePropertyReference<String> = when (this) {
+    is Normalize -> reference.searchStorageReference()
+    is Split -> reference.searchStorageReference()
+    is LegacyNormalize -> reference.searchStorageReference()
+    else -> this
 }
 
-private fun IsIndexablePropertyReference<String>.directStringIndexTransform(): StringIndexTransform = when (this) {
-    is Normalize -> this.reference.directStringIndexTransform().copy(normalize = true)
-    is Split -> this.reference.directStringIndexTransform().copy(splitOn = on)
-    else -> StringIndexTransform()
-}
-
-internal fun IsIndexablePropertyReference<String>.toPropertyReference(): IsPropertyReference<*, *, *> = when (this) {
-    is Normalize -> this.reference.toPropertyReference()
-    is Split -> this.reference.toPropertyReference()
-    is IsPropertyReference<*, *, *> -> this
-    else -> throw IllegalArgumentException("Search index reference $this cannot be resolved to a property reference")
-}
+internal fun IsIndexablePropertyReference<String>.toPropertyReference(): IsPropertyReference<*, *, *> =
+    searchStorageReference() as? IsPropertyReference<*, *, *>
+        ?: throw IllegalArgumentException("Search index reference $this cannot be resolved to a property reference")
 
 private fun List<ByteArray>.distinctByContent(): List<ByteArray> {
     val distinct = mutableListOf<ByteArray>()

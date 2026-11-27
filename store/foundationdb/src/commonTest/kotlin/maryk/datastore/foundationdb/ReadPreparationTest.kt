@@ -27,9 +27,11 @@ import maryk.core.properties.types.Key
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.scanUpdates
 import maryk.core.query.orders.Order
 import maryk.core.query.requests.delete
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.foundationdb.model.validateModelSchemaReady
 import maryk.datastore.foundationdb.model.matchesReadySchemaFence
 import maryk.datastore.foundationdb.processors.helpers.filterReadQualifiers
@@ -41,7 +43,7 @@ import kotlin.test.assertTrue
 import kotlin.test.assertNull
 import kotlin.uuid.Uuid
 
-private object FilterPreparationModel : RootDataModel<FilterPreparationModel>() {
+private object FilterPreparationModel : RootDataModel<FilterPreparationModel>(minimumKeyScanByteRange = 0u) {
     val first by string(1u)
     val second by string(2u)
     val third by string(3u)
@@ -405,13 +407,20 @@ class ReadPreparationTest {
                 assertNull(row.values { second })
                 assertNull(row.values { entries })
                 assertEquals(created.version, row.firstVersion)
-                assertEquals(when (version) {
-                    deleted.version -> deleted.version
-                    restored.version -> restored.version
-                    else -> created.version
-                }, row.lastVersion)
+                assertEquals(version, row.lastVersion)
                 assertEquals(version == deleted.version, row.isDeleted)
             }
+            val empty = model.graph { emptyList() }
+            val metadata = store.execute(model.get(created.key, select = empty, toVersion = changed.version)).values.single()
+            assertEquals(0, metadata.values.size)
+            assertEquals(changed.version, metadata.lastVersion)
+            val opening = store.execute(model.scanUpdates(
+                select = select, toVersion = changed.version, orderedKeys = listOf(created.key),
+            ))
+            val cached = store.execute(model.get(created.key, select = select, toVersion = created.version)).values
+            val primary = store.execute(model.get(created.key, select = select, toVersion = changed.version)).values
+            assertEquals(changed.version, primary.single().lastVersion)
+            assertEquals(primary, processUpdateResponse(opening, cached))
             assertTrue(store.execute(model.get(created.key, select = select, toVersion = deleted.version)).values.isEmpty())
             assertTrue(store.execute(model.get(created.key, select = select, toVersion = created.version - 1uL)).values.isEmpty())
             val missing = Key<FilterPreparationModel>(ByteArray(model.Meta.keyByteSize) { 127 })

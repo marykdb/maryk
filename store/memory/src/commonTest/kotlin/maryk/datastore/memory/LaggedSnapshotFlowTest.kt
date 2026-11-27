@@ -3,6 +3,10 @@ package maryk.datastore.memory
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.test.LaggedSnapshotRecord
+import maryk.datastore.test.assertLiveReplayWatermark
+import maryk.datastore.test.assertOrderedReconnectMatchesPrimary
+import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
+import maryk.datastore.test.assertGetUpdatesKeepsDistinctPositions
 import maryk.datastore.test.assertLaggedRefillPosition
 import maryk.datastore.test.assertSameKeyRefillPreservesChanges
 import maryk.datastore.test.assertRepeatedGetOccurrences
@@ -13,6 +17,26 @@ import maryk.datastore.test.assertUpdateHistoryRefillUsesCurrentSnapshot
 import kotlin.test.Test
 
 class LaggedSnapshotFlowTest {
+    @Test
+    fun replayAdvanceWithoutValueChangeUpdatesLiveRecordRevision() = runTest {
+        withStore(false) { assertLiveReplayWatermark(it) }
+    }
+
+    @Test
+    fun reconnectRefreshesAReplacementRestoredAtTheSameRevision() = runTest {
+        withStore(false) { assertOrderedReconnectAfterSameRevisionRestore(it) }
+    }
+
+    @Test
+    fun getUpdatesKeepsDistinctPositionsAfterMissingKeyEnters() = runTest {
+        for (history in listOf(false, true)) withStore(history, ::assertGetUpdatesKeepsDistinctPositions)
+    }
+
+    @Test
+    fun orderedReconnectAppliesEachEventAndMatchesThePrimaryView() = runTest {
+        for (history in listOf(false, true)) withStore(history, ::assertOrderedReconnectMatchesPrimary)
+    }
+
     @Test
     fun repeatedGetKeysRetainEveryOccurrence() = runTest {
         for (history in listOf(false, true)) for (filtered in listOf(false, true)) for (projected in listOf(false, true)) {

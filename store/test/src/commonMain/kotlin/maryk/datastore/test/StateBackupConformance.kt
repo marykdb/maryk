@@ -2,19 +2,24 @@ package maryk.datastore.test
 
 import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
+import maryk.core.exceptions.RequestException
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.datastore.shared.StateBackupAllocations
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.incrementingMap
 import maryk.core.properties.definitions.embed
+import maryk.core.properties.definitions.set
+import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
 import maryk.core.query.responses.statuses.ChangeSuccess
 
@@ -34,6 +39,7 @@ import maryk.core.query.requests.delete
 import maryk.core.query.requests.add
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupManifest
 import maryk.datastore.shared.DataStoreStateBackupOptions
@@ -52,7 +58,9 @@ import maryk.test.models.MarykTypeEnum.T1
 import maryk.test.models.MarykTypeEnum.T3
 import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 val advancedStateBackupModels: Map<UInt, IsRootDataModel> = mapOf(
@@ -66,6 +74,57 @@ fun stateBackupTestEncryptionProvider(seed: Int) = AesGcmHmacSha256EncryptionPro
     ByteArray(32) { (it + seed).toByte() }, ByteArray(32) { (it + seed + 32).toByte() },
 )
 
+/** A verified archive prefix has already committed when the next frame or footer fails validation. */
+@Suppress("UNCHECKED_CAST")
+suspend fun assertInterruptedStateRestoreKeepsCommittedPrefix(target: IsDataStore, missingFooter: Boolean = false) {
+    val model = StateAllocationRecord
+    fun row(id: Int, deleted: Boolean = false): ValuesWithMetaData<IsRootDataModel> {
+        val key = Key<IsRootDataModel>(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = id.toByte() })
+        val values = model.create { label with "record-$id"; entries with emptyMap() }
+        return ValuesWithMetaData(key, values as Values<IsRootDataModel>, id.toULong(), (id + 10).toULong(), deleted)
+    }
+    val updated = row(1)
+    val softDeleted = row(2, deleted = true)
+    val later = row(3)
+    val reference = model.ref { details { entries } }
+    val maximum = mapOf(
+        Bytes(reference.toStorageByteArray()) to Bytes(reference.propertyDefinition.definition.keyDefinition.toStorageBytes(9u)),
+    )
+    val frames = mutableListOf<ByteArray>()
+    val writer = StateBackupArchiveWriter(target.dataModelsById, { frames += it }, {})
+    writer.begin(DataStoreStateBackupManifest(listOf(model.Meta.name), mapOf(model.Meta.name to model.Meta.version.major)))
+    writer.write(DataStoreStateBackupChunk(model.Meta.name, listOf(updated, softDeleted), mapOf(updated.key to maximum)))
+    writer.write(DataStoreStateBackupChunk(model.Meta.name, listOf(later)))
+    writer.complete()
+
+    val failedArchive = if (missingFooter) frames.dropLast(1) else frames.toMutableList().apply {
+        val lastRecordFrame = lastIndex - 1
+        this[lastRecordFrame] = this[lastRecordFrame].copyOf().apply {
+            this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte()
+        }
+    }
+    val bytes = failedArchive.reduce { all, frame -> all + frame }
+    var offset = 0
+    val reader = openStateBackupArchive(target.dataModelsById) { count ->
+        val end = minOf(bytes.size, offset + minOf(count, 7))
+        bytes.copyOfRange(offset, end).also { offset = end }
+    }
+    val failure = assertFailsWith<RequestException> { target.restoreState(reader) }
+    assertContains(failure.message.orEmpty(), if (missingFooter) "Truncated" else "checksum mismatch")
+    val archiveModel: IsRootDataModel = model
+    val before = target.execute(archiveModel.scan(allowTableScan = true, filterSoftDeleted = false)).values
+    assertEquals(if (missingFooter) listOf(updated, softDeleted, later) else listOf(updated, softDeleted), before)
+
+    val key = Key<StateAllocationRecord>(updated.key.bytes)
+    assertStatusIs<ChangeSuccess<StateAllocationRecord>>(target.execute(model.change(key.change(Change(
+        model.ref { details } with StateAllocationDetails.create { entries with emptyMap() },
+    )))).statuses.single())
+    assertStatusIs<ChangeSuccess<StateAllocationRecord>>(target.execute(model.change(key.change(IncMapChange(
+        model.ref { details { entries } }.change(addValues = listOf("after failed restore")),
+    )))).statuses.single())
+    assertEquals(mapOf(10u to "after failed restore"), target.execute(model.get(key)).values.single().values { details }!! { entries })
+}
+
 
 object StateAllocationDetails : DataModel<StateAllocationDetails>() {
     val entries by incrementingMap(1u, keyNumberDescriptor = UInt32, valueDefinition = StringDefinition())
@@ -75,6 +134,7 @@ object StateAllocationRecord : RootDataModel<StateAllocationRecord>() {
     val entries by incrementingMap(1u, keyNumberDescriptor = UInt32, valueDefinition = StringDefinition())
     val details by embed(2u, required = false, dataModel = { StateAllocationDetails })
     val label by string(3u, required = false, unique = true)
+    val members by set(4u, required = false, valueDefinition = NumberDefinition(type = Float64, unique = true))
 }
 
 /** Removed map entries and an entirely absent parent must keep their record-lifetime counters. */
@@ -139,6 +199,10 @@ suspend fun assertAdvancedStateRoundTrip(source: IsDataStore, target: IsDataStor
         StateAllocationRecord.ref { entries } with emptyMap<UInt, String>(),
         StateAllocationRecord.ref { details } with null,
     )))).statuses.single())
+    val nan = Double.fromBits(0x7ff8000000000001L)
+    assertStatusIs<ChangeSuccess<StateAllocationRecord>>(source.execute(StateAllocationRecord.change(allocated.key.change(
+        SetChange(StateAllocationRecord.members.ref().change(addValues = setOf(nan))),
+    ))).statuses.single())
     val exhausted = assertStatusIs<AddSuccess<StateAllocationRecord>>(source.execute(StateAllocationRecord.add(
         StateAllocationRecord.create { label with "exhausted"; entries with mapOf(UInt.MAX_VALUE to "last possible ID") },
     )).statuses.single())
@@ -167,6 +231,12 @@ suspend fun assertAdvancedStateRoundTrip(source: IsDataStore, target: IsDataStor
     }
     assertEquals(6uL, target.restoreState(reader).records)
     assertAdvancedStateMatches(target, expected)
+    for (store in listOf(source, target)) {
+        for (payload in listOf(nan, Double.fromBits(0x7ff8000000000002L))) {
+            val duplicate = StateAllocationRecord.create { entries with emptyMap(); members with setOf(payload) }
+            assertStatusIs<ValidationFail<StateAllocationRecord>>(store.execute(StateAllocationRecord.add(duplicate)).statuses.single())
+        }
+    }
     return expected
 }
 

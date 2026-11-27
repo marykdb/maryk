@@ -7,6 +7,7 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.properties.definitions.NumberDefinition
@@ -21,8 +22,13 @@ import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.definitions.index.UUIDv7Key
+import maryk.core.properties.graph.IsPropRefGraphNode
+import maryk.core.properties.graph.graph
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt32
+import maryk.core.query.filters.Equals
+import maryk.core.query.pairs.with
 import maryk.core.query.RequestContext
 import maryk.test.models.Measurement
 import maryk.test.models.SimpleMarykModel
@@ -32,6 +38,7 @@ import maryk.test.requests.scanOrdersRequest
 import maryk.test.requests.scanRequest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -203,6 +210,30 @@ class ScanRequestTest {
     ))
 
     @Test
+    fun submittedFlowRequestsOwnRootAndNestedProjectionLists() {
+        val model = CursorNestedIndexA
+        val expectedBranch = model.graph(model.nested) { listOf(value) }
+        val children = expectedBranch.properties.toMutableList()
+        val branches = mutableListOf<IsPropRefGraphNode<CursorNestedIndexA>>(expectedBranch.copy(properties = children))
+        val expected = model.graph { listOf(expectedBranch) }
+        val selected = expected.copy(properties = branches)
+        val key = model.key(ByteArray(model.Meta.keyByteSize))
+        val requests = listOf<IsFlowRequest<*, *>>(
+            model.get(key, select = selected),
+            model.getChanges(key, select = selected),
+            model.getUpdates(key, select = selected),
+            model.scan(select = selected),
+            model.scanChanges(select = selected),
+            model.scanUpdates(select = selected),
+        ).map { it.copyWithOwnedQuery() }
+
+        children.clear()
+        assertEquals(List(requests.size) { expected }, requests.map { it.select })
+        branches.clear()
+        assertEquals(List(requests.size) { expected }, requests.map { it.select })
+    }
+
+    @Test
     fun rejectLimitAboveMaximum() {
         assertFailsWith<RequestException> {
             SimpleMarykModel.scan(limit = MAX_SCAN_LIMIT + 1u)
@@ -236,6 +267,21 @@ class ScanRequestTest {
         }
         assertFailsWith<RequestException> {
             request.copy(startKey = key)
+        }
+    }
+
+    @Test
+    fun releasedCursorsRespectTheScanPlannerRevision() {
+        // Tokens produced by the released planner for scanRequest and scanMaxRequest.
+        val tableCursor = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEFNpbXBsZU1hcnlrTW9kZWxK1Zd_rFiJD-WEMGuLZ_n4ABBmTqbhCllB6BSDmzXclViV_____w")
+        }.toDataObject()
+        val orderedCursor = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEFNpbXBsZU1hcnlrTW9kZWyNE-ZfUsyfEOWEMGuLZ_n4ABBmTqbhCllB6BSDmzXclViVAAAABAECAwQ")
+        }.toDataObject()
+        assertNotNull(scanRequest.copy(cursor = tableCursor).resolveCursor())
+        assertFailsWith<RequestException> {
+            scanMaxRequest.copy(cursor = orderedCursor, startKey = null).resolveCursor()
         }
     }
 
@@ -294,6 +340,26 @@ class ScanRequestTest {
         val continuation = assertNotNull(CursorIndexOrderB.scan(cursor = cursor).resolveCursor())
 
         assertContentEquals(key.bytes, continuation.key.bytes)
+    }
+
+    @Test
+    fun indexCursorRejectsAReorderedChoiceOfEqualityIndexes() {
+        val request = CursorIndexOrderA.scan(where = Equals(
+            CursorIndexOrderA.ref { first } with 5, CursorIndexOrderA.ref { second } with "value"
+        ))
+        val key = CursorIndexOrderA.key(ByteArray(CursorIndexOrderA.Meta.keyByteSize))
+        val values = CursorIndexOrderA.create {
+            first with 5
+            second with "value"
+        }
+        val index = CursorIndexOrderA.Meta.indexes!!.first()
+        val cursor = request.createCursor(key, index.toStorageByteArraysForIndex(values, key.bytes).single())
+        assertNotNull(request.copy(cursor = cursor).resolveCursor())
+        assertFailsWith<RequestException> {
+            CursorIndexOrderB.scan(where = Equals(
+                CursorIndexOrderB.ref { first } with 5, CursorIndexOrderB.ref { second } with "value"
+            ), cursor = cursor).resolveCursor()
+        }
     }
 
     @Test

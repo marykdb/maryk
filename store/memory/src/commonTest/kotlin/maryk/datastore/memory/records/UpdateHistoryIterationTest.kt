@@ -18,9 +18,10 @@ class UpdateHistoryIterationTest {
             store.addToUpdateHistory(HLC(random.nextInt(1, 10).toULong()),
                 byteArrayOf(random.nextInt(256).toByte()), isHardDelete = index % 2 == 0)
         }
-        // Force duplicate version/key entries to check stable same-key ordering.
+        // Repeated writes at the same key and revision update its single index entry.
         store.addToUpdateHistory(HLC(5uL), byteArrayOf(127), false)
         store.addToUpdateHistory(HLC(5uL), byteArrayOf(127), true)
+        assertTrue(store.updateHistory.single { it.version == 5uL && it.keyBytes.contentEquals(byteArrayOf(127)) }.isHardDelete)
         val sorted = store.updateHistory.sortedWith(
             compareByDescending<UpdateHistoryRecord> { it.version }
                 .thenComparator { first, second -> first.keyBytes compareTo second.keyBytes },

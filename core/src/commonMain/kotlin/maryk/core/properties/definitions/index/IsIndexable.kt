@@ -98,7 +98,9 @@ interface IsIndexable {
  * because stored definitions are reconstructed as different object instances.
  */
 internal fun IsIndexable.hasSameKeyEncodingAs(other: IsIndexable): Boolean =
-    this.referenceStorageByteArray == other.referenceStorageByteArray
+    if (this is Multiple && other is Multiple) {
+        references.size == other.references.size && references.indices.all { references[it].hasSameKeyEncodingAs(other.references[it]) }
+    } else this.referenceStorageByteArray == other.referenceStorageByteArray
 
 /** Convert indexable to a ByteArray so it can be referenced */
 internal fun IsIndexable.toReferenceStorageByteArray(): ByteArray {

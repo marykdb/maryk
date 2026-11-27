@@ -12,8 +12,16 @@ import maryk.datastore.test.AtomicRestoreBackup
 import kotlin.test.assertEquals
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
+import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
+import maryk.datastore.test.LaggedSnapshotRecord
+import maryk.datastore.test.assertHistoryBackupVerifiesTheExportedRevisions
+import maryk.datastore.test.assertSparseRecordHistoryBackup
+import maryk.datastore.test.recordHistoryBackupModels
+import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
+import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
 import maryk.datastore.test.checkAtomicRestoreSwap
 import maryk.datastore.test.checkInvalidAtomicRestore
 import kotlin.test.Test
@@ -22,6 +30,15 @@ import maryk.createTestDBFolder
 import maryk.deleteFolder
 
 class AtomicRestoreTest {
+    @Test
+    fun historyBackupRechecksTheExportedIntermediateRevisions() = runTest(timeout = 3.minutes) {
+        for (replace in listOf(false, true)) {
+            runCase("verify-revisions-$replace", models = mapOf(1u to LaggedSnapshotRecord)) { source, _ ->
+                assertHistoryBackupVerifiesTheExportedRevisions(source, replace)
+            }
+        }
+    }
+
     @Test
     fun restoresReceiverFirstAcrossChunks() = runTest(timeout = 3.minutes) {
         runCase("receiver-first") { source, target -> checkAtomicRestore(source, target, receiverFirst = true, batchSize = 1u) }
@@ -34,6 +51,30 @@ class AtomicRestoreTest {
     fun restoresCyclicUniqueTransfer() = runTest(timeout = 3.minutes) {
         runCase("swap", check = ::checkAtomicRestoreSwap)
     }
+    @Test
+    fun equivalentScalarDoesNotAdvanceArchivedHead() = runTest(timeout = 3.minutes) {
+        runCase("equivalent-scalar", models = recordHistoryBackupModels) { source, _ ->
+            assertEquivalentScalarDoesNotAdvanceArchivedHead(source)
+        }
+    }
+
+    @Test
+    fun sparseHistoryPagesPreserveEveryRevisionAndWatermark() = runTest(timeout = 5.minutes) {
+        runCase("sparse-history", models = recordHistoryBackupModels) { source, target ->
+            assertSparseRecordHistoryBackup(source, target)
+        }
+    }
+
+    @Test
+    fun allocationOnlyRevisionIsAdmittedWithItsEntireGroup() = runTest(timeout = 3.minutes) {
+        runCase("allocation-only", models = allocationOnlyRestoreModels, check = ::checkAllocationOnlyRestoreGroup)
+    }
+
+    @Test
+    fun crossModelGroupFailureAndRetry() = runTest(timeout = 3.minutes) {
+        runCase("cross-model-retry", check = ::checkCrossModelRestoreFailureAndRetry)
+    }
+
     @Test
     fun invalidGroupRollsBack() = runTest(timeout = 3.minutes) {
         runCase("invalid", check = ::checkInvalidAtomicRestore)

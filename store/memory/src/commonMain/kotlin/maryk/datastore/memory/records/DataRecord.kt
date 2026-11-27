@@ -1,5 +1,6 @@
 package maryk.datastore.memory.records
 
+import maryk.datastore.shared.HistoryBackupAllocations
 import maryk.datastore.shared.StateBackupAllocations
 
 import maryk.core.clock.HLC
@@ -27,8 +28,6 @@ import maryk.core.properties.references.IsMapReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.properties.references.IsPropertyReferenceWithParent
-import maryk.core.properties.references.MapAnyKeyReference
-import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.properties.references.SetReference
 import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.references.TypedValueReference
@@ -39,8 +38,10 @@ import maryk.datastore.memory.processors.changers.getValue
 import maryk.datastore.memory.processors.changers.getValueAtIndex
 import maryk.datastore.memory.processors.objectSoftDeleteQualifier
 import maryk.datastore.memory.processors.recordToValueWithMeta
+import maryk.datastore.shared.helpers.readFuzzyValue
 import maryk.datastore.shared.hasActiveStoredType
 import maryk.datastore.shared.isSkippableDataError
+import maryk.datastore.shared.requiresStoredStructure
 import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
@@ -57,6 +58,9 @@ internal data class DataRecord<DM : IsRootDataModel>(
     var firstVersion: HLC,
     var lastVersion: HLC,
     var stateAllocations: StateBackupAllocations = emptyMap(),
+    var restoredAllocationHistory: HistoryBackupAllocations = emptyMap(),
+    var replayWatermarks: List<ULong> = emptyList(),
+    val dataModel: DM? = null,
 ) : IsValuesGetter {
     /** The committed cells can be newer than the record header after replay. */
     fun currentVersion(): HLC {
@@ -76,6 +80,10 @@ internal data class DataRecord<DM : IsRootDataModel>(
         propertyReference: IsPropertyReference<T, D, C>
     ): T? {
         if (propertyReference is IsMapReference<*, *, *, *>) {
+            if (dataModel != null && propertyReference.propertyDefinition.definition.valueDefinition.requiresStoredStructure()) {
+                @Suppress("UNCHECKED_CAST")
+                return readStructure(dataModel, propertyReference, null) as T?
+            }
             @Suppress("UNCHECKED_CAST")
             return readMapValue(propertyReference as IsMapReference<Any, Any, IsPropertyContext, *>?) as T?
         }
@@ -188,6 +196,10 @@ internal data class DataRecord<DM : IsRootDataModel>(
     fun isDeleted(toVersion: HLC?): Boolean =
         getValue<Boolean>(this.values, objectSoftDeleteQualifier, toVersion)?.value == true
 
+    fun softDeletionRevision(fromVersion: ULong, toVersion: ULong?): ULong? =
+        getValue<Boolean>(values, objectSoftDeleteQualifier, toVersion?.let(::HLC))
+            ?.takeIf { it.value && it.version.timestamp >= fromVersion }?.version?.timestamp
+
     fun <T : Any> matchQualifier(
         reference: IsPropertyReference<T, *, *>,
         toVersion: HLC?,
@@ -271,8 +283,10 @@ internal data class DataRecord<DM : IsRootDataModel>(
                             if (actualReference != null && !hasActiveType(actualReference, toVersion)) continue@qualifiers
                             val matches = when (val referencedMatcher = qualifierMatcher.referencedQualifierMatcher) {
                                 null -> {
-                                    val decoded = qualifierMatcher.reference?.let {
-                                        readFuzzyValue(it, value.reference)
+                                    val decoded = if (dataModel != null && actualReference != null) {
+                                        readFuzzyValue(qualifierMatcher.reference, actualReference)
+                                    } else qualifierMatcher.reference?.let {
+                                        readFuzzyValue(it, value.reference, 0, value.reference.size)
                                     }
                                     @Suppress("UNCHECKED_CAST")
                                     matcher((decoded ?: if (dataModel != null && actualReference != null && requiresStoredReferenceStructure(actualReference)) {
@@ -319,72 +333,6 @@ internal data class DataRecord<DM : IsRootDataModel>(
                 is TypedValue<*, *> -> value.type.index
                 is TypeEnum<*> -> value.index
                 else -> null
-            }
-        }
-    }
-
-    private fun readFuzzyValue(
-        reference: IsPropertyReference<*, *, *>,
-        qualifierBytes: ByteArray
-    ): Any? {
-        return try {
-            when (reference) {
-                is MapAnyKeyReference<*, *, *> -> {
-                    val parentLength = reference.toQualifierStorageByteArray()?.size ?: 0
-                    var readIndex = parentLength
-                    if (readIndex >= qualifierBytes.size) return null
-
-                    val keyLength = if (reference.parentReference is IncMapReference<*, *, *>) {
-                        @Suppress("UNCHECKED_CAST")
-                        val keyDefinition = reference.mapDefinition.keyDefinition as? IsFixedStorageBytesEncodable<Any>
-                            ?: throw ParseException("Incrementing map key definition should be fixed-size")
-                        if (qualifierBytes.size - readIndex == keyDefinition.byteSize) {
-                            keyDefinition.byteSize
-                        } else {
-                            readQualifierLength(
-                                qualifierLength = qualifierBytes.size,
-                                offsetGetter = { readIndex },
-                                offsetSetter = { readIndex = it },
-                                qualifierReader = { qualifierBytes[it] },
-                                subject = "map key",
-                            )
-                        }
-                    } else {
-                        readQualifierLength(
-                            qualifierLength = qualifierBytes.size,
-                            offsetGetter = { readIndex },
-                            offsetSetter = { readIndex = it },
-                            qualifierReader = { qualifierBytes[it] },
-                            subject = "map key",
-                        )
-                    }
-
-                    @Suppress("UNCHECKED_CAST")
-                    (reference as MapAnyKeyReference<Any, Any, *>).readStorageBytes(keyLength) { qualifierBytes[readIndex++] }
-                }
-                is SetAnyValueReference<*, *> -> {
-                    val parentLength = reference.toQualifierStorageByteArray()?.size ?: 0
-                    var readIndex = parentLength
-                    if (readIndex >= qualifierBytes.size) return null
-
-                    val valueLength = readQualifierLength(
-                        qualifierLength = qualifierBytes.size,
-                        offsetGetter = { readIndex },
-                        offsetSetter = { readIndex = it },
-                        qualifierReader = { qualifierBytes[it] },
-                        subject = "set item",
-                    )
-
-                    @Suppress("UNCHECKED_CAST")
-                    (reference as SetAnyValueReference<Any, *>).readStorageBytes(valueLength) { qualifierBytes[readIndex++] }
-                }
-                else -> null
-            }
-        } catch (error: Exception) {
-            if (error.isSkippableDataError()) {
-                null
-            } else {
-                throw error
             }
         }
     }

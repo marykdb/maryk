@@ -88,7 +88,7 @@ internal fun RocksDBDataStore.reconcileCurrentUniqueClaims(
         ?.takeIf { it.size == VERSION_BYTE_SIZE + key.size }?.copyOfRange(VERSION_BYTE_SIZE, VERSION_BYTE_SIZE + key.size)
     for (claim in obsoleteUniqueClaims(before, after)) {
         if (owner(claim.storageKey)?.contentEquals(key) == true) {
-            deleteUniqueIndexValue(transaction, families, claim.reference, claim.value, 0, claim.value.size, version, historicValue = key)
+            deleteUniqueIndexValue(transaction, families, claim.reference, claim.value, 0, claim.value.size, version)
         }
     }
     for (claim in after) {
@@ -98,6 +98,6 @@ internal fun RocksDBDataStore.reconcileCurrentUniqueClaims(
         }
         createUniqueIndexIfNotExists(families.modelId, families.unique, claim.reference, transaction)
         val active = claim.reference + claim.candidates.first()
-        if (owner(active) == null) setUniqueIndexValue(families, transaction, active, version, Key<IsRootDataModel>(key))
+        if (owner(active) == null) setUniqueIndexValue(families, transaction, active, claim.reference.size, version, Key<IsRootDataModel>(key))
     }
 }

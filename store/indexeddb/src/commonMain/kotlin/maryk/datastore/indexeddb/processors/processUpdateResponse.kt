@@ -16,7 +16,6 @@ import maryk.core.query.responses.AddOrChangeResponse
 import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.DeleteResponse
-import maryk.core.query.responses.statuses.IsAddOrChangeResponseStatus
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
@@ -30,6 +29,7 @@ import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.normalizeReplicationChanges
+import maryk.datastore.shared.replayInVersionOrder
 import maryk.datastore.shared.fromReplicationChanges
 import maryk.datastore.shared.updates.Update
 
@@ -99,34 +99,31 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processUpdateResp
             storeAction.response.complete(ProcessResponse(update.version, response.await()))
         }
         is InitialChangesUpdate<DM> -> {
-            val statuses = mutableListOf<IsAddOrChangeResponseStatus<DM>>()
-            for (change in update.changes) {
-                for (versionedChange in change.changes) {
-                    val changes = normalizeReplicationChanges(versionedChange.changes)
-                    if (changes.contains(ObjectCreate)) {
-                        val response = CompletableDeferred<AddResponse<DM>>()
-                        processAddRequest(
-                            version = HLC(versionedChange.version),
-                            storeAction = StoreAction(
-                                request = dataModel.add(change.key to dataModel.fromReplicationChanges(null, changes)),
-                                response = response,
-                            ),
-                            isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
-                            ignoreIfVersionNotNewer = true,
-                        )
-                        statuses += response.await().statuses
-                    } else {
-                        val response = CompletableDeferred<ChangeResponse<DM>>()
-                        processChangeRequest(
-                            version = HLC(versionedChange.version),
-                            storeAction = StoreAction(
-                                request = dataModel.change(change.key.change(*changes.toTypedArray())),
-                                response = response,
-                            ),
-                            ignoreIfVersionNotNewer = true,
-                        )
-                        statuses += response.await().statuses
-                    }
+            val statuses = update.replayInVersionOrder { key, versionedChange ->
+                val changes = normalizeReplicationChanges(versionedChange.changes)
+                if (changes.contains(ObjectCreate)) {
+                    val response = CompletableDeferred<AddResponse<DM>>()
+                    processAddRequest(
+                        version = HLC(versionedChange.version),
+                        storeAction = StoreAction(
+                            request = dataModel.add(key to dataModel.fromReplicationChanges(null, changes)),
+                            response = response,
+                        ),
+                        isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
+                        ignoreIfVersionNotNewer = true,
+                    )
+                    response.await().statuses.single()
+                } else {
+                    val response = CompletableDeferred<ChangeResponse<DM>>()
+                    processChangeRequest(
+                        version = HLC(versionedChange.version),
+                        storeAction = StoreAction(
+                            request = dataModel.change(key.change(*changes.toTypedArray())),
+                            response = response,
+                        ),
+                        ignoreIfVersionNotNewer = true,
+                    )
+                    response.await().statuses.single()
                 }
             }
 

@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb
 
+import kotlinx.atomicfu.atomic
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.migration.MigrationException
 import maryk.core.models.migration.hasFloatingPointStorage
@@ -48,6 +49,7 @@ import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 
 private val RebuildingKey = "rebuilding".encodeToByteArray()
 private const val FormatLeaseId = "storage:upgrade"
+internal val afterFoundationDbStorageFormatCheckpointForTests = atomic<(() -> Unit)?>(null)
 
 internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(preparePublication: () -> Unit) {
     val prefix = storageFormatPrefix
@@ -67,7 +69,7 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
         val storedModels = loadStoredModelDefinitions(readStoredModelNamesById().entries.sortedBy { it.key }) { (id, name) ->
             val historic = tc.run { rootDirectory.asDirectory().exists(it, listOf(name, "index_versioned")).awaitResult() }
             val dirs = openTableDirs(id, name, historic)
-            val model = readStoredModelDefinition(tc, dirs.modelPrefix, context, legacyStorage = true)
+            val model = readStoredModelDefinition(tc, dirs.modelPrefix, context, storeFormat = StorageFormat.LEGACY)
                 ?: return@loadStoredModelDefinitions null
             tc.run { transaction ->
                 if (transaction.get(packKey(dirs.modelPrefix, modelMigrationStateKey)).awaitResult() != null ||
@@ -184,6 +186,10 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
                         transaction.clear(prefix + RebuildingKey)
                     }
                 }
+                val observe = afterFoundationDbStorageFormatCheckpointForTests.value
+                if (observe != null && writes.any { it.namespace != 0 && it.value == null } &&
+                    writes.any { it.namespace == 0 && it.key.contentEquals(StorageFormatUpgradeStateKey) && it.value != null }
+                ) observe()
             }
             override suspend fun preparePublication() {
                 // Keep each source definition pair readable after an interrupted publication.

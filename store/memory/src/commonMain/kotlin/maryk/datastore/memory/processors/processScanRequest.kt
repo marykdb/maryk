@@ -69,6 +69,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
             valuesWithMetaData?.values?.get(it as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>)
                 ?: record[it, toVersion]
         }
+        true
     }
 
     storeAction.response.complete(

@@ -1,0 +1,122 @@
+package maryk.datastore.shared
+
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import maryk.core.exceptions.RequestException
+import maryk.core.models.IsRootDataModel
+import maryk.core.properties.types.Bytes
+import maryk.core.properties.types.Key
+import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.requests.get
+import maryk.core.query.requests.getChanges
+
+private const val HISTORY_PAGE_SIZE = 1000u
+
+/** Read all retained changes for one lifetime, using the committed snapshot at creation. */
+suspend fun IsDataStore.readCompleteRecordHistory(
+    model: IsRootDataModel,
+    key: Key<IsRootDataModel>,
+    toVersion: ULong? = null,
+    maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
+    allowSingleVersionFallback: Boolean = false,
+): DataObjectVersionedChange<IsRootDataModel>? {
+    require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
+    val newestFirst = mutableListOf<VersionedChanges>()
+    val codec by lazy { RestoreCodec(mapOf(model.Meta.name to model)) }
+    var sortingKey: Bytes? = null
+    var upperVersion = toVersion
+    var creationVersion: ULong? = null
+    var pageSize = HISTORY_PAGE_SIZE
+    var expectedOverlap: VersionedChanges? = null
+
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val response = try {
+            execute(model.getChanges(key, toVersion = upperVersion, maxVersions = pageSize, filterSoftDeleted = false))
+        } catch (error: Throwable) {
+            error.rethrowIfFatal()
+            if (!allowSingleVersionFallback || newestFirst.isNotEmpty() || pageSize == 1u) throw error
+            pageSize = 1u
+            continue
+        }
+        val entry = response.changes.singleOrNull()
+        if (response.dataModel != model || response.changes.size > 1 || (entry != null && entry.key != key)) {
+            throw RequestException("Unexpected history identity for $key")
+        }
+        if (entry == null || entry.changes.isEmpty()) {
+            if (newestFirst.isEmpty()) return null
+            throw RequestException("Record history ended during pagination for $key")
+        }
+        if (sortingKey == null) sortingKey = entry.sortingKey
+        val changes = entry.changes
+        if (upperVersion != null && changes.last().version > upperVersion) {
+            throw RequestException("Record history exceeds the requested version for $key")
+        }
+        val first = changes.first()
+        val hasCreation = ObjectCreate in first.changes
+        if (hasCreation) {
+            if (creationVersion != null && creationVersion != first.version) {
+                throw RequestException("Record history spans multiple lifetimes for $key")
+            }
+            creationVersion = first.version
+        }
+        for (index in 1 until changes.size) {
+            if (changes[index - 1].version >= changes[index].version) {
+                throw RequestException("Record history contains duplicate or unordered versions for $key")
+            }
+            if (ObjectCreate in changes[index].changes) {
+                throw RequestException("Record history spans multiple lifetimes for $key")
+            }
+        }
+
+        // Native stores cap each qualifier independently, so only the newest
+        // page of distinct revisions is complete when a sparse field adds older rows.
+        val available = changes.size - if (hasCreation) 1 else 0
+        val count = minOf(available, pageSize.toInt())
+        val overlap = expectedOverlap
+        if (overlap != null) {
+            val actual = changes.last()
+            if (count == 0 || actual.version != overlap.version ||
+                !codec.encode(model.Meta.name, DataObjectVersionedChange(key, changes = listOf(overlap)), Int.MAX_VALUE)
+                    .contentEquals(codec.encode(model.Meta.name, DataObjectVersionedChange(key, changes = listOf(actual)), Int.MAX_VALUE))
+            ) {
+                throw RequestException("Record history changed between pages at revision ${overlap.version} for $key")
+            }
+        }
+        val skip = if (overlap == null) 0 else 1
+        if ((count - skip).toUInt() >= maxHistoryVersions - newestFirst.size.toUInt()) {
+            throw RequestException("Record history exceeds the configured limit of $maxHistoryVersions versions")
+        }
+        for (index in skip until count) newestFirst += changes[changes.lastIndex - index]
+        if (count < pageSize.toInt()) break
+
+        val oldest = newestFirst.last()
+        if (oldest.version == 0uL) break
+        if (pageSize > 1u) {
+            expectedOverlap = oldest
+            upperVersion = oldest.version
+        } else {
+            // A single-version backend needs all of its one slot for progress.
+            upperVersion = oldest.version - 1uL
+        }
+    }
+
+    val firstVersion = creationVersion ?: throw RequestException("Record history is missing its creation for $key")
+    if (newestFirst.lastOrNull()?.let { it.version <= firstVersion } == true) {
+        throw RequestException("Record history contains a change at or before creation for $key")
+    }
+    val response = execute(model.get(key, toVersion = firstVersion, filterSoftDeleted = false))
+    val creation = response.values.singleOrNull()
+    if (response.dataModel != model || creation == null || creation.key != key ||
+        creation.firstVersion != firstVersion || creation.lastVersion != firstVersion
+    ) throw RequestException("Creation values do not match the history identity and version for $key")
+    val initial = VersionedChanges(firstVersion, buildList {
+        add(ObjectCreate)
+        addAll(creation.values.toChanges())
+        if (creation.isDeleted) add(ObjectSoftDeleteChange(true))
+    })
+    return DataObjectVersionedChange(key, sortingKey, listOf(initial) + newestFirst.asReversed())
+}

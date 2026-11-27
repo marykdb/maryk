@@ -293,7 +293,23 @@ class ClusterUpdateLogCodecTest {
         ).pack()
 
         assertFailsWith<IllegalArgumentException> {
-            newLog().cursorIsBeforeCutoff(0, modelId, malformedCursor, cutoff = 10uL)
+            newLog().validateStoredCursor(malformedCursor, 0, modelId)
+        }
+    }
+
+    @Test
+    fun commitOrderedCursorRequiresACompleteIdentityAndActivePhase() {
+        val prefix = byteArrayOf(1, 2, 3)
+        val stamp = Versionstamp.complete(ByteArray(10).also { it[7] = 20 })
+        val truncated = combineToByteArray(prefix, Tuple.from(0, modelId.toLong(), stamp).pack())
+        val position = combineToByteArray(prefix, Tuple.from(
+            0, modelId.toLong(), stamp, ByteArray(8), ByteArray(16), "node-a".encodeToByteArray(),
+        ).pack())
+        val log = newLog()
+        log.validateStoredCursor(position, 0, modelId)
+
+        for (invalid in listOf(truncated, Tuple.from("cluster-log-cursor-v2", null, position, null, false).pack())) {
+            assertFailsWith<IllegalArgumentException> { log.validateStoredCursor(invalid, 0, modelId) }
         }
     }
 
@@ -312,7 +328,7 @@ class ClusterUpdateLogCodecTest {
         ).pack()
 
         assertFailsWith<IllegalArgumentException> {
-            newLog().cursorIsBeforeCutoff(0, modelId, foreignCursor, cutoff = 10uL)
+            newLog().validateStoredCursor(foreignCursor, 0, modelId)
         }
     }
 

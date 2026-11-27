@@ -34,7 +34,7 @@ class GetLastVersionTest {
 
             DBAccessor(store).use { dbAccessor ->
                 assertFailsWith<StorageException> {
-                    getLastVersion(dbAccessor, columnFamilies, store.defaultReadOptions, key)
+                    getLastVersion(dbAccessor, columnFamilies, store.defaultReadOptions, key, 0uL)
                 }
             }
         } finally {

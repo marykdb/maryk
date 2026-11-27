@@ -7,8 +7,13 @@ import maryk.test.ByteCollector
 import maryk.test.models.MarykTypeEnum.T1
 import maryk.test.models.Measurement
 import maryk.test.models.MeasurementType
+import maryk.test.models.SimpleMarykTypeEnum.S1
+import maryk.test.models.SimpleMarykTypeEnum.S2
+import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.expect
 
@@ -19,6 +24,15 @@ class SimpleTypedValueReferenceTest {
     @Test
     fun cacheReferenceTest() {
         assertSame(typedValueReference, Measurement.ref { measurement simpleAtType MeasurementType.Number })
+    }
+
+    @Test
+    fun indexedBranchesHaveSeparateNamespacesWhileStoredQualifiersStayTheSame() {
+        val first = TestMarykModel.ref { multi simpleAtType S1 }
+        val second = TestMarykModel.ref { multi simpleAtType S2 }
+        assertEquals(first.withLegacyIndexDescriptor().referenceStorageByteArray, second.withLegacyIndexDescriptor().referenceStorageByteArray)
+        assertNotEquals(first.referenceStorageByteArray, second.referenceStorageByteArray)
+        assertEquals(first.withLegacyIndexDescriptor().toStorageByteArray().toHexString(), first.toStorageByteArray().toHexString())
     }
 
     @Test

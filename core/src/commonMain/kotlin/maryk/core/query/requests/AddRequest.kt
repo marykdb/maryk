@@ -41,6 +41,9 @@ data class AddRequest<DM : IsRootDataModel> internal constructor(
         if (keysForObjects != null && keysForObjects.size != objects.size) {
             throw RequestException("Add key count ${keysForObjects.size} should equal object count ${objects.size}")
         }
+        if (objects.any { it.dataModel !== dataModel }) {
+            throw RequestException("Record values do not belong to the add request's model ${dataModel.Meta.name}")
+        }
         keysForObjects?.let(dataModel::validateKeys)
     }
 

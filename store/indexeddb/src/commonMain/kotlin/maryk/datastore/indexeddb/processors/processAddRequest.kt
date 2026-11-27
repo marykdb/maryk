@@ -1,7 +1,10 @@
 package maryk.datastore.indexeddb.processors
 
+import kotlinx.coroutines.currentCoroutineContext
+import maryk.datastore.shared.RestoreCreationContext
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
 import maryk.core.models.key
 import maryk.core.processors.datastore.StorageTypeEnum.ObjectDelete
 import maryk.core.processors.datastore.StorageTypeEnum.Value
@@ -15,6 +18,7 @@ import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.AlreadyExists
 import maryk.core.query.responses.statuses.IsAddResponseStatus
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
@@ -24,8 +28,10 @@ import maryk.datastore.indexeddb.createTableRowKey
 import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.encodeStorageValue
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.updates.Update
+import kotlin.uuid.Uuid
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest(
     version: HLC,
@@ -66,9 +72,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
             byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
                 val key = request.keysForObjects?.getOrNull(index) ?: request.dataModel.key(values)
                 val currentMeta = byteStore.get(keyStoreName, key.bytes)?.let(::decodeRecordMeta)
-                val tombstoneVersion = byteStore.get("hd:$modelId", key.bytes)?.readTrailingVersion()
+                val tombstoneVersion = byteStore.get("hd:$modelId", key.bytes)?.readTombstoneVersion()
+                checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, key.bytes) }) {
+                    statuses += ServerFail(it)
+                    return@transaction
+                }
                 if (ignoreIfVersionNotNewer) {
-                    val lastAppliedVersion = listOfNotNull(currentMeta?.lastVersion, tombstoneVersion).maxOrNull()
+                    val lastAppliedVersion = currentMeta?.lastVersion ?: tombstoneVersion
                     if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
                         statuses += AddSuccess(key, version.timestamp, emptyList())
                         return@transaction
@@ -80,10 +90,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                 }
 
                 values.validate()
+                request.dataModel.validateRecordIdentity(key, values)
 
                 val operations = mutableListOf<IndexedDbWriteOperation>()
-                operations += prepareIncrementingMapWatermarks(byteStore, modelId, key.bytes, collectIncrementingMapMaxima(values)).operations
+                operations += prepareIncrementingMapWatermarks(byteStore, modelId, key.bytes, collectIncrementingMapMaxima(values), version.timestamp.takeIf { keepAllVersions }).operations
                 if (tombstoneVersion != null) {
+                    if (keepUpdateHistoryIndex) {
+                        operations += hardDeleteIndexRepairs(byteStore, modelId, key.bytes, tombstoneVersion)
+                    }
                     operations.delete("hd:$modelId", key.bytes)
                 }
                 val rows = mutableListOf<StorageRowToWrite>()
@@ -127,8 +141,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                 for ((rowKey, encodedValue) in tableRows) {
                     operations.put(tableStoreName, rowKey, encodedValue)
                 }
+                val firstVersion = currentCoroutineContext()[RestoreCreationContext]
+                    ?.firstVersion(request.dataModel, key, version.timestamp) ?: version.timestamp
                 val currentSnapshot = encodeCurrentSnapshot(
-                    IndexedDbRecordMeta(version.timestamp, version.timestamp, isDeleted),
+                    IndexedDbRecordMeta(firstVersion, version.timestamp, isDeleted),
                     tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
                 )
                 operations.put(
@@ -143,6 +159,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                     operations.put(uniqueStoreName, row.uniqueKey, row.keyBytes)
                 }
                 if (keepAllVersions) {
+                    operations.put("meta", updateHistoryLifetimeKey(modelId, key.bytes), Uuid.random().toByteArray())
                     operations.addHistoricSnapshot(
                         historicTableStoreName,
                         key.bytes,
@@ -161,13 +178,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                     keyBytes = key.bytes,
                     version = version.timestamp,
                     changes = listOf(ObjectCreate) + values.toChanges().toList() +
-                        if (isDeleted) listOf(ObjectSoftDeleteChange(true)) else emptyList()
+                        if (isDeleted) listOf(ObjectSoftDeleteChange(true)) else emptyList(),
+                    allowCreationSnapshotFallback = keepAllVersions,
                 )
                 if (keepUpdateHistoryIndex && changePayload != null) {
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), changePayload)
                 }
 
-                val update = Update.Addition(request.dataModel, key, version.timestamp, values, isDeleted)
+                val update = Update.Addition(request.dataModel, key, version.timestamp, values, isDeleted, firstVersion)
                 commitIndexedDbUpdate(operations, update, currentSnapshot)
                 statuses += AddSuccess(key, version.timestamp, emptyList())
             }
@@ -177,6 +195,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
             statuses += ValidationFail(listOf(e))
         } catch (e: UniqueException) {
             statuses += ValidationFail(listOf(createAlreadyExistsException(request.dataModel, e)))
+        } catch (e: ChangeHistoryEncodingException) {
+            statuses += ServerFail(e.message ?: "Could not serialize IndexedDB creation history", e)
         }
     }
 

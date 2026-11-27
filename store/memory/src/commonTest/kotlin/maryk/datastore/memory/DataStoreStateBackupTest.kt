@@ -1,6 +1,8 @@
 package maryk.datastore.memory
 
 import maryk.datastore.test.assertDeletedStateAllocations
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
@@ -41,6 +43,18 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MemoryStateBackupTest {
+    @Test
+    fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runTest {
+        for (missingFooter in listOf(false, true)) {
+            val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to StateAllocationRecord))
+            try {
+                assertInterruptedStateRestoreKeepsCommittedPrefix(target, missingFooter)
+            } finally {
+                target.close()
+            }
+        }
+    }
+
     private val models = mapOf(1u to SimpleMarykModel)
     private fun store(history: Boolean = false) = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = history)
 

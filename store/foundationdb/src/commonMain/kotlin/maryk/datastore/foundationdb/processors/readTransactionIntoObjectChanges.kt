@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -31,16 +32,25 @@ import maryk.datastore.foundationdb.processors.helpers.boundedRows
 import maryk.datastore.foundationdb.processors.helpers.prepareStructuralRecordRead
 import maryk.datastore.foundationdb.processors.helpers.PreparedRecordRead
 import maryk.datastore.foundationdb.processors.helpers.prepareRecordRead
+import maryk.datastore.foundationdb.processors.helpers.prepareChangeSelection
+import maryk.datastore.foundationdb.processors.helpers.readHistoricChangeRows
 import maryk.datastore.foundationdb.processors.helpers.checkExistence
 import maryk.datastore.foundationdb.processors.helpers.historicQualifierRetriever
 import maryk.datastore.foundationdb.processors.helpers.isHistoricDeleteMarker
 import maryk.datastore.foundationdb.processors.helpers.nonHistoricQualifierRetriever
+import maryk.datastore.foundationdb.processors.helpers.packHistoricTableKey
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.foundationdb.processors.helpers.readVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.withCurrentPayload
 import maryk.datastore.shared.readValue
 import maryk.datastore.shared.readStoredCount
+import maryk.datastore.shared.withReplayWatermarks
+import maryk.foundationdb.KeyValue
 import maryk.foundationdb.Range as FDBRange
+
+internal fun IsTableDirectories.changeReadVersion(fromVersion: ULong, toVersion: ULong?): ULong? =
+    toVersion ?: if (this is HistoricTableDirectories && fromVersion != 0uL) ULong.MAX_VALUE else null
 
 /** Process values for [key] from FDB transaction to a DataObjectVersionedChange */
 internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
@@ -57,15 +67,20 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
     decryptValue: DecryptValue? = null,
     readBudget: FoundationDBReadBudget,
     preparedRead: PreparedRecordRead? = null,
+    onRetainedVersion: ((ULong) -> Unit)? = null,
 ): DataObjectVersionedChange<DM>? {
+    // Current cells omit removed qualifiers. Incremental readers of retained
+    // history must see their tombstones even for an unbounded, one-version read.
+    val changeReadVersion = tableDirs.changeReadVersion(fromVersion, toVersion)
     val ownedRead = if (preparedRead == null && maxVersions == 1u) {
-        prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)
+        prepareRecordRead(tr, tableDirs, key.bytes, prepareChangeSelection(select, changeReadVersion), changeReadVersion, readBudget)
     } else null
     val effectiveRead = preparedRead ?: ownedRead
     try {
         val recordBudget = effectiveRead?.readBudget
             ?: FoundationDBReadBudget(tableDirs.dataStore.executionConfiguration.maxRecordReadBytes, readBudget)
         val changes: List<VersionedChanges>
+        val watermarks = mutableListOf<ULong>()
         val readValuesAtVersion = { version: ULong, snapshotSelect: RootPropRefGraph<DM> ->
             val snapshotVersion = if (tableDirs is HistoricTableDirectories) version else null
             val prepared = prepareStructuralRecordRead(tr, tableDirs, key.bytes, snapshotSelect, snapshotVersion, recordBudget)
@@ -77,7 +92,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
             } finally { prepared.release() }
         }
 
-        if (toVersion == null && maxVersions == 1u) {
+        if (changeReadVersion == null && maxVersions == 1u) {
             val prefixWithKeyRange = packKey(tableDirs.tablePrefix, key.bytes)
 
             val iterator = FDBIterator(
@@ -86,6 +101,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
             )
 
             checkExistence(iterator, prefixWithKeyRange)
+            val headBytes = iterator.current.value
 
             // Will start by going to next key so will miss the creation timestamp
             val getQualifier = iterator.nonHistoricQualifierRetriever(prefixWithKeyRange)
@@ -104,7 +120,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                     val value = when (storageType) {
                         ObjectDelete -> {
                             val deleted = valueBytes.withCurrentPayload(decryptValue, tableDirs.modelId, key.bytes, keyBytes.copyOfRange(prefixWithKeyRange.size, keyBytes.size)) { payload, offset, length ->
-                                if (length == 1) payload[offset] == TRUE else null
+                                if (length == 1) decodeStoredSoftDeleteFlag(payload[offset]) else null
                             }
                             if (deleted == null) {
                                 currentVersion = 0uL
@@ -177,23 +193,40 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                     }
                 }
             )
+            val head = headBytes.readHLCTimestampIfExact()
+            if (select == null && tableDirs is HistoricTableDirectories && head != null &&
+                head >= fromVersion && head > (changes.lastOrNull()?.version ?: creationVersion)
+            ) {
+                // An acknowledged no-op has a head but no current property cell at that revision.
+                val watermarkKey = packHistoricTableKey(
+                    tableDirs.historicTablePrefix, key.bytes, byteArrayOf(REPLAY_WATERMARK_INDICATOR), headBytes,
+                )
+                tr.get(watermarkKey).awaitResult()?.let { stored ->
+                    recordBudget.consume(KeyValue(watermarkKey, stored))
+                    if (stored.isEmpty()) watermarks += head
+                }
+            }
         } else {
             if (tableDirs !is HistoricTableDirectories) {
                 throw RequestException("No historic table present so cannot use `toVersion` on get changes")
             }
 
             val prefixWithKeyRange = packKey(tableDirs.historicTablePrefix, key.bytes)
-            val iterator = FDBIterator(
-                (effectiveRead?.awaitRows()
-                    ?: tr.boundedRows(FDBRange.startsWith(prefixWithKeyRange), recordBudget).awaitResult()).iterator()
-            )
+            val upperVersion = changeReadVersion ?: ULong.MAX_VALUE
+            val rows = effectiveRead?.awaitRows() ?: run {
+                val qualifiers = select?.let { prepareChangeSelection(it, upperVersion).qualifiers }
+                if (qualifiers == null) tr.boundedRows(FDBRange.startsWith(prefixWithKeyRange), recordBudget).awaitResult()
+                else tr.readHistoricChangeRows(prefixWithKeyRange, qualifiers, fromVersion, upperVersion, maxVersions, recordBudget)
+            }
+            val iterator = FDBIterator(rows.iterator())
 
             checkExistence(iterator, prefixWithKeyRange)
 
             var currentVersion: ULong = creationVersion
             // Will start by going to next key so will miss the creation timestamp
-            val getQualifier = iterator.historicQualifierRetriever(prefixWithKeyRange, toVersion ?: ULong.MAX_VALUE, maxVersions) { version ->
+            val getQualifier = iterator.historicQualifierRetriever(prefixWithKeyRange, upperVersion, maxVersions) { version ->
                 currentVersion = version
+                onRetainedVersion?.invoke(version)
             }
 
             var index: Int
@@ -209,12 +242,16 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                         val qualifier = decodeZeroFreeUsing01OrNull(
                             storedKey, prefixWithKeyRange.size, qualifierEnd - prefixWithKeyRange.size
                         ) ?: return@readStorageToChanges
+                        if (storageType == ObjectDelete && qualifier.singleOrNull() == REPLAY_WATERMARK_INDICATOR) {
+                            if (select == null) watermarks += currentVersion
+                            return@readStorageToChanges
+                        }
                         val value = cachedRead(reference, currentVersion) {
                             when (storageType) {
                                 ObjectDelete -> {
                                     if (iterator.current.key[prefixWithKeyRange.size] == 0.toByte()) {
                                         val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
-                                        if (v.isNotEmpty()) v[0] == TRUE else true
+                                        if (v.isNotEmpty()) decodeStoredSoftDeleteFlag(v[0]) else true
                                     } else null
                                 }
                                 Value -> {
@@ -262,11 +299,12 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
             )
         }
 
-        if (changes.isEmpty()) return null
+        val retainedChanges = changes.withReplayWatermarks(watermarks)
+        if (retainedChanges.isEmpty()) return null
         return DataObjectVersionedChange(
             key = key,
             sortingKey = sortingKey?.let(::Bytes),
-            changes = changes
+            changes = retainedChanges
         )
     } finally {
         ownedRead?.release()

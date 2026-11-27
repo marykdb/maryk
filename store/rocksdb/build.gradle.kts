@@ -54,6 +54,7 @@ kotlin {
         jvmTest {
             dependencies {
                 implementation(projects.store.memory)
+                implementation(projects.store.remote)
             }
         }
         androidHostTest {

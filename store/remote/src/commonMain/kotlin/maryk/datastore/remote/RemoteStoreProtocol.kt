@@ -9,6 +9,10 @@ internal object RemoteStoreProtocol {
     const val smallBatchResponseBytes = 16 * 1024
     const val flowProtocolHeader = "X-Maryk-Flow-Protocol"
     const val resumableFlowProtocol = "2"
+    const val flowGapHeader = "X-Maryk-Flow-Gap"
+    const val flowGapVersion = "1"
+    const val flowGapLength = -1
+    val flowGapFrame = byteArrayOf(-1, -1, -1, -1)
     const val mutationOutcomeHeader = "X-Maryk-Mutation-Outcome"
     const val completedRequestCountHeader = "X-Maryk-Completed-Request-Count"
 
@@ -18,12 +22,23 @@ internal object RemoteStoreProtocol {
     const val stateBackupPath = "/v1/state-backup"
     const val stateBackupCancelPath = "/v1/state-backup-cancel"
     const val stateRestorePath = "/v1/state-restore"
+    const val stateSchemaHeader = "X-Maryk-State-Schema"
+    const val schemaBoundRequestContentType = "application/x-maryk-schema-bound-request"
+    const val schemaBoundUpdateContentType = "application/x-maryk-schema-bound-update"
     const val stateStreamContentType = "application/x-maryk-state-backup-stream"
-    const val stateArchiveContentType = "application/x-maryk-state-backup"
+    const val stateArchiveContentType = "application/x-maryk-state-backup-v2"
     const val restoreVersionPath = "/v1/restore-version"
     // Protobuf acknowledgement: bool committed = 1.
     val restoreVersionAcknowledgement = byteArrayOf(8, 1)
+    const val restoreTargetAbsencePath = "/v1/restore-target-absence"
+    const val restoreTargetEmptyPath = "/v1/restore-target-empty"
+    const val restoreTargetCreationsContentType = "application/vnd.maryk.restore-creations"
+    const val restoreTargetKeysContentType = "application/octet-stream"
+    // Protobuf acknowledgement: bool verified = 1.
+    val restoreTargetVerificationAcknowledgement = byteArrayOf(8, 1)
     const val processUpdatePath = "/v1/process-update"
+    const val historyAllocationsPath = "/v1/history-allocations"
+    const val historyBackupCoveragePath = "/v1/history-backup-coverage"
     const val snapshotVersionPath = "/v1/snapshot-version"
     const val migrationsPath = "/v1/admin/migrations"
 }

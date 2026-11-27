@@ -35,7 +35,7 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
             keepAllVersions = keepAllVersions,
             projectedQualifiers = projectedQualifiers,
         )?.changes.orEmpty()
-        return singleRecordVersionedChanges(record, changes, maxVersions)
+        return singleRecordVersionedChanges(record, changes, maxVersions, keepAllVersions)
     }
     val allChanges = historyRecords.flatMap { historyRecord ->
         recordToObjectChanges(
@@ -56,7 +56,8 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
 
     val creationChanges = allChanges.filter { ObjectCreate in it.versionedChange.changes }
     val nonCreationChanges = allChanges.filterNot { ObjectCreate in it.versionedChange.changes }
-    val keptNonCreationChanges = nonCreationChanges.takeLast(maxVersions.toInt())
+    if (keepAllVersions && maxVersions > 1u && nonCreationChanges.size.toUInt() <= maxVersions) return allChanges
+    val keptNonCreationChanges = nonCreationChanges.takeLast(minOf(nonCreationChanges.size.toUInt(), maxVersions).toInt())
     val laterChangedReferencesByRecord = keptNonCreationChanges
         .groupBy { it.record }
         .mapValues { (_, changes) ->
@@ -102,10 +103,13 @@ private fun <DM : IsRootDataModel> singleRecordVersionedChanges(
     record: DataRecord<DM>,
     changes: List<VersionedChanges>,
     maxVersions: UInt,
+    keepAllVersions: Boolean,
 ): List<RecordVersionedChanges<DM>> {
     if (changes.isEmpty()) return emptyList()
-    val limit = maxVersions.toInt()
-    require(limit >= 0) { "Requested element count $limit is less than zero." }
+    if (keepAllVersions && maxVersions > 1u && changes.count { ObjectCreate !in it.changes }.toUInt() <= maxVersions) {
+        return changes.map { RecordVersionedChanges(record, it) }
+    }
+    val limit = minOf(changes.size.toUInt(), maxVersions).toInt()
     var firstKept = changes.size
     var retained = 0
     if (limit > 0) for (index in changes.indices.reversed()) {

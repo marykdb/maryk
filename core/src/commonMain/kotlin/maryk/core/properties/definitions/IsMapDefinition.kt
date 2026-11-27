@@ -35,6 +35,7 @@ import maryk.json.JsonToken.EndObject
 import maryk.json.JsonToken.FieldName
 import maryk.json.JsonToken.StartObject
 import maryk.lib.exceptions.ParseException
+import maryk.yaml.YamlWriter
 
 /** Interface for a Map definition with key [K], value [V] and context [CX] */
 interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
@@ -117,9 +118,9 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
         validateCollectionStorageIdentities(value, context)
         writer.writeStartObject()
         value.forEach { (k, v) ->
-            writer.writeFieldName(
-                keyDefinition.asString(k, context)
-            )
+            val name = keyDefinition.asString(k, context)
+            if (writer is YamlWriter && k is String) writer.writeStringFieldName(name)
+            else writer.writeFieldName(name)
             valueDefinition.writeJsonValue(v, writer, context)
         }
         writer.writeEndObject()
@@ -137,6 +138,9 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
                     val key = this.value?.let {
                         keyDefinition.fromString(it, context)
                     } ?: throw ParseException("Map key cannot be null")
+                    if (context is RequestContext && context.requireKnownJsonFields && key in map) {
+                        throw ParseException("Duplicate value for map key `$key`")
+                    }
 
                     reader.nextToken()
                     map[key] = valueDefinition.readJson(reader, context)
@@ -218,6 +222,7 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
         }
 
         val map = earlierValue as MutableMap<K, V>? ?: mutableMapOf()
+        val strict = context is RequestContext && context.rejectUnknownProtoBufFields
         var key: K? = null
         var value: V? = null
         var embeddedValue: ObjectValues<Any, *>? = null
@@ -227,6 +232,7 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
             val entryField = ProtoBuf.readKey(countingReader.read)
             when (entryField.tag) {
                 1u -> {
+                    if (strict && key != null) throw ParseException("Map entry contains multiple keys")
                     if (!keyDefinition.acceptsProtoBufWireType(entryField.wireType, context)) {
                         throw ParseException("Map key wire type does not match definition")
                     }
@@ -242,6 +248,9 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
                 }
                 2u -> {
                     if (emptyMarker) throw ParseException("Empty map value marker conflicts with another value")
+                    if (strict && value != null && valueDefinition.isScalarProtoBufAssignment()) {
+                        throw ParseException("Map entry contains multiple scalar values")
+                    }
                     if (!valueDefinition.acceptsProtoBufWireType(entryField.wireType, context)) {
                         throw ParseException("Map value wire type does not match definition")
                     }
@@ -270,7 +279,7 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
                     emptyMarker = true
                 }
                 else -> {
-                    if (context is RequestContext && context.rejectUnknownProtoBufFields) {
+                    if (strict) {
                         throw ParseException("Unknown map entry field ${entryField.tag} cannot be decoded without data loss")
                     }
                     ProtoBuf.skipField(entryField, countingReader.read)
@@ -284,8 +293,9 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
 
         @Suppress("UNCHECKED_CAST")
         val completedValue = embeddedValue?.toDataObject() as V? ?: value
-        map[key ?: throw ParseException("Map entry is missing a key")] =
-            completedValue ?: throw ParseException("Map entry is missing a value")
+        val completedKey = key ?: throw ParseException("Map entry is missing a key")
+        if (strict && completedKey in map) throw ParseException("Duplicate value for map key `$completedKey`")
+        map[completedKey] = completedValue ?: throw ParseException("Map entry is missing a value")
 
         return map
     }

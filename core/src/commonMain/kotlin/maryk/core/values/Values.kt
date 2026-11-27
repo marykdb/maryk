@@ -31,12 +31,9 @@ data class Values<DM : IsValuesDataModel> internal constructor(
 ) : AbstractValues<Any, DM>() {
     /** make a copy of Values and add new pairs from [block] */
     fun copy(block: DM.() -> Unit): Values<DM> {
-        val items = ValuesCollectorContext.push(false)
-        items.fillWithPairs(dataModel, values, false)
-        try {
+        val items = ValuesCollectorContext.collect(false) { collected ->
+            collected.fillWithPairs(dataModel, values, false)
             dataModel.block()
-        } finally {
-            ValuesCollectorContext.pop()
         }
 
         return Values(dataModel, items, context)

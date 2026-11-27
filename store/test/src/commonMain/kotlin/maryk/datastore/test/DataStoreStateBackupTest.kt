@@ -19,6 +19,7 @@ import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupManifest
@@ -76,6 +77,14 @@ class DataStoreStateBackupTest(private val source: IsDataStore, private val targ
         assertEquals("ha state after", target.execute(SimpleMarykModel.get(changed.key)).values.single().values { value })
         assertTrue(target.execute(SimpleMarykModel.get(deleted.key)).values.isEmpty())
         assertTrue(target.execute(SimpleMarykModel.get(deleted.key, filterSoftDeleted = false)).values.single().isDeleted)
+        val restoredVersion = expected.single { it.key == changed.key }.lastVersion
+        val edit = Change(SimpleMarykModel.ref { value } with "ha guarded after restore")
+        assertStatusIs<ValidationFail<SimpleMarykModel>>(target.execute(
+            SimpleMarykModel.change(changed.key.change(edit, lastVersion = changed.version)),
+        ).statuses.single())
+        assertStatusIs<ChangeSuccess<SimpleMarykModel>>(target.execute(
+            SimpleMarykModel.change(changed.key.change(edit, lastVersion = restoredVersion)),
+        ).statuses.single())
         val added = assertStatusIs<AddSuccess<SimpleMarykModel>>(target.execute(SimpleMarykModel.add(
             SimpleMarykModel.create { value with "ha state new" },
         )).statuses.single())

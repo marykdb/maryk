@@ -1,6 +1,7 @@
 package maryk.core.properties.references
 
 import maryk.core.exceptions.UnexpectedValueException
+import maryk.core.processors.datastore.matchers.ReferencedQualifierMatcher
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
@@ -49,43 +50,12 @@ class ListAnyValuePropertyReference<T : Any> internal constructor(
     override fun resolveFromAny(value: Any): Any =
         resolveToList(value) ?: throw UnexpectedValueException("Not Found ${reference.completeName} on Values")
 
+    override fun toQualifierMatcher(childMatcher: ReferencedQualifierMatcher?) = reference.toQualifierMatcher(childMatcher)
+
     override fun unwrap(listToUse: MutableList<IsPropertyReference<*, *, *>>?) = reference.unwrap(listToUse)
 
-    private fun resolveToList(start: Any?): List<T>? {
-        if (start == null) return null
-
-        var current: Any = start
-        var fuzzy = false
-        val path = reference.unwrap(null)
-
-        for (toResolve in path) {
-            current = if (fuzzy) {
-                val items = current as? Collection<*> ?: return null
-                val collected = mutableListOf<Any>()
-                for (item in items) {
-                    val resolved = item?.let { toResolve.resolveFromAny(it) } ?: continue
-                    if (resolved is Collection<*>) {
-                        for (child in resolved) {
-                            if (child != null) {
-                                collected += child
-                            }
-                        }
-                    } else {
-                        collected += resolved
-                    }
-                }
-                collected
-            } else {
-                toResolve.resolveFromAny(current)
-            }
-
-            if (!fuzzy && toResolve is IsFuzzyReference) {
-                fuzzy = true
-            }
-        }
-
-        val result = current
-
+    private fun resolveToList(start: Any): List<T>? {
+        val result = reference.resolvePath(start, flattenTerminalCollections = true) ?: return null
         @Suppress("UNCHECKED_CAST")
         return when (result) {
             is List<*> -> result as List<T>

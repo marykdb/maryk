@@ -73,7 +73,7 @@ internal abstract class AbstractIndexValues<DM : IsRootDataModel, T : Any>(
                     )
                 }
             } else {
-                indexValues[i] = IndexValue(value, null, version)
+                indexValues.removeAt(i)
             }
             true
         } else false

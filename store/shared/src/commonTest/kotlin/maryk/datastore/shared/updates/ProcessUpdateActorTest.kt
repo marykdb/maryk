@@ -12,6 +12,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.properties.types.Key
@@ -40,6 +41,24 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class ProcessUpdateActorTest {
+    @Test
+    fun pendingActivationReportsTheBackendGap() = runTest {
+        val key = SimpleMarykModel.key(ByteArray(16))
+        val values = SimpleMarykModel.create { value with "value" }
+        val listener = CountingUpdateListener(key, values)
+        val pending = PendingUpdateListener()
+        val activation = CompletableDeferred<Unit>()
+        val gap = StorageException("Journal gap. Resubscribe for a fresh snapshot.")
+
+        TestDataStore.startProcessUpdateFlow(flow {
+            emit(AddPendingUpdateListenerAction(1u, pending))
+            emit(FailAllUpdateListenersAction(gap))
+            emit(ActivatePendingUpdateListenerAction(1u, pending, listener, completion = activation))
+        }, CompletableDeferred())
+
+        assertEquals(gap.message, assertFailsWith<StorageException> { activation.await() }.message)
+    }
+
     @Test
     fun reportsUnexpectedProcessorFailure() = runTest {
         val failure = Error("processor failed")
@@ -188,7 +207,7 @@ class ProcessUpdateActorTest {
     }
 
     @Test
-    fun pendingUpdateHistoryInitialVersionIsNotReplayedButLaterUpdateIsProcessed() = runTest {
+    fun updatesCoveredByTheInitialSnapshotAreSkippedBeforeAndAfterActivation() = runTest {
         val key = SimpleMarykModel.key(ByteArray(16))
         val values = SimpleMarykModel.create { value with "value" }
         var processCount = 0
@@ -226,6 +245,7 @@ class ProcessUpdateActorTest {
                     FlowSnapshotBoundary(localEmissionSequence = 10L),
                 )
             )
+            emit(FlowUpdate(Update.Addition(SimpleMarykModel, key, 10uL, values), 10L))
             emit(FlowUpdate(Update.Addition(SimpleMarykModel, key, 11uL, values), 11L))
             yield()
             emit(RemoveUpdateListenerAction(1u, listener, listenerRemoved))

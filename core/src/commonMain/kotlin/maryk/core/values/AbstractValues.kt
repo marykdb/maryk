@@ -10,6 +10,7 @@ import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.models.serializers.IsDataModelSerializer
 import maryk.core.processors.datastore.matchers.QualifierFuzzyMatcher
 import maryk.core.properties.IsPropertyContext
+import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsListDefinition
@@ -26,7 +27,7 @@ import maryk.core.properties.references.CanContainListItemReference
 import maryk.core.properties.references.CanContainMapItemReference
 import maryk.core.properties.references.CanContainSetItemReference
 import maryk.core.properties.references.CanHaveComplexChildReference
-import maryk.core.properties.references.IsFuzzyReference
+import maryk.core.properties.references.resolvePath
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.RequestContext
@@ -181,29 +182,7 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
     @Suppress("UNCHECKED_CAST")
     override operator fun <T : Any, D : IsPropertyDefinition<T>, C : Any> get(
         propertyReference: IsPropertyReference<T, D, C>
-    ): T? {
-        val refList = propertyReference.unwrap()
-        var value: Any = this
-        var fuzzy = false
-
-        for (toResolve in refList) {
-            if (fuzzy) {
-                // With fuzzy references all resolved results need to be combined into a list
-                val list = value as MutableList<Any>
-                value = mutableListOf<Any>().apply {
-                    list.forEach { v ->
-                        val valueToAdd = toResolve.resolve(v) ?: return@forEach
-                        if (valueToAdd is List<*>) addAll(valueToAdd as Collection<Any>) else add(valueToAdd)
-                    }
-                }
-            } else {
-                value = toResolve.resolve(value) ?: return null
-                fuzzy = fuzzy || toResolve is IsFuzzyReference
-            }
-        }
-
-        return value as T?
-    }
+    ): T? = propertyReference.resolvePath(this) as T?
 
     /** Add to internal values with [index] and [value] */
     internal fun add(index: UInt, value: Any) {
@@ -287,17 +266,19 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
  */
 @Suppress("UNCHECKED_CAST")
 inline fun <reified T : Any, TO : Any> IsDefinitionWrapper<T, TO, *, *>.convertToCurrentValue(value: Any?): TO? {
+    val serialized = if (value == null && definition is HasDefaultValueDefinition<*>) {
+        (definition as HasDefaultValueDefinition<*>).copyDefaultValue() ?: return null
+    } else value
     return when {
-        value == null && this.definition is HasDefaultValueDefinition<*> -> (this.definition as? HasDefaultValueDefinition<*>)?.default as TO?
-        value is ObjectValues<*, *> -> value.toDataObject() as TO?
-        this.fromSerializable == null -> value as? TO?
+        serialized is ObjectValues<*, *> -> serialized.toDataObject() as TO?
+        this.fromSerializable == null -> serialized as? TO?
         else -> try {
-            this.fromSerializable!!.invoke(value as T?)
+            this.fromSerializable!!.invoke(serialized as T?)
         } catch (error: ClassCastException) {
             throw PropertyConversionException(
                 propertyName = name,
                 direction = PropertyConversionDirection.FROM_SERIALIZABLE,
-                inputType = value?.let { it::class.simpleName }.orEmpty().ifEmpty { "unknown" },
+                inputType = serialized?.let { it::class.simpleName }.orEmpty().ifEmpty { "unknown" },
                 cause = error,
             )
         }

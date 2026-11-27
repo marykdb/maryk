@@ -3,13 +3,16 @@ package maryk.datastore.shared
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.TypeException
 import maryk.core.models.IsRootDataModel
+import maryk.core.properties.definitions.IncrementingMapDefinition
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.Multiple
-import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.isStorageOrderReversed
 import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.properties.references.MapAnyKeyReference
+import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
@@ -33,48 +36,25 @@ fun IsRootDataModel.orderToScanType(
             when (order.orders.size) {
                 0 -> return TableScan()
                 1 -> return this.singleOrderToScanType(order.orders[0])
-                2 -> order.orders[1].let {
-                    if (it.propertyReference == null) {
-                        return if (order.orders[1].direction == ASC) {
-                            this.singleOrderToScanType(order.orders[0]).apply {
-                                if (direction == DESC) throw RequestException("Cannot have a reversed TableScan as last index parameter")
-                            }
-                        } else {
-                            this.singleOrderToScanType(order.orders[0]).apply {
-                                if (direction == ASC) throw RequestException("Cannot have a reversed TableScan as last index parameter")
-                            }
-                        }
-                    } // else continue
-                } // else continue
             }
 
-            // Check if is default Table scan
-            indexableToScan(this.Meta.keyDefinition, order.orders, equalPairs) { direction ->
-                TableScan(
-                    direction
-                )
-            }?.let {
-                return it
+            val orders = order.orders
+            val keyOrder = orders.last().takeIf { it.propertyReference == null }?.direction
+            val propertyCount = if (keyOrder == null) orders.size else orders.size - 1
+            if (orders.take(propertyCount).any { it.propertyReference == null }) {
+                if (orders.all { it.propertyReference == null && it.direction == keyOrder }) return TableScan(keyOrder!!)
+                throw RequestException("A primary-key tie-break must be the last order")
             }
 
-            // Walk all indexes and try to match given Orders
-            val indexes = this.Meta.indexes
-                ?: throw RequestException("No indexes defined on model ${this.Meta.name} so order $order is not allowed")
-
-            run {
-                indexLoop@ for (indexable in indexes) {
-                    indexableToScan(indexable, order.orders, equalPairs) { direction ->
-                        IndexScan(
-                            indexable,
-                            direction
-                        )
-                    }?.let {
-                        return it
-                    }
+            matchOrder(Meta.keyDefinition, orders, propertyCount, keyOrder, equalPairs, primary = true)?.let {
+                return TableScan(it)
+            }
+            for (index in Meta.indexes.orEmpty()) {
+                matchOrder(index, orders, propertyCount, keyOrder, equalPairs, primary = false)?.let {
+                    return IndexScan(index, it)
                 }
-
-                throw RequestException("No index match found on model ${this.Meta.name} for order $order")
             }
+            throw RequestException("No index match found on model ${Meta.name} for order $order")
         }
         else -> throw TypeException("Order type of $order is not supported")
     }
@@ -115,143 +95,62 @@ private fun singleIndexableToScan(
 ) = when (indexable) {
     is Multiple ->
         when (val subIndexable = indexable.references[0]) {
-            is Reversed<*> -> createSingleScan(subIndexable.reference, order, true, createScan)
             is Split,
             is AnyOf -> null
-            is IsIndexablePropertyReference<*> -> createSingleScan(subIndexable, order, false, createScan)
+            is IsIndexablePropertyReference<*> -> createSingleScan(subIndexable, order, createScan)
             else -> null
         }
     is Split,
     is AnyOf,
     is GeoHash -> null
-    is Reversed<*> -> createSingleScan(indexable.reference, order, true, createScan)
-    is IsIndexablePropertyReference<*> -> createSingleScan(indexable, order, false, createScan)
+    is IsIndexablePropertyReference<*> -> createSingleScan(indexable, order, createScan)
     else -> throw TypeException("Indexable type of $indexable is not supported")
 }
 
-/** Creates with [createScan] a single scan matching [order] and [reversed] state */
+/** Match a requested property order to the physical direction of its index component. */
 private fun createSingleScan(
-    subIndexable: IsIndexable,
+    subIndexable: IsIndexablePropertyReference<*>,
     order: Order,
-    reversed: Boolean,
     createScan: (Direction) -> ScanType
 ): ScanType? {
     val propertyReference = order.propertyReference ?: return null
-    return if (
-        subIndexable is IsIndexablePropertyReference<*> &&
-        subIndexable.isForPropertyReference(propertyReference)
-    ) {
-        val ascending = order.direction == ASC
-        val direction = when {
-            (ascending && !reversed) || (!ascending && reversed) -> ASC
-            else -> DESC
-        }
-        createScan(direction)
-    } else {
-        null
-    }
+    if (!subIndexable.isForPropertyReference(propertyReference)) return null
+    return createScan(subIndexable.scanDirection(order.direction))
 }
 
-/**
- * Converts [indexable] from [orders] to scan created by [createScan]
- * and uses [equalPairs] to skip already known order parts
- */
-private fun indexableToScan(
+private fun IsIndexablePropertyReference<*>.scanDirection(propertyDirection: Direction): Direction {
+    // Incrementing map wildcard scans expose the allocator's native order (newest keys first).
+    if (this is MapAnyKeyReference<*, *, *> && mapDefinition is IncrementingMapDefinition<*, *, *>) return propertyDirection
+    return if ((propertyDirection == ASC) != isStorageOrderReversed()) ASC else DESC
+}
+
+/** Resolve one physical scan direction for every requested property and the optional primary-key tie-break. */
+private fun matchOrder(
     indexable: IsIndexable,
     orders: List<Order>,
+    propertyCount: Int,
+    keyOrder: Direction?,
     equalPairs: List<ReferenceValuePair<*>>,
-    createScan: (Direction) -> ScanType
-): ScanType? {
-    var direction: Direction? = null
-
-    if (indexable !is Multiple) {
-        return null // Non multiple indexes should be catched with simple cases above
-    } else if (orders.size > indexable.references.size + 1) {
-        return null // If more orders than index size then skip
-    } else if (orders.size > indexable.references.size && orders.last().propertyReference != null) {
-        return null // If one more order than index size is not default order, then skip
-    } else {
-        var currentOrderIndex = 0
-
-        // Walk all sub indexables inside Multiple
-        subIndexLoop@ for ((index, subIndexable) in indexable.references.withIndex()) {
-            val currentOrderPart = orders.getOrNull(currentOrderIndex++)
-                ?: return createScan(
-                    direction!!
-                ) // direction is never null since 0 sized orders are skipped out early
-
-            // When order is native Table order
-            if (currentOrderPart.propertyReference == null) {
-                if (index != indexable.references.lastIndex) {
-                    throw RequestException("An Order on Table is only allowed to be the last or only one")
-                }
-                if (currentOrderPart.direction != direction) return null
-            }
-
-            val propertyReference = currentOrderPart.propertyReference
-            when (subIndexable) {
-                is Reversed<*> -> {
-                    // Only continue if order is correct
-                    if (propertyReference == null || !subIndexable.isForPropertyReference(propertyReference)) {
-                        if (equalPairs.any { it.reference == subIndexable.reference }) {
-                            currentOrderIndex-- // substract because of a non order match
-                        } else {
-                            return null
-                        }
-                    } else {
-                        when (direction) {
-                            null -> direction = when (currentOrderPart.direction) {
-                                ASC -> DESC
-                                DESC -> ASC
-                            }
-                            ASC -> if (currentOrderPart.direction == ASC) return null else Unit
-                            DESC -> if (currentOrderPart.direction == DESC) return null else Unit
-                        }
-                    }
-                }
-                else -> {
-                    if (subIndexable !is IsIndexablePropertyReference<*>) {
-                        return null
-                    }
-                    // Only continue if order is correct
-                    if (propertyReference == null || !subIndexable.isForPropertyReference(propertyReference)) {
-                        if (equalPairs.any { subIndexable.isForPropertyReference(it.reference) }) {
-                            currentOrderIndex-- // substract because of a non order match
-                        } else {
-                            return null
-                        }
-                    } else {
-                        when (direction) {
-                            null -> direction = when (currentOrderPart.direction) {
-                                ASC -> ASC
-                                DESC -> DESC
-                            }
-                            ASC -> if (currentOrderPart.direction == DESC) return null else Unit
-                            DESC -> if (currentOrderPart.direction == ASC) return null else Unit
-                        }
-                    }
-                }
-            }
-        }
-
-        // There should be at least one order that matches, and thus direction should always be set
-        if (currentOrderIndex == 0 || direction == null) return null
-
-        // Catch check the last table order of indexable found before
-        return when {
-            currentOrderIndex == orders.size - 1 -> {
-                val last = orders.last()
-                if (last.propertyReference == null) {
-                    when (direction) {
-                        // Index match found
-                        last.direction -> createScan(direction)
-                        else -> throw RequestException("Cannot have a reversed Table order as last index parameter compared to index scan direction")
-                    }
-                } else null
-            }
-            currentOrderIndex < orders.size -> null
-            else -> // Index match found
-                createScan(direction)
+    primary: Boolean,
+): Direction? {
+    val components = if (indexable is Multiple) indexable.references else listOf(indexable)
+    var direction = keyOrder
+    var matched = 0
+    for (component in components) {
+        // Once the requested prefix matches, a primary scan already supplies native key order.
+        // A secondary index still compares every remaining component before the primary key.
+        if (matched == propertyCount && (keyOrder == null || primary)) break
+        if (component !is IsIndexablePropertyReference<*> || component is Split) return null
+        val next = orders.getOrNull(matched)?.propertyReference
+        if (next != null && component.isForPropertyReference(next)) {
+            val required = component.scanDirection(orders[matched++].direction)
+            if (direction != null && direction != required) return null
+            direction = required
+        } else {
+            // Membership does not pin a fan-out component to a single value per record.
+            if (component is MapAnyKeyReference<*, *, *> || component is SetAnyValueReference<*, *>) return null
+            if (equalPairs.none { component.isForPropertyReference(it.reference) }) return null
         }
     }
+    return direction.takeIf { matched == propertyCount }
 }

@@ -15,6 +15,7 @@ import maryk.core.models.migration.StorageFormat
 val StorageMaintenanceMetadataKey = "maryk.storage/maintenance".encodeToByteArray()
 val StorageFormatMetadataKey = "maryk.storage/format".encodeToByteArray()
 val StorageFormatUpgradeStateKey = "maryk.storage/upgrade".encodeToByteArray()
+val CurrentStorageFormatStamp get() = StorageFormat.CURRENT.toString().encodeToByteArray()
 private val StagePrefix = "maryk.storage/stage/".encodeToByteArray()
 private val TargetPrefix = "maryk.storage/target/".encodeToByteArray()
 private const val BatchSize = 64u
@@ -114,21 +115,22 @@ suspend fun StorageFormatUpgradeStore.upgradeStorageFormat() {
         checkpoint(state.copy(phase = MigrationPhase.Backfill, cursor = null))
     }
 
-    if (state.phase == MigrationPhase.Backfill || state.phase == MigrationPhase.Verify) {
-        for (phase in listOf(MigrationPhase.Backfill, MigrationPhase.Verify)) {
-            if (state.phase != phase) continue
-            while (true) {
-                val rows = stagedRows(state.cursor)
-                if (rows.isEmpty()) break
-                val writes = rows.map { staged ->
-                    val entry = decodeEntry(staged.value)
-                    if (phase == MigrationPhase.Backfill) StorageFormatWrite(entry.namespace, entry.oldKey, null)
-                    else StorageFormatWrite(entry.namespace, entry.row.key, entry.row.value)
-                }
-                checkpoint(state.copy(cursor = rows.last().key), writes)
-            }
-            checkpoint(state.copy(phase = if (phase == MigrationPhase.Backfill) MigrationPhase.Verify else MigrationPhase.Contract, cursor = null))
+    // Preserve the released checkpoint names. Backfill removes old keys, Verify
+    // installs converted rows, and Contract checks them before publishing.
+    while (state.phase == MigrationPhase.Backfill || state.phase == MigrationPhase.Verify) {
+        val removingOldKeys = state.phase == MigrationPhase.Backfill
+        val rows = stagedRows(state.cursor)
+        if (rows.isEmpty()) {
+            val nextPhase = if (removingOldKeys) MigrationPhase.Verify else MigrationPhase.Contract
+            checkpoint(state.copy(phase = nextPhase, cursor = null))
+            continue
         }
+        val writes = rows.map { staged ->
+            val entry = decodeEntry(staged.value)
+            if (removingOldKeys) StorageFormatWrite(entry.namespace, entry.oldKey, null)
+            else StorageFormatWrite(entry.namespace, entry.row.key, entry.row.value)
+        }
+        checkpoint(state.copy(cursor = rows.last().key), writes)
     }
 
     if (state.phase == MigrationPhase.Contract && state.message != "cleanup") {

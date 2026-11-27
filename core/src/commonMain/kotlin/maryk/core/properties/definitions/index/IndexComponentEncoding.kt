@@ -6,6 +6,7 @@ import maryk.core.extensions.bytes.writeOrderedBytes
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.IsFixedStorageBytesEncodable
 import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.definitions.IsReversibleStorageDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.references.IsIndexablePropertyReference
@@ -34,6 +35,10 @@ internal fun IsIndexable.componentDefinition(): IsPropertyDefinition<*>? = when 
     }
     else -> null
 }
+
+/** Whether this component's bytes sort in descending property-value order. */
+fun IsIndexablePropertyReference<*>.isStorageOrderReversed(): Boolean =
+    (this is Reversed<*>) != ((componentDefinition() as? IsReversibleStorageDefinition)?.reversedStorage == true)
 
 /** Whether the component's ordered bytes change in storage format 2. */
 fun IsIndexable.hasVariableIndexComponent(): Boolean = when (this) {

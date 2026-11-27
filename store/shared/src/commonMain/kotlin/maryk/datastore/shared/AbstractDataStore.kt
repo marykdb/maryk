@@ -50,6 +50,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.createCursor
 import maryk.core.query.requests.resolveCursor
+import maryk.core.query.requests.copyWithOwnedQuery
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.IsDataResponse
 import maryk.core.query.ValuesWithMetaData
@@ -71,6 +72,7 @@ import maryk.datastore.shared.updates.RemoveUpdateListenerAction
 import maryk.datastore.shared.updates.SetPendingListenerBoundaryAction
 import maryk.datastore.shared.updates.UpdateListenerForGet
 import maryk.datastore.shared.updates.UpdateListenerForScan
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.startProcessUpdateFlow
 import kotlin.coroutines.CoroutineContext
@@ -119,6 +121,51 @@ abstract class AbstractDataStore(
         reserve(committedVersion.value).also(::observeCommittedVersion)
     }
 
+    protected suspend fun executeSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck =
+        executeIndexMaintenance(dataModelId) { processSecondaryIndexMaintenance(it, repair) }
+
+    protected open suspend fun processSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck =
+        throw RequestException("Secondary index maintenance is unsupported")
+
+    protected suspend fun <T> executeIndexMaintenance(dataModelId: UInt, process: suspend (UInt) -> T): T {
+        check(currentTransaction(this) == null) { "Index maintenance cannot run inside a transaction" }
+        val model = dataModelsById[dataModelId] ?: throw RequestException("Unknown data model ID $dataModelId")
+        return execute(IndexMaintenanceRequest(model, currentCoroutineContext()[Job], process)).result
+    }
+
+    private class IndexMaintenanceRequest<T>(
+        override val dataModel: IsRootDataModel,
+        val callerJob: Job?,
+        val process: suspend (UInt) -> T,
+    ) : IsStoreRequest<IsRootDataModel, IndexMaintenanceResponse<T>>
+
+    private class IndexMaintenanceResponse<T>(val result: T) : IsResponse
+
+    private suspend fun processIndexMaintenanceAction(action: StoreAction<*, *, *>, request: IndexMaintenanceRequest<*>) {
+        @Suppress("UNCHECKED_CAST")
+        val response = action.response as CompletableDeferred<IndexMaintenanceResponse<*>>
+        try {
+            val modelId = getDataModelId(request.dataModel)
+            assertModelReady(modelId)
+            val result = coroutineScope {
+                val job = requireNotNull(currentCoroutineContext()[Job])
+                val cancellation = request.callerJob?.invokeOnCompletion { cause ->
+                    if (cause != null) job.cancel(CancellationException("Index maintenance caller cancelled", cause))
+                }
+                try {
+                    currentCoroutineContext().ensureActive()
+                    request.process(modelId)
+                } finally {
+                    cancellation?.dispose()
+                }
+            }
+            response.complete(IndexMaintenanceResponse(result))
+        } catch (error: Throwable) {
+            response.completeExceptionally(error)
+            if (error is Error) throw error
+        }
+    }
+
     /** Publish an upper mutation boundary before processing so snapshot capture cannot lag its response. */
     protected fun observeCommittedVersion(version: ULong) {
         committedVersion.update { current -> maxOf(current, version) }
@@ -127,6 +174,11 @@ abstract class AbstractDataStore(
     /** Generate a mutation version strictly beyond captured local snapshot boundaries. */
     protected fun nextMutationClock(clock: HLC, observedVersion: ULong? = null): HLC =
         clock.calculateMaxTimeStamp(HLC(maxOf(committedVersion.value, observedVersion ?: 0uL)))
+
+    /** Let receipt lookup run even when no incrementable local revision remains. */
+    protected fun nextTransactionClock(clock: HLC, observedVersion: ULong = 0uL): HLC =
+        if (maxOf(clock.timestamp, committedVersion.value, observedVersion) == ULong.MAX_VALUE) HLC(ULong.MAX_VALUE)
+        else nextMutationClock(clock, observedVersion)
 
     private val updateSharedFlowHasStarted = CompletableDeferred<Unit>()
     val updateSharedFlow: Flow<IsUpdateAction>
@@ -167,8 +219,14 @@ abstract class AbstractDataStore(
 
     override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
         if (transactionCapabilities == null) return TransactionResponse(TransactionStatus.Unsupported)
-        (request.requests + request.initialGuards).forEach { assertRequestModelReady(getDataModelId(it.dataModel)) }
-        return execute(TransactionStoreRequest(request, dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor))
+        val modelIds = (request.requests + request.initialGuards).mapTo(linkedSetOf()) { getDataModelId(it.dataModel) }
+        val submitted = try {
+            AtomicReceiptCodec(dataModelsById).snapshotTransactionRequest(request)
+        } catch (abort: AtomicAbort) {
+            return abort.response.asTransactionResponse()
+        }
+        modelIds.forEach { assertRequestModelReady(it) }
+        return execute(TransactionStoreRequest(submitted, dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor))
     }
 
     protected open suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
@@ -194,6 +252,9 @@ abstract class AbstractDataStore(
         restoreVersion(RestoreVersionRequest.state(model, records, allocations))
     }
 
+    override val supportsRestoreTargetEmptiness: Boolean
+        get() = this is HistoryBackupCoverage && supportsHistoryBackupCoverage
+
     open val supportsVersionedRestore: Boolean get() = false
 
     override val restoreCapabilities get() = atomicCapabilities.takeIf { supportsVersionedRestore }
@@ -209,8 +270,14 @@ abstract class AbstractDataStore(
     override suspend fun executeAtomic(request: AtomicRequest): AtomicResponse {
         currentTransaction(this)?.let { return it.executeAtomic(request) }
         if (!supportsAtomicRequests) return AtomicResponse(AtomicStatus.Unsupported)
-        (request.requests + request.guards).forEach { assertRequestModelReady(getDataModelId(it.dataModel)) }
-        return execute(AtomicStoreRequest(request))
+        val modelIds = (request.requests + request.guards).mapTo(linkedSetOf()) { getDataModelId(it.dataModel) }
+        val submitted = try {
+            AtomicReceiptCodec(dataModelsById).snapshotAtomicRequest(request)
+        } catch (abort: AtomicAbort) {
+            return abort.response
+        }
+        modelIds.forEach { assertRequestModelReady(it) }
+        return execute(AtomicStoreRequest(submitted))
     }
 
     protected open suspend fun processAtomicRequest(request: AtomicRequest, version: HLC): AtomicResponse =
@@ -223,15 +290,24 @@ abstract class AbstractDataStore(
             check(request !is RestoreVersionRequest) { "Restore is not a transaction operation" }
             return it.execute(request).response
         }
+        val owned = request.snapshotMutationInput().snapshotQueryInput()
         waitForInit()
-        if (request is RestoreVersionRequest) {
-            validateRestoreVersion(request, restoreCapabilities ?: throw RequestException("Atomic version-group restore is unsupported"))
-            for (update in request.updates) {
+        val submitted = if (owned is RestoreVersionRequest) {
+            val capabilities = restoreCapabilities ?: throw RequestException("Atomic version-group restore is unsupported")
+            val replay = owned.snapshotForSubmission()
+            validateRestoreVersion(replay, capabilities)
+            for (update in replay.updates) {
                 assertRequestModelReady(getDataModelId(update.dataModel))
-                requireSafeUpdateVersion(update.update)
+                update.validateForReplication(envelopeIsSnapshot = true)
             }
-        } else if (request !is TransactionStoreRequest && request !is StateBackupRequest) {
-            assertRequestModelReady(getDataModelId(request.dataModel))
+            @Suppress("UNCHECKED_CAST")
+            replay as RQ
+        } else {
+            if (owned !is TransactionStoreRequest && owned !is StateBackupRequest) {
+                assertRequestModelReady(getDataModelId(owned.dataModel))
+                if (owned is UpdateResponse<*>) owned.validateForReplication()
+            }
+            owned
         }
 
         val response = CompletableDeferred<RP>()
@@ -239,7 +315,7 @@ abstract class AbstractDataStore(
         trackPendingResponse(response)
         try {
             storeChannel.send(
-                StoreAction(request, response, null, null, requestExecutionContext())
+                StoreAction(submitted, response, null, null, requestExecutionContext())
             )
             return response.await()
         } catch (error: Throwable) {
@@ -254,41 +330,25 @@ abstract class AbstractDataStore(
         updateResponse: UpdateResponse<DM>
     ): ProcessResponse<DM> {
         check(currentTransaction(this) == null) { "Replication is not a transaction operation" }
-        waitForInit()
-        assertRequestModelReady(getDataModelId(updateResponse.dataModel))
-        requireSafeUpdateVersion(updateResponse.update)
-
-        val response = CompletableDeferred<ProcessResponse<DM>>()
-
-        trackPendingResponse(response)
-        try {
-            storeChannel.send(
-                StoreAction(updateResponse, response, null, null, requestExecutionContext())
-            )
-            return response.await()
-        } catch (error: Throwable) {
-            response.completeExceptionally(error)
-            throw error
-        } finally {
-            untrackPendingResponse(response)
-        }
+        return execute(updateResponse)
     }
 
     override suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, RP>, RP: IsDataResponse<DM>> executeFlow(
         request: RQ
     ): Flow<IsUpdateResponse<DM>> {
         check(currentTransaction(this) == null) { "Subscriptions are not transaction operations" }
-        if (request.toVersion != null) {
+        val submitted = request.copyWithOwnedQuery()
+        if (submitted.toVersion != null) {
             throw RequestException("Cannot use toVersion on an executeFlow request")
         }
 
         waitForInit()
-        assertRequestModelReady(getDataModelId(request.dataModel))
+        assertRequestModelReady(getDataModelId(submitted.dataModel))
 
         return flow {
             waitForInit()
 
-            val dataModelId = getDataModelId(request.dataModel)
+            val dataModelId = getDataModelId(submitted.dataModel)
             assertRequestModelReady(dataModelId)
 
             val pendingListener = PendingUpdateListener()
@@ -301,7 +361,7 @@ abstract class AbstractDataStore(
                 val initialResponse = try {
                     storeChannel.send(
                         StoreAction(
-                            request = request.withFullValuesForListener(),
+                            request = submitted.withFullValuesForListener(),
                             response = response,
                             onBeforeReadContext = {
                                 val pendingListenerAdded = CompletableDeferred<Unit>()
@@ -337,7 +397,7 @@ abstract class AbstractDataStore(
                     untrackPendingResponse(response)
                 }
                 val boundary = snapshotBoundary.await()
-                val listener = request.createUpdateListener(initialResponse)
+                val listener = submitted.createUpdateListener(initialResponse)
                 val listenerActivated = CompletableDeferred<Unit>()
                 awaitPendingResponse(listenerActivated) {
                     updateSharedFlow.emit(
@@ -408,6 +468,8 @@ abstract class AbstractDataStore(
     protected open suspend fun onBeforeFlowSnapshotBoundary() {}
     /** Preserve existing preparation hooks while allowing a backend to specialize ordinary reads. */
     protected open suspend fun onBeforeReadBoundary(isFlowSnapshot: Boolean) = onBeforeFlowSnapshotBoundary()
+    /** A backend that retries its opening read must publish the boundary for the accepted attempt. */
+    protected open val capturesFlowBoundaryDuringRead: Boolean get() = false
     /** Backend hook for coroutine-scoped request permissions such as migration handlers. */
     protected open suspend fun assertRequestModelReady(dataModelId: UInt) = assertModelReady(dataModelId)
     /** Backend hook to carry coroutine-scoped permissions to the request processor. */
@@ -444,8 +506,14 @@ abstract class AbstractDataStore(
         try { block() }
         catch (error: Throwable) {
             withContext(NonCancellable) {
-                try { failAllListeners(StorageException("Committed transaction notifications were interrupted", error)) }
-                catch (notificationError: Throwable) { error.addSuppressed(notificationError) }
+                try {
+                    failAllListeners(UpdateStreamGapException(
+                        "Committed transaction notifications were interrupted; resubscribe for a fresh snapshot",
+                        error,
+                    ))
+                } catch (notificationError: Throwable) {
+                    error.addSuppressed(notificationError)
+                }
             }
             throw error
         }
@@ -460,6 +528,7 @@ abstract class AbstractDataStore(
     private suspend fun processStateBackupAction(
         action: StoreAction<*, *, *>,
         request: StateBackupRequest,
+        verifyPrimaryData: suspend () -> Unit,
         scan: suspend (ScanRequest<IsRootDataModel>) -> ValuesResponse<IsRootDataModel>,
         readAllocations: suspend (IsRootDataModel, Key<IsRootDataModel>) -> StateBackupAllocations,
     ) {
@@ -475,6 +544,7 @@ abstract class AbstractDataStore(
                     currentCoroutineContext().ensureActive()
                     var captured: StateBackupResponse? = null
                     withStateBackupReadLock {
+                        verifyPrimaryData()
                         captured = captureStateBackup(request, scan, readAllocations, ::validateStateBackupSnapshot)
                     }
                     requireNotNull(captured)
@@ -535,6 +605,19 @@ abstract class AbstractDataStore(
         },
         readStateAllocations: suspend (IsRootDataModel, Key<IsRootDataModel>, ReadContext?) -> StateBackupAllocations,
         processAction: suspend (StoreAction<*, *, *>, ReadContext?) -> Unit,
+    ) = processStoreActions(
+        createReadContext, closeReadContext, createFlowSnapshotBoundary, readStateAllocations,
+        verifyStateBackupPrimaryData = {},
+        processAction = processAction,
+    )
+
+    protected suspend fun <ReadContext : Any> processStoreActions(
+        createReadContext: (suspend () -> ReadContext)?,
+        closeReadContext: suspend (ReadContext) -> Unit,
+        createFlowSnapshotBoundary: (ReadContext?) -> FlowSnapshotBoundary,
+        readStateAllocations: suspend (IsRootDataModel, Key<IsRootDataModel>, ReadContext?) -> StateBackupAllocations,
+        verifyStateBackupPrimaryData: suspend (ReadContext?) -> Unit,
+        processAction: suspend (StoreAction<*, *, *>, ReadContext?) -> Unit,
     ) {
         val readSemaphore = Semaphore(maxConcurrentReads)
         val readJobs = mutableListOf<Job>()
@@ -547,6 +630,7 @@ abstract class AbstractDataStore(
         for (action in storeChannel) {
             readJobs.removeAll { it.isCompleted }
             if (action.request.requestExecutionKind == RequestExecutionKind.Read) {
+                val deferFlowBoundary = action.isFlowSnapshotRead && capturesFlowBoundaryDuringRead
                 readSemaphore.acquire()
                 try {
                     action.onBeforeReadContext?.invoke()
@@ -579,7 +663,7 @@ abstract class AbstractDataStore(
                     if (action.onFlowSnapshotBoundary != null || action.request is StateBackupRequest) {
                         (readContext as? DeferredReadSnapshot)?.captureSnapshot()
                     }
-                    onBeforeReadBoundary(action.onFlowSnapshotBoundary != null || action.request is StateBackupRequest)
+                    if (!deferFlowBoundary) onBeforeReadBoundary(action.isFlowSnapshotRead || action.request is StateBackupRequest)
                 } catch (e: CancellationException) {
                     if (readContext != null) {
                         try {
@@ -608,7 +692,7 @@ abstract class AbstractDataStore(
                     continue
                 }
                 try {
-                    action.onFlowSnapshotBoundary?.invoke(createFlowSnapshotBoundary(readContext))
+                    if (!deferFlowBoundary) action.onFlowSnapshotBoundary?.invoke(createFlowSnapshotBoundary(readContext))
                 } catch (e: Throwable) {
                     e.rethrowIfFatal()
                     action.response.completeExceptionally(e)
@@ -631,7 +715,9 @@ abstract class AbstractDataStore(
                         if (backup == null) {
                             processAction(action, readContext)
                         } else {
-                            processStateBackupAction(action, backup, scan = { request ->
+                            processStateBackupAction(action, backup, verifyPrimaryData = {
+                                verifyStateBackupPrimaryData(readContext)
+                            }, scan = { request ->
                                 assertRequestModelReady(getDataModelId(request.dataModel))
                                 val page = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                                 processAction(StoreAction(request, page, null, null, action.executionContext), readContext)
@@ -657,10 +743,13 @@ abstract class AbstractDataStore(
                     drainReads()
                 }
                 mutationBarrier.withLock {
+                    val indexMaintenance = action.request as? IndexMaintenanceRequest<*>
                     val restore = action.request as? RestoreVersionRequest
                     val transaction = action.request as? TransactionStoreRequest
                     val atomic = action.request as? AtomicStoreRequest
-                    if (restore != null) {
+                    if (indexMaintenance != null) {
+                        processIndexMaintenanceAction(action, indexMaintenance)
+                    } else if (restore != null) {
                         try {
                             processRestoreVersionRequest(restore)
                             @Suppress("UNCHECKED_CAST")
@@ -672,7 +761,7 @@ abstract class AbstractDataStore(
                     } else if (transaction != null) {
                         @Suppress("UNCHECKED_CAST")
                         val response = action.response as CompletableDeferred<TransactionResponse>
-                        try { response.complete(processTransactionRequest(transaction.transaction, nextMutationClock(HLC()))) }
+                        try { response.complete(processTransactionRequest(transaction.transaction, nextTransactionClock(HLC()))) }
                         catch (abort: TransactionAbort) { response.complete(abort.response) }
                         catch (abort: AtomicAbort) { response.complete(abort.response.asTransactionResponse()) }
                         catch (error: Throwable) {
@@ -685,7 +774,7 @@ abstract class AbstractDataStore(
                         @Suppress("UNCHECKED_CAST")
                         val response = action.response as CompletableDeferred<AtomicResponse>
                         try {
-                            response.complete(processAtomicRequest(atomic.atomic, nextMutationClock(HLC())))
+                            response.complete(processAtomicRequest(atomic.atomic, nextTransactionClock(HLC())))
                         } catch (abort: AtomicAbort) {
                             response.complete(abort.response)
                         } catch (error: Throwable) {
@@ -732,7 +821,8 @@ abstract class AbstractDataStore(
     protected suspend fun failAllListeners(cause: Throwable) {
         if (isClosed) return
         updateSharedFlow.emit(FailAllUpdateListenersAction(cause))
-        onAllUpdateListenersRemoved()
+        // Active collectors still account for their own removal during cleanup.
+        // A global reset here could make that cleanup decrement a new listener.
     }
 
     suspend fun use(block: suspend AbstractDataStore.() -> Unit) {

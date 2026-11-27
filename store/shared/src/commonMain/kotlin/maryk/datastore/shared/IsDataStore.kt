@@ -20,6 +20,14 @@ interface IsDataStore {
     val supportsFuzzyQualifierFiltering: Boolean
     val supportsSubReferenceFiltering: Boolean
 
+    /** Store delegates forward the authoritative check along with ordinary queries. */
+    val supportsRestoreTargetEmptiness: Boolean get() = false
+
+    suspend fun verifyEmptyRestoreTarget(model: IsRootDataModel) = requireEmptyRestoreTarget(model)
+
+    /** Resolves the merge verifier through store delegates, including remote proxies. */
+    val restoreTargetAbsenceVerifier: RestoreTargetAbsenceVerifier? get() = this as? RestoreTargetAbsenceVerifier
+
     /** Execute a single store [request] and retrieve response */
     suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
         request: RQ

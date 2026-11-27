@@ -113,18 +113,20 @@ fun GeoPoint.radiusBounds(radiusMeters: Double): GeoBounds {
 
     val angularDistance = radiusMeters / MEAN_EARTH_RADIUS_METERS
     val latitudeRadians = latitude.toRadians()
-    val south = (latitudeRadians - angularDistance).coerceAtLeast(-PI / 2)
-    val north = (latitudeRadians + angularDistance).coerceAtMost(PI / 2)
-    if (south <= -PI / 2 || north >= PI / 2) {
-        return GeoBounds(south.toDegrees(), -180.0, north.toDegrees(), 180.0)
+    // Convert the distance rather than round-tripping the center through radians.
+    val latitudeDelta = angularDistance.toDegrees()
+    val south = (latitude - latitudeDelta).coerceAtLeast(-90.0)
+    val north = (latitude + latitudeDelta).coerceAtMost(90.0)
+    if (south <= -90.0 || north >= 90.0) {
+        return GeoBounds(south, -180.0, north, 180.0)
     }
 
-    val longitudeDelta = asin((sin(angularDistance) / cos(latitudeRadians)).coerceIn(-1.0, 1.0))
+    val longitudeDelta = asin((sin(angularDistance) / cos(latitudeRadians)).coerceIn(-1.0, 1.0)).toDegrees()
     return GeoBounds(
-        south = south.toDegrees(),
-        west = (longitude.toRadians() - longitudeDelta).normalizedLongitude().toDegrees(),
-        north = north.toDegrees(),
-        east = (longitude.toRadians() + longitudeDelta).normalizedLongitude().toDegrees(),
+        south = south,
+        west = (longitude - longitudeDelta).normalizedLongitudeDegrees(),
+        north = north,
+        east = (longitude + longitudeDelta).normalizedLongitudeDegrees(),
     )
 }
 
@@ -179,13 +181,6 @@ private fun Double.normalizedLongitudeDegrees(): Double {
     while (normalized > 180.0) normalized -= 360.0
     return normalized
 }
-private fun Double.normalizedLongitude(): Double {
-    var normalized = this
-    while (normalized < -PI) normalized += 2 * PI
-    while (normalized > PI) normalized -= 2 * PI
-    return normalized
-}
-
 private fun isOnLineSegment(
     pointX: Double,
     pointY: Double,

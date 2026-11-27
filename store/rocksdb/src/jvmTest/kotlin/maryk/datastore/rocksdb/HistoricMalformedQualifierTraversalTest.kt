@@ -21,10 +21,37 @@ import maryk.lib.bytes.combineToByteArray
 import maryk.test.models.Log
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class HistoricMalformedQualifierTraversalTest {
+    @Test
+    fun overlongPropertyQualifierFailsCurrentAndHistoricalReads() = runTest {
+        val folder = createTestDBFolder("overlong-property-qualifier")
+        try {
+            val store = RocksDBDataStore.open(
+                relativePath = folder, keepAllVersions = true, dataModelsById = mapOf(1u to Log),
+            )
+            try {
+                val added = assertIs<AddSuccess<Log>>(store.execute(Log.add(Log("stored"))).statuses.single())
+                val alias = added.key.bytes + byteArrayOf(0x89.toByte(), 0)
+                val families = store.getColumnFamilies(Log) as HistoricTableColumnFamilies
+                val version = added.version.toReversedVersionBytes()
+                val payload = byteArrayOf(TypeIndicator.NoTypeIndicator.byte) + "alias".encodeToByteArray()
+                store.db.put(families.table, alias, HLC.toStorageBytes(HLC(added.version)) + payload)
+                store.db.put(families.historic.table, alias + version, payload)
+                assertFails { store.execute(Log.get(added.key)) }
+                assertFails { store.execute(Log.get(added.key, toVersion = added.version)) }
+                assertFails { store.execute(Log.getChanges(added.key, toVersion = added.version)) }
+            } finally {
+                store.close()
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun historicGetSkipsMalformedShortQualifierRow() = runTest {
         val folder = createTestDBFolder("historic-get-malformed-qualifier")

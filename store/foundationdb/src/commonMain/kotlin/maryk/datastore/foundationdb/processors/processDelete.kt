@@ -21,6 +21,7 @@ import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.clusterlog.ClusterLogDeletion
+import maryk.datastore.foundationdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.foundationdb.processors.helpers.ByteArrayKey
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.asByteArrayKey
@@ -29,9 +30,10 @@ import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
-import maryk.datastore.foundationdb.processors.helpers.packVersionedKey
 import maryk.datastore.foundationdb.processors.helpers.readMapByReference
+import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
+import maryk.datastore.foundationdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.foundationdb.processors.helpers.readSetByReference
 import maryk.datastore.foundationdb.processors.helpers.requireVersionedValue
 import maryk.datastore.foundationdb.processors.helpers.setLatestVersion
@@ -40,16 +42,22 @@ import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.unwrapFdb
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricUnique
+import maryk.datastore.shared.checkRecordDirectory
+import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
+import maryk.datastore.shared.incrementingMapHistoryPrefix
 import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.shared.helpers.convertToValue
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.Range as FDBRange
+import kotlin.uuid.Uuid
+import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
 
 /** Process the deletion of the value at [key]/[version] from FoundationDB */
 internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
@@ -71,17 +79,21 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
         val tombstoneRead = tr.get(tombstoneKey)
         val existsRead = tr.get(packKey(tableDirs.keysPrefix, keyBytes))
         val versionRead = tr.get(packKey(tableDirs.tablePrefix, keyBytes))
-        val (tombstoneVersion, exists, currentVersion) = try {
-            val tombstone = tombstoneRead.awaitResult()?.readHLCTimestampIfExact()
-            val exists = existsRead.awaitResult()?.readHLCTimestampIfExact() != null
-            val latest = versionRead.awaitResult()?.readHLCTimestampIfExact()
-            Triple(tombstone, exists, latest.takeIf { exists })
+        val (tombstoneVersion, creationVersion, latest) = try {
+            val tombstone = tombstoneRead.awaitResult()?.readReplicationTombstoneVersion()
+            val creation = existsRead.awaitResult()?.readHLCTimestampIfExact()
+            Triple(tombstone, creation, versionRead.awaitResult())
         } finally {
             tombstoneRead.cancel()
             existsRead.cancel()
             versionRead.cancel()
         }
-        val lastAppliedVersion = listOfNotNull(currentVersion, tombstoneVersion).maxOrNull()
+        val exists = creationVersion != null
+        checkRecordDirectory(keyBytes, exists, { latest != null || hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
+            return@runRequestTransaction ServerFail(it)
+        }
+        val currentVersion = creationVersion?.let { latest.requireStoredLatestVersion(key, it) }
+        val lastAppliedVersion = currentVersion ?: tombstoneVersion
         if (lastVersion != null && !exists) {
             return@runRequestTransaction DoesNotExist(key)
         }
@@ -95,9 +107,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
 
             if (!exists && hardDelete) {
                 tr.set(tombstoneKey, HLC.toStorageBytes(version))
-                tableDirs.updateHistoryPrefix?.let { prefix ->
-                    tr.set(packKey(prefix, version.timestamp.toReversedVersionBytes(), key.bytes), byteArrayOf(1))
-                }
+                tr.recordHardDelete(tableDirs, version.timestamp, keyBytes)
                 persistDurableClockWatermark(tr, tableDirs, keyBytes, version)
                 updateToEmit = Update.Deletion(dataModel, key, version.timestamp, true)
                 afterDeleteUpdatePrepared.value?.invoke(tr)
@@ -105,6 +115,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                     tr = tr,
                     modelId = dbIndex,
                     update = ClusterLogDeletion(Bytes(key.bytes), version.timestamp, true),
+                    replayed = ignoreIfVersionNotNewer,
                 )
                 return@runRequestTransaction DeleteSuccess(version.timestamp)
             }
@@ -113,10 +124,12 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
         if (!exists) {
             return@runRequestTransaction DoesNotExist(key)
         }
+        val history = if (hardDelete) retainedHistoryDirectories(tr, tableDirs) else null
 
         val writeVersion = if (!ignoreIfVersionNotNewer && lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
             HLC(lastAppliedVersion).increment()
         } else version
+        requireSafeUpdateVersion(writeVersion.timestamp)
         val versionBytes = HLC.toStorageBytes(writeVersion)
 
         // Values getter to read current values by property reference for index computation
@@ -239,12 +252,12 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                     )
                 }
 
-                if (tableDirs is HistoricTableDirectories) {
+                if (history != null) {
                     val historicUniqueReferences = mutableListOf<ByteArray>()
                     for (reference in getUniqueIndices(dbIndex, tableDirs.uniquePrefix, tr)) {
                         collectHistoricUniqueReferencesForHistoricalValues(
                             tr,
-                            tableDirs,
+                            history,
                             dbIndex,
                             key.bytes,
                             reference,
@@ -252,7 +265,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                         )
                     }
                     for (uniqueRef in distinctHistoricUniqueReferences(historicUniqueReferences)) {
-                        deleteHistoricUniqueEntriesForKey(tr, tableDirs, uniqueRef, key.bytes)
+                        deleteHistoricUniqueEntriesForKey(tr, history, uniqueRef, key.bytes)
                     }
                 }
             }
@@ -260,9 +273,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
 
         // Delete indexed values
         dataModel.Meta.indexes?.let { indexes ->
-            val historicWalker = if (hardDelete && tableDirs is HistoricTableDirectories) {
-                HistoricStoreIndexValuesWalker(tableDirs)
-            } else null
+            val historicWalker = history?.let(::HistoricStoreIndexValuesWalker)
 
             indexes.forEach { indexable ->
                 val indexReference = indexable.referenceStorageByteArray.bytes
@@ -276,23 +287,24 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                     }
                 }
 
-                if (hardDelete && tableDirs is HistoricTableDirectories) {
-                    historicWalker?.walkHistoricalValuesForIndexKeys(key.bytes, tr, indexable) { valueAndKey, historicVersion ->
-                        val encodedQualifier = encodeZeroFreeUsing01(combineToByteArray(indexReference, valueAndKey))
-                        tr.clear(
-                            packVersionedKey(
-                                tableDirs.historicIndexPrefix,
-                                encodedQualifier,
-                                version = HLC.toStorageBytes(HLC(historicVersion))
-                            )
-                        )
+                if (history != null && historicWalker != null) {
+                    val erasedHistory = mutableSetOf<Bytes>()
+                    historicWalker.walkHistoricalValuesForIndexKeys(key.bytes, tr, indexable) { valueAndKey, _ ->
+                        if (erasedHistory.add(Bytes(valueAndKey))) {
+                            val encodedQualifier = encodeZeroFreeUsing01(combineToByteArray(indexReference, valueAndKey))
+                            val versionGroup = packKey(history.historicIndexPrefix, encodedQualifier, byteArrayOf(0))
+                            tr.clear(FDBRange.startsWith(versionGroup))
+                        }
                     }
                 }
             }
         }
 
         if (hardDelete) {
+            tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryErasureRevisionKey.bytes), Uuid.random().toByteArray())
+            tr.clear(packKey(tableDirs.modelPrefix, modelUpdateHistoryLifetimePrefix, keyBytes))
             tr.clear(FDBRange.startsWith(packKey(tableDirs.modelPrefix, incrementingMapWatermarkPrefix(tableDirs.modelId, key.bytes))))
+            tr.clear(FDBRange.startsWith(packKey(tableDirs.modelPrefix, incrementingMapHistoryPrefix(tableDirs.modelId, key.bytes))))
             tr.clear(packKey(tableDirs.modelPrefix, legacyIncrementingMapProofKey(tableDirs.modelId, key.bytes)))
             tr.set(tombstoneKey, versionBytes)
             cache.delete(dbIndex, key)
@@ -300,9 +312,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
             // Delete key and all values under it (including historic if present)
             tr.clear(packKey(tableDirs.keysPrefix, key.bytes))
             tr.clear(FDBRange.startsWith(packKey(tableDirs.tablePrefix, key.bytes)))
-            if (tableDirs is HistoricTableDirectories) {
-                tr.clear(FDBRange.startsWith(packKey(tableDirs.historicTablePrefix, key.bytes)))
-            }
+            history?.let { tr.clear(FDBRange.startsWith(packKey(it.historicTablePrefix, key.bytes))) }
         } else {
             // Soft delete: mark latest version and set soft-delete indicator
             setLatestVersion(tr, tableDirs, key.bytes, versionBytes)
@@ -316,8 +326,10 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
             )
         }
 
-        tableDirs.updateHistoryPrefix?.let { prefix ->
-            tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), key.bytes), if (hardDelete) byteArrayOf(1) else EMPTY_BYTEARRAY)
+        if (hardDelete) {
+            tr.recordHardDelete(tableDirs, writeVersion.timestamp, keyBytes)
+        } else tableDirs.updateHistoryPrefix?.let { prefix ->
+            tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), keyBytes), EMPTY_BYTEARRAY)
         }
 
         persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
@@ -328,6 +340,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
             tr = tr,
             modelId = dbIndex,
             update = ClusterLogDeletion(Bytes(key.bytes), writeVersion.timestamp, hardDelete),
+            replayed = ignoreIfVersionNotNewer,
         )
 
         DeleteSuccess(writeVersion.timestamp)
@@ -340,6 +353,17 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
     e.rethrowIfFatal()
     val cause = e.unwrapFdb()
     ServerFail(cause.toString(), cause)
+}
+
+internal fun Transaction.recordHardDelete(directories: IsTableDirectories, version: ULong, key: ByteArray, repair: Boolean = false) {
+    val updateHistory = directories.updateHistoryPrefix
+    val prefix = updateHistory ?: if (directories is HistoricTableDirectories) {
+        packKey(directories.modelPrefix, modelPendingHistoryDeletePrefix)
+    } else return
+    val row = packKey(prefix, version.toReversedVersionBytes(), key)
+    if (!repair || get(row).awaitResult()?.singleOrNull() != 1.toByte()) {
+        set(row, byteArrayOf(1))
+    }
 }
 
 private fun deleteCurrentUniqueIndexEntryForKey(

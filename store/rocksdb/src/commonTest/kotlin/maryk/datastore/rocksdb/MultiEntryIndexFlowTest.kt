@@ -1,6 +1,11 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.assertGeneratedSetHistoryMatchesPrimary
+import maryk.datastore.rocksdb.processors.helpers.createHistoricIndexKey
+import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.test.assertSetMemberDeletionInterval
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.datastore.test.assertMultiEntryIndexFlowRefill
 import maryk.datastore.test.assertScanUpdatesOldRecordRefill
 import maryk.datastore.test.assertFrozenIndexFlowBoundary
@@ -13,6 +18,40 @@ import maryk.createTestDBFolder
 import maryk.deleteFolder
 
 class MultiEntryIndexFlowTest {
+    @Test
+    fun generatedSetHistoryMatchesPrimary() = runTest {
+        val folder = createTestDBFolder("set-index-history")
+        val store = RocksDBDataStore.open(
+            relativePath = folder, dataModelsById = mapOf(1u to AnyValueSetIndexModel), keepAllVersions = true,
+        )
+        try {
+            assertGeneratedSetHistoryMatchesPrimary(store)
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun repairRestoresTheSetMemberDeletionInterval() = runTest {
+        val folder = createTestDBFolder("set-deletion-repair")
+        val store = RocksDBDataStore.open(
+            relativePath = folder, dataModelsById = mapOf(1u to AnyValueSetIndexModel), keepAllVersions = true,
+        )
+        try {
+            val families = store.getColumnFamilies(AnyValueSetIndexModel) as HistoricTableColumnFamilies
+            assertSetMemberDeletionInterval(store) { reference, valueAndKey, revision ->
+                Transaction(store).use { transaction ->
+                    transaction.delete(families.historic.index, createHistoricIndexKey(reference, valueAndKey, revision.toReversedVersionBytes()))
+                    transaction.commit()
+                }
+            }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun incrementalChangesRetainCursorMembership() = runTest {
         for (descending in listOf(false, true)) for (scenario in IndexCursorFlowChange.entries) {

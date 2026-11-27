@@ -13,6 +13,7 @@ import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.requests.IsChangesRequest
 import maryk.core.query.requests.IsFlowRequest
 import maryk.core.query.requests.IsScanRequest
+import maryk.core.query.requests.IsUpdatesRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.createCursor
@@ -24,18 +25,22 @@ import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.core.query.responses.updates.toAdditionUpdate
 import maryk.core.values.Values
 import maryk.core.values.copyWithOwnedValues
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.resolveLiveMapChanges
 import maryk.datastore.shared.updates.Update.Addition
 import maryk.datastore.shared.updates.Update.Change
 import maryk.datastore.shared.updates.Update.Deletion
+
+private val IsFlowRequest<*, *>.maintainsValueCache: Boolean
+    get() = this is IsUpdatesRequest<*, *> || this !is IsChangesRequest<*, *>
 
 /** processes a single update */
 internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>.process(
@@ -43,16 +48,17 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
     dataStore: IsDataStore,
     sharedFlow: SendChannel<IsUpdateResponse<DM>>
 ) {
-    if (updateListener.includesInSnapshot(this)) return
+    if (updateListener.remembersLaterLifetime(this) || updateListener.includesInSnapshot(this)) return
     val request = updateListener.request
-    // Only process object requests or change requests if the version is after or equal to from version
-    if (request !is IsChangesRequest<*, *> || request.fromVersion <= version) {
+    // Value views follow the storage snapshot. Chronological change streams keep their live revision cutoff.
+    if (request is IsUpdatesRequest<*, *> || request !is IsChangesRequest<*, *> || request.fromVersion <= version) {
         when (this) {
             is Addition<DM> -> {
                 // Referenced and named predicates use datastore filter semantics.
                 // The read can also include newer commits, so publish and cover
                 // that complete snapshot instead of replaying its queued deltas.
-                val addition = if (request.where != null) {
+                val readAdditionSnapshot = request.where != null || updateListener.needsAdditionSnapshot(key)
+                val addition = if (readAdditionSnapshot) {
                     dataStore.execute(dataModel.get(
                         key,
                         select = null,
@@ -60,12 +66,21 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                         filterSoftDeleted = request.filterSoftDeleted,
                     )).values.singleOrNull()
                 } else if (!isDeleted || !request.filterSoftDeleted) {
-                    ValuesWithMetaData(key, values, version, version, isDeleted)
+                    ValuesWithMetaData(key, values, firstVersion, version, isDeleted)
                 } else null
+                if (updateListener.containsKey(key)) {
+                    // The creation can arrive before a previous lifetime's deletion.
+                    val creation = addition?.firstVersion ?: firstVersion
+                    if (!updateListener.hasCreationAtOrAfter(key, creation)) {
+                        handleDeletion(dataStore, this, NotInRange, updateListener, sharedFlow, addition)
+                    }
+                    return
+                }
                 if (addition != null) {
                     val insertIndex = updateListener.addValues(key, addition.values, addition.lastVersion)
                     if (insertIndex != null) {
-                        if (request.where != null) updateListener.includeSnapshot(key, addition.lastVersion)
+                        updateListener.rememberCreation(key, addition.firstVersion)
+                        if (readAdditionSnapshot) updateListener.includeSnapshot(key, addition.lastVersion)
                         sharedFlow.sendAddition(updateListener,
                             AdditionUpdate(
                                 key = key,
@@ -103,8 +118,9 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                         handleDeletion(dataStore, this, SoftDelete, updateListener, sharedFlow)
                     } else {
                         var currentValues: Values<DM>? = null
+                        val refreshProjection = request.maintainsValueCache && changes.projectedMapParents(request.select).any()
                         if (
-                            updateListener.filterContainsMutableValues ||
+                            refreshProjection || updateListener.filterContainsMutableValues ||
                             updateListener is UpdateListenerForGet<DM, *> && request.where != null ||
                             updateListener is UpdateListenerForScan<DM, *> && updateListener.usesIndexScan
                         ) {
@@ -121,14 +137,25 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                                 handleDeletion(dataStore, this, NotInRange, updateListener, sharedFlow)
                                 return
                             }
-                            currentValues = response.values.single().values
+                            val current = response.values.single()
+                            if (refreshProjection || current.firstVersion > version ||
+                                (request.maintainsValueCache && current.lastVersion > version)
+                            ) {
+                                // Use one complete image for projected structure, ordering, and payload.
+                                handleDeletion(dataStore, this, NotInRange, updateListener, sharedFlow, current)
+                                return
+                            }
+                            currentValues = current.values
                         }
 
                         updateListener.changeOrder(this, currentValues) { newIndex, orderChanged ->
                             if (newIndex == null) {
                                 handleDeletion(dataStore, this, NotInRange, updateListener, sharedFlow)
                             } else {
-                                createChangeUpdate(request.select, orderChanged, newIndex)?.let { changeUpdate ->
+                                createChangeUpdate(
+                                    request.select, orderChanged, newIndex,
+                                    includeRevisionOnly = request.maintainsValueCache,
+                                )?.let { changeUpdate ->
                                     sharedFlow.send(changeUpdate)
                                 }
                             }
@@ -160,6 +187,7 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                     val addition = response.values.firstOrNull()
                     if (addition != null) {
                         updateListener.addValues(addition.key, addition.values, addition.lastVersion)?.let { insertionIndex ->
+                            updateListener.rememberCreation(addition.key, addition.firstVersion)
                             updateListener.includeSnapshot(addition.key, addition.lastVersion)
                             sharedFlow.sendAddition(updateListener,
                                 AdditionUpdate(
@@ -207,6 +235,7 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                     ).values.firstOrNull()
                     if (addition != null) {
                         updateListener.addValues(addition.key, addition.values, addition.lastVersion)?.let { newIndex ->
+                            updateListener.rememberCreation(addition.key, addition.firstVersion)
                             if (updateListener.matchingKeys.value.size.toUInt() > updateListener.request.limit) {
                                 val lastKey = updateListener.getLast()
                                 updateListener.removeKey(lastKey)
@@ -228,39 +257,26 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                 }
             }
             is Deletion<DM> -> {
-                if (updateListener.containsKey(key) && (isHardDelete || request.filterSoftDeleted)) {
-                    handleDeletion(
-                        dataStore,
-                        this,
-                        if (isHardDelete) HardDelete else SoftDelete,
-                        updateListener,
-                        sharedFlow
-                    )
-                } else if (updateListener.containsKey(key) && !isHardDelete) {
-                    val softDelete = Change(
+                if (isHardDelete || request.filterSoftDeleted) {
+                    if (updateListener.containsKey(key)) {
+                        handleDeletion(
+                            dataStore,
+                            this,
+                            if (isHardDelete) HardDelete else SoftDelete,
+                            updateListener,
+                            sharedFlow
+                        )
+                    } else {
+                        updateListener.rememberDeparture(key)
+                    }
+                } else if (updateListener.containsKey(key)) {
+                    // Included soft deletions use the same snapshot checks as other row changes.
+                    Change(
                         dataModel = dataModel,
                         key = key,
                         version = version,
                         changes = listOf(ObjectSoftDeleteChange(true))
-                    )
-                    var currentValues: Values<DM>? = null
-                    if (updateListener is UpdateListenerForScan<DM, *> && updateListener.usesIndexScan) {
-                        currentValues = dataStore.execute(
-                            dataModel.get(
-                                key,
-                                select = null,
-                                where = request.where,
-                                filterSoftDeleted = false
-                            )
-                        ).values.singleOrNull()?.values
-                    }
-                    updateListener.changeOrder(softDelete, currentValues) { newIndex, orderChanged ->
-                        if (newIndex != null) {
-                            softDelete.createChangeUpdate(request.select, orderChanged, newIndex)?.let {
-                                sharedFlow.send(it)
-                            }
-                        }
-                    }
+                    ).process(updateListener, dataStore, sharedFlow)
                 }
             }
         }
@@ -286,23 +302,19 @@ private suspend fun <DM : IsRootDataModel> SendChannel<IsUpdateResponse<DM>>.sen
 private fun <DM : IsRootDataModel> Change<DM>.createChangeUpdate(
     select: RootPropRefGraph<DM>?,
     orderChanged: Boolean,
-    newIndex: Int
+    newIndex: Int,
+    includeRevisionOnly: Boolean = false,
 ): ChangeUpdate<DM>? {
-    // Filter now in search of possible delete
-    val filteredChanges = changes.filterWithSelect(select).map { it.copyWithOwnedValues() }
-
-    // Only send ChangeUpdate if order has changed or there are changes with are not just index changes
-    // IndexChanges are covered with orderChanged check so filteredChanges need to contain more than IndexChanges
-    if (orderChanged || (filteredChanges.isNotEmpty() && filteredChanges.find { it !is IndexChange } != null)) {
-        return ChangeUpdate(
-            key = key,
-            version = version,
-            index = newIndex,
-            changes = filteredChanges
-        )
+    val replayableChanges = if (includeRevisionOnly) resolveLiveMapChanges(changes) else changes
+    val filteredChanges = replayableChanges.filterWithSelect(select).map { it.copyWithOwnedValues() }
+    val hasValueChanges = filteredChanges.any { it !is IndexChange }
+    val deliveredChanges = when {
+        orderChanged || hasValueChanges -> filteredChanges
+        // Materialized views also track the revision of the complete primary record.
+        includeRevisionOnly -> emptyList()
+        else -> return null
     }
-
-    return null
+    return ChangeUpdate(key = key, version = version, index = newIndex, changes = deliveredChanges)
 }
 
 /** Handles the deletion of Values defined in [change] and if necessary request a new value to put at end */
@@ -311,7 +323,8 @@ private suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> handleDelet
     change: Update<DM>,
     reason: RemovalReason,
     updateListener: UpdateListener<DM, RQ>,
-    sharedFlow: SendChannel<IsUpdateResponse<DM>>
+    sharedFlow: SendChannel<IsUpdateResponse<DM>>,
+    replacement: ValuesWithMetaData<DM>? = null,
 ) {
     val originalIndex = updateListener.removeKey(change.key)
 
@@ -325,46 +338,54 @@ private suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> handleDelet
         )
     }
 
-    if (
-        updateListener is UpdateListenerForScan<DM, *> &&
-        updateListener.request.limit > 0u &&
-        updateListener.request.limit - 1u == updateListener.matchingKeys.value.size.toUInt()
-    ) {
-        val nextValue = dataStore.requestNextValues(
-            updateListener,
-            updateListener.matchingKeys.value,
-        )
-        nextValue?.also { additionUpdate ->
-            val insertionIndex = updateListener.addValuesAtEnd(
-                additionUpdate.key, additionUpdate.values, additionUpdate.version,
-            )
-            val selectedAddition = additionUpdate.copy(
-                insertionIndex = insertionIndex,
-                values = additionUpdate.values.filterWithSelect(updateListener.request.select),
-            )
-
-            if (change is Change<DM> && additionUpdate.key == change.key && additionUpdate.version == change.version) {
-                // The original delta still describes this exact row revision.
-                change.createChangeUpdate(
-                    updateListener.request.select,
-                    orderChanged = originalIndex != insertionIndex,
-                    newIndex = insertionIndex,
-                )?.also { sharedFlow.send(it) }
-            } else {
-                // Even the same key can now represent a newer snapshot (for example,
-                // a queued soft delete followed by an undelete). Replace the client
-                // image and cover its revision instead of dropping intervening edits.
-                sendRemoval()
-                updateListener.includeSnapshot(additionUpdate.key, additionUpdate.version)
-                sharedFlow.send(selectedAddition)
-            }
-        } ?: sendRemoval()
+    val refill = (updateListener as? UpdateListenerForScan<DM, *>)?.takeIf { scan ->
+        scan.request.limit > 0u &&
+            scan.request.limit - 1u == scan.matchingKeys.value.size.toUInt() &&
+            (replacement == null || scan.usesIndexScan || scan.usesUpdateHistoryIndex)
+    }
+    // A replacement keeps its place in primary-key order. In a full window
+    // ordered by values or revision, the open slot can belong to another key.
+    val addition = if (refill != null) {
+        dataStore.requestNextValues(refill, refill.matchingKeys.value)
     } else {
+        replacement?.toAdditionUpdate(replacement.lastVersion, 0)
+    }
+    if (addition == null) {
         sendRemoval()
+        return
+    }
+
+    val insertionIndex = if (refill != null) {
+        refill.addValuesAtEnd(addition.key, addition.values, addition.version)
+    } else {
+        updateListener.addValues(addition.key, addition.values, addition.version)
+    }
+    if (insertionIndex == null) {
+        sendRemoval()
+        return
+    }
+    updateListener.rememberCreation(addition.key, addition.firstVersion)
+
+    if (replacement == null && change is Change<DM> && addition.key == change.key && addition.version == change.version) {
+        // The original delta still describes this exact row revision.
+        change.createChangeUpdate(
+            updateListener.request.select,
+            orderChanged = originalIndex != insertionIndex,
+            newIndex = insertionIndex,
+            includeRevisionOnly = updateListener.request.maintainsValueCache,
+        )?.also { sharedFlow.send(it) }
+    } else {
+        // Publish a complete snapshot and cover the queued deltas it already includes.
+        sendRemoval()
+        updateListener.includeSnapshot(addition.key, addition.version)
+        sharedFlow.sendAddition(updateListener, addition.copy(
+            insertionIndex = insertionIndex,
+            values = addition.values.filterWithSelect(updateListener.request.select),
+        ))
     }
 }
 
-/** Requests next values object after last key in [currentKeys] */
+/** Read one missing row for the listener's current window. */
 private suspend fun <DM : IsRootDataModel> IsDataStore.requestNextValues(
     listener: UpdateListenerForScan<DM, *>,
     currentKeys: List<Key<DM>>,
@@ -372,88 +393,45 @@ private suspend fun <DM : IsRootDataModel> IsDataStore.requestNextValues(
     val request = listener.request
     if (listener.usesIndexScan) return requestNextIndexedValues(listener, currentKeys)
     if (request is ScanUpdatesRequest<DM>) {
-        // History additions can be creation-time snapshots. Use the result's
-        // current key order, then fetch the complete row and its own revision.
-        repeat(4) {
-            val nextResults = execute(
-                request.dataModel.scanUpdates(
-                    startKey = request.startKey,
-                    select = null,
-                    where = request.where,
-                    filterSoftDeleted = request.filterSoftDeleted,
-                    limit = request.limit,
-                    includeStart = request.includeStart,
-                    order = request.order,
-                    fromVersion = request.fromVersion,
-                    toVersion = request.toVersion,
-                    maxVersions = request.maxVersions,
-                    orderedKeys = currentKeys,
-                )
-            )
-            val candidate = nextResults.updates.filterIsInstance<OrderedKeysUpdate<DM>>()
-                .firstOrNull()?.keys?.firstOrNull { it !in currentKeys } ?: return null
-            val values = execute(request.dataModel.get(
-                candidate, select = null, where = request.where,
-                filterSoftDeleted = request.filterSoftDeleted, toVersion = request.toVersion,
-            )).values.singleOrNull()
-            if (values != null) {
-                return AdditionUpdate(
-                    key = values.key,
-                    version = values.lastVersion,
-                    firstVersion = values.firstVersion,
-                    insertionIndex = currentKeys.size,
-                    values = values.values,
-                    isDeleted = values.isDeleted,
-                )
-            }
-            // The candidate disappeared between the two reads. Re-evaluate the
-            // window rather than silently leaving a slot permanently empty.
-            yield()
-        }
-        throw StorageException("Live scan refill could not obtain a stable matching record")
+        val nextResults = execute(request.dataModel.scanUpdates(
+            startKey = request.startKey,
+            select = null,
+            where = request.where,
+            filterSoftDeleted = request.filterSoftDeleted,
+            limit = request.limit,
+            includeStart = request.includeStart,
+            order = request.order,
+            fromVersion = request.fromVersion,
+            toVersion = request.toVersion,
+            maxVersions = request.maxVersions,
+            orderedKeys = currentKeys,
+        ))
+        // Chronological tombstones can displace live keys. Read the candidate
+        // and its complete row from the same primary view instead.
+        val view = nextResults.orderedView ?: throw StorageException("Live ScanUpdates refill requires an ordered primary view")
+        val visibleKeys = currentKeys.toHashSet()
+        val row = view.values.firstOrNull { it.key !in visibleKeys } ?: return null
+        return row.toAdditionUpdate(row.lastVersion, currentKeys.size)
     }
 
     val continuation = (request as? ScanRequest<DM>)?.resolveCursor()
-    val nextResults = if (currentKeys.isEmpty()) {
-        execute(
-            request.dataModel.scan(
-                startKey = continuation?.key?.let { Key(it.bytes) } ?: request.startKey,
-                select = null,
-                where = request.where,
-                order = request.order,
-                limit = 1u,
-                includeStart = continuation == null && request.includeStart,
-                toVersion = request.toVersion,
-                filterSoftDeleted = request.filterSoftDeleted,
-                allowTableScan = request.allowTableScan
-            )
+    // A commit whose notice is still queued can put a row before the surviving keys.
+    val nextResults = execute(
+        request.dataModel.scan(
+            startKey = continuation?.key?.let { Key(it.bytes) } ?: request.startKey,
+            select = null,
+            where = request.where,
+            order = request.order,
+            limit = request.limit,
+            includeStart = continuation == null && request.includeStart,
+            toVersion = request.toVersion,
+            filterSoftDeleted = request.filterSoftDeleted,
+            allowTableScan = request.allowTableScan
         )
-    } else {
-        execute(
-            request.dataModel.scan(
-                startKey = currentKeys.last(),
-                select = null,
-                where = request.where,
-                order = request.order,
-                limit = 1u,
-                includeStart = false,
-                toVersion = request.toVersion,
-                filterSoftDeleted = request.filterSoftDeleted,
-                allowTableScan = request.allowTableScan
-            )
-        )
-    }
-
-    return nextResults.values.firstOrNull { it.key !in currentKeys }?.let { nextValues ->
-        AdditionUpdate(
-            key = nextValues.key,
-            version = nextValues.lastVersion,
-            firstVersion = nextValues.firstVersion,
-            insertionIndex = currentKeys.size,
-            values = nextValues.values,
-            isDeleted = nextValues.isDeleted
-        )
-    }
+    )
+    val visibleKeys = currentKeys.toHashSet()
+    val row = nextResults.values.firstOrNull { it.key !in visibleKeys } ?: return null
+    return row.toAdditionUpdate(row.lastVersion, currentKeys.size)
 }
 
 /** Select a refill against the listener's frozen index boundary, independently of mutable start records. */

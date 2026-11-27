@@ -4,16 +4,20 @@ import kotlinx.datetime.LocalDateTime
 import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
+import maryk.core.models.migration.MigrationStatus.NeedsMigration
+import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.ValueDataObject
 import maryk.core.properties.types.ValueDataObjectWithValues
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.query.StorageDefinitionsConversionContext
 import maryk.core.values.ObjectValues
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ValueItem
@@ -23,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.expect
 
 private class EmptyValueObject : ValueDataObject(byteArrayOf())
@@ -41,7 +46,27 @@ private object SparseValueDataModel : ValueDataModel<SparseValueObject, SparseVa
         SparseValueObject(values(2u), values(9u))
 }
 
+private class PackedSchema(vararg fields: IsDefinitionWrapper<out Any, *, *, SparseValueObject>) :
+    ValueDataModel<SparseValueObject, PackedSchema>("SparseValue") {
+    init { fields.forEach(::addSingle) }
+    override fun invoke(values: ObjectValues<SparseValueObject, PackedSchema>) = SparseValueObject(values(2u), values(9u))
+}
+
 internal class ValueDataModelTest {
+    @Test
+    fun packedSchemaRetainsSlotOrderAndRequiresMigrationWhenSlotsChange() {
+        val value = SparseValueDataModel.value
+        val flag = SparseValueDataModel.flag.copy(definition = SparseValueDataModel.flag.definition.copy(required = false))
+        val source = PackedSchema(flag, value)
+        checkProtoBufConversion(source, ValueDataModel.Model, { StorageDefinitionsConversionContext() }, { stored, _ ->
+            assertEquals(listOf(9u, 2u), stored.map { it.index })
+            assertEquals(UpToDate, source.isMigrationNeeded(stored))
+            assertIs<NeedsMigration>(PackedSchema(value, flag).isMigrationNeeded(stored))
+            assertIs<NeedsMigration>(PackedSchema(value).isMigrationNeeded(stored))
+            assertIs<NeedsMigration>(source.isMigrationNeeded(PackedSchema(value)))
+        }, resetContextBeforeRead = true)
+    }
+
     @Test
     fun generatedValueObjectsOwnTheirCachedValues() {
         val items = MutableValueItems(ValueItem(2u, 42), ValueItem(9u, false))

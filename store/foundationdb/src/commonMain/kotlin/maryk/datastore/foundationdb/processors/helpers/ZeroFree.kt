@@ -36,7 +36,9 @@ internal fun encodeZeroFreeSuffixUsing01(src: ByteArray, prefixLength: Int): Byt
     require(prefixLength in 0..src.size) { "Prefix length $prefixLength out of bounds for ${src.size}" }
     if (prefixLength == src.size) return src
 
-    val encodedLength = prefixLength + src.zeroFreeEncodedLength(prefixLength, src.size - prefixLength)
+    val encodedLength = prefixLength.checkedZeroFreeLengthPlus(
+        src.zeroFreeEncodedLength(prefixLength, src.size - prefixLength)
+    )
     val out = ByteArray(encodedLength)
     src.copyInto(out, 0, 0, prefixLength)
     encodeZeroFreeUsing01Into(src, prefixLength, src.size - prefixLength, out, prefixLength)
@@ -81,12 +83,8 @@ internal fun ByteArray.zeroFreeEncodedLength(): Int {
 }
 
 internal fun ByteArray.zeroFreeEncodedLength(offset: Int, length: Int): Int {
-    require(offset >= 0) { "Offset cannot be negative: $offset" }
-    require(length >= 0) { "Length cannot be negative: $length" }
-    require(offset + length <= size) { "Range [$offset, ${offset + length}) out of bounds for $size" }
-
+    val end = checkedSliceEnd(offset, length)
     var resultLength = 0
-    val end = offset + length
     for (index in offset until end) {
         val b = this[index]
         resultLength = resultLength.checkedZeroFreeLengthPlus(
@@ -154,11 +152,7 @@ internal fun decodeZeroFreeUsing01OrNull(encoded: ByteArray, offset: Int, length
 }
 
 private fun ByteArray.zeroFreeDecodedLength(offset: Int, length: Int): Int {
-    require(offset >= 0) { "Offset cannot be negative: $offset" }
-    require(length >= 0) { "Length cannot be negative: $length" }
-    require(offset + length <= size) { "Range [$offset, ${offset + length}) out of bounds for $size" }
-
-    val end = offset + length
+    val end = checkedSliceEnd(offset, length)
     var index = offset
     var decodedLength = 0
     while (index < end) {
@@ -182,4 +176,13 @@ private fun ByteArray.zeroFreeDecodedLength(offset: Int, length: Int): Int {
         }
     }
     return decodedLength
+}
+
+private fun ByteArray.checkedSliceEnd(offset: Int, length: Int): Int {
+    require(offset >= 0) { "Offset cannot be negative: $offset" }
+    require(length >= 0) { "Length cannot be negative: $length" }
+    require(offset <= size && length <= size - offset) {
+        "Range [$offset, ${offset.toLong() + length}) out of bounds for $size"
+    }
+    return offset + length
 }

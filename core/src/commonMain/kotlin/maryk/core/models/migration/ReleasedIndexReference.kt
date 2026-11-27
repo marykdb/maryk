@@ -1,6 +1,7 @@
 package maryk.core.models.migration
 
 import maryk.core.extensions.bytes.writeVarBytes
+import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
@@ -19,17 +20,30 @@ import maryk.core.properties.references.TypeReference
 
 /** The released descriptor can contain legacy bytes in a fixed map/set ancestor key. */
 fun IsIndexable.toReleasedReferenceStorageByteArray(): ByteArray = when (this) {
-    is Multiple -> releasedCompositeReference(references)
+    is Multiple -> buildList {
+        val parts = references.map { it.toReleasedReferenceStorageByteArray() }
+        writeDescriptorHeader(parts.sumOf { it.size + it.size.calculateVarByteLength() }, ::add)
+        for (part in parts) {
+            part.size.writeVarBytes(::add)
+            part.forEach(::add)
+        }
+    }.toByteArray()
     is AnyOf -> releasedCompositeReference(references)
     is Reversed<*> -> releasedReference(reference.toReleasedStorageByteArray())
     is ReferenceToMax<*> -> releasedReference(reference.toReleasedStorageByteArray())
     is Normalize -> releasedReference(reference.toReleasedReferenceStorageByteArray())
     is LegacyNormalize -> releasedReference(reference.toReleasedReferenceStorageByteArray())
-    is Split -> releasedReference(reference.toReleasedReferenceStorageByteArray(), on.index.toByte())
-    is GeoHash -> releasedReference(reference.toReleasedReferenceStorageByteArray(), precisionBits.toByte())
+    is Split -> reference.toReleasedReferenceStorageByteArray().let { bytes ->
+        buildList { writeReferenceDescriptor(bytes.size, { writer -> bytes.forEach(writer) }, ::add) }.toByteArray()
+    }
+    is GeoHash -> reference.toReleasedReferenceStorageByteArray().let { bytes ->
+        buildList { writeReferenceDescriptor(bytes.size, { writer -> bytes.forEach(writer) }, ::add) }.toByteArray()
+    }
     is MapAnyKeyReference<*, *, *> -> releasedFuzzyReference(parentReference)
     is SetAnyValueReference<*, *> -> releasedFuzzyReference(parentReference)
-    is SimpleTypedValueReference<*, *, *> -> parentReference?.toReleasedStorageByteArray() ?: byteArrayOf()
+    is SimpleTypedValueReference<*, *, *> -> (parentReference?.toReleasedStorageByteArray() ?: byteArrayOf()).let { bytes ->
+        buildList { writeReferenceDescriptor(bytes.size, { writer -> bytes.forEach(writer) }, ::add) }.toByteArray()
+    }
     is TypeReference<*, *, *> -> releasedReference(parentReference?.toReleasedStorageByteArray() ?: byteArrayOf())
     is AnyPropertyReference -> releasedReference(toReleasedStorageByteArray())
     else -> referenceStorageByteArray.bytes.copyOf()

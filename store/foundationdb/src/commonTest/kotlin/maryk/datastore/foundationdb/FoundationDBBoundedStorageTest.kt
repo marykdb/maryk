@@ -1,14 +1,22 @@
 package maryk.datastore.foundationdb
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
 import maryk.core.properties.definitions.string
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.clusterlog.ClusterLogAddition
+import maryk.datastore.foundationdb.clusterlog.ClusterLogIntegrityException
 import maryk.datastore.foundationdb.model.FoundationDBMigrationAuditLogStore
 import maryk.datastore.foundationdb.model.modelMigrationAuditLogChunksKey
 import maryk.datastore.foundationdb.model.modelMigrationAuditLogKey
@@ -20,6 +28,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -103,14 +112,26 @@ class FoundationDBBoundedStorageTest {
             val activation = reader.runTransaction { transaction ->
                 log.tailOnce(transaction, populatedShard, 1u, cursorKey = null, limit = 1)
             }
-            val skippedCorruptEntry = reader.runTransaction { transaction ->
-                log.tailOnce(transaction, populatedShard, 1u, assertNotNull(activation.lastKey), limit = 1)
+            val cursor = assertNotNull(activation.lastKey)
+            assertFailsWith<StorageException> {
+                reader.runTransaction { transaction ->
+                    log.tailOnce(transaction, populatedShard, 1u, cursor, limit = 1)
+                }
             }
-            assertTrue(skippedCorruptEntry.decoded.isEmpty())
-            assertNotNull(skippedCorruptEntry.lastKey)
+            withContext(Dispatchers.Default) {
+                assertFailsWith<ClusterLogIntegrityException> {
+                    withTimeout(15_000) {
+                        reader.executeFlow(LargeClusterLogModel.getUpdates(LargeClusterLogModel.key(addition.keyBytes.bytes))).collect()
+                    }
+                }
+            }
             writer.runTransaction { transaction ->
                 transaction.set(chunkEntries.first().key, chunkEntries.first().value)
             }
+            val recovered = reader.runTransaction { transaction ->
+                log.tailOnce(transaction, populatedShard, 1u, cursor, limit = 1)
+            }
+            assertEquals(addition, recovered.decoded.single().update)
             writer.runTransaction { transaction ->
                 log.clearBefore(transaction, populatedShard, 1u, cutoff = ULong.MAX_VALUE)
             }

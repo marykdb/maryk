@@ -1,8 +1,10 @@
 package maryk.datastore.test
 
+import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
@@ -14,21 +16,29 @@ import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.shared.DataStoreBackupChunk
 import maryk.datastore.shared.DataStoreBackupManifest
 import maryk.datastore.shared.DataStoreBackupReader
 import maryk.datastore.shared.DataStoreBackupWriter
+import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.shared.backup
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
 import maryk.datastore.shared.restore
 import maryk.test.models.SimpleMarykModel
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val atomicRestoreModels: Map<UInt, IsRootDataModel> = mapOf(1u to UniqueModel, 2u to SimpleMarykModel)
+val allocationOnlyRestoreModels = atomicRestoreModels + (3u to StateAllocationRecord)
 
 class AtomicRestoreBackup : DataStoreBackupReader, DataStoreBackupWriter {
     override lateinit var manifest: DataStoreBackupManifest
@@ -95,4 +105,92 @@ suspend fun checkInvalidAtomicRestore(source: IsDataStore, target: IsDataStore) 
     backup.chunks[0] = backup.chunks.single().copy(records = duplicate)
     assertFails { target.restore(backup) }
     assertTrue(target.execute(UniqueModel.scan(allowTableScan = true)).values.isEmpty())
+}
+
+/** A rejected revision leaves the earlier prefix intact and can be retried after repair. */
+suspend fun checkCrossModelRestoreFailureAndRetry(source: IsDataStore, target: IsDataStore) {
+    val earlier = assertIs<AddSuccess<SimpleMarykModel>>(source.execute(
+        SimpleMarykModel.add(SimpleMarykModel.create { value with "ha earlier" })
+    ).statuses.single())
+    val committed = source.executeAtomic(AtomicRequest(
+        "restore-multi-model-revision",
+        SimpleMarykModel.add(SimpleMarykModel.create { value with "ha shared revision" }),
+        UniqueModel.add(UniqueModel.create { email with "first@test.com" }),
+        UniqueModel.add(UniqueModel.create { email with "second@test.com" }),
+    ))
+    assertEquals(AtomicStatus.Committed, committed.status)
+    val revision = source.execute(UniqueModel.scan(allowTableScan = true)).values.map { it.lastVersion }.distinct().single()
+    val backup = AtomicRestoreBackup()
+    source.backup(backup, snapshotVersion = revision + 1uL, batchSize = 1u)
+    val valid = backup.chunks.sortedBy { it.modelName != SimpleMarykModel.Meta.name }
+    backup.chunks.clear()
+    backup.chunks += valid.map { chunk ->
+        if (chunk.modelName != UniqueModel.Meta.name) chunk else chunk.copy(records = chunk.records.map { record ->
+            record.copy(changes = record.changes.map { version ->
+                version.copy(changes = version.changes.map { change ->
+                    if (change is Change) Change(UniqueModel.ref { email } with "duplicate@test.com") else change
+                })
+            })
+        })
+    }
+
+    assertFails { target.restore(backup) }
+    assertEquals(listOf(earlier.key), target.execute(SimpleMarykModel.scan(allowTableScan = true)).values.map { it.key })
+    assertTrue(target.execute(UniqueModel.scan(allowTableScan = true)).values.isEmpty())
+
+    backup.chunks.clear()
+    backup.chunks += valid
+    assertEquals(4uL, target.restore(backup, requireEmpty = false).records)
+    for (cut in listOf(revision - 1uL, revision)) {
+        val simple = SimpleMarykModel.scan(allowTableScan = true, toVersion = cut)
+        val unique = UniqueModel.scan(allowTableScan = true, toVersion = cut)
+        assertEquals(source.execute(simple).values, target.execute(simple).values)
+        assertEquals(source.execute(unique).values, target.execute(unique).values)
+    }
+    val earlierHistory = SimpleMarykModel.getChanges(earlier.key)
+    assertEquals(source.execute(earlierHistory).changes, target.execute(earlierHistory).changes)
+}
+
+
+/** An allocation-only event belongs to the same atomic group as visible changes in other models. */
+suspend fun checkAllocationOnlyRestoreGroup(source: IsDataStore, target: IsDataStore) {
+    val allocations = StateAllocationRecord
+    val created = assertIs<AddSuccess<StateAllocationRecord>>(source.execute(
+        allocations.add(allocations.create { entries with emptyMap() }),
+    ).statuses.single())
+    val committed = source.executeAtomic(AtomicRequest(
+        "restore-allocation-only",
+        allocations.change(created.key.change(Change(allocations.ref { entries } with mapOf(41u to "issued")))),
+        SimpleMarykModel.add(SimpleMarykModel.create { value with "ha same revision" }),
+    ))
+    assertEquals(AtomicStatus.Committed, committed.status)
+    val simple = source.execute(SimpleMarykModel.scan(allowTableScan = true)).values.single()
+    val backup = AtomicRestoreBackup()
+    source.backup(backup, snapshotVersion = simple.lastVersion + 1uL, batchSize = 1u)
+    val allocationChunkIndex = backup.chunks.indexOfFirst { it.modelName == allocations.Meta.name }
+    val allocationChunk = backup.chunks[allocationChunkIndex]
+    val record = allocationChunk.records.single()
+    assertContains(allocationChunk.allocations.getValue(record.key).keys, simple.lastVersion)
+    backup.chunks[allocationChunkIndex] = allocationChunk.copy(
+        records = listOf(record.copy(changes = record.changes.filterNot { it.version == simple.lastVersion })),
+        allocations = allocationChunk.allocations,
+    )
+    backup.chunks.reverse()
+
+    val restore = assertIs<VersionedRestoreDataStore>(target)
+    val history = assertIs<HistoryBackupAllocationSource>(target)
+    val limited = object : IsDataStore by target, VersionedRestoreDataStore by restore, HistoryBackupAllocationSource by history {
+        override val restoreCapabilities = requireNotNull(restore.restoreCapabilities).copy(maxMutations = 1u)
+    }
+    assertContains(assertFailsWith<RequestException> { limited.restore(backup) }.message.orEmpty(), "a version group cannot be split")
+    assertTrue(target.execute(allocations.get(created.key)).values.isEmpty())
+    assertTrue(target.execute(SimpleMarykModel.get(simple.key)).values.isEmpty())
+
+    assertEquals(2uL, target.restore(backup).records)
+    assertEquals(simple, target.execute(SimpleMarykModel.get(simple.key)).values.single())
+    assertEquals(emptyMap(), target.execute(allocations.get(created.key)).values.single().values { entries })
+    assertIs<ChangeSuccess<StateAllocationRecord>>(target.execute(allocations.change(created.key.change(
+        IncMapChange(allocations.ref { entries }.change(addValues = listOf("next"))),
+    ))).statuses.single())
+    assertEquals(mapOf(42u to "next"), target.execute(allocations.get(created.key)).values.single().values { entries })
 }

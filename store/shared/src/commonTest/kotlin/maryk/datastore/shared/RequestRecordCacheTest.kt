@@ -71,6 +71,11 @@ class RequestRecordCacheTest {
         copied.clear()
         assertEquals(1, collection.size)
         assertEquals(1, bytes[0].toInt())
+        bytes[0] = 5
+        collection.clear()
+        @Suppress("UNCHECKED_CAST")
+        val again = assertNotNull(cache.get(key)).values.original(1u) as List<Map<String, ByteArray>>
+        assertEquals(1, again.single().getValue("bytes")[0].toInt())
     }
 
     @Test fun largerCopyBudgetsAreExplicitBoundedAndKeepOwnedContainers() {

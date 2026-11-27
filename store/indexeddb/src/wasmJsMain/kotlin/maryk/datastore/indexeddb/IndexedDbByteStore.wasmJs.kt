@@ -81,11 +81,17 @@ private fun setIndexedDbVersionChangeListener(database: JsAny, listener: () -> U
     )
 }
 
+internal actual fun IndexedDbByteStore.dataObjectStoreNames(): List<String> =
+    (this as WasmIndexedDbByteStore).dataObjectStoreNames()
+
+private fun indexedDbObjectStoreNames(database: JsAny): JsArray<JsString> =
+    js("Array.from(database.objectStoreNames)")
+
 private class WasmIndexedDbByteStore(
     private val database: JsAny,
     private val databaseName: String,
     private val lockName: String,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore {
+) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -97,6 +103,11 @@ private class WasmIndexedDbByteStore(
         setIndexedDbVersionChangeListener(database) {
             closeListener?.invoke()
         }
+    }
+
+    fun dataObjectStoreNames(): List<String> {
+        val names = indexedDbObjectStoreNames(database)
+        return List(names.length) { names[it]!!.toString() }.filterNot { it == writeLeaseStoreName }
     }
 
     override fun setCloseListener(listener: (() -> Unit)?) {
@@ -175,9 +186,23 @@ private class WasmIndexedDbByteStore(
         }
     }
 
-    override suspend fun getAllKeys(storeName: String): List<ByteArray> {
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?): Boolean {
+        val nativeStores = JsArray<JsString>().also { array ->
+            stores.forEachIndexed { index, name -> array[index] = name.toJsString() }
+        }
+        return suspendCancellableCoroutine { continuation ->
+            probeIndexedDbKeys(database, nativeStores, start.toIndexedDbKey(), endExclusive?.toIndexedDbKey(),
+                onSuccess = { if (continuation.isActive) continuation.resume(it) },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+    }
+
+    override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?): List<ByteArray> {
+        if (startKey != null && endKey != null && startKey.compareIndexedDbKey(endKey) > 0) return emptyList()
         val keys = suspendCancellableCoroutine<JsArray<JsAny>> { continuation ->
-            getIndexedDbKeys(database, storeName,
+            getIndexedDbKeys(database, storeName, startKey?.toIndexedDbKey(), endKey?.toIndexedDbKey(),
                 onSuccess = { if (continuation.isActive) continuation.resume(it) },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
                 onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
@@ -528,9 +553,38 @@ private fun writeIndexedDbBatch(
     )
 }
 
+private fun probeIndexedDbKeys(
+    database: JsAny,
+    stores: JsArray<JsString>,
+    start: JsArray<JsNumber>,
+    endExclusive: JsArray<JsNumber>?,
+    onSuccess: (Boolean) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        const range = endExclusive === null
+            ? globalThis.IDBKeyRange.lowerBound(start)
+            : globalThis.IDBKeyRange.bound(start, endExclusive, false, true);
+        const transaction = database.transaction(stores, "readonly");
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        let found = false;
+        transaction.oncomplete = () => onSuccess(found);
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB presence check aborted");
+        for (const store of stores) {
+            const request = transaction.objectStore(store).getKey(range);
+            request.onsuccess = () => { if (request.result !== undefined) found = true; };
+        }
+        """
+    )
+}
+
 private fun getIndexedDbKeys(
     database: JsAny,
     storeName: String,
+    startKey: JsArray<JsNumber>?,
+    endKey: JsArray<JsNumber>?,
     onSuccess: (JsArray<JsAny>) -> Unit,
     onError: (String) -> Unit,
     onCancel: ((() -> Unit) -> Unit),
@@ -541,7 +595,15 @@ private fun getIndexedDbKeys(
         const transaction = database.transaction([storeName], "readonly");
         const fail = message => { if (!done) { done = true; onError(message); } };
         onCancel(() => { done = true; try { transaction.abort(); } catch (_) {} });
-        const request = transaction.objectStore(storeName).getAllKeys();
+        let range;
+        if (startKey !== null && endKey !== null) {
+            range = globalThis.IDBKeyRange.bound(startKey, endKey);
+        } else if (startKey !== null) {
+            range = globalThis.IDBKeyRange.lowerBound(startKey);
+        } else if (endKey !== null) {
+            range = globalThis.IDBKeyRange.upperBound(endKey);
+        }
+        const request = transaction.objectStore(storeName).getAllKeys(range);
         request.onsuccess = () => { if (!done) { done = true; onSuccess(request.result); } };
         request.onerror = () => fail(request.error?.message ?? "IndexedDB key read failed");
         transaction.onerror = () => fail(transaction.error?.message ?? "IndexedDB key read failed");

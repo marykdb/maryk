@@ -166,17 +166,18 @@ class DataStoreScanMultiTypeTest(
     }
 
     private suspend fun executeScanOnTypeIndexRequest() {
+        val numberReference = Measurement.ref { measurement.simpleAtType(MeasurementType.Number) }
         val scanResponse = dataStore.execute(
             Measurement.scan(
                 where = Equals(
-                    Measurement.ref { measurement.simpleAtType(MeasurementType.Number) } with 220u.toUShort()
+                    numberReference with 220u.toUShort()
                 )
             )
         )
 
         expect(1) { scanResponse.values.size }
         expect(FetchByIndexScan(
-            index = byteArrayOf(17),
+            index = numberReference.referenceStorageByteArray.bytes,
             direction = Direction.ASC,
             startKey = byteArrayOf(0, -36),
             stopKey = byteArrayOf(0, -35),

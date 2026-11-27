@@ -26,6 +26,7 @@ internal class RequestValueCache(private val maxBytes: Int) {
     private var last: Entry? = null
     private var bytes = 0L
     private var revision = 0L
+    private var invalidations = 0L
 
     fun readValue(modelId: UInt, key: Key<*>, reference: IsPropertyReferenceForCache<*, *>, version: ULong, reader: () -> Any?): Any? {
         if (maxBytes == 0) return reader()
@@ -34,10 +35,12 @@ internal class RequestValueCache(private val maxBytes: Int) {
         val previous = record?.entries?.get(reference)
         if (previous != null && previous.version == version) {
             touch(previous)
-            return previous.value
+            return copyCachedValue(previous.value)
         }
         val beforeRead = revision
+        val beforeInvalidation = invalidations
         val value = reader()
+        if (beforeInvalidation != invalidations) return value
         // A decoder may re-enter the cache and evict/replace the entry captured above.
         val current = if (beforeRead == revision) previous else models[modelId]?.records?.get(key)?.entries?.get(reference)
         if (current != null && current.version >= version) return value
@@ -52,7 +55,7 @@ internal class RequestValueCache(private val maxBytes: Int) {
             bytes += RECORD_BYTES
             if (owner.records.size > 1024) discard(owner.records.removeOldest()!!)
         }
-        val entry = Entry(target, reference, version, value, size.toInt())
+        val entry = Entry(target, reference, version, copyCachedValue(value), size.toInt())
         revision++
         target.entries.put(reference, entry)
         append(entry)
@@ -63,6 +66,7 @@ internal class RequestValueCache(private val maxBytes: Int) {
     }
 
     fun delete(modelId: UInt, key: Key<*>) {
+        invalidations++
         val model = models[modelId] ?: return
         model.records.remove(key)?.let(::discard)
         if (model.records.isEmpty()) models.remove(modelId)

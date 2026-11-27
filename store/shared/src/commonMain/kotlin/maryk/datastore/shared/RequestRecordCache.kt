@@ -9,7 +9,7 @@ import maryk.core.values.Values
 import maryk.core.values.copyWithOwnedValues
 
 /** Memoizes only repeated Get keys, within one snapshot/attempt and one projection.
- * Payloads are already retained by the response. Hits copy built-in mutable containers. */
+ * Both the first response and duplicate rows may be consumed independently of the cached snapshot. */
 class RequestRecordCache<DM : IsRootDataModel> private constructor(private val repeated: Set<Key<DM>>) {
     private var maxValueNodes = 4096
     private val records = HashMap<Key<DM>, ValuesWithMetaData<DM>?>()
@@ -30,8 +30,9 @@ class RequestRecordCache<DM : IsRootDataModel> private constructor(private val r
         if (rejected?.contains(key) == true) return
         // Unknown/custom graphs retain the original decoding path rather than sharing ownership.
         if (canCopy(value.values, intArrayOf(maxValueNodes), 0)) {
-            records[key] = value
+            records[key] = value.copy(values = value.values.copyWithOwnedValues())
         } else {
+            records.remove(key)
             // One snapshot/projection cannot make the same graph eligible on a later duplicate.
             val skipped = rejected ?: HashSet<Key<DM>>().also { rejected = it }
             skipped.add(key)

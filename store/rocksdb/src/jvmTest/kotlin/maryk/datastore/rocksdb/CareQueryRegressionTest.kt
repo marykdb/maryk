@@ -358,7 +358,7 @@ class CareQueryRegressionTest {
         }
         ReadOptions().use { options ->
             assertIs<FetchByIndexScan>(processScan(request, accessor, getColumnFamilies(request.dataModel), options) { key, _, _ ->
-                keys += key
+                keys.add(key)
             })
         }
         return execute(request).also { response ->

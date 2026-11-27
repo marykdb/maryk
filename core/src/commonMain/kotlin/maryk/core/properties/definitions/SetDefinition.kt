@@ -13,6 +13,8 @@ import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegate
 import maryk.core.properties.definitions.wrapper.SetDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.types.TypedValue
+import maryk.core.properties.types.numeric.Float32
+import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.query.DefinitionsContext
@@ -31,6 +33,10 @@ data class SetDefinition<T : Any, CX : IsPropertyContext> internal constructor(
     IsUsableInMultiType<Set<T>, CX>,
     IsTransportablePropertyDefinitionType<Set<T>> {
     override val propertyDefinitionType = PropertyDefinitionType.Set
+    override var canonicalUniqueMembers = (valueDefinition as? NumberDefinition<*>)?.let {
+        it.unique && (it.type == Float32 || it.type == Float64)
+    } == true
+        private set
 
     init {
         require(valueDefinition.required) { "Definition for value should have required=true on set" }
@@ -91,6 +97,13 @@ data class SetDefinition<T : Any, CX : IsPropertyContext> internal constructor(
             )
         )
 
+        val canonicalUniqueMembers by boolean(
+            index = 7u,
+            getter = { definition -> definition.canonicalUniqueMembers.takeIf { it } },
+            required = false,
+            default = false,
+        )
+
         override fun invoke(values: ObjectValues<SetDefinition<*, *>, Model>) = SetDefinition(
             required = values(1u),
             final = values(2u),
@@ -98,7 +111,7 @@ data class SetDefinition<T : Any, CX : IsPropertyContext> internal constructor(
             maxSize = values(4u),
             valueDefinition = values<IsValueDefinition<*, *>>(5u),
             default = values(6u)
-        )
+        ).also { definition -> definition.canonicalUniqueMembers = definition.canonicalUniqueMembers && values(7u) }
     }
 }
 

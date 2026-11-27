@@ -1,21 +1,30 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.graph
 import maryk.core.models.key
+import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.definitions.index.IsIndexable
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.orders.Direction
+import maryk.core.query.requests.IsUpdatesRequest
 import maryk.core.query.requests.ScanUpdatesRequest
+import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
 import maryk.core.query.responses.UpdatesResponse
+import maryk.core.query.responses.updates.toAdditionUpdate
+import maryk.datastore.shared.updates.appendOrderedOpeningSnapshots
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
@@ -24,6 +33,7 @@ import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
+import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.RocksDBReadContext
 import maryk.datastore.rocksdb.TableColumnFamilies
@@ -33,14 +43,22 @@ import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.shared.canUseUpdateHistoryIndex
+import maryk.datastore.shared.includesHardDeletesInTableWindow
 import maryk.datastore.shared.Cache
+import maryk.datastore.shared.HardDeleteScanWindow
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.findHardDeleteRevisions
 import maryk.lib.extensions.compare.compareTo
+import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
-import maryk.rocksdb.rocksDBNotFound
+import maryk.rocksdb.ReadOptions
 
 internal typealias ScanUpdatesStoreAction<DM> = StoreAction<DM, ScanUpdatesRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyScanUpdatesStoreAction = ScanUpdatesStoreAction<IsRootDataModel>
@@ -54,6 +72,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
     val scanRequest = storeAction.request
+    val reconcileOpening = storeAction.isFlowSnapshotRead && scanRequest.orderedKeys != null
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
 
@@ -65,30 +84,31 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
     val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val matchingVersions = mutableMapOf<Key<DM>, ULong>()
+    val historicalSnapshots = if (scanRequest.toVersion != null && scanRequest.orderedKeys != null) {
+        ArrayList<ValuesWithMetaData<DM>>(expectedSize)
+    } else null
+    val historicalSelection by lazy {
+        if (historicalSnapshots == null) scanRequest.dataModel.graph { emptyList() } else scanRequest.select
+    }
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val keyScanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
 
     var lastResponseVersion = 0uL
+    var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     var sortingKeys: MutableList<ByteArray>? = null
     var sortingIndex: IsIndexable? = null
     var sortingDirection: Direction? = null
-    var sortingIndexScanRange: maryk.core.processors.datastore.scanRange.IndexableScanRanges? = null
+    var sortingIndexScanRange: IndexableScanRanges? = null
 
     var insertionIndex = -1
+    scanRequest.checkMaxVersions(keepAllVersions)
 
     DBAccessor(this).use { dbAccessor ->
-        val columnToScan = if ((scanRequest.toVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-            columnFamilies.historic.table
-        } else columnFamilies.table
-        val currentReadIterator = dbAccessor.getIterator(sequentialReadOptions, columnToScan)
+        dbAccessor.getIterator(sequentialReadOptions, columnFamilies.table).use { currentIterator ->
         val historicReadIterator = (columnFamilies as? HistoricTableColumnFamilies)?.let {
-            if (columnToScan === it.historic.table) null else dbAccessor.getIterator(sequentialReadOptions, it.historic.table)
+            dbAccessor.getIterator(sequentialReadOptions, it.historic.table)
         }
-
-        scanRequest.checkMaxVersions(keepAllVersions)
-
-        currentReadIterator.use { currentIterator ->
         historicReadIterator.use { historicIterator ->
         val historicalReader = scanRequest.toVersion?.let { toVersion ->
             (columnFamilies as? HistoricTableColumnFamilies)?.let {
@@ -107,11 +127,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             key: Key<DM>,
             creationVersion: ULong,
             version: ULong?,
-            cacheReader: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
+            cacheReader: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?,
+            select: RootPropRefGraph<DM>? = scanRequest.select,
         ): ValuesWithMetaData<DM>? {
             val readVersion = version.takeIf { columnFamilies is HistoricTableColumnFamilies }
-            val deepIterator = if ((readVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-                historicIterator ?: currentIterator
+            val deepIterator = if (readVersion != null) {
+                requireNotNull(historicIterator)
             } else {
                 currentIterator
             }
@@ -122,23 +143,14 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
                 creationVersion,
                 columnFamilies,
                 key,
-                scanRequest.select,
+                select,
                 readVersion,
                 cacheReader
             )?.let { values ->
                 if (readVersion == null) {
                     values
                 } else {
-                    val deleted = isSoftDeleted(
-                        dbAccessor = dbAccessor,
-                        columnFamilies = columnFamilies,
-                        readOptions = defaultReadOptions,
-                        toVersion = readVersion,
-                        key = key.bytes,
-                        keyLength = key.size,
-                        historicalTableReader = reader.takeIf { readVersion == scanRequest.toVersion }
-                    )
-                    if (values.isDeleted == deleted) values else values.copy(isDeleted = deleted)
+                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion))
                 }
             }
         }
@@ -160,203 +172,289 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
                 }
         }
         val objectIterator = if ((scanRequest.toVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-            historicIterator ?: currentIterator
+            requireNotNull(historicIterator)
         } else {
             currentIterator
         }
 
-        val dataFetchType = dbAccessor.getIterator(sequentialReadOptions, columnToScan).use { iterator ->
-            processScan(
-                scanRequest,
-                dbAccessor,
-                columnFamilies,
-                defaultReadOptions,
-                includeSortingKey = true,
-                softDeleteCache = softDeleteCache,
-                historicalReader = reader,
-                scanSetup = {
-                    (it as? IndexScan)?.let { indexScan ->
-                        sortingKeys = mutableListOf()
-                        sortingIndex = indexScan.index
-                        sortingDirection = indexScan.direction
-                        sortingIndexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
-                    }
+        val dataFetchType = processScan(
+            scanRequest,
+            dbAccessor,
+            columnFamilies,
+            defaultReadOptions,
+            includeSortingKey = true,
+            softDeleteCache = softDeleteCache,
+            historicalReader = reader,
+            scanSetup = {
+                (it as? IndexScan)?.let { indexScan ->
+                    sortingKeys = mutableListOf()
+                    sortingIndex = indexScan.index
+                    sortingDirection = indexScan.direction
+                    sortingIndexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
                 }
-            ) { key, creationVersion, sortingKey ->
-                insertionIndex++
+            }
+        ) { key, creationVersion, sortingKey ->
+            insertionIndex++
 
-                matchingKeys.add(key)
+            matchingKeys.add(key)
 
-                // Add sorting index
-                sortingIndex?.let {
-                    sortingKey?.let { indexableBytes ->
+            // Add sorting index
+            sortingIndex?.let {
+                sortingKey?.let { indexableBytes ->
+                    sortingKeys?.add(indexableBytes)
+                } ?: DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { storeGetter ->
+                    storeGetter.moveToKey(key.bytes, dbAccessor, scanRequest.toVersion)
+
+                    selectSortingKey(storeGetter, it, key.bytes)?.let { indexableBytes ->
                         sortingKeys?.add(indexableBytes)
-                    } ?: DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { storeGetter ->
-                        storeGetter.moveToKey(key.bytes, dbAccessor, scanRequest.toVersion)
-
-                        selectSortingKey(storeGetter, it, key.bytes)?.let { indexableBytes ->
-                            sortingKeys?.add(indexableBytes)
-                        }
                     }
                 }
+            }
 
+            val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
+                cache.readValue(dbIndex, key, reference, version, valueReader)
+            }
+            val cutoff = scanRequest.toVersion
+            val lastVersion = if (cutoff == null) {
                 val latestKey = key.bytes + LAST_VERSION_INDICATOR
                 val latestLength = dbAccessor.get(columnFamilies.table, defaultReadOptions, latestKey, recyclableByteArray)
-                val lastVersion = recyclableByteArray.readVersionBytesIfExact(latestLength)
-                    ?: scanRequest.toVersion
-                    ?: return@processScan
-                lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
-
-                val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
-                    cache.readValue(dbIndex, key, reference, version, valueReader)
-                }
-
-                val objectChange = scanRequest.dataModel.readTransactionIntoObjectChanges(
-                    objectIterator,
-                    creationVersion,
-                    columnFamilies,
-                    key,
-                    scanRequest.select,
-                    scanRequest.fromVersion,
-                    scanRequest.toVersion,
-                    scanRequest.maxVersions,
-                    sortingKey,
-                    cacheReader,
-                    dataStore = this,
-                    dbAccessor = dbAccessor,
-                    readOptions = defaultReadOptions,
-                )
-                val updatedObjectChange = if (scanRequest.needsSoftDeleteFallback() && columnFamilies is HistoricTableColumnFamilies) {
-                    addSoftDeleteChangeIfMissing(
-                        dbAccessor = dbAccessor,
-                        columnFamilies = columnFamilies,
-                        readOptions = defaultReadOptions,
-                        key = key,
-                        fromVersion = scanRequest.fromVersion,
-                        toVersion = scanRequest.toVersion,
-                        maxVersions = scanRequest.maxVersions,
-                        objectChange = objectChange,
-                        sortingKey = sortingKey
-                    )
-                } else {
-                    objectChange
-                }
-                updatedObjectChange?.let { objectChange ->
-                    updates += objectChange.changes.mapNotNull { versionedChange ->
-                        val changes = versionedChange.changes
-
-                        if (changes.contains(ObjectCreate)) {
-                            getSingleValues(key, creationVersion, versionedChange.version, cacheReader)?.let { valuesWithMeta ->
-                                AdditionUpdate(
-                                    key = objectChange.key,
-                                    version = versionedChange.version,
-                                    firstVersion = valuesWithMeta.firstVersion,
-                                    insertionIndex = insertionIndex,
-                                    isDeleted = valuesWithMeta.isDeleted,
-                                    values = valuesWithMeta.values
-                                )
-                            }
-                        } else {
-                            if (scanRequest.orderedKeysSet?.contains(objectChange.key) != false) {
-                                ChangeUpdate(
-                                    key = objectChange.key,
-                                    version = versionedChange.version,
-                                    index = insertionIndex,
-                                    changes = changes
-                                )
-                            } else {
-                                getSingleValues(key, creationVersion, scanRequest.toVersion, cacheReader)?.let { valuesWithMeta ->
-                                    AdditionUpdate(
-                                        key = objectChange.key,
-                                        version = versionedChange.version,
-                                        firstVersion = valuesWithMeta.firstVersion,
-                                        insertionIndex = insertionIndex,
-                                        isDeleted = valuesWithMeta.isDeleted,
-                                        values = valuesWithMeta.values
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                recyclableByteArray.readVersionBytesIfExact(latestLength) ?: return@processScan true
+            } else {
+                val row = getSingleValues(key, creationVersion, cutoff, cacheReader, historicalSelection)
+                    ?: throw StorageException("Missing historical record $key during ordered update scan")
+                historicalSnapshots?.add(row)
+                row.lastVersion
             }
-        }
+            matchingVersions[key] = lastVersion
+            lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
+            if (reconcileOpening) return@processScan true
+            if (scanRequest.orderedKeysSet?.contains(key) == false) return@processScan true
 
-        // Sort all updates on version, they are before sorted on data object order and then version
-        updates.sortBy { it.version }
-
-        lastResponseVersion = minOf(scanRequest.toVersion ?: ULong.MAX_VALUE, lastResponseVersion)
-
-        updates.add(0,
-            OrderedKeysUpdate(
-                version = lastResponseVersion,
-                keys = matchingKeys,
-                sortingKeys = sortingKeys?.map { Bytes(it) }
+            val objectChange = scanRequest.dataModel.readTransactionIntoObjectChanges(
+                objectIterator,
+                creationVersion,
+                columnFamilies,
+                key,
+                scanRequest.select,
+                scanRequest.fromVersion,
+                scanRequest.toVersion,
+                scanRequest.maxVersions,
+                sortingKey,
+                cacheReader,
+                dataStore = this,
+                dbAccessor = dbAccessor,
+                readOptions = defaultReadOptions,
             )
-        )
-
-        scanRequest.orderedKeys?.let { orderedKeys ->
-            val matchingKeysSet = matchingKeys.toHashSet()
-            val orderedKeysSet = scanRequest.orderedKeysSet ?: return@let
-            val matchingKeyIndices = matchingKeys.withIndex().associate { it.value to it.index }
-
-            // Remove values which should or should not be there from passed orderedKeys
-            // This so the requester is up-to-date with any in between filtered values
-            orderedKeys.subtract(matchingKeysSet).let { removedKeys ->
-                for (removedKey in removedKeys) {
-                    val createdVersionLength = dbAccessor.get(columnFamilies.keys, defaultReadOptions, removedKey.bytes, recyclableByteArray)
-
-                    updates += RemovalUpdate(
-                        key = removedKey,
-                        version = lastResponseVersion,
-                        reason = when {
-                            createdVersionLength == rocksDBNotFound ->
-                                HardDelete
-                            softDeleteCache.get(removedKey.bytes) ->
-                                SoftDelete
-                            else -> NotInRange
-                        }
-                    )
-                }
+            val updatedObjectChange = if (scanRequest.needsSoftDeleteFallback() && columnFamilies is HistoricTableColumnFamilies) {
+                addSoftDeleteChangeIfMissing(
+                    dbAccessor = dbAccessor,
+                    columnFamilies = columnFamilies,
+                    readOptions = defaultReadOptions,
+                    key = key,
+                    fromVersion = scanRequest.fromVersion,
+                    toVersion = scanRequest.toVersion,
+                    maxVersions = scanRequest.maxVersions,
+                    objectChange = objectChange,
+                    sortingKey = sortingKey
+                )
+            } else {
+                objectChange
             }
+            updatedObjectChange?.let { objectChange ->
+                updates += objectChange.changes.mapNotNull { versionedChange ->
+                    val changes = versionedChange.changes
 
-            matchingKeys.subtract(orderedKeysSet).let { addedKeys ->
-                for (addedKey in addedKeys) {
-                    readCreationVersion(
-                        dbAccessor,
-                        columnFamilies,
-                        defaultReadOptions,
-                        addedKey.bytes,
-                        scanRequest.toVersion
-                    )?.let { createdVersion ->
-                        val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
-                            cache.readValue(dbIndex, addedKey, reference, version, valueReader)
-                        }
-
-                        getSingleValues(addedKey, createdVersion, scanRequest.toVersion, cacheReader)?.let { valuesWithMeta ->
-                            updates += AdditionUpdate(
-                                key = addedKey,
-                                version = lastResponseVersion,
+                    if (changes.contains(ObjectCreate)) {
+                        getSingleValues(key, creationVersion, versionedChange.version, cacheReader)?.let { valuesWithMeta ->
+                            AdditionUpdate(
+                                key = objectChange.key,
+                                version = versionedChange.version,
                                 firstVersion = valuesWithMeta.firstVersion,
-                                insertionIndex = matchingKeyIndices.getValue(addedKey),
+                                insertionIndex = insertionIndex,
                                 isDeleted = valuesWithMeta.isDeleted,
                                 values = valuesWithMeta.values
                             )
                         }
+                    } else {
+                        ChangeUpdate(
+                            key = objectChange.key,
+                            version = versionedChange.version,
+                            index = insertionIndex,
+                            changes = changes
+                        )
                     }
                 }
             }
+            true
         }
+
+        val updateHistory = columnFamilies.updateHistory
+        var primaryViewKeys: List<Key<DM>> = matchingKeys
+        if (!reconcileOpening && dataFetchType is FetchByTableScan && scanRequest.includesHardDeletesInTableWindow() &&
+            updateHistory != null && canUseUpdateHistoryIndex(dbIndex)) {
+            if (scanRequest.orderedKeys != null) primaryViewKeys = matchingKeys.toList()
+            val window = HardDeleteScanWindow(matchingKeys, keyScanRange, dataFetchType.direction, scanRequest.limit.toInt())
+            dbAccessor.visitHardDeleteHistory(scanRequest, columnFamilies, sequentialReadOptions) { key, version ->
+                window.offer(key, version)
+                true
+            }
+            val mergedVersion = window.mergeInto(updates, matchingVersions)
+            lastResponseVersion = if (scanRequest.orderedKeys != null) maxOf(lastResponseVersion, mergedVersion) else mergedVersion
+        }
+        lastResponseVersion = scanRequest.responseCheckpoint(lastResponseVersion)
+
+        scanRequest.orderedKeys?.let { orderedKeys ->
+            val matchingKeysSet = matchingKeys.toHashSet()
+            val orderedKeysSet = scanRequest.orderedKeysSet ?: return@let
+            val deletedKeys = updates.filterIsInstance<RemovalUpdate<DM>>().mapTo(HashSet()) { it.key }
+
+
+            lastResponseVersion = reconcileRemovedKeys(
+                dbAccessor, columnFamilies, scanRequest, readContext, softDeleteCache,
+                orderedKeys.subtract(matchingKeysSet).filterNot { it in deletedKeys }, updates, lastResponseVersion,
+            )
+
+            val snapshots = historicalSnapshots ?: ArrayList<ValuesWithMetaData<DM>>(primaryViewKeys.size)
+            if (historicalSnapshots == null) for (key in primaryViewKeys) {
+                val creation = readCreationVersion(
+                    dbAccessor, columnFamilies, defaultReadOptions, key.bytes, scanRequest.toVersion,
+                ) ?: continue
+                val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
+                    cache.readValue(dbIndex, key, reference, version, valueReader)
+                }
+                val row = getSingleValues(key, creation, scanRequest.toVersion, cacheReader) ?: continue
+                snapshots.add(row)
+            }
+            if (snapshots.size != primaryViewKeys.size) throw StorageException("Ordered scan lost a selected primary row")
+            if (reconcileOpening) {
+                updates.appendOrderedOpeningSnapshots(orderedKeys, snapshots, lastResponseVersion)
+            } else {
+                orderedViewRows = snapshots
+                for (index in matchingKeys.indices) {
+                    val row = snapshots[index]
+                    if (row.key !in orderedKeysSet) updates += row.toAdditionUpdate(lastResponseVersion, index)
+                }
+            }
+        }
+
+        updates.sortChronologicalUpdates()
+        updates.add(0, OrderedKeysUpdate(
+            version = lastResponseVersion,
+            keys = matchingKeys,
+            sortingKeys = sortingKeys?.map { Bytes(it) },
+        ))
 
         storeAction.response.complete(
             UpdatesResponse(
                 dataModel = scanRequest.dataModel,
                 updates = updates,
+                orderedView = orderedViewRows?.let { InitialValuesUpdate(lastResponseVersion, it) },
                 dataFetchType = dataFetchType,
             )
         )
         }
         }
+        }
+    }
+}
+
+private fun <DM : IsRootDataModel> RocksDBDataStore.reconcileRemovedKeys(
+    dbAccessor: DBAccessor,
+    families: TableColumnFamilies,
+    request: ScanUpdatesRequest<DM>,
+    readContext: RocksDBReadContext,
+    softDeleteCache: RequestKeySoftDeleteCache,
+    removedKeys: List<Key<DM>>,
+    updates: MutableList<IsUpdateResponse<DM>>,
+    responseVersion: ULong,
+): ULong {
+    val reasons = removedKeys.associateWith { key ->
+        when {
+            softDeleteCache.getCreationVersion(key.bytes) == null -> {
+                if (request.toVersion == null || readCreationVersion(dbAccessor, families, readContext.defaultReadOptions, key.bytes) == null) {
+                    requireAbsentRecord(dbAccessor, families, key.bytes, readContext.sequentialReadOptions)
+                }
+                HardDelete
+            }
+            request.filterSoftDeleted && softDeleteCache.get(key.bytes) -> SoftDelete
+            else -> NotInRange
+        }
+    }
+    val actual = findHardDeleteRevisions(
+        reasons.filterValues { it == HardDelete }.keys, request.fromVersion, request.toVersion,
+        readLatest = { key -> dbAccessor.readPointHardDelete(families, readContext.sequentialReadOptions, key.bytes) },
+        visitHistory = { visit ->
+            dbAccessor.visitHardDeleteHistory(request, families, readContext.sequentialReadOptions, visit = visit)
+        },
+        visitRetainedHistory = if (families.updateHistory == null) { visit ->
+            dbAccessor.visitHardDeleteHistory(
+                request, families, readContext.sequentialReadOptions, retainedIndex = true, visit = visit,
+            )
+        } else null,
+    )
+    val softDeletes = reasons.keys.mapNotNull { key ->
+        if (reasons[key] != SoftDelete) null
+        else dbAccessor.softDeletionRevision(families, readContext.sequentialReadOptions, key.bytes, request.fromVersion, request.toVersion)?.let { key to it }
+    }.toMap()
+    val watermark = maxOf(responseVersion, actual.values.maxOrNull() ?: 0uL, softDeletes.values.maxOrNull() ?: 0uL)
+    for ((key, reason) in reasons) {
+        val deletion = actual[key] ?: softDeletes[key]
+        val membershipReason = if (deletion == null) NotInRange else reason
+        updates += RemovalUpdate(key, deletion ?: watermark, membershipReason)
+    }
+    return watermark
+}
+
+internal fun DBAccessor.readPointHardDelete(
+    families: TableColumnFamilies, readOptions: ReadOptions, key: ByteArray,
+): ULong? {
+    val version = get(families.replicationTombstones, readOptions, key)?.readReplicationTombstoneVersion() ?: return null
+    val creation = readCreationVersion(this, families, readOptions, key)
+    if (creation == null) dataStore.requireAbsentRecord(this, families, key, readOptions)
+    return version.takeIf { creation == null || it < creation }
+}
+
+internal fun <DM : IsRootDataModel> DBAccessor.visitHardDeleteHistory(
+    request: IsUpdatesRequest<DM, *>,
+    families: TableColumnFamilies,
+    readOptions: ReadOptions,
+    retainedIndex: Boolean = false,
+    visit: (Key<DM>, ULong) -> Boolean,
+) {
+    val indexedHistory = if (retainedIndex) {
+        dataStore.retainedUpdateHistory(families.modelId) ?: return
+    } else {
+        families.updateHistory?.also {
+            if (!dataStore.canUseUpdateHistoryIndex(families.modelId)) return
+        }
+    }
+    val prefix = if (indexedHistory != null) byteArrayOf() else {
+        if (families !is HistoricTableColumnFamilies) return
+        modelPendingHistoryDeletePrefix
+    }
+    val upperVersion = request.toVersion ?: ULong.MAX_VALUE
+    if (request.fromVersion > upperVersion) return
+    val keyOffset = prefix.size + VERSION_BYTE_SIZE
+    val keyLength = keyOffset + request.dataModel.Meta.keyByteSize
+    getIterator(readOptions, indexedHistory ?: families.model).use { iterator ->
+        iterator.seek(prefix + upperVersion.toReversedVersionBytes())
+        while (iterator.isValid()) {
+            val row = iterator.key()
+            if (prefix.isNotEmpty() && !row.matchesRangePart(0, prefix, sourceLength = row.size, length = prefix.size)) break
+            if (row.size == keyLength) {
+                val version = row.readReversedVersionBytes(prefix.size)
+                if (version < request.fromVersion) break
+                if (iterator.value().singleOrNull() == 1.toByte()) {
+                    val key = row.copyOfRange(keyOffset, keyLength)
+                    if (readCreationVersion(this, families, readOptions, key, version) == null) {
+                        if (readCreationVersion(this, families, readOptions, key) == null) {
+                            dataStore.requireAbsentRecord(this, families, key, readOptions)
+                        }
+                        if (!visit(request.dataModel.key(key), version)) break
+                    }
+                }
+            }
+            iterator.next()
         }
     }
 }
@@ -371,6 +469,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
     val scanRequest = storeAction.request
+    val reconcileOpening = storeAction.isFlowSnapshotRead && scanRequest.orderedKeys != null
     val keySize = scanRequest.dataModel.Meta.keyByteSize
     val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
@@ -379,6 +478,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val scanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
     var lastResponseVersion = 0uL
+    var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     DBAccessor(this).use { dbAccessor ->
         val currentReadIterator = dbAccessor.getIterator(sequentialReadOptions, columnFamilies.table)
@@ -408,8 +508,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                     cacheReader: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
                 ): ValuesWithMetaData<DM>? {
                     val readVersion = version.takeIf { columnFamilies is HistoricTableColumnFamilies }
-                    val valueIterator = if ((readVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-                        historicIterator ?: currentIterator
+                    val valueIterator = if (readVersion != null) {
+                        requireNotNull(historicIterator)
                     } else {
                         currentIterator
                     }
@@ -427,22 +527,13 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         if (readVersion == null) {
                             values
                         } else {
-                            val deleted = isSoftDeleted(
-                                dbAccessor = dbAccessor,
-                                columnFamilies = columnFamilies,
-                                readOptions = defaultReadOptions,
-                                toVersion = readVersion,
-                                key = key.bytes,
-                                keyLength = key.size,
-                                historicalTableReader = reader.takeIf { readVersion == scanRequest.toVersion }
-                            )
-                            if (values.isDeleted == deleted) values else values.copy(isDeleted = deleted)
+                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion))
                         }
                     }
                 }
 
                 val objectIterator = if ((scanRequest.toVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-                    historicIterator ?: currentIterator
+                    requireNotNull(historicIterator)
                 } else {
                     currentIterator
                 }
@@ -479,12 +570,12 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         val key = scanRequest.dataModel.key {
                             historyKey[keyReadIndex++]
                         }
-                        if (!seenKeys.add(key)) {
+                        if (key in seenKeys) {
                             historyIterator.next()
                             continue
                         }
 
-                        val isHardDelete = historyIterator.value().firstOrNull() == 1.toByte()
+                        val marker = historyIterator.value()
                         val creationVersion = readCreationVersion(
                             dbAccessor,
                             columnFamilies,
@@ -493,10 +584,14 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                             scanRequest.toVersion
                         )
                         if (creationVersion == null) {
-                            if (isHardDelete && scanRequest.where == null &&
+                            if (!reconcileOpening && marker.singleOrNull() == 1.toByte() && scanRequest.where == null &&
                                 !scanRange.keyBeforeStart(key.bytes, 0) && scanRange.keyWithinRanges(key.bytes, 0) && scanRange.matchesPartials(key.bytes) &&
                                 version >= scanRequest.fromVersion
                             ) {
+                                if (scanRequest.toVersion == null || readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, key.bytes) == null) {
+                                    requireAbsentRecord(dbAccessor, columnFamilies, key.bytes, sequentialReadOptions)
+                                }
+                                seenKeys.add(key)
                                 updates += RemovalUpdate(
                                     key = key,
                                     version = version,
@@ -504,6 +599,10 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                                 )
                                 lastResponseVersion = maxOf(lastResponseVersion, version)
                             }
+                            historyIterator.next()
+                            continue
+                        }
+                        if (version < creationVersion) {
                             historyIterator.next()
                             continue
                         }
@@ -524,23 +623,36 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                             || !scanRange.keyWithinRanges(key.bytes, 0)
                             || !scanRange.matchesPartials(key.bytes)
                         ) {
+                            seenKeys.add(key)
                             historyIterator.next()
                             continue
                         }
 
                         val latestKey = key.bytes + LAST_VERSION_INDICATOR
                         val latestLength = dbAccessor.get(columnFamilies.table, defaultReadOptions, latestKey, recyclableByteArray)
-                        val lastVersion = recyclableByteArray.readVersionBytesIfExact(latestLength)
-                            ?: scanRequest.toVersion
-                            ?: run {
-                                historyIterator.next()
-                                continue
-                            }
+                        val head = recyclableByteArray.readVersionBytesIfExact(latestLength)
+                        val lastVersion = head ?: scanRequest.toVersion
+                        // A damaged marker may represent a real live revision. Confirm it before
+                        // it can consume this key or displace another record in the window.
+                        if (lastVersion == null || version > lastVersion ||
+                            marker.isNotEmpty() && version != head && version != creationVersion
+                        ) {
+                            historyIterator.next()
+                            continue
+                        }
+                        if (scanRequest.toVersion == null && version < lastVersion) {
+                            throw StorageException("Update-history index is missing the latest revision $lastVersion for $key")
+                        }
 
+                        seenKeys.add(key)
                         matchingKeys += key
                         matchingVersions[key] = version
                         matchingOrder[key] = matchingKeys.lastIndex
                         lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
+                        if (reconcileOpening || scanRequest.orderedKeysSet?.contains(key) == false) {
+                            historyIterator.next()
+                            continue
+                        }
 
                         val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, readVersion: ULong, valueReader: () -> Any? ->
                             cache.readValue(dbIndex, key, reference, readVersion, valueReader)
@@ -591,25 +703,12 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                                         )
                                     }
                                 } else {
-                                    if (scanRequest.orderedKeysSet?.contains(objectChange.key) != false) {
-                                        ChangeUpdate(
-                                            key = objectChange.key,
-                                            version = versionedChange.version,
-                                            index = matchingKeys.lastIndex,
-                                            changes = changes
-                                        )
-                                    } else {
-                                        getSingleValues(key, creationVersion, scanRequest.toVersion, cacheReader)?.let { valuesWithMeta ->
-                                            AdditionUpdate(
-                                                key = objectChange.key,
-                                                version = versionedChange.version,
-                                                firstVersion = valuesWithMeta.firstVersion,
-                                                insertionIndex = matchingKeys.lastIndex,
-                                                isDeleted = valuesWithMeta.isDeleted,
-                                                values = valuesWithMeta.values
-                                            )
-                                        }
-                                    }
+                                    ChangeUpdate(
+                                        key = objectChange.key,
+                                        version = versionedChange.version,
+                                        index = matchingKeys.lastIndex,
+                                        changes = changes
+                                    )
                                 }
                             }
                         }
@@ -633,60 +732,46 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         }
                     }
                 }
-                updates.sortBy { it.version }
-                lastResponseVersion = minOf(scanRequest.toVersion ?: ULong.MAX_VALUE, lastResponseVersion)
-                updates.add(
-                    0,
-                    OrderedKeysUpdate(
-                        version = lastResponseVersion,
-                        keys = matchingKeys,
-                        sortingKeys = matchingKeys.map { Bytes(matchingVersions.getValue(it).toByteArray()) }
-                    )
-                )
+                lastResponseVersion = scanRequest.responseCheckpoint(lastResponseVersion)
 
                 scanRequest.orderedKeys?.let { orderedKeys ->
                     val matchingKeysSet = matchingKeys.toHashSet()
                     val orderedKeysSet = scanRequest.orderedKeysSet ?: return@let
-                    val matchingKeyIndices = matchingKeys.withIndex().associate { it.value to it.index }
+                    val deletedKeys = updates.filterIsInstance<RemovalUpdate<DM>>().mapTo(HashSet()) { it.key }
 
-                    orderedKeys.subtract(matchingKeysSet).forEach { removedKey ->
-                        val createdVersionLength = dbAccessor.get(columnFamilies.keys, defaultReadOptions, removedKey.bytes, recyclableByteArray)
-                        updates += RemovalUpdate(
-                            key = removedKey,
-                            version = lastResponseVersion,
-                            reason = when {
-                                createdVersionLength == rocksDBNotFound -> HardDelete
-                                softDeleteCache.get(removedKey.bytes) -> SoftDelete
-                                else -> NotInRange
-                            }
-                        )
+
+                    lastResponseVersion = reconcileRemovedKeys(
+                        dbAccessor, columnFamilies, scanRequest, readContext, softDeleteCache,
+                        orderedKeys.subtract(matchingKeysSet).filterNot { it in deletedKeys }, updates, lastResponseVersion,
+                    )
+
+                    val snapshots = ArrayList<ValuesWithMetaData<DM>>(matchingKeys.size)
+                    for (key in matchingKeys) {
+                        val creation = readCreationVersion(
+                            dbAccessor, columnFamilies, defaultReadOptions, key.bytes, scanRequest.toVersion,
+                        ) ?: continue
+                        val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
+                            cache.readValue(dbIndex, key, reference, version, valueReader)
+                        }
+                        val row = getSingleValues(key, creation, scanRequest.toVersion, cacheReader) ?: continue
+                        snapshots.add(row)
                     }
-
-                    matchingKeys.subtract(orderedKeysSet).forEach { addedKey ->
-                        readCreationVersion(
-                            dbAccessor,
-                            columnFamilies,
-                            defaultReadOptions,
-                            addedKey.bytes,
-                            scanRequest.toVersion
-                        )?.let { creationVersion ->
-                            val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, readVersion: ULong, valueReader: () -> Any? ->
-                                cache.readValue(dbIndex, addedKey, reference, readVersion, valueReader)
-                            }
-
-                            getSingleValues(addedKey, creationVersion, scanRequest.toVersion, cacheReader)?.let { valuesWithMeta ->
-                                updates += AdditionUpdate(
-                                    key = addedKey,
-                                    version = lastResponseVersion,
-                                    firstVersion = valuesWithMeta.firstVersion,
-                                    insertionIndex = matchingKeyIndices.getValue(addedKey),
-                                    isDeleted = valuesWithMeta.isDeleted,
-                                    values = valuesWithMeta.values
-                                )
-                            }
+                    if (snapshots.size != matchingKeys.size) throw StorageException("Ordered scan lost a selected primary row")
+                    if (reconcileOpening) {
+                        updates.appendOrderedOpeningSnapshots(orderedKeys, snapshots, lastResponseVersion)
+                    } else {
+                        orderedViewRows = snapshots
+                        snapshots.forEachIndexed { index, row ->
+                            if (row.key !in orderedKeysSet) updates += row.toAdditionUpdate(lastResponseVersion, index)
                         }
                     }
                 }
+                updates.sortChronologicalUpdates()
+                updates.add(0, OrderedKeysUpdate(
+                    version = lastResponseVersion,
+                    keys = matchingKeys,
+                    sortingKeys = matchingKeys.map { Bytes(matchingVersions.getValue(it).toByteArray()) },
+                ))
                 }
             }
         }
@@ -696,13 +781,12 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
         UpdatesResponse(
             dataModel = scanRequest.dataModel,
             updates = updates,
+            orderedView = orderedViewRows?.let { InitialValuesUpdate(lastResponseVersion, it) },
             dataFetchType = FetchByUpdateHistoryIndex(),
         )
     )
 }
 
-private fun ScanUpdatesRequest<*>.canUseUpdateHistoryIndex() =
-    order == null && startKey == null && includeStart && fromVersion == 0uL && toVersion == null && maxVersions == 1u
 
 private fun ScanUpdatesRequest<*>.needsSoftDeleteFallback() =
     toVersion != null || maxVersions > 1u || !filterSoftDeleted

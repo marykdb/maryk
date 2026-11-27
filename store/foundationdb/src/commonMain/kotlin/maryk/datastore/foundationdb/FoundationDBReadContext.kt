@@ -19,7 +19,7 @@ class FoundationDBSnapshotExpiredException : RequestException(
 internal class FoundationDBReadContext(
     readVersion: Long? = null,
     val transaction: Transaction? = null,
-    private val startedAt: TimeMark = TimeSource.Monotonic.markNow(),
+    private var startedAt: TimeMark = TimeSource.Monotonic.markNow(),
     val readBudget: FoundationDBReadBudget,
     private val readVersionSource: (() -> Long)? = null,
     val retainImplicitSnapshot: Boolean = true,
@@ -37,6 +37,11 @@ internal class FoundationDBReadContext(
     }
 
     override fun captureSnapshot() { readVersion }
+
+    /** Start the MVCC deadline after preparation which used its own short transactions. */
+    fun startDeferredSnapshotDeadline() {
+        if (pinnedReadVersion == null && transaction == null) startedAt = TimeSource.Monotonic.markNow()
+    }
 
     fun requireUsable() {
         if (startedAt.elapsedNow() >= maxSnapshotAge) {

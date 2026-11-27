@@ -153,6 +153,10 @@ class StorageFormatUpgradeTest {
 
     @Test
     fun upgradesReleasedValuesAndIndexesOnce() = runTest {
+        verifyReleasedValuesAndIndexes()
+    }
+
+    internal suspend fun verifyReleasedValuesAndIndexes(interrupt: (suspend (List<String>) -> Unit)? = null) {
         val directory = listOf("maryk", "storage-upgrade-${Random.nextInt()}")
         suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
             dataModelsById = mapOf(1u to StorageUpgradeRecord), keepAllVersions = true, keepUpdateHistoryIndex = true)
@@ -230,6 +234,7 @@ class StorageFormatUpgradeTest {
                 it.clear(store.storageFormatPrefix + StorageFormatMetadataKey)
             }
             store.close()
+            interrupt?.invoke(directory)
             store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
                 dataModelsById = mapOf(2u to SimpleMarykModel), keepAllVersions = true, keepUpdateHistoryIndex = true)
             store.close()

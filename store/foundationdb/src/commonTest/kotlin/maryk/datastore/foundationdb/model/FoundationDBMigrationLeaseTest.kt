@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import maryk.core.exceptions.StorageException
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
 import maryk.datastore.foundationdb.FoundationDBDataStore
@@ -15,6 +16,7 @@ import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -165,6 +167,86 @@ class FoundationDBMigrationLeaseTest {
     }
 
     @Test
+    fun heartbeatRetryCannotRenewAnExpiredLeaseOrAReplacement() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster",
+            directoryPath = listOf("maryk", "test", "heartbeat-retry", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to SimpleMarykModel),
+        )
+        val prefix = store.getTableDirs(1u).modelPrefix
+        val key = packKey(prefix, modelMigrationLeaseKey)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        var now = 10L
+        var conflict = false
+        val retrying = object : TransactionContext by store.tc {
+            override fun <T> run(block: (Transaction) -> T): T = store.tc.run { transaction ->
+                block(transaction).also {
+                    if (conflict) {
+                        conflict = false
+                        store.tc.run { peer ->
+                            peer.set(key, checkNotNull(peer.get(key).awaitResult()))
+                        }
+                        now = 110L
+                    }
+                }
+            }
+        }
+        val worker = FoundationDBMigrationLease(retrying, mapOf(1u to prefix), scope,
+            leaseTimeoutMs = 100, heartbeatIntervalMs = 10_000, clockMillis = { now })
+        val peer = FoundationDBMigrationLease(store.tc, mapOf(1u to prefix), scope,
+            leaseTimeoutMs = 100, heartbeatIntervalMs = 10_000, clockMillis = { now })
+        try {
+            assertTrue(worker.tryAcquire(1u, "upgrade"))
+            now = 50L
+            conflict = true
+            assertFalse(worker.renew(1u, "upgrade", 1uL))
+            assertFalse(conflict)
+            assertTrue(peer.tryAcquire(1u, "upgrade"))
+            assertFalse(worker.renew(1u, "upgrade", 1uL))
+            worker.release(1u, "upgrade")
+            store.tc.run { peer.requireOwnership(it, 1u, "upgrade") }
+        } finally {
+            scope.cancel()
+            store.close()
+        }
+    }
+
+    @Test
+    fun malformedPersistedLeaseCannotBeReplacedOrResetItsFence() = runBoundedIntegrationTest {
+        val dataStore = FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster",
+            directoryPath = listOf("maryk", "test", "fdb-malformed-lease", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to SimpleMarykModel),
+        )
+        val prefix = dataStore.getTableDirs(1u).modelPrefix
+        val key = packKey(prefix, modelMigrationLeaseKey)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val lease = FoundationDBMigrationLease(dataStore.tc, mapOf(1u to prefix), scope)
+        try {
+            val valid = "v=1\nowner=peer\nmigration=upgrade\nexpires=0\nfence=42\n"
+            val damaged = listOf(
+                valid.replace("expires=0", "expires=invalid"),
+                valid.replace("fence=42", "fence=invalid"),
+                valid + "fence=0\n",
+                valid.replace("v=1", "v=3"),
+            ).map { it.encodeToByteArray() } + listOf(valid.encodeToByteArray() + 0xff.toByte())
+            for (bytes in damaged) {
+                dataStore.tc.run { it.set(key, bytes) }
+                assertFailsWith<StorageException> { lease.tryAcquire(1u, "upgrade") }
+                assertContentEquals(bytes, dataStore.tc.run { it.get(key).awaitResult() })
+            }
+            dataStore.tc.run { it.set(key, valid.encodeToByteArray()) }
+            assertTrue(lease.tryAcquire(1u, "upgrade"))
+            val renewed = dataStore.tc.run { it.get(key).awaitResult()?.decodeToString() }
+            assertTrue(renewed.orEmpty().lineSequence().any { it == "fence=43" })
+            lease.release(1u, "upgrade")
+        } finally {
+            scope.cancel()
+            dataStore.close()
+        }
+    }
+
+    @Test
     fun transactionalGuardRejectsSynchronousWriteAfterOwnershipReplacement() = runBoundedIntegrationTest {
         val dirPath = listOf("maryk", "test", "fdb-lease-fenced-write", Uuid.random().toString())
         val dataStore = FoundationDBDataStore.open(
@@ -213,7 +295,8 @@ class FoundationDBMigrationLeaseTest {
             block(transaction).also {
                 if (attempts++ == 0) {
                     delegate.run { conflictTransaction ->
-                        conflictTransaction.set(conflictKey, byteArrayOf(0))
+                        val expired = "v=1\nowner=peer\nmigration=migration-v1-v2\nexpires=0\nfence=1\n"
+                        conflictTransaction.set(conflictKey, expired.encodeToByteArray())
                     }
                     runBlocking { delay(300.milliseconds) }
                 }

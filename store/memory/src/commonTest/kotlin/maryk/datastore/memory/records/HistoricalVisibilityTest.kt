@@ -37,12 +37,14 @@ class HistoricalVisibilityTest {
         val first = record(1, 1uL)
         val last = record(255, 1uL)
         store.records.addAll(listOf(first, current))
-        store.hardDeletedRecords.addAll(listOf(
+        listOf(
             DataStore.HardDeletedRecord(oldest, HLC(2uL)),
             DataStore.HardDeletedRecord(last, HLC(6uL)),
             DataStore.HardDeletedRecord(previous, HLC(4uL)),
-        ))
+        ).forEach(store::archive)
 
+        assertEquals(listOf(oldest, previous, current), store.getRecordHistoryByKey(current.key.bytes, null))
+        assertEquals(listOf(oldest, previous), store.getRecordHistoryByKey(current.key.bytes, HLC(3uL)))
         assertEquals(listOf(first, oldest, last), store.getRecordsAtVersion(HLC(1uL)))
         assertEquals(listOf(first, last), store.getRecordsAtVersion(HLC(2uL)))
         assertEquals(listOf(first, previous, last), store.getRecordsAtVersion(HLC(3uL)))

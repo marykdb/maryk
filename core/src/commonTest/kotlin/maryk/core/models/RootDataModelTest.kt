@@ -185,8 +185,8 @@ internal class RootDataModelTest {
             {
               "name": "TestMarykModel",
               "version": "1.0",
-              "key": ["Multiple", [["Ref", "uint"], ["Ref", "bool"], ["Ref", "enum"]]],
-              "indexes": [["Multiple", [["Reversed", "dateTime"], ["Ref", "enum"], ["Ref", "int"]]], ["Ref", "int"], ["Reversed", "double"], ["Ref", "multi.*"], ["Ref", "uint"]],
+              "key": ["MultipleV2", [["Ref", "uint"], ["Ref", "bool"], ["Ref", "enum"]]],
+              "indexes": [["MultipleV2", [["Reversed", "dateTime"], ["Ref", "enum"], ["Ref", "int"]]], ["Ref", "int"], ["Reversed", "double"], ["Ref", "multi.*"], ["Ref", "uint"]],
               "reservedIndices": [99],
               "reservedNames": ["reserved"],
               "minimumKeyScanByteRange": 0,
@@ -448,12 +448,12 @@ internal class RootDataModelTest {
             """
             name: TestMarykModel
             version: 1.0
-            key: !Multiple
+            key: !MultipleV2
             - !Ref uint
             - !Ref bool
             - !Ref enum
             indexes:
-            - !Multiple
+            - !MultipleV2
               - !Reversed dateTime
               - !Ref enum
               - !Ref int

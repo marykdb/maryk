@@ -10,8 +10,17 @@ fun setCreatedVersion(
     keyBytes: ByteArray,
     version: ByteArray
 ) {
-    tr.set(packKey(tableDirs.keysPrefix, keyBytes), version)
+    setCreationMetadata(tr, tableDirs, keyBytes, version)
     tr.set(packKey(tableDirs.tablePrefix, keyBytes), version)
+}
+
+internal fun setCreationMetadata(
+    tr: Transaction,
+    tableDirs: IsTableDirectories,
+    keyBytes: ByteArray,
+    version: ByteArray,
+) {
+    tr.set(packKey(tableDirs.keysPrefix, keyBytes), version)
     if (tableDirs is HistoricTableDirectories) {
         tr.set(packKey(tableDirs.historicTablePrefix, keyBytes), version)
     }

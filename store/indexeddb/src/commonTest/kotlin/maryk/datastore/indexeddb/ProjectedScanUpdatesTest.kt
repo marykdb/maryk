@@ -1,12 +1,17 @@
 package maryk.datastore.indexeddb
 
-import kotlinx.coroutines.cancelAndJoin
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import maryk.core.models.emptyValues
 import maryk.core.models.graph
 import maryk.core.query.changes.Change
@@ -17,6 +22,8 @@ import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.FetchByIndexScan
@@ -29,13 +36,76 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.test.LaggedSnapshotRecord
-import kotlin.random.Random
-import kotlin.test.Test
-import kotlin.test.assertEquals
-import kotlin.test.assertIs
-import kotlin.time.Duration.Companion.seconds
 
 class ProjectedScanUpdatesTest {
+    @Test
+    fun currentOnlyOrderedCatchUpReplacesAStaleProjectedRow() = runTest {
+        installIndexedDbForTests()
+        val model = LaggedSnapshotRecord
+        val store = IndexedDbDataStore.open(
+            "projected-catch-up-${Random.nextInt()}", mapOf(1u to model),
+            keepAllVersions = false, keepUpdateHistoryIndex = false,
+        )
+        try {
+            val key = assertIs<AddSuccess<LaggedSnapshotRecord>>(store.execute(model.add(model.create {
+                enabled with "yes"
+                items with listOf("keep", "remove")
+                rank with "before"
+            })).statuses.single()).key
+            val select = model.graph { listOf(items) }
+            val cached = store.execute(model.get(key, select = select)).values
+            for (change in listOf(
+                Change(model.ref { items } with listOf("keep")),
+                Change(model.ref { rank } with "after"),
+            )) {
+                assertIs<ChangeSuccess<LaggedSnapshotRecord>>(
+                    store.execute(model.change(key.change(change))).statuses.single(),
+                )
+            }
+
+            val response = store.execute(model.scanUpdates(
+                select = select, fromVersion = cached.single().lastVersion + 1uL, orderedKeys = listOf(key),
+            ))
+            val expected = store.execute(model.get(key, select = select)).values
+            assertEquals(expected, processUpdateResponse(response, cached))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun creationUpdatesUseTheOriginalFieldValues() = runTest {
+        installIndexedDbForTests()
+        val model = LaggedSnapshotRecord
+        for (history in listOf(true, false)) {
+            val store = IndexedDbDataStore.open("creation-revision-$history-${Random.nextInt()}", mapOf(1u to model),
+                keepAllVersions = history, keepUpdateHistoryIndex = history)
+            try {
+                val original = model.create {
+                    enabled with "yes"
+                    items with listOf("original")
+                    rank with "one"
+                }
+                val added = assertIs<AddSuccess<LaggedSnapshotRecord>>(store.execute(model.add(original)).statuses.single())
+                assertIs<ChangeSuccess<LaggedSnapshotRecord>>(store.execute(model.change(added.key.change(
+                    Change(model.ref { items } with listOf("later"))
+                ))).statuses.single())
+                val selection = model.graph { listOf(items) }
+                val pointCreation = store.execute(model.getUpdates(added.key, select = selection)).updates
+                    .filterIsInstance<AdditionUpdate<LaggedSnapshotRecord>>().single()
+                assertEquals(original.filterWithSelect(selection), pointCreation.values)
+                for (order in listOf(null, Order.ascending, model.ref { rank }.ascending())) {
+                    val events = store.execute(model.scanUpdates(order = order, select = selection)).updates
+                    val creation = events.filterIsInstance<AdditionUpdate<LaggedSnapshotRecord>>().single()
+                    assertEquals(added.version, creation.version)
+                    assertEquals(original.filterWithSelect(selection), creation.values, "creation history=$history order=$order")
+                }
+            } finally {
+                store.close()
+            }
+        }
+    }
+
     @Test
     fun filtersUseUnselectedValuesInCurrentAndHistoricTableIndexAndHistoryScans() = runTest {
         installIndexedDbForTests()
@@ -68,7 +138,7 @@ class ProjectedScanUpdatesTest {
                             select = select, toVersion = toVersion, orderedKeys = emptyList(),
                         ))
                         when {
-                            order == null && history -> assertIs<FetchByUpdateHistoryIndex>(response.dataFetchType)
+                            order == null && history && toVersion == null -> assertIs<FetchByUpdateHistoryIndex>(response.dataFetchType)
                             order?.propertyReference != null -> assertIs<FetchByIndexScan>(response.dataFetchType)
                             else -> assertIs<FetchByTableScan>(response.dataFetchType)
                         }

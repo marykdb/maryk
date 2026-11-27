@@ -1,5 +1,15 @@
 package maryk.datastore.indexeddb
 
+import maryk.datastore.test.assertUniqueLookupSurvivesStaleToken
+import maryk.datastore.shared.updates.Update
+import maryk.datastore.indexeddb.processors.encodeVersionedChange
+import maryk.datastore.indexeddb.processors.decodeVersionedChange
+import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.datastore.indexeddb.processors.createUpdateHistoryRowKey
+import maryk.datastore.shared.migration.CurrentStorageFormatStamp
+import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
@@ -40,9 +50,7 @@ import maryk.core.properties.types.Key
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.invoke
 import maryk.core.query.changes.Change
-import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectSoftDeleteChange
-import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.orders.Orders
@@ -59,23 +67,32 @@ import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.FetchByIndexScan
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
+import maryk.datastore.shared.DataStoreBackupChunk
+import maryk.datastore.shared.DataStoreBackupManifest
+import maryk.datastore.shared.DataStoreBackupWriter
 import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.allocationVersionBytes
+import maryk.datastore.shared.backup
+import maryk.datastore.shared.backupState
+import maryk.datastore.shared.beginTransaction
+import maryk.datastore.shared.incrementingMapHistoryPrefix
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionContext
 import maryk.datastore.shared.encryption.FieldEncryptionEnvelope
 import maryk.datastore.shared.encryption.SensitiveIndexTokenProvider
-import maryk.datastore.indexeddb.processors.createUpdateHistoryRowKey
-import maryk.datastore.indexeddb.processors.decodeVersionedChange
 import maryk.datastore.indexeddb.processors.decodeCurrentSnapshot
 import maryk.datastore.indexeddb.processors.decodeHistoricSnapshot
 import maryk.datastore.indexeddb.processors.encodeCurrentSnapshot
@@ -85,12 +102,13 @@ import maryk.datastore.indexeddb.processors.createChangeLogRowKey
 import maryk.datastore.indexeddb.processors.createHardDeleteHistoryRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
 import maryk.datastore.indexeddb.processors.createUniqueRowKey
-import maryk.datastore.indexeddb.processors.encodeVersionedChange
 import maryk.datastore.indexeddb.processors.hardDeleteHistoryRowReadObserver
 import maryk.datastore.indexeddb.processors.toBigEndianBytes
+import maryk.datastore.test.StateAllocationRecord
 import maryk.datastore.test.DataStoreAddTest
 import maryk.datastore.test.stateBackupModels
 import maryk.datastore.test.DataStoreStateBackupTest
+import maryk.datastore.test.SerializedStateBackup
 import maryk.datastore.test.DataStoreBackupRoundTripTest
 import maryk.lib.bytes.combineToByteArray
 import maryk.datastore.test.DataStoreChangeComplexTest
@@ -123,7 +141,6 @@ import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueOwnershipTest
 import maryk.datastore.test.assertStatusIs
 import maryk.datastore.test.dataModelsForTests
-import maryk.datastore.shared.updates.Update
 import maryk.lib.extensions.compare.compareTo
 import maryk.test.models.CompleteMarykModel
 import maryk.test.models.AnyValueSetIndexModel
@@ -146,11 +163,57 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 class IndexedDbDataStoreTest {
+
+    @Test
+    fun historicIndexedScanUsesOneCommitAcrossSnapshotReads() = runTest {
+        installIndexedDbForTests()
+        val model = CrossRevisionIndexedRecord
+        val databaseName = "maryk-index-batch-revision-${Random.nextInt()}"
+        val models = mapOf(1u to model)
+        val encryption = XorFieldEncryptionProvider()
+        val writer = IndexedDbDataStore.open(databaseName, models, keepAllVersions = true, fieldEncryptionProvider = encryption)
+        var afterFirstRead: (suspend () -> Unit)? = null
+        val firstKeyBytes = ByteArray(16)
+        val readerEncryption = object : ContextualFieldEncryptionProvider by encryption {
+            override suspend fun decrypt(context: FieldEncryptionContext, value: ByteArray, offset: Int, length: Int): ByteArray {
+                val plain = encryption.decrypt(context, value, offset, length)
+                if (context.recordKey.contentEquals(firstKeyBytes) && context.reference.contentEquals(model.secret.ref().toStorageByteArray())) {
+                    afterFirstRead?.also { afterFirstRead = null }?.invoke()
+                }
+                return plain
+            }
+        }
+        val reader = IndexedDbDataStore.open(databaseName, models, keepAllVersions = true, fieldEncryptionProvider = readerEncryption)
+        try {
+            val records = (0..2).map { index -> model.create {
+                id with Bytes(ByteArray(16) { index.toByte() })
+                rank with "rank $index"
+                secret with "before"
+            } }
+            val added = writer.execute(model.add(*records.toTypedArray())).statuses.map {
+                assertIs<AddSuccess<CrossRevisionIndexedRecord>>(it)
+            }
+            val changedKeys = listOf(added.first().key, added.last().key)
+            afterFirstRead = {
+                val transaction = writer.beginTransaction()
+                transaction.execute(model.delete(*changedKeys.toTypedArray(), hardDelete = true))
+                assertEquals(TransactionStatus.Committed, transaction.commit().status)
+            }
+            val response = reader.execute(model.scan(order = model.rank.ref().ascending(), toVersion = added.maxOf { it.version }))
+            assertNull(afterFirstRead, "The test writer must commit while the scan is reading")
+            assertIs<FetchByIndexScan>(response.dataFetchType)
+            assertEquals(listOf(added[1].key), response.values.map { it.key })
+        } finally {
+            reader.close()
+            writer.close()
+        }
+    }
 
     @Test
     fun nativeVersionChangeClosesDataStore() = runTest {
@@ -181,15 +244,17 @@ class IndexedDbDataStoreTest {
 
         try {
             dataStore.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha-prime-cache" }))
-            dataStore.byteStore.put(CommitConsumerStoreName, byteArrayOf(42), byteArrayOf())
             val values = SimpleMarykModel.create { value with "hard-delete" }
             val add = SimpleMarykModel.add(values)
-
-            assertFailsWith<StorageException> {
-                dataStore.execute(add)
+            for (malformed in listOf(
+                encodeJournalConsumer(dataStore.byteStore.currentEpochMillis(), byteArrayOf(42)),
+                byteArrayOf(),
+            )) {
+                dataStore.byteStore.put(CommitConsumerStoreName, byteArrayOf(42), malformed)
+                assertFailsWith<StorageException> { dataStore.execute(add) }
+                dataStore.byteStore.delete(CommitConsumerStoreName, byteArrayOf(42))
+                assertTrue(dataStore.execute(SimpleMarykModel.get(SimpleMarykModel.key(values))).values.isEmpty())
             }
-            dataStore.byteStore.delete(CommitConsumerStoreName, byteArrayOf(42))
-            assertTrue(dataStore.execute(SimpleMarykModel.get(SimpleMarykModel.key(values))).values.isEmpty())
         } finally {
             dataStore.close()
         }
@@ -232,8 +297,34 @@ class IndexedDbDataStoreTest {
             dataStore.close()
             dataStore = IndexedDbDataStore.open(databaseName, dataModelsForTests)
             test.replayStaleAdd(dataStore)
+            test.scanReconcilesRetainedDeletion(dataStore)
+            test.getReturnsRetainedDeletion(dataStore)
+            test.scanDoesNotInventADeletionOutsideTheWindow(dataStore)
         } finally {
             dataStore.close()
+        }
+    }
+
+    @Test
+    fun repeatedOrderedKeyProducesOneDeletion() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            "maryk-indexeddb-repeated-ordered-delete-${Random.nextInt()}",
+            mapOf(1u to SimpleMarykModel),
+        )
+        try {
+            val add = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha" })).statuses.single()
+            )
+            val delete = assertIs<DeleteSuccess<SimpleMarykModel>>(
+                store.execute(SimpleMarykModel.delete(add.key, hardDelete = true)).statuses.single()
+            )
+            val response = store.execute(SimpleMarykModel.scanUpdates(
+                fromVersion = delete.version, orderedKeys = listOf(add.key, add.key),
+            ))
+            assertEquals(listOf(RemovalUpdate(add.key, delete.version, HardDelete)), response.updates.drop(1))
+        } finally {
+            store.close()
         }
     }
 
@@ -679,6 +770,8 @@ class IndexedDbDataStoreTest {
         val deleteVersionA = 17uL
         val deleteVersionB = 31uL
         val history = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1", "hd:1", "hdk:1"))
+        history.put("meta", StorageFormatMetadataKey, CurrentStorageFormatStamp)
+        history.storeModelDefinition(1u, SimpleMarykModel)
         history.writeBatch(
             listOf(
                 IndexedDbWriteOperation.Put("hdk:1", createHardDeleteHistoryRowKey(keyA.bytes, deleteVersionA), byteArrayOf(1)),
@@ -736,6 +829,8 @@ class IndexedDbDataStoreTest {
         val databaseName = "maryk-indexeddb-scan-updates-hard-delete-history-bounded-${Random.nextInt()}"
         val key = Key<SimpleMarykModel>(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 5 })
         val history = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1", "hd:1", "hdk:1"))
+        history.put("meta", StorageFormatMetadataKey, CurrentStorageFormatStamp)
+        history.storeModelDefinition(1u, SimpleMarykModel)
         val latestVersion = 512uL
         history.writeBatch(
             (1uL..latestVersion).map { version ->
@@ -799,7 +894,7 @@ class IndexedDbDataStoreTest {
 
             assertIs<OrderedKeysUpdate<SimpleMarykModel>>(updates.updates.single()).apply {
                 assertEquals(emptyList(), keys)
-                assertEquals(0uL, version)
+                assertEquals(delete.version - 1uL, version)
             }
         } finally {
             dataStore.close()
@@ -878,6 +973,9 @@ class IndexedDbDataStoreTest {
         }
     }
 
+
+
+
     @Test
     fun scanUpdatesBackfillsLegacyHardDeleteTombstoneAfterSchemaUpgrade() = runTest(timeout = indexedDbLongTestTimeout) {
         installIndexedDbForTests()
@@ -886,6 +984,7 @@ class IndexedDbDataStoreTest {
         val deleteVersion = 42uL
         val legacyKey = Key<SimpleMarykModel>(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 1 })
         val legacyHistory = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1"))
+        legacyHistory.storeModelDefinition(1u, SimpleMarykModel)
         legacyHistory.put("uh:1", createUpdateHistoryRowKey(deleteVersion, legacyKey.bytes), byteArrayOf(1))
         legacyHistory.close()
 
@@ -914,6 +1013,96 @@ class IndexedDbDataStoreTest {
     }
 
     @Test
+    fun legacyDeletionBackfillResumesWhenPreviouslyOmittedModelOpens() = runTest {
+        installIndexedDbForTests()
+        val databaseName = "maryk-indexeddb-omitted-legacy-deletion-${Random.nextInt()}"
+        val key = Key<SimpleMarykModel>(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 3 })
+        val version = 42uL
+        openIndexedDbByteStore(databaseName, setOf("meta", "uh:1")).let { legacy ->
+            try {
+                legacy.storeModelDefinition(1u, SimpleMarykModel)
+                legacy.put("uh:1", createUpdateHistoryRowKey(version, key.bytes), byteArrayOf(1))
+            } finally {
+                legacy.close()
+            }
+        }
+        IndexedDbDataStore.open(databaseName, mapOf(2u to CompleteMarykModel), keepUpdateHistoryIndex = true).close()
+        val reopened = IndexedDbDataStore.open(databaseName, mapOf(1u to SimpleMarykModel), keepUpdateHistoryIndex = true)
+        try {
+            val updates = reopened.execute(SimpleMarykModel.scanUpdates(fromVersion = version, limit = 1u))
+            val deletion = assertIs<RemovalUpdate<SimpleMarykModel>>(updates.updates.getOrNull(1))
+            assertEquals(key, deletion.key)
+            assertEquals(version, deletion.version)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun rejectedKeySchemaChangeDoesNotSkipLegacyDeletionBackfill() = runTest(timeout = indexedDbLongTestTimeout) {
+        installIndexedDbForTests()
+        val databaseName = "maryk-indexeddb-legacy-source-deletion-${Random.nextInt()}"
+        val key = Key<SimpleMarykModel>(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 3 })
+        val deleteVersion = 42uL
+        val legacy = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1"))
+        try {
+            legacy.storeModelDefinition(1u, SimpleMarykModel)
+            legacy.put("uh:1", createUpdateHistoryRowKey(deleteVersion, key.bytes), byteArrayOf(1))
+        } finally {
+            legacy.close()
+        }
+
+        assertFailsWith<RequestException> {
+            IndexedDbDataStore.open(databaseName, mapOf(1u to IncompatibleLegacyDeletionKey), keepUpdateHistoryIndex = true).close()
+        }
+
+        val restored = IndexedDbDataStore.open(databaseName, mapOf(1u to SimpleMarykModel), keepUpdateHistoryIndex = true)
+        try {
+            val updates = restored.execute(SimpleMarykModel.scanUpdates(fromVersion = deleteVersion, limit = 1u))
+            val deletion = assertIs<RemovalUpdate<SimpleMarykModel>>(updates.updates.getOrNull(1))
+            assertEquals(key, deletion.key)
+            assertEquals(deleteVersion, deletion.version)
+            assertEquals(HardDelete, deletion.reason)
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test
+    fun rejectedSensitiveSchemaChangeLeavesLegacyPayloadReadable() = runTest(timeout = indexedDbLongTestTimeout) {
+        installIndexedDbForTests()
+        val databaseName = "maryk-indexeddb-legacy-source-change-${Random.nextInt()}"
+        val key = Key<SimpleMarykModel>(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 3 })
+        val version = 42uL
+        val rowKey = createChangeLogRowKey(key.bytes, version)
+        val change = Change(SimpleMarykModel.ref { value } with "haha")
+        val payload = encodeVersionedChange(
+            SimpleMarykModel, DataObjectVersionedChange(key, changes = listOf(VersionedChanges(version, listOf(change)))),
+        )
+        val legacy = openIndexedDbByteStore(databaseName, setOf("meta", "c:1"))
+        try {
+            legacy.storeModelDefinition(1u, SimpleMarykModel)
+            legacy.put("c:1", rowKey, payload)
+        } finally {
+            legacy.close()
+        }
+
+        assertFailsWith<RequestException> {
+            IndexedDbDataStore.open(
+                databaseName, mapOf(1u to IncompatibleLegacySensitiveValue), fieldEncryptionProvider = XorFieldEncryptionProvider(),
+            ).close()
+        }
+
+        val restored = IndexedDbDataStore.open(databaseName, mapOf(1u to SimpleMarykModel))
+        try {
+            val oldPayload = assertNotNull(restored.byteStore.get("c:1", rowKey))
+            assertEquals(listOf(change), decodeVersionedChange(SimpleMarykModel, oldPayload).changes.single().changes)
+        } finally {
+            restored.close()
+        }
+    }
+
+    @Test
     fun hardDeleteTombstoneMigrationRefreshesNewerLegacyVersionAndIsIdempotentOnReopen() = runTest(timeout = indexedDbLongTestTimeout) {
         installIndexedDbForTests()
 
@@ -922,6 +1111,7 @@ class IndexedDbDataStoreTest {
         val existingVersion = 9uL
         val legacyVersion = 13uL
         val legacyHistory = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1", "hd:1", "hdk:1"))
+        legacyHistory.storeModelDefinition(1u, SimpleMarykModel)
         legacyHistory.writeBatch(
             listOf(
                 IndexedDbWriteOperation.Put("uh:1", createUpdateHistoryRowKey(legacyVersion, key.bytes), byteArrayOf(1)),
@@ -970,6 +1160,7 @@ class IndexedDbDataStoreTest {
         val legacyVersion = 2uL
         val nativeVersion = 4uL
         val legacyHistory = openIndexedDbByteStore(databaseName, setOf("meta", "uh:1", "hd:1", "hdk:1"))
+        legacyHistory.storeModelDefinition(1u, SimpleMarykModel)
         legacyHistory.put("uh:1", createUpdateHistoryRowKey(legacyVersion, key.bytes), byteArrayOf(1))
         legacyHistory.close()
 
@@ -1276,11 +1467,13 @@ class IndexedDbDataStoreTest {
             databaseName = "maryk-indexeddb-backup-source-${Random.nextInt()}",
             dataModelsById = models,
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
         val target = IndexedDbDataStore.open(
             databaseName = "maryk-indexeddb-backup-target-${Random.nextInt()}",
             dataModelsById = models,
             keepAllVersions = true,
+            keepUpdateHistoryIndex = true,
         )
 
         try {
@@ -1289,6 +1482,78 @@ class IndexedDbDataStoreTest {
         } finally {
             source.close()
             target.close()
+        }
+    }
+
+    @Test
+    fun historyBackupRejectsMissingRevisionAtAnEarlierCutoff() = runTest(timeout = indexedDbLongTestTimeout) {
+        installIndexedDbForTests()
+        val model = SimpleMarykModel
+        val store = IndexedDbDataStore.open(
+            databaseName = "maryk-indexeddb-incomplete-backup-${Random.nextInt()}",
+            dataModelsById = mapOf(1u to model),
+            keepAllVersions = true,
+        )
+        try {
+            val added = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(model.add(model.create { value with "ha creation" })).statuses.single(),
+            )
+            val beforeCutoff = assertIs<ChangeSuccess<SimpleMarykModel>>(
+                store.execute(model.change(added.key.change(Change(model.ref { value } with "ha at cutoff")))).statuses.single(),
+            )
+            val afterCutoff = assertIs<ChangeSuccess<SimpleMarykModel>>(
+                store.execute(model.change(added.key.change(Change(model.ref { value } with "ha later")))).statuses.single(),
+            )
+            val cutoff = beforeCutoff.version + 1uL
+            assertTrue(afterCutoff.version >= cutoff)
+            store.byteStore.delete("c:1", createChangeLogRowKey(added.key.bytes, beforeCutoff.version))
+
+            var completed = false
+            val writer = object : DataStoreBackupWriter {
+                override suspend fun begin(manifest: DataStoreBackupManifest) = Unit
+                override suspend fun write(chunk: DataStoreBackupChunk) = Unit
+                override suspend fun complete() { completed = true }
+            }
+            assertFailsWith<RequestException> { store.backup(writer, snapshotVersion = cutoff) }
+            assertFalse(completed)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun historyBackupRejectsMissingAllocationEvidence() = runTest(timeout = indexedDbLongTestTimeout) {
+        installIndexedDbForTests()
+        val model = StateAllocationRecord
+        val store = IndexedDbDataStore.open(
+            databaseName = "maryk-indexeddb-incomplete-allocations-${Random.nextInt()}",
+            dataModelsById = mapOf(1u to model),
+            keepAllVersions = true,
+        )
+        try {
+            val added = assertIs<AddSuccess<StateAllocationRecord>>(
+                store.execute(model.add(model.create { entries with emptyMap() })).statuses.single(),
+            )
+            val reference = model.ref { entries }
+            val issued = assertIs<ChangeSuccess<StateAllocationRecord>>(store.execute(model.change(added.key.change(
+                IncMapChange(reference.change(addValues = listOf("issued and removed"))),
+                Change(reference with emptyMap<UInt, String>()),
+            ))).statuses.single())
+            val event = incrementingMapHistoryPrefix(1u, added.key.bytes) +
+                allocationVersionBytes(issued.version) + reference.toStorageByteArray()
+            assertNotNull(store.byteStore.get("meta", event))
+            store.byteStore.delete("meta", event)
+
+            var completed = false
+            val writer = object : DataStoreBackupWriter {
+                override suspend fun begin(manifest: DataStoreBackupManifest) = Unit
+                override suspend fun write(chunk: DataStoreBackupChunk) = Unit
+                override suspend fun complete() { completed = true }
+            }
+            assertFailsWith<RequestException> { store.backup(writer, snapshotVersion = issued.version + 1uL) }
+            assertFalse(completed)
+        } finally {
+            store.close()
         }
     }
 
@@ -1313,6 +1578,31 @@ class IndexedDbDataStoreTest {
         } finally {
             source.close()
             target.close()
+        }
+    }
+
+    @Test
+    fun portableStateBackupRefusesOrphanedRecordValues() = runTest(timeout = indexedDbLongTestTimeout) {
+        installIndexedDbForTests()
+        for (history in listOf(false, true)) {
+            val store = IndexedDbDataStore.open(
+                "maryk-indexeddb-backup-orphaned-${Random.nextInt()}",
+                mapOf(1u to SimpleMarykModel),
+                keepAllVersions = history,
+            )
+            try {
+                val record = assertIs<AddSuccess<SimpleMarykModel>>(store.execute(
+                    SimpleMarykModel.add(SimpleMarykModel.create { value with "ha retain these values" }),
+                ).statuses.single())
+                val archive = SerializedStateBackup(store)
+                store.byteStore.writeBatch(listOf(IndexedDbWriteOperation.Delete("k:1", record.key.bytes)))
+                assertTrue(store.byteStore.scan("t:1", limit = 1u).isNotEmpty())
+                val failure = runCatching { store.backupState(archive) }.exceptionOrNull()
+                assertFalse(archive.completed, "Backup published an archive with the record missing")
+                assertIs<StorageException>(failure)
+            } finally {
+                store.close()
+            }
         }
     }
 
@@ -1356,6 +1646,7 @@ class IndexedDbDataStoreTest {
             runTestCase(DataStoreGetChangesTest(dataStore), "executeGetChangesRequestWithMaxVersions")
             runTestCase(DataStoreGetTest(dataStore), "executeSimpleGetRequest")
             runTestCase(DataStoreGetUpdatesAndFlowTest(dataStore), "executeSimpleGetUpdatesRequest")
+            runTestCase(DataStoreFilterTest(dataStore), "doExistsFilter")
             runTestCase(DataStoreFilterTest(dataStore), "doComplexMapListSetFilter")
             runTestCase(DataStoreFilterTest(dataStore), "doReferencedEqualsFilter")
             runTestCase(DataStoreFilterComplexTest(dataStore), "doEqualsFilter")
@@ -1367,6 +1658,7 @@ class IndexedDbDataStoreTest {
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesOnAscendingIndexRequest")
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesOnDescendingIndexRequest")
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesRequestWithLimit")
+            runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesLimitCountsRecordsInWindow")
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesRequestWithToVersion")
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesRequestWithFromVersion")
             runTestCase(DataStoreScanChangesTest(dataStore), "executeScanChangesRequestWithSelect")
@@ -1401,6 +1693,7 @@ class IndexedDbDataStoreTest {
             runTestCase(DataStoreScanTest(dataStore), "executeScanRequestWithLimit")
             runTestCase(DataStoreScanTest(dataStore), "executeScanRequestWithSelect")
             runTestCase(DataStoreScanTest(dataStore), "executeSimpleScanFilterRequest")
+            runTestCase(DataStoreScanTest(dataStore), "executeBoundedScansInPrimaryKeyOrder")
             runTestCase(DataStoreScanTest(dataStore), "executeSimpleScanFilterExactMatchRequest")
             runTestCase(DataStoreScanTest(dataStore), "executeSimpleScanFilterExactWrongMatchRequest")
             runTestCase(DataStoreScanWithFilterTest(dataStore), "executeSimpleScanFilterRequest")
@@ -1413,9 +1706,11 @@ class IndexedDbDataStoreTest {
             runTestCase(DataStoreScanOnIndexTest(dataStore), "executeSimpleIndexFilterScanRequest")
             runTestCase(DataStoreScanOnIndexTest(dataStore), "executeSimpleIndexFilterGreaterScanRequest")
             runTestCase(DataStoreScanOnIndexTest(dataStore), "executeSimpleIndexFilterLessScanRequest")
+            runTestCase(DataStoreScanUniqueTest(dataStore), "executeBoundedUniqueScan")
             runTestCase(DataStoreScanUniqueTest(dataStore), "executeSimpleScanFilterRequest")
             runTestCase(UniqueTest(dataStore), "checkUnique")
             runTestCase(UniqueTest(dataStore), "checkUniqueAddDuplicate")
+            runTestCase(UniqueTest(dataStore), "scanLinkedUniqueField")
         } finally {
             dataStore.close()
         }
@@ -1770,6 +2065,9 @@ class IndexedDbDataStoreTest {
             )
         )
         change.statuses.forEach { status -> assertIs<ChangeSuccess<ModelV2>>(status) }
+        // A malformed historical identity must not be replayed into the new index.
+        val snapshot = dataStore.byteStore.scan("ht:1").first()
+        dataStore.byteStore.put("ht:1", snapshot.first + byteArrayOf(0), byteArrayOf(0))
         dataStore.close()
 
         dataStore = IndexedDbDataStore.open(
@@ -2466,6 +2764,7 @@ class IndexedDbDataStoreTest {
 
             try {
                 assertIs<OrderedKeysUpdate<*>>(receiveUpdate())
+                assertEquals(emptyList(), assertIs<InitialValuesUpdate<*>>(receiveUpdate()).values)
 
                 val addStatus = assertIs<AddSuccess<SensitiveRecord>>(
                     writer.execute(
@@ -2515,6 +2814,7 @@ class IndexedDbDataStoreTest {
         }
     }
 
+
     @Test
     fun openMigratesLegacySensitiveChangeAndJournalPayloads() = runTest {
         installIndexedDbForTests()
@@ -2554,9 +2854,10 @@ class IndexedDbDataStoreTest {
 
         openIndexedDbByteStore(
             databaseName,
-            setOf("c:901", "uh:901", CommitJournalStoreName),
+            setOf("meta", "c:901", "uh:901", CommitJournalStoreName),
         ).also { legacyStore ->
             try {
+                legacyStore.storeModelDefinition(901u, SensitiveRecord)
                 legacyStore.put("c:901", createChangeLogRowKey(keyBytes, version), plainChangePayload)
                 legacyStore.put("uh:901", createUpdateHistoryRowKey(version, keyBytes), plainChangePayload)
                 legacyStore.put(CommitJournalStoreName, createCommitJournalKey(version, 0u), legacyJournal)
@@ -2796,6 +3097,31 @@ class IndexedDbDataStoreTest {
         } finally {
             dataStore.close()
         }
+    }
+
+    @Test
+    fun staleSensitiveTokenDoesNotHideTheRetainedOwner() = runTest {
+        installIndexedDbForTests()
+        val model = SensitiveUniqueRecord
+        val database = "stale-unique-token-${Random.nextInt()}"
+        assertUniqueLookupSurvivesStaleToken(
+            model,
+            model(Bytes(ByteArray(16) { 1 }), "expected-secret"),
+            Equals(model.secret.ref() with "expected-secret"),
+            open = { rotated ->
+                IndexedDbDataStore.open(
+                    database, mapOf(904u to model), keepAllVersions = true,
+                    fieldEncryptionProvider = if (rotated) RotatingTokenFieldEncryptionProvider(2, listOf(1))
+                    else RotatingTokenFieldEncryptionProvider(1),
+                )
+            },
+            insertStaleToken = { store, revision ->
+                val key = createUniqueRowKey(model.secret.ref().toStorageByteArray(), ByteArray(16) { 2 })
+                val wrongOwner = ByteArray(16) { 9 }
+                store.byteStore.put("u:904", key, wrongOwner)
+                store.byteStore.put("hu:904", createHistoricVersionedRowKey(key, revision), wrongOwner)
+            },
+        )
     }
 
     @Test
@@ -3132,6 +3458,21 @@ private class CancellingOnceFieldEncryptionProvider : ContextualFieldEncryptionP
     ): ByteArray = decrypt(value, offset, length)
 }
 
+private object IncompatibleLegacyDeletionKey : RootDataModel<IncompatibleLegacyDeletionKey>(
+    name = "SimpleMarykModel",
+    version = Version(2),
+    keyDefinition = { IncompatibleLegacyDeletionKey.id.ref() },
+) {
+    val id by fixedBytes(2u, byteSize = 4, final = true)
+}
+
+private object IncompatibleLegacySensitiveValue : RootDataModel<IncompatibleLegacySensitiveValue>(
+    name = "SimpleMarykModel",
+    version = Version(2),
+) {
+    val value by string(1u, sensitive = true)
+}
+
 private object CancellationMigrationV1 : RootDataModel<CancellationMigrationV1>(
     name = "CancellationMigrationModel",
     version = Version(1),
@@ -3259,6 +3600,16 @@ private object SensitiveIndexedRecord : RootDataModel<SensitiveIndexedRecord>(
 ) {
     val id by fixedBytes(1u, byteSize = 16, final = true)
     val secret by string(2u, sensitive = true)
+}
+
+private object CrossRevisionIndexedRecord : RootDataModel<CrossRevisionIndexedRecord>(
+    keyDefinition = { CrossRevisionIndexedRecord.id.ref() },
+    indexes = { listOf(CrossRevisionIndexedRecord.rank.ref()) },
+    minimumKeyScanByteRange = 0u,
+) {
+    val id by fixedBytes(1u, byteSize = 16, final = true)
+    val rank by string(2u)
+    val secret by string(3u, sensitive = true)
 }
 
 private object SensitiveUniqueRecord : RootDataModel<SensitiveUniqueRecord>(

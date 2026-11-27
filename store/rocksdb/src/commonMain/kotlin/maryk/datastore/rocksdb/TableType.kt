@@ -16,7 +16,8 @@ internal enum class TableType(
     HistoricIndex(7),
     HistoricUnique(8),
     UpdateHistory(9),
-    ReplicationTombstone(10);
+    ReplicationTombstone(10),
+    FramedHistoricUnique(11);
 
     fun getName(tableIndex: UInt): ByteArray {
         val name = ByteArray(6)

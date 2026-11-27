@@ -24,6 +24,8 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.model.modelMigrationStateKey
 import maryk.deleteFolder
+import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -44,6 +46,30 @@ private class PendingOtherTarget(version: Version) : RootDataModel<PendingOtherT
 }
 
 class PendingMigrationSchemaTest {
+    @Test
+    fun publishedBundleRetainsEmbeddedReservations() = runTest {
+        val folder = createTestDBFolder("embedded-schema-reservations")
+        try {
+            assertEmbeddedReservationsArePublished { model ->
+                RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun retiredSchemaIdentifiersCannotResurfaceStoredValues() = runTest {
+        val folder = createTestDBFolder("schema-reservations")
+        try {
+            assertSchemaReservationPreservesStoredValues { model ->
+                RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun failedMigrationRejectsSourceReopenBeforeHooksAndResumesTarget() = runTest {
         for (history in listOf(false, true)) for (sameVersion in listOf(false, true)) {

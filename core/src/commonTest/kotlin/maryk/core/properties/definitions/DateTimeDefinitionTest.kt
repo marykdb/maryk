@@ -6,14 +6,20 @@ import kotlinx.datetime.toInstant
 import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
+import maryk.core.extensions.bytes.MAX_SEVEN_VALUE
+import maryk.core.extensions.bytes.MIN_SEVEN_VALUE
+import maryk.core.extensions.bytes.writeBytes
+import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.properties.WriteCacheFailer
 import maryk.core.properties.types.DateUnit
 import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.roundToDateUnit
 import maryk.lib.exceptions.ParseException
+import maryk.lib.extensions.compare.compareTo
 import maryk.test.ByteCollector
 import maryk.yaml.YamlReader
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.expect
@@ -62,8 +68,24 @@ internal class DateTimeDefinitionTest {
     )
 
     @Test
-    fun readsBoundsWithDefaultOrReorderedPrecision() {
+    fun rejectsBoundsOutsideDeclaredPrecision() {
+        assertFailsWith<IllegalArgumentException> { DateTimeDefinition(minValue = LocalDateTime(2026, 1, 2, 12, 13, 14, 500_000_000)) }
+        assertFailsWith<IllegalArgumentException> { DateTimeDefinition(maxValue = LocalDateTime(2026, 1, 2, 12, 13, 14, 500_000_000)) }
         val bound = "2026-01-02T12:13:14.123456789"
+        assertFailsWith<IllegalArgumentException> {
+            DateTimeDefinition.Model.Serializer.readJson("""{"minValue":"$bound","precision":"SECONDS"}""").toDataObject()
+        }
+        val yaml = "precision: MILLIS\nmaxValue: '$bound'\n"
+        var offset = 0
+        assertFailsWith<IllegalArgumentException> {
+            DateTimeDefinition.Model.Serializer.readJson(YamlReader { yaml.getOrNull(offset++) }).toDataObject()
+        }
+        val canonical = LocalDateTime(2026, 1, 2, 12, 13, 14)
+        DateTimeDefinition(minValue = canonical, maxValue = canonical).validateWithRef(null, LocalDateTime(2026, 1, 2, 12, 13, 14, 500_000_000)) { null }
+    }
+
+    @Test
+    fun readsBoundsWithDefaultOrReorderedPrecision() {
         val cases = listOf(
             "" to LocalDateTime(2026, 1, 2, 12, 13, 14),
             "SECONDS" to LocalDateTime(2026, 1, 2, 12, 13, 14),
@@ -72,7 +94,7 @@ internal class DateTimeDefinitionTest {
         )
         for ((precision, expected) in cases) {
             for (precisionFirst in listOf(true, false)) {
-                val bounds = listOf("minValue", "maxValue", "default").map { it to bound }
+                val bounds = listOf("minValue", "maxValue", "default").map { it to expected.toString() }
                 val precisionField = if (precision.isEmpty()) emptyList() else listOf("precision" to precision)
                 val fields = if (precisionFirst) precisionField + bounds else bounds + precisionField
                 val json = fields.joinToString(",", "{", "}") { (key, value) -> "\"$key\":\"$value\"" }
@@ -144,6 +166,51 @@ internal class DateTimeDefinitionTest {
                 defNano.readStorageBytes(bc.size, bc::read)
             }
             bc.reset()
+        }
+    }
+
+    @Test
+    fun currentStorageOrdersFractionsAcrossTheEpoch() {
+        val cases = listOf(
+            LocalDateTime(1969, 12, 31, 23, 59, 58, 999_999_999),
+            LocalDateTime(1969, 12, 31, 23, 59, 59, 999_000_000),
+            LocalDateTime(1969, 12, 31, 23, 59, 59, 999_999_999),
+            LocalDateTime(1970, 1, 1, 0, 0),
+            LocalDateTime(1970, 1, 1, 0, 0, 0, 1_000_000),
+            LocalDateTime(1970, 1, 1, 0, 0, 1),
+        )
+        for ((definition, unit) in listOf(def to DateUnit.Seconds, defMilli to DateUnit.Millis, defNano to DateUnit.Nanos)) {
+            val encoded = cases.map { time ->
+                var offset = 0
+                val bytes = ByteArray(definition.byteSize)
+                definition.writeStorageBytes(time) { bytes[offset++] = it }
+                offset = 0
+                assertEquals(time.roundToDateUnit(unit), definition.readStorageBytes(bytes.size) { bytes[offset++] })
+                bytes
+            }
+            for (index in 1 until encoded.size) {
+                val order = encoded[index - 1] compareTo encoded[index]
+                assertEquals(cases[index - 1].roundToDateUnit(unit).compareTo(cases[index].roundToDateUnit(unit)).coerceIn(-1, 1), order.coerceIn(-1, 1))
+            }
+        }
+    }
+
+    @Test
+    fun invalidEpochFieldsCannotBeInterpretedAsAnotherStoredTimestamp() {
+        for (seconds in listOf(MIN_SEVEN_VALUE, MAX_SEVEN_VALUE)) {
+            val storage = mutableListOf<Byte>()
+            seconds.writeBytes(storage::add, 7)
+            var offset = 0
+            assertFailsWith<ParseException> { def.readStorageBytes(storage.size) { storage[offset++] } }
+        }
+        for (seconds in listOf(Long.MIN_VALUE, Long.MAX_VALUE)) {
+            val transport = mutableListOf<Byte>()
+            seconds.writeVarBytes(transport::add)
+            var offset = 0
+            assertFailsWith<ParseException> { def.readTransportBytes(-1, { transport[offset++] }, null, null) }
+            val nanos = listOf<Byte>(8) + transport + listOf<Byte>(16, 0)
+            offset = 0
+            assertFailsWith<ParseException> { defNano.readTransportBytes(nanos.size, { nanos[offset++] }, null, null) }
         }
     }
 

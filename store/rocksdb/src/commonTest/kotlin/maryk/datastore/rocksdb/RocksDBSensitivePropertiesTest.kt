@@ -1,8 +1,12 @@
 package maryk.datastore.rocksdb
 
+import maryk.core.clock.HLC
+import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
+import maryk.datastore.test.assertUniqueLookupSurvivesStaleToken
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -21,6 +25,8 @@ import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.AtomicRequest
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
@@ -31,6 +37,8 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.TransactionResponse
 import maryk.createTestDBFolder
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionProvider
@@ -39,8 +47,11 @@ import maryk.datastore.shared.encryption.FieldEncryptionEnvelope
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.SensitiveIndexTokenProvider
 import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.asTransactionResponse
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.deleteFolder
+import maryk.test.models.SimpleMarykModel
+import maryk.datastore.rocksdb.processors.helpers.HISTORIC_UNIQUE_CLAIM
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -52,6 +63,53 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
 class RocksDBSensitivePropertiesTest {
+    @Test
+    fun transactionReceiptAndCommittedDataUseTheSameSubmittedValues() = runTest {
+        assertReceiptUsesSubmittedValues(atomic = false)
+    }
+
+    @Test
+    fun atomicReceiptAndCommittedDataUseTheSameSubmittedValues() = runTest {
+        assertReceiptUsesSubmittedValues(atomic = true)
+    }
+
+    private suspend fun assertReceiptUsesSubmittedValues(atomic: Boolean) = coroutineScope {
+        val folder = createTestDBFolder("transaction-receipt-owned-values")
+        val provider = BlockingEncryptFieldEncryptionProvider()
+        val store = RocksDBDataStore.open(
+            relativePath = folder,
+            dataModelsById = mapOf(1u to SensitiveRocksModel, 2u to SimpleMarykModel),
+            fieldEncryptionProvider = provider,
+        )
+        try {
+            val initial = SimpleMarykModel.create { value with "ha initial" }
+            val key = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(SimpleMarykModel.add(initial)).statuses.single(),
+            ).key
+            val first = SensitiveRocksModel.add(SensitiveRocksModel(Bytes(ByteArray(16)), "gate"))
+            val reference = SimpleMarykModel.ref { value }
+            suspend fun submit(change: Change): TransactionResponse {
+                val requests = listOf(first, SimpleMarykModel.change(key.change(change)))
+                return if (atomic) store.executeAtomic(AtomicRequest("owned-receipt", requests)).asTransactionResponse()
+                else store.executeTransaction(TransactionRequest("owned-receipt", requests, commit = true))
+            }
+            val submitted = Change(reference with "ha submitted")
+            val result = async { submit(submitted) }
+            provider.encryptStarted.await()
+            (submitted.referenceValuePairs as MutableList)[0] = Change(reference with "ha changed").referenceValuePairs.single()
+            provider.releaseEncrypt.complete(Unit)
+
+            val originalReceipt = result.await()
+            assertEquals(TransactionStatus.Committed, originalReceipt.status)
+            assertEquals(originalReceipt, submit(Change(reference with "ha submitted")))
+            assertEquals("ha submitted", store.execute(SimpleMarykModel.get(key)).values.single().values[reference])
+        } finally {
+            provider.releaseEncrypt.complete(Unit)
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun sensitiveCompositeIndexesAndKeysAreRejected() = runTest {
         listOf(SensitiveAnyOfRocksModel, SensitiveNormalizedRocksModel, SensitiveKeyRocksModel).forEachIndexed { index, model ->
@@ -526,6 +584,36 @@ class RocksDBSensitivePropertiesTest {
     }
 
     @Test
+    fun staleSensitiveTokenDoesNotHideTheRetainedOwner() = runTest {
+        val model = SensitiveUniqueRocksModel
+        val folder = createTestDBFolder("stale-unique-token")
+        try {
+            assertUniqueLookupSurvivesStaleToken(
+                model,
+                model(Bytes(ByteArray(16) { 1 }), "expected-secret"),
+                Equals(model.secret.ref() with "expected-secret"),
+                open = { rotated ->
+                    RocksDBDataStore.open(
+                        relativePath = folder, dataModelsById = mapOf(2u to model), keepAllVersions = true,
+                        fieldEncryptionProvider = if (rotated) RotatingTokenFieldEncryptionProvider(2, listOf(1))
+                        else RotatingTokenFieldEncryptionProvider(1),
+                    )
+                },
+                insertStaleToken = { store, revision ->
+                    val qualifier = model.secret.ref().toStorageByteArray()
+                    Transaction(store).use {
+                        setUniqueIndexValue(store.getColumnFamilies(2u), it, qualifier + ByteArray(16) { 2 },
+                            qualifier.size, HLC.toStorageBytes(HLC(revision)), Key<SensitiveUniqueRocksModel>(ByteArray(16) { 9 }))
+                        it.commit()
+                    }
+                },
+            )
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
     fun softDeleteRemovesRetainedSensitiveUniqueRotationToken() = runTest {
         val folder = createTestDBFolder("sensitive-rocks-unique-rotation")
         try {
@@ -630,7 +718,8 @@ private fun RocksDBDataStore.historicUniqueOwners(modelId: UInt): List<ByteArray
             buildList {
                 iterator.seekToFirst()
                 while (iterator.isValid()) {
-                    add(iterator.value())
+                    val value = iterator.value()
+                    if (value.firstOrNull() == HISTORIC_UNIQUE_CLAIM) add(value.copyOfRange(1, value.size))
                     iterator.next()
                 }
             }

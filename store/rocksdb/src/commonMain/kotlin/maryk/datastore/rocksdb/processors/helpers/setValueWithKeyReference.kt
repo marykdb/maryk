@@ -19,7 +19,7 @@ internal fun setValue(
     rememberIncrementingMapKeys(transaction, columnFamilies,
         keyAndReference.copyOfRange(0, columnFamilies.keyByteSize),
         keyAndReference.copyOfRange(columnFamilies.keyByteSize, keyAndReference.size),
-        value, valueOffset, valueLength)
+        version, value, valueOffset, valueLength)
     val valueWithVersion = ByteArray(version.size + valueLength)
     version.copyInto(valueWithVersion)
     value.copyInto(valueWithVersion, VERSION_BYTE_SIZE, valueOffset, valueOffset + valueLength)

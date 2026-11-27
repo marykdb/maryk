@@ -1,13 +1,17 @@
 package maryk.datastore.indexeddb.processors
 
+import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
+import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.references.decodeStorageIndex
+import maryk.core.properties.references.getRetainedPropertyReference
+import maryk.core.properties.references.TypedValueReference
 import maryk.lib.exceptions.ParseException
 import maryk.core.query.ValuesWithMetaData
 import maryk.datastore.indexeddb.IndexedDbByteStore
@@ -100,6 +104,12 @@ internal fun ByteArray.readInvertedVersion(): ULong {
 
 internal fun ByteArray.readTrailingInvertedVersion(): ULong =
     copyOfRange(size - ULong.SIZE_BYTES, size).readInvertedVersion()
+
+/** A replication deletion marker contains only the revision used to reject stale writes. */
+internal fun ByteArray.readTombstoneVersion(): ULong {
+    if (size != ULong.SIZE_BYTES) throw StorageException("Invalid IndexedDB deletion marker version")
+    return readTrailingVersion()
+}
 
 internal fun ByteArray.readTrailingVersion(): ULong {
     var version = 0uL
@@ -220,7 +230,11 @@ private fun snapshotRowIsSelected(
     // Unselected roots need no nested map/key decoding; unknown roots remain validated.
     if (dataModel[rootIndex] != null && select.properties.none { it.index == rootIndex }) return false
     index = offset
-    return select.contains(dataModel.getPropertyReferenceByStorageBytes(length, reader = { bytes[index++] }))
+    val reference = dataModel.getRetainedPropertyReference(length) { bytes[index++] } ?: return false
+    if (select.contains(reference)) return true
+    // An embedded case marker is needed to materialize its empty projected payload.
+    return reference is TypedValueReference<*, *, *> && reference.propertyDefinition is IsEmbeddedValuesDefinition<*, *> &&
+        reference.parentReference?.let(select::contains) == true
 }
 
 private fun decodeSnapshotRows(

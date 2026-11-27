@@ -6,6 +6,8 @@ import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.models.RootDataModel
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
+import maryk.core.properties.exceptions.ValidationException
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.requests.IsStoreRequest
@@ -14,7 +16,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.ValuesResponse
-import maryk.lib.extensions.compare.compareTo
+import maryk.core.values.Values
 import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 
 const val DATA_STORE_STATE_BACKUP_FORMAT_VERSION = 2u
@@ -36,6 +38,24 @@ data class DataStoreStateBackupChunk(
     val records: List<ValuesWithMetaData<IsRootDataModel>>,
     val allocations: Map<Key<IsRootDataModel>, StateBackupAllocations> = emptyMap(),
 )
+
+internal class StateBackupOrder(modelNames: List<String>) {
+    private val modelIndices = modelNames.withIndex().associate { (index, name) -> name to index }
+    private var modelIndex = -1
+    private var previousKey: Key<IsRootDataModel>? = null
+
+    fun startChunk(modelName: String) {
+        val index = modelIndices[modelName]
+        if (index == null || index < modelIndex) throw RequestException("State backup contains undeclared or unordered models")
+        if (index != modelIndex) previousKey = null
+        modelIndex = index
+    }
+
+    fun acceptKey(key: Key<IsRootDataModel>) {
+        if (previousKey?.let { it >= key } == true) throw RequestException("State backup contains duplicate or unordered keys")
+        previousKey = key
+    }
+}
 
 interface DataStoreStateBackupWriter {
     /** Keep the output private until complete returns successfully. */
@@ -150,8 +170,8 @@ internal suspend fun IsDataStore.captureStateBackup(
             }
             for (record in page.values) {
                 validateStateRecord(record)
-                if (previous?.let { (it.bytes compareTo record.key.bytes) >= 0 } == true) throw RequestException("State backup scan returned duplicate or unordered keys")
-                previous = Key(record.key.bytes.copyOf())
+                if (previous?.let { it >= record.key } == true) throw RequestException("State backup scan returned duplicate or unordered keys")
+                previous = record.key
                 val encoded = codec.encode(model.Meta.name, record, request.options.maxChunkBytes)
                 val recordAllocations = if (hasAllocationState) snapshotStateAllocations(model, readAllocations(model, record.key))
                     else emptyMap()
@@ -163,7 +183,7 @@ internal suspend fun IsDataStore.captureStateBackup(
                 records += detached
                 encodings?.put(record.key, if (record.values.dataModel === model) encoded
                     else codec.encode(model.Meta.name, detached, request.options.maxChunkBytes))
-                allocations[Key(record.key.bytes)] = recordAllocations
+                allocations[record.key] = recordAllocations
                 bytes += encoded.size + allocationBytes
             }
             flush()
@@ -178,8 +198,18 @@ internal suspend fun IsDataStore.captureStateBackup(
 }
 
 internal fun validateStateRecord(record: ValuesWithMetaData<IsRootDataModel>) {
-    if (record.firstVersion > record.lastVersion || record.lastVersion >= ULong.MAX_VALUE - 2uL) {
+    if (record.firstVersion > record.lastVersion || record.lastVersion >= FIRST_UNSAFE_UPDATE_VERSION) {
         throw RequestException("State backup record has invalid creation/change versions")
+    }
+    validateBackupRecord(record.key, record.values)
+}
+
+internal fun validateBackupRecord(key: Key<*>, values: Values<IsRootDataModel>) {
+    try {
+        values.validate()
+        values.dataModel.validateRecordIdentity(key, values)
+    } catch (_: ValidationException) {
+        throw RequestException("Backup record values or key do not match model `${values.dataModel.Meta.name}`")
     }
 }
 
@@ -202,25 +232,16 @@ suspend fun IsDataStore.restoreState(reader: DataStoreStateBackupReader): DataSt
         if (model.Meta.version.major != manifest.modelMajorVersions.getValue(name)) throw RequestException("State backup model `$name` has an incompatible major version")
         model
     }
-    for (model in models.values) {
-        if (execute(model.scan(limit = 1u, filterSoftDeleted = false, allowTableScan = true)).values.isNotEmpty()) throw RequestException("State restore target must be empty")
-    }
-    var modelIndex = -1
-    var previous: Key<IsRootDataModel>? = null
+    for (model in models.values) verifyEmptyRestoreTarget(model)
+    val order = StateBackupOrder(manifest.modelNames)
     var restored = 0uL
     reader.read { chunk ->
         currentCoroutineContext().ensureActive()
-        val index = manifest.modelNames.indexOf(chunk.modelName)
-        if (index < 0 || index < modelIndex) throw RequestException("State backup contains undeclared or unordered models")
-        if (index != modelIndex) previous = null
-        modelIndex = index
+        order.startChunk(chunk.modelName)
         if (chunk.records.size > 1000) throw RequestException("State backup chunk exceeds record limit")
         val model = models.getValue(chunk.modelName)
         val detached = prepareStateBackupChunk(model, chunk)
-        for (record in detached.records) {
-            if (previous?.let { (it.bytes compareTo record.key.bytes) >= 0 } == true) throw RequestException("State backup contains duplicate or unordered keys")
-            previous = record.key
-        }
+        for (record in detached.records) order.acceptKey(record.key)
         if (detached.records.isNotEmpty()) target.restoreStateVersion(model, detached.records, detached.allocations)
         restored += detached.records.size.toULong()
     }
@@ -235,13 +256,12 @@ fun prepareStateBackupChunk(model: IsRootDataModel, chunk: DataStoreStateBackupC
     var bytes = 0
     var previous: Key<IsRootDataModel>? = null
     val records = chunk.records.map { record ->
-        validateStateRecord(record)
-        if (previous?.let { (it.bytes compareTo record.key.bytes) >= 0 } == true) throw RequestException("State backup contains duplicate or unordered keys")
+        if (previous?.let { it >= record.key } == true) throw RequestException("State backup contains duplicate or unordered keys")
         previous = record.key
         bytes += stateAllocationBytes(allocations[record.key].orEmpty())
         val encoded = codec.encode(chunk.modelName, record, MAX_ATOMIC_BYTES - bytes)
         bytes += encoded.size
-        codec.decode(chunk.modelName, encoded)
+        codec.decode(chunk.modelName, encoded).also(::validateStateRecord)
     }
     return DataStoreStateBackupChunk(model.Meta.name, records, allocations)
 }

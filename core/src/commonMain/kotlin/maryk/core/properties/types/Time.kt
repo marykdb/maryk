@@ -10,6 +10,7 @@ import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.IsCoreEnum
+import maryk.lib.exceptions.ParseException
 
 enum class TimePrecision(
     override val index: UInt,
@@ -37,8 +38,20 @@ internal fun TimeDefinition.Companion.byteSize(precision: TimePrecision) = when 
 }
 
 internal fun LocalTime.Companion.fromByteReader(length: Int, reader: () -> Byte): LocalTime = when (length) {
-    6 -> fromNanosecondOfDay(initULong(reader, 6).toLong())
-    4 -> fromMillisecondOfDay(initUInt(reader).toInt())
-    3 -> fromSecondOfDay(initUInt(reader, length).toInt())
+    6 -> TimePrecision.NANOS.timeFromUnitsOfDay(initULong(reader, length).toLong())
+    4 -> TimePrecision.MILLIS.timeFromUnitsOfDay(initUInt(reader, length).toLong())
+    3 -> TimePrecision.SECONDS.timeFromUnitsOfDay(initUInt(reader, length).toLong())
     else -> throw IllegalArgumentException("Invalid length for bytes for Time conversion: $length")
+}
+
+internal fun TimePrecision.timeFromUnitsOfDay(units: Long): LocalTime {
+    val nanosPerUnit = when (this) {
+        TimePrecision.SECONDS -> 1_000_000_000L
+        TimePrecision.MILLIS -> 1_000_000L
+        TimePrecision.NANOS -> 1L
+    }
+    if (units !in 0L until (86_400_000_000_000L / nanosPerUnit)) {
+        throw ParseException("Time value $units is outside one day at $this precision")
+    }
+    return LocalTime.fromNanosecondOfDay(units * nanosPerUnit)
 }

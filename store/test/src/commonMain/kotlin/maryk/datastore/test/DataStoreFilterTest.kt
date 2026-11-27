@@ -7,6 +7,7 @@ import maryk.core.clock.HLC
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
+import maryk.core.query.createRequestContext
 import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.Exists
@@ -31,6 +32,7 @@ import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.IsDataStore
 import maryk.test.models.TestMarykModel
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -148,6 +150,13 @@ class DataStoreFilterTest(
     }
 
     private suspend fun doExistsFilter() {
+        val context = TestMarykModel.createRequestContext()
+        for ((key, expected) in listOf("12:13:14" to true, "01:02:03" to false)) {
+            val exists = Exists.Serializer.readJson(""""map.#$key"""", context).toDataObject()
+            val equals = Equals.Serializer.readJson("""{"map.#$key":"$key"}""", context).toDataObject()
+            assertEquals(expected, filterMatches(exists))
+            assertEquals(expected, filterMatches(equals))
+        }
         assertTrue {
             filterMatches(
                 Exists(TestMarykModel.ref { string })

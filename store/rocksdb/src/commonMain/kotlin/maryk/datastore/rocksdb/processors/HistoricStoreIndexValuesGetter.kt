@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb.processors
 
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.DefNotFoundException
+import maryk.datastore.shared.helpers.readFuzzyScalarValue
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.properties.definitions.index.toStorageByteArrayForIndexValue
 import maryk.core.properties.definitions.IsPropertyDefinition
@@ -90,6 +91,7 @@ internal class HistoricStoreIndexValuesWalker(
         val keyAndReference = key + parentReference.toStorageByteArray()
         @Suppress("UNCHECKED_CAST")
         val typedIndexable = indexable as MapAnyKeyReference<Any, Any, *>
+        val matcher = typedIndexable.toQualifierMatcher()
 
         dbAccessor.getIterator(readOptions, columnFamilies.historic.table).use { iterator ->
             iterator.seek(keyAndReference.copyOf(keyAndReference.size + VERSION_BYTE_SIZE))
@@ -141,10 +143,10 @@ internal class HistoricStoreIndexValuesWalker(
                 val isDelete = valueBytes.isHistoricDeleteMarker()
 
                 try {
-                    var readIndex = keyAndReference.size
-                    val mapKeyLength = initIntByVar { qualifier[readIndex++] }
-                    val mapKey = typedIndexable.readStorageBytes(mapKeyLength) { qualifier[readIndex++] }
-                    if (readIndex != qualifier.size - VERSION_BYTE_SIZE) {
+                    val mapKey = readFuzzyScalarValue(
+                        matcher, typedIndexable, qualifier, key.size, qualifier.size - key.size - VERSION_BYTE_SIZE
+                    )
+                    if (mapKey == null) {
                         iterator.next()
                         continue
                     }

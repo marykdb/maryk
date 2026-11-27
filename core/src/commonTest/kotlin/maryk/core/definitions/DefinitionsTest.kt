@@ -192,12 +192,12 @@ class DefinitionsTest {
               reservedNames: [O99]
             TestMarykModel: !RootModel
               version: 1.0
-              key: !Multiple
+              key: !MultipleV2
               - !Ref uint
               - !Ref bool
               - !Ref enum
               indexes:
-              - !Multiple
+              - !MultipleV2
                 - !Reversed dateTime
                 - !Ref enum
                 - !Ref int

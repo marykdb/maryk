@@ -4,6 +4,7 @@ import maryk.core.properties.definitions.validateValueWithRef
 import maryk.core.exceptions.RequestException
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsSetDefinition
+import maryk.core.properties.definitions.resolveCollectionMember
 import maryk.core.properties.references.CanContainSetItemReference
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
@@ -69,7 +70,10 @@ data class SetChange internal constructor(
                             null -> mutableSetOf()
                             else -> throw RequestException("Unsupported value type: $newValue for ref: $currentRef")
                         }
-                        setValueChanges.addValues?.let { set.addAll(it) }
+                        val definition = setValueChanges.reference.comparablePropertyDefinition as IsSetDefinition<*, *>
+                        setValueChanges.addValues?.forEach { value ->
+                            set.add(definition.valueDefinition.resolveCollectionMember(value, set))
+                        }
                         if (newValue == null && set.isNotEmpty()) set else null
                     } else {
                         try {

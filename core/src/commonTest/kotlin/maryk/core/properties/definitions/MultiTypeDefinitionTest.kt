@@ -24,6 +24,7 @@ import maryk.core.protobuf.WireType.START_GROUP
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.FilterType
 import maryk.core.query.filters.mapOfFilterDefinitions
@@ -197,6 +198,30 @@ internal class MultiTypeDefinitionTest {
     fun convertValuesToTransportBytesAndBack() {
         val bc = ByteCollector()
         multisToTest.forEach { checkProtoBufConversion(bc, it, this.def, context = context) }
+    }
+
+    @Test
+    fun strictMultiTypeDecoderRejectsOverwritesAndAcceptsCollectionFragments() {
+        val strict = RequestContext(DefinitionsContext()).also { it.rejectUnknownProtoBufFields = true }
+        fun fragments(tag: UInt) = ByteCollector().apply {
+            reserve(6)
+            ProtoBuf.writeKey(tag, LENGTH_DELIMITED, ::write)
+            write(1)
+            write(0x61)
+            ProtoBuf.writeKey(tag, LENGTH_DELIMITED, ::write)
+            write(1)
+            write(0x62)
+        }
+
+        val repeated = fragments(T1.index)
+        assertFailsWith<ParseException> { def.readTransportBytes(repeated.size, repeated::read, strict) }
+        val permissive = fragments(T1.index)
+        assertEquals(T1("b"), def.readTransportBytes(permissive.size, permissive::read))
+
+        val list = fragments(T4.index)
+        assertEquals(T4(listOf("a", "b")), def.readTransportBytes(list.size, list::read, strict))
+        val replacement = fragments(T4.index)
+        assertFailsWith<ParseException> { def.readTransportBytes(replacement.size, replacement::read, strict, T1("a")) }
     }
 
     @Test

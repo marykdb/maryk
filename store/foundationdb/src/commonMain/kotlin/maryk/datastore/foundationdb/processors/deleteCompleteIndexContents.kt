@@ -22,16 +22,13 @@ internal fun deleteCompleteIndexContents(
     val indexRef = indexable.referenceStorageByteArray.bytes
     tc.run { tr ->
         verifyOwnership?.invoke(tr)
-        // Clear non-historic index entries for this index reference
-        val nonHistoricPrefix = packKey(tableDirectories.indexPrefix, indexRef)
-        tr.clear(Range.startsWith(nonHistoricPrefix))
+        deleteCompleteIndexContents(tr, tableDirectories, indexRef)
+    }
+}
 
-        // Clear historic index entries if historical tables are present
-        if (tableDirectories is HistoricTableDirectories) {
-            val histBase = tableDirectories.historicIndexPrefix
-            val encodedRef = encodeZeroFreeUsing01(indexRef)
-            val histPrefix = packKey(histBase, encodedRef)
-            tr.clear(Range.startsWith(histPrefix))
-        }
+internal fun deleteCompleteIndexContents(tr: Transaction, directories: IsTableDirectories, indexRef: ByteArray) {
+    tr.clear(Range.startsWith(packKey(directories.indexPrefix, indexRef)))
+    if (directories is HistoricTableDirectories) {
+        tr.clear(Range.startsWith(packKey(directories.historicIndexPrefix, encodeZeroFreeUsing01(indexRef))))
     }
 }

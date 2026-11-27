@@ -1,10 +1,14 @@
 package maryk.core.properties.definitions.index
 
 import maryk.core.models.RootDataModel
+import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.properties.definitions.string
+import maryk.lib.extensions.compare.compareTo
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 private object StringIndexEncodingModel : RootDataModel<StringIndexEncodingModel>() {
     val value by string(1u)
@@ -30,6 +34,41 @@ class StringIndexEncodingTest {
             assertContentEquals(expected.map { it.toInt().inv().toByte() }.toByteArray(), reversed.encodeIndexValue(text))
             assertContentEquals(reversed.encodeIndexValue(text), reversed.encodeIndexComponent(text.encodeToByteArray().map { it.toInt().inv().toByte() }.toByteArray()))
         }
+    }
+
+    @Test
+    fun sameDirectionStringFramesPreserveExclusiveCursorBounds() {
+        val reference = StringIndexEncodingModel.value.ref()
+        val range = ScanRange(byteArrayOf(), startInclusive = true, endInclusive = false)
+        val texts = listOf("", "A", "A\u0000", "AA", "\u0100", "\uFFFF\u01FF")
+        for (direction in listOf(reference, Reversed(reference))) {
+            val entries = texts.flatMap { text ->
+                listOf(0, 1, 254, 255).map { key ->
+                    direction.toStorageByteArrayForIndexValue(text, byteArrayOf(key.toByte()))
+                }
+            }
+            for (cursor in entries) {
+                val upper = requireNotNull(range.getDescendingStartKey(cursor, inclusiveStartKey = false))
+                val lower = range.getAscendingStartKey(cursor, inclusiveStartKey = false)
+                for (row in entries) {
+                    assertEquals(row < cursor, row <= upper)
+                    assertEquals(cursor < row, lower <= row)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun oppositeDirectionsCanEncodeAnEntryInThePredecessorGap() {
+        val reference = StringIndexEncodingModel.value.ref()
+        val cursor = Reversed(reference).toStorageByteArrayForIndexValue("", byteArrayOf(0))
+        val row = reference.toStorageByteArrayForIndexValue("\uFFFF\u01FF", byteArrayOf(1))
+        val range = ScanRange(byteArrayOf(), startInclusive = true, endInclusive = false)
+        val seek = requireNotNull(range.getDescendingStartKey(cursor, inclusiveStartKey = false))
+
+        assertContentEquals("ffff01ff".hexToByteArray(), seek)
+        assertTrue(seek < row)
+        assertTrue(row < cursor)
     }
 
     @Test

@@ -14,6 +14,7 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.definitions.index.calculateKeyIndices
 import maryk.core.properties.definitions.index.checkKeyDefinitionAndCountBytes
+import maryk.core.properties.definitions.index.descriptorKeyPartType
 import maryk.core.properties.definitions.index.mapOfIndexKeyPartDefinitions
 import maryk.core.properties.definitions.internalMultiType
 import maryk.core.properties.definitions.list
@@ -70,7 +71,7 @@ data class RootDataModelDefinition(
             definitionMap = mapOfIndexKeyPartDefinitions,
             getter = RootDataModelDefinition::keyDefinition,
             toSerializable = { value: IsIndexable?, _: ContainsDefinitionsContext? ->
-                value?.let { TypedValue(value.indexKeyPartType, value) }
+                value?.let { TypedValue(value.descriptorKeyPartType, value) }
             },
             fromSerializable = { value: TypedValue<IndexKeyPartType<IsIndexable>, Any>? -> value?.value as IsIndexable }
         )
@@ -82,7 +83,7 @@ data class RootDataModelDefinition(
                 definitionMap = mapOfIndexKeyPartDefinitions
             ),
             toSerializable = { value: IsIndexable ->
-                value.let { TypedValue(it.indexKeyPartType, it) }
+                value.let { TypedValue(it.descriptorKeyPartType, it) }
             },
             fromSerializable = { value: TypedValue<IndexKeyPartType<IsIndexable>, Any> ->
                 value.let { it.value as IsIndexable }

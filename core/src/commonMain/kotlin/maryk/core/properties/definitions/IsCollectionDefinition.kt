@@ -21,6 +21,7 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.protobuf.ProtoBuf
 import maryk.core.protobuf.BoundedProtoBufReader
+import maryk.core.protobuf.WireType
 import maryk.core.protobuf.WireType.BIT_32
 import maryk.core.protobuf.WireType.BIT_64
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
@@ -32,6 +33,7 @@ import maryk.core.protobuf.reserveLength
 import maryk.core.query.writesMigrationSchemaIdentity
 import maryk.lib.extensions.compare.compareTo
 import maryk.core.query.RequestContext
+import maryk.core.query.changes.readStoredChangeListItem
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken.EndArray
@@ -247,12 +249,14 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
     }
 
     override fun readTransportBytes(length: Int, reader: () -> Byte, context: CX?, earlierValue: C?): C {
+        val packedType = packedWireType(length, context)
         when {
-            isPacked(length, context) -> {
+            packedType != null -> {
                 val collection = this.readPackedCollectionTransportBytes(
                     length,
                     reader,
-                    context
+                    context,
+                    packedType
                 )
 
                 @Suppress("UNCHECKED_CAST")
@@ -266,8 +270,13 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
                 val collection = earlierValue as? MutableCollection<T>?
                     ?: newMutableCollection(context)
 
-                val value = valueDefinition.readTransportBytes(length, reader, context)
-                collection.add(value)
+                val requestContext = context as? RequestContext
+                val value = if (requestContext?.readingRetainedChangeReferences == true) {
+                    valueDefinition.readStoredChangeListItem(length, reader, context, requestContext)
+                } else {
+                    valueDefinition.readTransportBytes(length, reader, context)
+                }
+                if (value != null) collection.add(value)
 
                 @Suppress("UNCHECKED_CAST")
                 return collection as C
@@ -275,19 +284,19 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
         }
     }
 
-    /** Packed is true when encoded with longer length than expected byte size for single */
-    private fun isPacked(length: Int, context: CX?): Boolean {
+    private fun packedWireType(length: Int, context: CX?): WireType? {
+        if (length < 0) return null
         val vt = valueDefinition.collectionElementWireType(context)
         return when (vt) {
-            VAR_INT -> length >= 0
+            VAR_INT -> vt
             BIT_32, BIT_64 -> {
                 val byteSize = if (vt == BIT_32) 4 else 8
-                if (length >= 0 && length % byteSize != 0) {
+                if (length % byteSize != 0) {
                     throw ParseException("Packed fixed-width collection has invalid length $length")
                 }
-                length >= 0
+                vt
             }
-            else    -> false
+            else -> null
         }
     }
 
@@ -295,13 +304,14 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
      * Reads the packed transport bytes from [reader] until [length] into a collection
      * Optionally pass a [context] to read more complex properties which depend on other properties
      */
-    private fun readPackedCollectionTransportBytes(length: Int, reader: () -> Byte, context: CX?): C {
+    private fun readPackedCollectionTransportBytes(length: Int, reader: () -> Byte, context: CX?, packedType: WireType): C {
         val byteReader = BoundedProtoBufReader.create(reader, length, "Collection value exceeds declared length")
         val collection = this.newMutableCollection(context)
 
         while (byteReader.remaining > 0) {
-            val remaining = byteReader.remaining
-            collection += valueDefinition.readTransportBytes(remaining, byteReader.read, context)
+            // Varint elements have no individual length, including released NANOS pairs.
+            val elementLength = if (packedType == VAR_INT) -1 else byteReader.remaining
+            collection += valueDefinition.readTransportBytes(elementLength, byteReader.read, context)
         }
 
         @Suppress("UNCHECKED_CAST")

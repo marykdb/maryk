@@ -61,6 +61,33 @@ class UpdateHistoryPagingRequestTest {
     }
 
     @Test
+    fun verifiedHistoryCursorRoundTripsWithItsVerificationId() {
+        val request = SimpleMarykModel.scanUpdateHistory(limit = 25u)
+        val verificationId = Bytes(ByteArray(16) { it.toByte() })
+        val cursor = request.createHistoryCursor(900uL, 100uL, key, verificationId)
+        val continued = request.copy(cursor = cursor, limit = 1u)
+        assertEquals(verificationId, assertNotNull(continued.resolveHistoryCursor()).verificationId)
+        checkProtoBufConversion(continued, ScanUpdateHistoryRequest, { context })
+        checkJsonConversion(continued, ScanUpdateHistoryRequest, { context })
+        checkYamlConversion(continued, ScanUpdateHistoryRequest, { context })
+        assertFailsWith<RequestException> { continued.copy(filterSoftDeleted = false).resolveHistoryCursor() }
+    }
+
+    @Test
+    fun ordinaryHistoryCursorRoundTripsWithItsReadFence() {
+        val scan = SimpleMarykModel.scanUpdateHistory(limit = 2u)
+        val fence = Bytes(byteArrayOf(0, 0))
+        val cursor = scan.createFencedHistoryCursor(900uL, 100uL, key, fence)
+        val continued = scan.copy(cursor = cursor, limit = 3u)
+        val resolved = assertNotNull(continued.resolveHistoryCursor())
+        assertEquals(fence, resolved.readFence)
+        assertNull(resolved.verificationId)
+        checkProtoBufConversion(continued, ScanUpdateHistoryRequest, { context })
+        checkJsonConversion(continued, ScanUpdateHistoryRequest, { context })
+        checkYamlConversion(continued, ScanUpdateHistoryRequest, { context })
+    }
+
+    @Test
     fun cursorBindsQueryButAllowsDifferentPageSize() {
         val initial = SimpleMarykModel.getUpdateHistory(key, limit = 1u)
         val continued = initial.copy(cursor = initial.createHistoryCursor(900uL, 100uL, key), limit = 20u)
@@ -104,7 +131,8 @@ class UpdateHistoryPagingRequestTest {
             bytes.copyOf(40),
             bytes + byteArrayOf(0),
             bytes.copyOf().also { it[0] = 0 }, // Unknown magic.
-            bytes.copyOf().also { it[4] = 2 }, // Unsupported format version.
+            bytes.copyOf().also { it[4] = 2 }, // Missing verification ID.
+            bytes.copyOf().also { it[4] = 3 }, // Unsupported format version.
             bytes.copyOf().also { it[5] = 127 }, // Invalid model-name payload length.
             bytes.copyOf().also { it[41] = 0 }, // Different model name.
             bytes.copyOf().also { it[9] = (it[9].toInt() xor 1).toByte() }, // Different query.

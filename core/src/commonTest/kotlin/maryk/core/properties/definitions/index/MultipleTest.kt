@@ -208,7 +208,7 @@ class MultipleTest {
 
     @Test
     fun toReferenceStorageBytes() {
-        expect("040101020b31020a69020a09020b09020a11") { multiple.toReferenceStorageByteArray().toHexString() }
+        expect("000c110101020b31020a69020a09020b09020a11") { multiple.toReferenceStorageByteArray().toHexString() }
     }
 
     @Test

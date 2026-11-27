@@ -45,6 +45,18 @@ class QualifierFuzzyMatcher(
         qualifier: ByteArray,
         offset: Int,
         length: Int = qualifier.size - offset
+    ): FuzzyMatchResult = match(qualifier, offset, length) {}
+
+    /** Offset of the last wildcard in a complete, bounded qualifier, including its length prefix if present. */
+    fun lastWildcardOffset(qualifier: ByteArray, offset: Int, length: Int): Int? {
+        if (offset < 0 || offset > qualifier.size || length < 0 || length > qualifier.size - offset) return null
+        var lastOffset: Int? = null
+        val result = match(qualifier, offset, length) { lastOffset = it }
+        return if (result == MATCH) lastOffset else null
+    }
+
+    private inline fun match(
+        qualifier: ByteArray, offset: Int, length: Int, onWildcard: (Int) -> Unit,
     ): FuzzyMatchResult {
         if (offset < 0 || length < 0 || offset > qualifier.size) {
             return NO_MATCH
@@ -63,6 +75,7 @@ class QualifierFuzzyMatcher(
             }
 
             if (qIndex <= fuzzyMatchers.lastIndex) {
+                onWildcard(index)
                 try {
                     fuzzyMatchers[qIndex].skip {
                         if (index >= endExclusive) {
@@ -79,6 +92,6 @@ class QualifierFuzzyMatcher(
             }
         }
 
-        return MATCH
+        return if (index == endExclusive) MATCH else NO_MATCH
     }
 }

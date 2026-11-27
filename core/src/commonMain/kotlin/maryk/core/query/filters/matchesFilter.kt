@@ -53,7 +53,12 @@ fun matchesFilterWithPresence(
     }
 
     checkFilterNesting(filter)
-    return matchesFilterInternal(filter, valueMatcher, presenceMatcher, normalizer, searchMatcher, searchPrefixMatcher, searchRegexMatcher)
+    // A map key lives in the qualifier. Its entry's presence determines whether the key is available.
+    return matchesFilterInternal(filter, { reference, test ->
+        if (reference is MapKeyReference<*, *, *>) {
+            test(reference.key.takeIf { presenceMatcher(reference.entryReference()) })
+        } else valueMatcher(reference, test)
+    }, presenceMatcher, normalizer, searchMatcher, searchPrefixMatcher, searchRegexMatcher)
 }
 
 private fun matchesFilterInternal(
@@ -91,7 +96,8 @@ private fun matchesFilterInternal(
         FilterType.Exists -> {
             val exists = filter as Exists
             for (propRef in exists.references) {
-                if (!presenceMatcher(propRef)) return false
+                val entry = if (propRef is MapKeyReference<*, *, *>) propRef.entryReference() else propRef
+                if (!presenceMatcher(entry)) return false
             }
             return true
         }

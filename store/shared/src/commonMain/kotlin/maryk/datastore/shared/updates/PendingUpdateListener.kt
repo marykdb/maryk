@@ -40,10 +40,13 @@ internal class PendingUpdateListener {
         activatedListener.value = listener
     }
 
-    fun cancel() {
+    fun cancel(cause: Throwable? = null) {
         cancelled = true
+        if (failure == null) failure = cause
         updates.clear()
     }
+
+    fun failureCause(): Throwable? = failure
 
     fun isCancelled() = cancelled
 }

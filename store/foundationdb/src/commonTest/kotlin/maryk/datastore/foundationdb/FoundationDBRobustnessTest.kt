@@ -180,6 +180,51 @@ class FoundationDBRobustnessTest {
     }
 
     @Test
+    fun peerCloseDuringAmbiguousCommitKeepsThePendingAllocationReceipt() = runBoundedIntegrationTest {
+        val root = listOf("maryk", "receipt-close-during-retry", Uuid.random().toString())
+        val writer = openStore(root)
+        val peer = openStore(root)
+        val committed = CompletableDeferred<Unit>()
+        val allowRetry = CompletableDeferred<Unit>()
+        try {
+            val added = assertIs<AddSuccess<RobustRecord>>(writer.execute(RobustRecord.add(
+                RobustRecord.create { label with "allocation target"; allocated with emptyMap() },
+            )).statuses.single())
+            val peerKey = peer.ordinaryReceiptKey()
+            peer.tc.run { it.set(peerKey, byteArrayOf(1)) }
+            val once = atomic(true)
+            writer.afterOrdinaryMutationPrepared.value = { transaction ->
+                if (once.getAndSet(false)) {
+                    transaction.commit().awaitResult()
+                    committed.complete(Unit)
+                    runBlocking { withTimeout(10.seconds) { allowRetry.await() } }
+                    throw injectedUnknownCommit()
+                }
+            }
+            val pending = async(Dispatchers.IO) {
+                writer.execute(RobustRecord.change(added.key.change(
+                    IncMapChange(RobustRecord.ref { allocated }.change(addValues = listOf("kept once"))),
+                )))
+            }
+            withTimeout(10.seconds) { committed.await() }
+            try {
+                peer.close()
+                assertEquals(null, writer.tc.run { it.get(peerKey).awaitResult() })
+            } finally {
+                allowRetry.complete(Unit)
+            }
+            assertIs<ChangeSuccess<RobustRecord>>(pending.await().statuses.single())
+            assertEquals(1L, writer.ordinaryReceiptReplays.value)
+            val row = writer.execute(RobustRecord.get(added.key)).values.single()
+            assertEquals(listOf("kept once"), row.values { allocated }!!.values.toList())
+        } finally {
+            allowRetry.complete(Unit)
+            peer.close()
+            writer.close()
+        }
+    }
+
+    @Test
     fun concurrentReceiptOwnersKeepTheirWriteConflictWhenHooksSuppressAutomaticRanges() = runBoundedIntegrationTest {
         val count = 16
         val root = listOf("maryk", "receipt-owner-conflicts", Uuid.random().toString())

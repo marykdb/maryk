@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.properties.definitions.validateValueWithRef
 import maryk.core.properties.definitions.validateValueType
 import maryk.core.clock.HLC
@@ -34,6 +35,7 @@ import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
+import maryk.core.properties.definitions.canonicalStoredMember
 import maryk.core.properties.definitions.IsStorageBytesEncodable
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.IsIndexable
@@ -111,7 +113,9 @@ import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setValue
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.unsetNonChangedValues
+import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.areSameStoredScalarValues
 import maryk.datastore.shared.hasStoredValuePayload
@@ -122,6 +126,7 @@ import maryk.datastore.shared.requireStoredReferenceParents
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.normalizeReplicationChanges
 import maryk.datastore.shared.diffIndexValues
+import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.CurrentUniqueClaim
 import maryk.datastore.shared.isSkippableDataError
@@ -153,10 +158,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
             defaultReadOptions,
             columnFamilies.replicationTombstones,
             keyBytes,
-        )?.readVersionBytesIfExact()
+        )?.readReplicationTombstoneVersion()
     } else null
     val mayExist = transaction.atomicOwner || db.keyMayExist(columnFamilies.keys, keyBytes, null)
-    return if (mayExist) {
+    val creationVersion = if (mayExist) {
         val valueLength =
             transaction.get(
                 columnFamilies.keys,
@@ -164,55 +169,43 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
                 keyBytes,
                 recyclableByteArray
             )
-
-        if (recyclableByteArray.readVersionBytesIfExact(valueLength) != null) {
-            val latestVersionFromStore = try {
-                getLastVersion(transaction, columnFamilies, defaultReadOptions, key)
-            } catch (_: StorageException) {
-                return DoesNotExist(key)
-            }
-
-            val lastAppliedVersion = maxOf(latestVersionFromStore, tombstoneVersion ?: 0uL)
-            if (ignoreIfVersionNotNewer && version.timestamp <= lastAppliedVersion) {
-                return ChangeSuccess(lastAppliedVersion, emptyList())
-            }
-
-            // Check if version is within range
-            if (lastVersion != null) {
-                if (latestVersionFromStore != lastVersion) {
-                    return ValidationFail(
-                        listOf(
-                            InvalidValueException(null, "Version of object was different than given: $lastVersion < $latestVersionFromStore")
-                        )
-                    )
-                }
-            }
-            applyChanges(
-                dataModel,
-                dbIndex,
-                transaction,
-                columnFamilies,
-                key,
-                normalizedChanges,
-                version,
-                latestVersionFromStore,
-                ignoreIfVersionNotNewer,
-                updateHandler,
-            )
-        } else {
-            if (tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
-                ChangeSuccess(tombstoneVersion, emptyList())
-            } else {
-                DoesNotExist(key)
-            }
-        }
-    } else {
-        if (tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
-            ChangeSuccess(tombstoneVersion, emptyList())
-        } else {
-            DoesNotExist(key)
+        recyclableByteArray.readVersionBytesIfExact(valueLength)
+    } else null
+    checkRecordDirectory(keyBytes, creationVersion != null, { hasPrimaryRecordRows(transaction, columnFamilies, keyBytes) }) {
+        return ServerFail(it)
+    }
+    if (creationVersion == null) {
+        return when {
+            tombstoneVersion != null && version.timestamp <= tombstoneVersion -> ChangeSuccess(tombstoneVersion, emptyList())
+            else -> DoesNotExist(key)
         }
     }
+
+    val latestVersionFromStore = try {
+        getLastVersion(transaction, columnFamilies, defaultReadOptions, key, creationVersion)
+    } catch (failure: StorageException) {
+        return ServerFail(failure.message ?: "Could not read latest version for $key", failure)
+    }
+    if (ignoreIfVersionNotNewer && version.timestamp <= latestVersionFromStore) {
+        return ChangeSuccess(latestVersionFromStore, emptyList())
+    }
+    if (lastVersion != null && latestVersionFromStore != lastVersion) {
+        return ValidationFail(listOf(InvalidValueException(
+            null, "Version of object was different than given: $lastVersion < $latestVersionFromStore",
+        )))
+    }
+    return applyChanges(
+        dataModel,
+        dbIndex,
+        transaction,
+        columnFamilies,
+        key,
+        normalizedChanges,
+        version,
+        latestVersionFromStore,
+        ignoreIfVersionNotNewer,
+        updateHandler,
+    )
 }
 
 
@@ -257,12 +250,15 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
 
         val versionBytes = HLC.toStorageBytes(version)
         val requestedChangedReferences = collectRequestedChangedReferences(changes)
+        val validateNestedKey = dataModel.Meta.keyDefinition.captureNestedKeyParts {
+            DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).apply { moveToKey(keyBytes, transaction) }
+        }
         val currentIsDeleted = transaction.getValue(
             columnFamilies,
             defaultReadOptions,
             null,
             keyBytes + SOFT_DELETE_INDICATOR
-        ) { bytes, offset, length -> length == 1 && bytes[offset] == TRUE } == true
+        ) { bytes, offset, length -> length == 1 && decodeStoredSoftDeleteFlag(bytes[offset]) } == true
         val targetIsDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: currentIsDeleted
         val indexesToMaintain = dataModel.Meta.indexes?.indexesToReconcile(changes, requestedChangedReferences, currentIsDeleted)?.takeIf { it.isNotEmpty() }
         val initialIndexValues = mutableMapOf<IsIndexable, List<ByteArray>>()
@@ -331,7 +327,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                     is ObjectSoftDeleteChange -> {
                         val softDeleteQualifier = keyBytes + SOFT_DELETE_INDICATOR
                         val wasDeleted = transaction.getValue(columnFamilies, defaultReadOptions, null, softDeleteQualifier) { b, o, l ->
-                            if (l == 1) b[o] == TRUE else false
+                            if (l == 1) decodeStoredSoftDeleteFlag(b[o]) else false
                         } == true
 
                         if (wasDeleted == change.isDeleted) {
@@ -756,11 +752,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                             val originalList = getList(transaction, columnFamilies, defaultReadOptions, key, listChange.reference as TypedPropertyReference<List<Any>>)
                             val list = originalList.toMutableList()
                             val originalCount = list.size
-                            listChange.deleteValues?.let {
-                                for (deleteValue in it) {
-                                    list.remove(deleteValue)
-                                }
-                            }
+                            listChange.removeFrom(list)
                             listChange.addValuesAtIndex?.let {
                                 for ((index, value) in it) {
                                     list.add(index.toListIndex(), value)
@@ -899,7 +891,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                                 Value,
                                                 setItemRef.toStorageByteArray(),
                                                 setItemRef.propertyDefinition,
-                                                value,
+                                                setDefinition.canonicalStoredMember(value),
                                             )
                                             setChanged(true)
                                         } catch (e: ValidationException) {
@@ -1018,6 +1010,11 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
             }
         }
 
+        if (isChanged && validationExceptions == null && validateNestedKey != null) {
+            val getter = DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).apply { moveToKey(keyBytes, transaction) }
+            validateNestedKey(getter)?.let(::addValidationFail)
+        }
+
         // Return fail if any validationExceptions were caught
         validationExceptions?.let {
             // Undo snapshot because of validation exceptions
@@ -1032,7 +1029,11 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
             rollbackToChangeSavePoint()
             if (advanceVersionOnNoop) {
                 // An accepted replication event fences older events even when its value is equal.
-                setLatestVersion(transaction, columnFamilies, key, versionBytes)
+                setLatestVersion(transaction, columnFamilies, key, versionBytes, retainWatermark = true)
+                columnFamilies.updateHistory?.let {
+                    transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+                }
+                updateHandler?.invoke(Update.Change(dataModel, key, version.timestamp, emptyList()))
                 return ChangeSuccess(version.timestamp, outChanges)
             }
             return ChangeSuccess(persistedVersion, outChanges)
@@ -1264,7 +1265,7 @@ internal fun RocksDBDataStore.createValueWriter(
                         // Creates index reference on the table if it not exists so delete can find
                         // what values to delete from the unique indexes.
                         createUniqueIndexIfNotExists(dbIndex, columnFamilies.unique, reference, transaction)
-                        setUniqueIndexValue(columnFamilies, transaction, uniqueReference, versionBytes, key)
+                        setUniqueIndexValue(columnFamilies, transaction, uniqueReference, reference.size, versionBytes, key)
                     } catch (e: UniqueException) {
                         // Only throw if key is not equal otherwise ignore as it is the same as existing key
                         if (e.key != key) {
@@ -1348,7 +1349,6 @@ private fun RocksDBDataStore.deleteCurrentUniqueIndexEntryForKey(
             valueLength = uniqueReference.size - reference.size,
             version = versionBytes,
             hardDelete = false,
-            historicValue = key
         )
         return
     }

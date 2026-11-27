@@ -5,6 +5,8 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.properties.types.Key
+import maryk.core.properties.graph.RootPropRefGraph
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectCreate
@@ -15,12 +17,18 @@ import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.getBatch
 import maryk.datastore.indexeddb.IndexedDbBatchReadStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.shared.checkToVersion
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.updates.appendPointOpening
 import maryk.datastore.shared.fromReplicationChanges
 import maryk.datastore.shared.normalizeReplicationChanges
 import maryk.datastore.shared.RequestRecordCache
@@ -132,35 +140,29 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetChanges
 
     val modelId = getDataModelId(request.dataModel)
     val keyStoreName = "k:$modelId"
-    val changeStoreName = "c:$modelId"
     val historicTableStoreName = "ht:$modelId"
     val changes = mutableListOf<DataObjectVersionedChange<DM>>()
 
     for (key in request.keys) {
-        val versionedChanges = byteStore.readChangeLog(
+        val toVersion = request.toVersion
+        val record = (if (toVersion != null) {
+            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, key.bytes, toVersion, null)
+        } else {
+            readCurrentSnapshotDecrypted(byteStore, request.dataModel, keyStoreName, key.bytes, null)
+                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, "t:$modelId", key.bytes, null)
+        }) ?: continue
+        if (request.filterSoftDeleted && record.isDeleted) continue
+        if (!valuesMatchFilter(request.dataModel, record.values, request.where, toVersion)) continue
+
+        val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
-            changeStoreName = changeStoreName,
-            historicTableStoreName = historicTableStoreName,
-            keyBytes = key.bytes,
+            record = record,
             fromVersion = request.fromVersion,
             toVersion = request.toVersion,
             maxVersions = request.maxVersions,
             select = request.select,
-            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, key.bytes, qualifier, value) },
-            decryptChangePayload = { version, value ->
-                sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key.bytes, version, value)
-            },
         )
 
-        val record = request.toVersion?.let { toVersion ->
-            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, key.bytes, toVersion, null)
-        } ?: (
-            readCurrentSnapshotDecrypted(byteStore, request.dataModel, keyStoreName, key.bytes, null)
-                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, "t:$modelId", key.bytes, null)
-            )
-            ?: continue
-        if (request.filterSoftDeleted && record.isDeleted) continue
-        if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) continue
         if (versionedChanges.isEmpty() && !storeAction.isFlowSnapshotRead) continue
 
         changes += DataObjectVersionedChange(
@@ -191,12 +193,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetUpdates
     val keyStoreName = "k:$modelId"
     val tableStoreName = "t:$modelId"
     val historicTableStoreName = "ht:$modelId"
-    val changeStoreName = "c:$modelId"
     val updates = mutableListOf<IsUpdateResponse<DM>>()
+    val viewRows = ArrayList<ValuesWithMetaData<DM>>(request.keys.size)
     val keys = mutableListOf<Key<DM>>()
     var highestVersion = 0uL
+    val includeHardDeletes = request.where == null && request.fromVersion > 0uL
 
-    for (key in request.keys) {
+    for (key in request.keys.distinct()) {
         val toVersion = request.toVersion
         val record = if (toVersion != null) {
             readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, key.bytes, toVersion, null)
@@ -204,53 +207,35 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetUpdates
             readCurrentSnapshotDecrypted(byteStore, request.dataModel, keyStoreName, key.bytes, null)
                 ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, key.bytes, null)
         }
-            ?: continue
+        if (includeHardDeletes && (record == null || record.firstVersion > request.fromVersion)) {
+            val deletedAt = findHardDeleteVersion(modelId, key.bytes, request.fromVersion, toVersion)
+            if (deletedAt != null) {
+                updates += RemovalUpdate(key, deletedAt, HardDelete)
+                highestVersion = maxOf(highestVersion, deletedAt)
+            }
+        }
+        if (record == null) continue
         if (request.filterSoftDeleted && record.isDeleted) continue
         if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) continue
 
         keys += key
         highestVersion = maxOf(highestVersion, record.lastVersion)
-        val versionedChanges = byteStore.readChangeLog(
+        viewRows += record.copy(values = record.values.filterWithSelect(request.select))
+        if (storeAction.isFlowSnapshotRead) continue
+
+        val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
-            changeStoreName = changeStoreName,
-            historicTableStoreName = historicTableStoreName.takeIf { keepAllVersions },
-            currentRecord = record.takeUnless { keepAllVersions },
-            keyBytes = key.bytes,
+            record = record,
             fromVersion = request.fromVersion,
             toVersion = request.toVersion,
             maxVersions = request.maxVersions,
+            preserveCreationValues = true,
             select = request.select,
-            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, key.bytes, qualifier, value) },
-            decryptChangePayload = { version, value ->
-                sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, key.bytes, version, value)
-            },
         )
 
         for (versionedChange in versionedChanges) {
             if (versionedChange.changes.any { it is ObjectCreate }) {
-                val historicRecord = if (keepAllVersions) {
-                    readHistoricRecordDecrypted(
-                        byteStore,
-                        request.dataModel,
-                        historicTableStoreName,
-                        key.bytes,
-                        versionedChange.version,
-                        request.select,
-                    )
-                } else {
-                    null
-                }
-                updates += AdditionUpdate(
-                    key = key,
-                    version = versionedChange.version,
-                    firstVersion = historicRecord?.firstVersion ?: versionedChange.version,
-                    insertionIndex = keys.lastIndex,
-                    isDeleted = historicRecord?.isDeleted
-                        ?: (versionedChange.changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false),
-                    values = historicRecord?.values ?: request.dataModel.fromReplicationChanges(
-                        null, normalizeReplicationChanges(versionedChange.changes),
-                    ),
-                )
+                updates += creationUpdate(request.dataModel, historicTableStoreName, record, versionedChange, keys.lastIndex, request.select)
             } else {
                 updates += ChangeUpdate(
                     key = key,
@@ -262,14 +247,42 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetUpdates
         }
     }
 
-    updates.sortBy { it.version }
-    highestVersion = minOf(request.toVersion ?: ULong.MAX_VALUE, highestVersion)
+    updates.sortChronologicalUpdates()
+    highestVersion = request.responseCheckpoint(highestVersion)
+    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, highestVersion)
 
     storeAction.response.complete(
         UpdatesResponse(
             dataModel = request.dataModel,
             updates = listOf(OrderedKeysUpdate(keys, highestVersion)) + updates,
             dataFetchType = FetchByKey,
+            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(highestVersion, viewRows),
         )
+    )
+}
+
+
+/** Both point and scan update responses must describe the row at the creation event's revision. */
+internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.creationUpdate(
+    model: DM,
+    historicTableStoreName: String,
+    record: ValuesWithMetaData<DM>,
+    change: VersionedChanges,
+    insertionIndex: Int,
+    select: RootPropRefGraph<DM>?,
+): AdditionUpdate<DM> {
+    val snapshot = if (record.lastVersion == change.version) {
+        record
+    } else if (keepAllVersions) {
+        readHistoricRecordDecrypted(byteStore, model, historicTableStoreName, record.key.bytes, change.version, select)
+            ?.takeIf { it.lastVersion == change.version }
+    } else null
+    return AdditionUpdate(
+        key = record.key,
+        version = change.version,
+        firstVersion = snapshot?.firstVersion ?: change.version,
+        insertionIndex = insertionIndex,
+        isDeleted = snapshot?.isDeleted ?: (change.changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted == true),
+        values = snapshot?.values?.filterWithSelect(select) ?: model.fromReplicationChanges(null, normalizeReplicationChanges(change.changes)),
     )
 }

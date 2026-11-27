@@ -88,6 +88,81 @@ private object HistoricMultiIndexModel : RootDataModel<HistoricMultiIndexModel>(
 
 class IndexRebuildBatchingTest {
     @Test
+    fun repairRetriesAfterPeerCommitAndReopensAfterFenceInterruption() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "live-index-repair", Uuid.random().toString())
+        val model = HistoricMultiIndexModel
+        suspend fun open() = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = path,
+            dataModelsById = mapOf(1u to model),
+            keepAllVersions = true,
+        )
+        val repairer = open()
+        val peer = open()
+        try {
+            val seed = assertIs<AddSuccess<HistoricMultiIndexModel>>(peer.execute(
+                model.add(model.create { first with "before" }),
+            ).statuses.single())
+            val neighbor = assertIs<AddSuccess<HistoricMultiIndexModel>>(peer.execute(
+                model.add(model.create { first with "after" }),
+            ).statuses.single())
+            val directories = repairer.getTableDirs(model) as HistoricTableDirectories
+            val firstIndex = model.ref { first }
+            val currentPrefix = packKey(directories.indexPrefix, firstIndex.referenceStorageByteArray.bytes)
+            repairer.tc.run { it.clear(Range.startsWith(currentPrefix)) }
+            assertTrue(!repairer.verifySecondaryIndexes(1u).isComplete)
+            repairer.beforeSecondaryIndexRepairFence.value = {
+                runBlocking {
+                    assertIs<ChangeSuccess<HistoricMultiIndexModel>>(peer.execute(
+                        model.change(seed.key.change(Change(firstIndex with "after"))),
+                    ).statuses.single())
+                }
+            }
+            val retry = assertFailsWith<StorageException> { repairer.repairSecondaryIndexes(1u) }
+            assertTrue(retry.message.orEmpty().contains("retry the check"))
+            repairer.beforeSecondaryIndexRepairFence.value = null
+            // Leave another mismatch if the peer's index delta repaired the original one.
+            repairer.tc.run { it.clear(Range.startsWith(currentPrefix)) }
+            repairer.afterSecondaryIndexRepairFence.value = {
+                runBlocking {
+                    assertIs<ServerFail<HistoricMultiIndexModel>>(peer.execute(
+                        model.add(model.create { first with "blocked" }),
+                    ).statuses.single())
+                }
+                throw StorageException("interrupt after durable index fence")
+            }
+            val interrupted = assertFailsWith<StorageException> { repairer.repairSecondaryIndexes(1u) }
+            assertEquals("interrupt after durable index fence", interrupted.message)
+            repairer.close()
+            val reopened = open()
+            try {
+                assertTrue(reopened.verifySecondaryIndexes(1u).isComplete)
+                val current = reopened.execute(model.get(seed.key, neighbor.key)).values
+                val indexed = reopened.execute(model.scan(where = Equals(firstIndex with "after"))).values
+                assertEquals(2, current.size)
+                assertEquals(2, indexed.size)
+                assertEquals(current.associateBy { it.key }, indexed.associateBy { it.key })
+                for ((cutoff, label, key) in listOf(
+                    Triple(seed.version, "before", seed.key),
+                    Triple(neighbor.version, "after", neighbor.key),
+                )) {
+                    val historic = reopened.execute(model.get(key, toVersion = cutoff)).values
+                    assertEquals(1, historic.size)
+                    assertEquals(historic, reopened.execute(model.scan(
+                        where = Equals(firstIndex with label), toVersion = cutoff,
+                    )).values)
+                }
+                assertTrue(reopened.execute(model.scan(where = Equals(firstIndex with "blocked"))).values.isEmpty())
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            peer.close()
+            repairer.close()
+        }
+    }
+
+    @Test
     fun schemaFenceRejectsInFlightAndPostPublishOldModelWriters() = runTest(timeout = 3.minutes) {
         val directoryPath = listOf("maryk", "test", "schema-fence", Uuid.random().toString())
         val oldStore = FoundationDBDataStore.open(

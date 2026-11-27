@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
 import maryk.core.extensions.bytes.invert
+import maryk.core.models.key
 import maryk.core.query.filters.MatchesPrefix
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
@@ -19,6 +20,35 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
 class MalformedAdditionalMatchRocksDBTest {
+    @Test
+    fun prefixSearchDistinguishesNeighboringPrimaryKeys() = runTest {
+        val folder = createTestDBFolder("additional-prefix-neighboring-keys")
+        val model = CaseInsensitivePerson
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, keepAllVersions = true, dataModelsById = mapOf(1u to model))
+            try {
+                val keys = (1..2).map { n ->
+                    model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = n.toByte() })
+                }
+                val values = model.create {
+                    firstName with "Jose"
+                    surname with "Garcia"
+                }
+                val adds = store.execute(model.add(*keys.map { it to values }.toTypedArray())).statuses
+                    .map { assertIs<AddSuccess<CaseInsensitivePerson>>(it) }
+                for (version in listOf(null, adds.last().version)) {
+                    val scan = store.execute(model.scan(where = MatchesPrefix("name" with "jos gar"), toVersion = version))
+                    assertIs<FetchByIndexScan>(scan.dataFetchType)
+                    assertEquals(keys, scan.values.map { it.key })
+                }
+            } finally {
+                store.close()
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun malformedShortAdditionalMatchRowIsSkippedDuringScan() = runTest {
         val folder = createTestDBFolder("malformed-additional-match-scan")

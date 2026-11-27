@@ -3,6 +3,8 @@ package maryk.datastore.rocksdb
 import maryk.createTestDBFolder
 import maryk.deleteFolder
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.RollbackUniqueRecord
+import maryk.datastore.test.assertLateUniqueConflictRollsBack
 import maryk.core.models.RootDataModel
 import maryk.core.models.DataModel
 import maryk.core.properties.definitions.string
@@ -13,15 +15,20 @@ import maryk.core.properties.definitions.map
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
+import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
+import maryk.core.query.responses.FetchByUniqueKey
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.datastore.rocksdb.processors.helpers.HistoricUniqueRelease
+import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
@@ -36,6 +43,10 @@ private object UndeleteUniqueDetail : DataModel<UndeleteUniqueDetail>() {
     val email by string(1u, unique = true, required = false)
 }
 
+private object HistoricalUniqueRecord : RootDataModel<HistoricalUniqueRecord>() {
+    val email by string(1u, unique = true)
+}
+
 private object UndeleteCurrentUniqueRecord : RootDataModel<UndeleteCurrentUniqueRecord>() {
     val email by string(1u, unique = true, required = false)
     val secret by string(2u, unique = true, sensitive = true, required = false)
@@ -46,6 +57,53 @@ private object UndeleteCurrentUniqueRecord : RootDataModel<UndeleteCurrentUnique
 }
 
 class UndeleteUniqueOwnershipTest {
+    @Test
+    fun lateNestedUniqueConflictRollsBackEarlierClaimsAndHistory() = runTest {
+        val folder = createTestDBFolder("late-unique-rollback")
+        val store = RocksDBDataStore.open(
+            relativePath = folder, dataModelsById = mapOf(1u to RollbackUniqueRecord),
+            keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        try { assertLateUniqueConflictRollsBack(store) } finally { store.close(); deleteFolder(folder) }
+    }
+
+    @Test
+    fun historicUniqueLookupSkipsMalformedRowsButHonorsRelease() = runTest {
+        val folder = createTestDBFolder("malformed-historic-unique")
+        val model = HistoricalUniqueRecord
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            val added = assertIs<AddSuccess<HistoricalUniqueRecord>>(store.execute(model.add(
+                model.create { email with "owner" },
+            )).statuses.single())
+            val family = (store.getColumnFamilies(1u) as HistoricTableColumnFamilies).historic.unique
+            val version = added.version + 1uL
+            val injectedKey = Transaction(store).use { transaction ->
+                transaction.getIterator(store.maintenanceReadOptions, family).use { iterator ->
+                    iterator.seekToFirst()
+                    assertTrue(iterator.isValid())
+                    val key = iterator.key()
+                    key.copyOf(key.size - ULong.SIZE_BYTES) + version.toReversedVersionBytes()
+                }
+            }
+            fun inject(value: ByteArray) = Transaction(store).use { transaction ->
+                transaction.put(family, injectedKey, value)
+                transaction.put(family, injectedKey + byteArrayOf(0), HistoricUniqueRelease)
+                transaction.commit()
+            }
+            val query = model.scan(where = Equals(model.email.ref() with "owner"), toVersion = version)
+            inject(byteArrayOf(1, 99))
+            val response = store.execute(query)
+            assertIs<FetchByUniqueKey>(response.dataFetchType)
+            assertEquals(listOf(added.key), response.values.map { it.key })
+            inject(HistoricUniqueRelease)
+            assertTrue(store.execute(query).values.isEmpty())
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun undeleteClaimsCurrentPlaintextAndEncryptedValuesWithAndWithoutHistory() = runTest {
         for (history in listOf(false, true)) {

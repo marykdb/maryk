@@ -8,10 +8,12 @@ import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scanChanges
@@ -19,6 +21,7 @@ import maryk.core.query.requests.scanUpdates
 import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -158,6 +161,44 @@ class FoundationDBChangeReadBudgetTest {
             }
             assertEquals(1024L, failure.limitBytes)
         } finally { reader.close() }
+    }
+
+    @Test fun projectedHistoryReadsOnlyTheRequestedRevisions() = runBlocking<Unit> {
+        val path = listOf("maryk", "bounded-projected-history", Uuid.random().toString())
+        val store = open(path, 1024, 8192)
+        try {
+            val large = "x".repeat(2048)
+            val added = assertIs<AddSuccess<ChangeBudgetRecord>>(store.execute(ChangeBudgetRecord.add(
+                ChangeBudgetRecord.create { label with large; payload with large },
+            )).statuses.single())
+            suspend fun changeLabel(value: String) = assertIs<ChangeSuccess<ChangeBudgetRecord>>(store.execute(
+                ChangeBudgetRecord.change(added.key.change(Change(ChangeBudgetRecord.label.ref() with value)))
+            ).statuses.single()).version
+            val first = changeLabel("one")
+            val second = changeLabel("two")
+            changeLabel(large)
+
+            val select = ChangeBudgetRecord.graph { listOf(label) }
+            suspend fun versions(from: ULong, count: UInt) = store.execute(ChangeBudgetRecord.getChanges(
+                added.key, select = select, fromVersion = from, toVersion = second, maxVersions = count,
+            )).changes.single().changes.map { it.version }
+
+            // The creation marker is independent of the number of revisions per property.
+            assertEquals(listOf(added.version, first, second), versions(0uL, 2u))
+            assertEquals(listOf(first, second), versions(first, 3u))
+            assertEquals(listOf(second), versions(second, 2u))
+            val duplicateSelect = ChangeBudgetRecord.graph { listOf(label, label) }
+            assertEquals(listOf(first, second), store.execute(ChangeBudgetRecord.getChanges(
+                added.key, select = duplicateSelect, fromVersion = first, toVersion = second, maxVersions = 2u,
+            )).changes.single().changes.map { it.version })
+
+            val deleted = assertIs<DeleteSuccess<ChangeBudgetRecord>>(store.execute(ChangeBudgetRecord.delete(added.key)).statuses.single())
+            val deletion = store.execute(ChangeBudgetRecord.getChanges(
+                added.key, select = select, fromVersion = deleted.version, maxVersions = 2u, filterSoftDeleted = false,
+            )).changes.single().changes.single()
+            assertEquals(deleted.version, deletion.version)
+            assertEquals(listOf(ObjectSoftDeleteChange(true)), deletion.changes)
+        } finally { store.close() }
     }
 
     @Test fun encryptedScanChangesRetainCurrentAndHistoricValues() = runBlocking<Unit> {

@@ -16,7 +16,7 @@ class ConflictingFormatCheckpointTest {
         try {
             val store = RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to SimpleMarykModel))
             try {
-                store.db.put(store.storageUpgradeHandles.first(), StorageFormatUpgradeStateKey, byteArrayOf(1))
+                store.db.put(store.columnFamilyHandles.first(), StorageFormatUpgradeStateKey, byteArrayOf(1))
             } finally {
                 store.close()
             }

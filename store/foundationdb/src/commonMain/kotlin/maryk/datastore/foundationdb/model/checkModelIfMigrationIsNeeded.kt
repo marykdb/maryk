@@ -3,6 +3,7 @@ package maryk.datastore.foundationdb.model
 import maryk.foundationdb.TransactionContext
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.migration.StorageFormat
 import maryk.core.models.migration.MigrationStatus
 import maryk.core.models.migration.MigrationStatus.NewModel
 import maryk.core.models.migration.MigrationStatus.UpToDate
@@ -10,10 +11,11 @@ import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.types.Version
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.foundationdb.metadata.toMetadataBytes
+import maryk.datastore.foundationdb.metadata.ensureModelNameMapping
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.shared.hasSameStorageDescriptors
 import maryk.datastore.shared.rethrowIfFatal
-import kotlin.text.encodeToByteArray
 
 fun checkModelIfMigrationIsNeeded(
     tc: TransactionContext,
@@ -40,7 +42,7 @@ fun checkModelIfMigrationIsNeeded(
         val resolvedName = when {
             metadataName == null && modelStoredName == null -> null
             metadataName == null -> {
-                tr.set(modelIdMetadataKey, modelStoredName!!.encodeToByteArray())
+                ensureModelNameMapping(tr, metadataPrefix, modelId, modelStoredName!!)
                 modelStoredName
             }
             modelStoredName == null -> metadataName
@@ -64,27 +66,19 @@ fun checkModelIfMigrationIsNeeded(
         resolvedName to readVersion
     }
 
-    if (name == null || version == null) {
-        return NewModel
-    }
-
-    if (name != dataModel.Meta.name) {
+    if (name != null && name != dataModel.Meta.name) {
         throw StorageException("Model id $modelId is mapped to stored model \"$name\" but configured as \"${dataModel.Meta.name}\"")
     }
+    if (name == null || version == null) return NewModel
 
-    return if (dataModel.Meta.version != version || !onlyCheckModelVersion) {
-        val storedDataModel = readStoredModelDefinition(tc, model, conversionContext)
-            ?: throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
 
-        // Ensure the conversion context references the stored model by the requested name
-        val reference = conversionContext.dataModels[storedDataModel.Meta.name]
-            ?: DataModelReference(storedDataModel)
-        conversionContext.dataModels[dataModel.Meta.name] =
-            conversionContext.dataModels[dataModel.Meta.name] ?: reference
+    val storedDataModel = readStoredModelDefinition(tc, model, conversionContext, storeFormat = StorageFormat.CURRENT)
+        ?: throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
 
-        // Defer to the model diff to determine migration status
-        dataModel.isMigrationNeeded(storedDataModel)
-    } else {
-        UpToDate
-    }
+    if (onlyCheckModelVersion && dataModel.Meta.version == version && dataModel.hasSameStorageDescriptors(storedDataModel)) return UpToDate
+
+    val reference = conversionContext.dataModels[storedDataModel.Meta.name] ?: DataModelReference(storedDataModel)
+    conversionContext.dataModels[dataModel.Meta.name] =
+        conversionContext.dataModels[dataModel.Meta.name] ?: reference
+    return dataModel.isMigrationNeeded(storedDataModel)
 }

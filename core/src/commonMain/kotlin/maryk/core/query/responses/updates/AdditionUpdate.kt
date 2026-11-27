@@ -11,6 +11,7 @@ import maryk.core.properties.definitions.number
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.RequestContext
 import maryk.core.query.responses.statuses.addKey
 import maryk.core.query.responses.updates.UpdateResponseType.Addition
@@ -24,8 +25,25 @@ data class AdditionUpdate<DM: IsRootDataModel>(
     val firstVersion: ULong,
     val insertionIndex: Int,
     val isDeleted: Boolean,
-    val values: Values<DM>
+    val values: Values<DM>,
+    /** Source row revision when this snapshot is delivered at a later query checkpoint. */
+    val recordVersion: ULong?
 ) : IsUpdateResponse<DM> {
+    init {
+        require(recordVersion == null || recordVersion in firstVersion..version) {
+            "Snapshot record revision must be between its creation and the response checkpoint"
+        }
+    }
+
+    constructor(key: Key<DM>, version: ULong, firstVersion: ULong, insertionIndex: Int, isDeleted: Boolean, values: Values<DM>) :
+        this(key, version, firstVersion, insertionIndex, isDeleted, values, null)
+
+    // Keep the original copy and default-argument signatures for existing clients.
+    fun copy(
+        key: Key<DM> = this.key, version: ULong = this.version, firstVersion: ULong = this.firstVersion,
+        insertionIndex: Int = this.insertionIndex, isDeleted: Boolean = this.isDeleted, values: Values<DM> = this.values,
+    ) = AdditionUpdate(key, version, firstVersion, insertionIndex, isDeleted, values, recordVersion)
+
     override val type = Addition
 
     companion object : SimpleQueryModel<AdditionUpdate<*>>() {
@@ -44,13 +62,20 @@ data class AdditionUpdate<DM: IsRootDataModel>(
             }
         )
 
+        val recordVersion by number(7u, AdditionUpdate<*>::recordVersion, UInt64, required = false)
+
         override fun invoke(values: SimpleObjectValues<AdditionUpdate<*>>) = AdditionUpdate<IsRootDataModel>(
             key = values(1u),
             version = values(2u),
             firstVersion = values(3u),
             insertionIndex = values(4u),
             isDeleted = values(5u),
-            values = values(6u)
+            values = values(6u),
+            recordVersion = values(7u)
         )
     }
 }
+
+/** A complete row entering a catch-up result at the query checkpoint. */
+fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.toAdditionUpdate(checkpoint: ULong, insertionIndex: Int) =
+    AdditionUpdate(key, checkpoint, firstVersion, insertionIndex, isDeleted, values, lastVersion.takeIf { it != checkpoint })

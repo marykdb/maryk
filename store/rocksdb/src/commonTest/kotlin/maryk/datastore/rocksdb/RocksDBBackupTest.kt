@@ -24,6 +24,9 @@ import maryk.core.query.requests.get
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.metadata.readStoreMetaFile
 import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
+import maryk.datastore.shared.updateHistoryLifetimeKey
+import maryk.datastore.test.assertRecoveredHistoryRejectsErasure
+import maryk.datastore.test.seedHistoryForRecovery
 import maryk.deleteFolder
 import maryk.file.File
 import maryk.rocksdb.FlushOptions
@@ -42,10 +45,45 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
 class RocksDBBackupTest {
+    @Test
+    fun historyPagingRejectsErasureAfterNativeRestoreWithoutLifetimeMarker() = runTest {
+        val sourcePath = createTestDBFolder("native-legacy-history-source")
+        val repositoryPath = createTestDBFolder("native-legacy-history-backups")
+        val destination = "$repositoryPath-restored"
+        suspend fun open(path: String) = RocksDBDataStore.open(
+            relativePath = path, dataModelsById = mapOf(1u to Log), keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        val repository = RocksDBBackupRepository.open(repositoryPath)
+        try {
+            val source = open(sourcePath)
+            val (key, backup) = try {
+                val key = seedHistoryForRecovery(source)
+                source.db.delete(source.getColumnFamilies(1u).model, updateHistoryLifetimeKey(key.bytes))
+                key to repository.createBackup(source)
+            } finally {
+                source.close()
+            }
+            repository.restoreBackup(backup.id, destination)
+            val restored = open(destination)
+            try {
+                assertNull(restored.db.get(restored.getColumnFamilies(1u).model, updateHistoryLifetimeKey(key.bytes)))
+                assertRecoveredHistoryRejectsErasure(restored, restored, key)
+            } finally {
+                restored.close()
+            }
+        } finally {
+            repository.close()
+            deleteFolder(sourcePath)
+            deleteFolder(repositoryPath)
+            deleteFolder(destination)
+        }
+    }
+
     @Test
     fun restoresCurrentStateHistoryAndMarykMetadataWithoutSource() = runTest(timeout = 3.minutes) {
         for (history in listOf(false, true)) {
@@ -160,7 +198,7 @@ class RocksDBBackupTest {
                 concurrentRestore.verifyStorageChecksums()
             } finally { concurrentRestore.close() }
             deleteFolder(destination)
-            FlushOptions().setWaitForFlush(true).use { source.db.flush(it, source.storageUpgradeHandles) }
+            FlushOptions().setWaitForFlush(true).use { source.db.flush(it, source.columnFamilyHandles) }
             val second = repository.createBackup(source)
             val third = repository.createBackup(source)
             assertEquals(listOf(first.id, second.id, third.id), repository.backups().map { it.id })
@@ -329,7 +367,13 @@ class RocksDBBackupTest {
         try {
             val value = Log("healthy recovery point")
             source.execute(Log.add(value))
+            val older = repository.createBackup(source)
             val good = repository.createBackup(source)
+            fun sharedSsts(id: Int) = Regex("""shared_checksum/[^\s]+\.sst""")
+                .findAll(assertNotNull(File.readText("$path/meta/$id"))).map { it.value }.toSet()
+            val retainedFiles = sharedSsts(good.id)
+            assertTrue(retainedFiles.isNotEmpty())
+            assertEquals(retainedFiles, sharedSsts(older.id))
             repository.close()
             // A newer producer's unsupported metadata must not prevent restoring this older backup.
             val options = BackupEngineOptions(canonicalBackupDirectory(path))
@@ -345,10 +389,18 @@ class RocksDBBackupTest {
             repository = RocksDBBackupRepository.open(path)
             val unreadable = repository.unreadableBackupIds()
             assertEquals(2, unreadable.size)
-            assertEquals(listOf(good.id), repository.backups().map { it.id })
+            assertEquals(listOf(older.id, good.id), repository.backups().map { it.id })
             repository.purgeOldBackups(1)
             assertEquals(listOf(good.id), repository.backups().map { it.id })
             assertEquals(unreadable, repository.unreadableBackupIds())
+            assertFalse(backupPathExists("$path/meta/${older.id}"))
+            repository.close()
+            repository = RocksDBBackupRepository.open(path)
+            // Removing neighboring manifests must leave shared SSTs of the retained backup intact.
+            assertFailsWith<IllegalArgumentException> { repository.restoreBackup(unreadable.first(), "$destination-future") }
+            assertFalse(backupPathExists("$destination-future"))
+            unreadable.forEach { repository.deleteBackup(it) }
+            assertTrue(retainedFiles.all { backupPathExists("$path/$it") })
             repository.restoreBackup(good.id, destination)
             assertFalse(backupPathExists("$destination/$INCOMPLETE_RESTORE_DIRECTORY"))
             val restored = RocksDBDataStore.open(relativePath = destination, dataModelsById = mapOf(1u to Log))
@@ -356,9 +408,6 @@ class RocksDBBackupTest {
                 assertEquals("healthy recovery point", restored.execute(Log.get(Log.key(value))).values.single().values { message })
                 restored.verifyStorageChecksums()
             } finally { restored.close() }
-            assertFailsWith<IllegalArgumentException> { repository.restoreBackup(unreadable.first(), "$destination-future") }
-            assertFalse(backupPathExists("$destination-future"))
-            unreadable.forEach { repository.deleteBackup(it) }
         } finally {
             source.close()
             repository.close()
@@ -411,7 +460,7 @@ class RocksDBBackupTest {
             "{models: {}}\n---\n{models: {1: {name: Hidden, keySize: 16}}}",
             "version: 0\nmodels: {}",
             "version: -1\nmodels: {}",
-            "extension: {ignored: true}\nversion: 3\nmodels: {}",
+            "extension: {ignored: true}\nversion: 4\nmodels: {}",
             "extension: {ignored: true}\nindexKeyFormatVersion: 3\nmodels: {}",
         )) {
             assertFails { encodeBackupMetadata(true, false, metadata) }

@@ -13,10 +13,13 @@ import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
+import maryk.core.properties.references.MapValueReference
+import maryk.core.properties.types.TypedValue
 import maryk.core.query.pairs.IsReferenceValueOrNullPair
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.query.pairs.ReferenceNullPair
 import maryk.core.values.ObjectValues
+import maryk.core.values.Values
 
 /** Defines changes to properties defined by [referenceValuePairs] */
 data class Change internal constructor(
@@ -88,13 +91,23 @@ data class Change internal constructor(
                     else -> throw RequestException("Unsupported reference type: $ref")
                 }
             } else {
+                val replacement = referenceValuePair.value
+                val initializesMap = replacement is Map<*, *> || replacement is List<*> || replacement is Set<*> ||
+                    replacement is Values<*> || replacement is TypedValue<*, *>
                 fun valueChanger(originalValue: Any?, newValue: Any?): Any? {
                     val savedReferenceIndex = referenceIndex
                     try {
                         val currentRef = mutableReferenceList.getOrNull(referenceIndex++)
 
                         return if (currentRef == null) {
-                            referenceValuePair.value
+                            replacement?.let {
+                                referenceValuePair.reference.comparablePropertyDefinition.withStoredValues(it)
+                            }
+                        } else if (initializesMap && currentRef is MapValueReference<*, *, *> &&
+                            referenceIndex == mutableReferenceList.size && (newValue == null || newValue == Unit)
+                        ) {
+                            // A complete entry may create its immediate map, but not a more distant parent.
+                            mutableMapOf<Any, Any>().also { deepValueChanger(null, it, currentRef, ::valueChanger) }
                         } else {
                             deepValueChanger(
                                 originalValue,

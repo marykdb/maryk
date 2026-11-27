@@ -36,7 +36,6 @@ internal fun deleteCurrentUniqueIndexEntryForKeyByScan(
                     valueLength = uniqueReference.size - reference.size,
                     version = versionBytes,
                     hardDelete = false,
-                    historicValue = key
                 )
             }
 

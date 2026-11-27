@@ -8,6 +8,9 @@ import maryk.core.extensions.bytes.initUInt
 import maryk.core.extensions.bytes.writeBytes
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
+import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.foundationdb.KeyValue
+import maryk.foundationdb.async.CloseableAsyncIterator
 
 internal val transactionRevisionMetadataSuffix = "transaction/revision".encodeToByteArray()
 
@@ -30,9 +33,11 @@ private fun decodeModelIdFromKey(key: ByteArray, prefixSize: Int): UInt {
 
 internal fun ensureModelNameMapping(
     tr: Transaction,
-    metadataKey: ByteArray,
+    metadataPrefix: ByteArray,
+    modelId: UInt,
     modelName: String,
 ) {
+    val metadataKey = packKey(metadataPrefix, modelId.toMetadataBytes())
     val existing = tr.get(metadataKey).awaitResult()
     if (existing != null) {
         val storedName = existing.decodeToString()
@@ -41,21 +46,48 @@ internal fun ensureModelNameMapping(
         }
         return
     }
-    tr.set(metadataKey, modelName.encodeToByteArray())
+    ensureModelNameMappings(tr, metadataPrefix, mapOf(modelId to modelName))
+}
+
+/** Reserve both directions atomically, before opening hooks can write under a new ID. */
+internal fun ensureModelNameMappings(tr: Transaction, metadataPrefix: ByteArray, names: Map<UInt, String>) {
+    for ((id, name) in missingModelNameMappings(tr.readStoredModelNames(metadataPrefix), names)) {
+        tr.set(packKey(metadataPrefix, id.toMetadataBytes()), name.encodeToByteArray())
+    }
+}
+
+internal fun missingModelNameMappings(stored: Map<UInt, String>, names: Map<UInt, String>): Map<UInt, String> {
+    val idsByName = stored.entries.associate { (id, name) -> name to id }
+    val missing = mutableMapOf<UInt, String>()
+    for ((id, name) in names) {
+        val existingName = stored[id]
+        if (existingName == name) continue
+        if (existingName != null) throw StorageException("Model id $id is stored as $existingName but configured as $name")
+        val existingId = idsByName[name]
+        if (existingId != null) throw StorageException("Model $name is stored with id $existingId but configured with id $id")
+        missing[id] = name
+    }
+    return missing
 }
 
 internal fun readStoredModelNames(
     tc: TransactionContext,
     metadataPrefix: ByteArray,
-): Map<UInt, String> = tc.run { tr ->
+): Map<UInt, String> = tc.run { it.readStoredModelNames(metadataPrefix) }
+
+private fun Transaction.readStoredModelNames(metadataPrefix: ByteArray): Map<UInt, String> {
     val stored = mutableMapOf<UInt, String>()
     val range = Range.startsWith(metadataPrefix)
-    val iterator = tr.getRange(range).iterator()
-    while (iterator.hasNext()) {
-        val kv = iterator.nextBlocking()
-        // The existing transaction coordinator shares this subspace with the ID map.
-        if (kv.key.contentEquals(metadataPrefix + transactionRevisionMetadataSuffix)) continue
-        stored[decodeModelIdFromKey(kv.key, metadataPrefix.size)] = kv.value.decodeToString()
+    val iterator = getRange(range).iterator()
+    try {
+        while (iterator.hasNext()) {
+            val kv = iterator.nextBlocking()
+            // The existing transaction coordinator shares this subspace with the ID map.
+            if (kv.key.contentEquals(metadataPrefix + transactionRevisionMetadataSuffix)) continue
+            stored[decodeModelIdFromKey(kv.key, metadataPrefix.size)] = kv.value.decodeToString()
+        }
+    } finally {
+        if (iterator is CloseableAsyncIterator<KeyValue>) iterator.close() else iterator.cancel()
     }
-    stored
+    return stored
 }

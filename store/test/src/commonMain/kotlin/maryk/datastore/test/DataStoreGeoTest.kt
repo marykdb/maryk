@@ -6,6 +6,7 @@ import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.GeoPoint
 import maryk.core.properties.types.Key
+import maryk.core.properties.types.distanceTo
 import maryk.core.query.filters.And
 import maryk.core.query.filters.GeoWithinBox
 import maryk.core.query.filters.GeoWithinPolygon
@@ -14,6 +15,7 @@ import maryk.core.query.filters.IsFilter
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.statuses.AddSuccess
@@ -27,6 +29,31 @@ object GeoLocation : RootDataModel<GeoLocation>(
 ) {
     val name by string(index = 1u)
     val location by geoPoint(index = 2u)
+}
+
+suspend fun assertGeoRadiusCandidateCoverage(store: IsDataStore) {
+    val split = GeoPoint(-86.8359375, 0.0)
+    val crossing = GeoPoint(10.0, 179.9999)
+    val polar = GeoPoint(89.999, 179.8)
+    val points = listOf(
+        split, GeoPoint(split.latitude - 0.0000001, 0.0),
+        crossing, GeoPoint(10.0, -179.9999), GeoPoint(10.0, 179.9),
+        polar, GeoPoint(90.0, 0.0), GeoPoint(89.999, 0.0), GeoPoint(89.0, 0.0),
+    )
+    val rowKeys = store.execute(GeoLocation.add(*points.mapIndexed { index, point ->
+        GeoLocation.create {
+            name with index.toString()
+            location with point
+        }
+    }.toTypedArray())).statuses.map { assertIs<AddSuccess<GeoLocation>>(it).key }
+    val primary = store.execute(GeoLocation.get(*rowKeys.toTypedArray())).values
+    assertEquals(points.size, primary.size)
+    for ((center, radius) in listOf(split to 0.0, crossing to 100.0, polar to 1_000.0)) {
+        val reference = primary.filter { row -> center.distanceTo(row.values { location }!!) <= radius }.map { it.key }.toSet()
+        val response = store.execute(GeoLocation.scan(where = GeoWithinRadius(GeoLocation.location.ref(), center, radius)))
+        assertIs<FetchByIndexScan>(response.dataFetchType)
+        assertEquals(reference, response.values.map { it.key }.toSet(), "radius $radius at $center")
+    }
 }
 
 class DataStoreGeoTest(

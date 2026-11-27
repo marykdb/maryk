@@ -37,6 +37,19 @@ class ScanUpdatesRequestTest {
     }
 
     @Test
+    fun orderedKeysAndMembershipDoNotFollowCallerMutations() {
+        val first = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize))
+        val second = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 1 })
+        val input = mutableListOf(first)
+        val request = SimpleMarykModel.scanUpdates(orderedKeys = input)
+        assertEquals(setOf(first), request.orderedKeysSet)
+
+        input[0] = second
+        assertEquals(listOf(first), request.orderedKeys)
+        assertEquals(setOf(first), request.orderedKeysSet)
+    }
+
+    @Test
     fun cacheOrderedKeyMembershipForMaximumRequestSize() {
         val keys: List<Key<SimpleMarykModel>> = List(MAX_SCAN_LIMIT.toInt()) { index ->
             SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize) { byteIndex ->

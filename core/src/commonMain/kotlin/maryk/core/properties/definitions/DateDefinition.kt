@@ -16,7 +16,10 @@ import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
+import maryk.core.properties.exceptions.OutOfRangeException
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.localDateFromByteReader
+import maryk.core.properties.types.storageEpochDays
 import maryk.core.properties.types.writeBytes
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
@@ -62,7 +65,7 @@ data class DateDefinition(
     ): LocalDate =
         LocalDate.fromEpochDays(initIntByVar(reader).decodeZigZag())
 
-    override fun calculateTransportByteLength(value: LocalDate) = value.toEpochDays().encodeZigZag().calculateVarByteLength()
+    override fun calculateTransportByteLength(value: LocalDate) = value.storageEpochDays().encodeZigZag().calculateVarByteLength()
 
     override fun writeTransportBytes(
         value: LocalDate,
@@ -70,8 +73,19 @@ data class DateDefinition(
         writer: (byte: Byte) -> Unit,
         context: IsPropertyContext?
     ) {
-        val epochDay = value.toEpochDays()
-        epochDay.encodeZigZag().writeVarBytes(writer)
+        value.storageEpochDays().encodeZigZag().writeVarBytes(writer)
+    }
+
+    override fun validateWithRef(
+        previousValue: LocalDate?,
+        newValue: LocalDate?,
+        refGetter: () -> IsPropertyReference<LocalDate, IsPropertyDefinition<LocalDate>, *>?
+    ) {
+        super<IsComparableDefinition>.validateWithRef(previousValue, newValue, refGetter)
+        val days = newValue?.toEpochDays() ?: return
+        if (days != days.toInt().toLong()) {
+            throw OutOfRangeException(refGetter(), "$days epoch days", Int.MIN_VALUE.toString(), Int.MAX_VALUE.toString())
+        }
     }
 
     override fun fromString(string: String) = try {

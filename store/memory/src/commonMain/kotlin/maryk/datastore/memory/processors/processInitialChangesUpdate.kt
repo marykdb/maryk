@@ -6,7 +6,6 @@ import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.responses.AddOrChangeResponse
 import maryk.core.query.responses.UpdateResponse
-import maryk.core.query.responses.statuses.IsAddOrChangeResponseStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.InitialChangesUpdate
@@ -14,6 +13,7 @@ import maryk.core.query.responses.updates.ProcessResponse
 import maryk.datastore.memory.IsStoreFetcher
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.normalizeReplicationChanges
+import maryk.datastore.shared.replayInVersionOrder
 import maryk.datastore.shared.fromReplicationChanges
 import maryk.datastore.shared.updates.FlowUpdateEmitter
 
@@ -30,44 +30,40 @@ internal suspend fun <DM : IsRootDataModel> processInitialChangesUpdate(
 
     val update = storeAction.request.update as InitialChangesUpdate<DM>
 
-    val changeStatuses = mutableListOf<IsAddOrChangeResponseStatus<DM>>()
-    for (change in update.changes) {
-        for (versionedChange in change.changes) {
-            val changes = normalizeReplicationChanges(versionedChange.changes)
-            val version = HLC(versionedChange.version)
-            val lastAppliedVersion = dataStore.lastAppliedVersion(change.key.bytes)
-            if (lastAppliedVersion != null && version <= lastAppliedVersion) {
-                changeStatuses += if (changes.contains(ObjectCreate)) {
-                    AddSuccess(change.key, lastAppliedVersion.timestamp, emptyList())
-                } else {
-                    ChangeSuccess(lastAppliedVersion.timestamp, emptyList())
-                }
-                continue
-            }
-            if (changes.contains(ObjectCreate)) {
-                val addedValues = dataModel.fromReplicationChanges(null, changes)
-
-                changeStatuses += processAdd(
-                    dataStore,
-                    dataModel = dataModel,
-                    key = change.key,
-                    version = version,
-                    objectToAdd = addedValues,
-                    isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
-                    updateSharedFlow = updateSharedFlow
-                )
+    val changeStatuses = update.replayInVersionOrder { key, versionedChange ->
+        val changes = normalizeReplicationChanges(versionedChange.changes)
+        val version = HLC(versionedChange.version)
+        val lastAppliedVersion = dataStore.lastAppliedVersion(key.bytes)
+        if (lastAppliedVersion != null && version <= lastAppliedVersion) {
+            return@replayInVersionOrder if (changes.contains(ObjectCreate)) {
+                AddSuccess(key, lastAppliedVersion.timestamp, emptyList())
             } else {
-                changeStatuses += processChange(
-                    dataStore,
-                    dataModel,
-                    change.key,
-                    null,
-                    changes,
-                    version,
-                    updateSharedFlow,
-                    advanceVersionOnNoOp = true,
-                )
+                ChangeSuccess(lastAppliedVersion.timestamp, emptyList())
             }
+        }
+        if (changes.contains(ObjectCreate)) {
+            val addedValues = dataModel.fromReplicationChanges(null, changes)
+
+            processAdd(
+                dataStore,
+                dataModel = dataModel,
+                key = key,
+                version = version,
+                objectToAdd = addedValues,
+                isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
+                updateSharedFlow = updateSharedFlow
+            )
+        } else {
+            processChange(
+                dataStore,
+                dataModel,
+                key,
+                null,
+                changes,
+                version,
+                updateSharedFlow,
+                advanceVersionOnNoOp = true,
+            )
         }
     }
 

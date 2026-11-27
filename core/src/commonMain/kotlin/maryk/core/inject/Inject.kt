@@ -1,6 +1,7 @@
 package maryk.core.inject
 
 import maryk.core.exceptions.ContextNotFoundException
+import maryk.core.exceptions.RequestException
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
@@ -34,10 +35,14 @@ data class Inject<T : Any, D : IsPropertyDefinition<T>>(
         val result = context.retrieveResult(collectionName)
             ?: throw InjectException(this.collectionName)
 
-        @Suppress("UNCHECKED_CAST")
-        return propertyReference?.let {
-            result[propertyReference]
-        } ?: result as T?
+        val path = propertyReference
+        if (path == null) {
+            @Suppress("UNCHECKED_CAST")
+            return result as T
+        }
+        return result[path] ?: throw RequestException(
+            "Collection '$collectionName' has no value at '${path.completeName}'"
+        )
     }
 
     internal companion object : ContextualDataModel<AnyInject, Companion, RequestContext, InjectionContext>(

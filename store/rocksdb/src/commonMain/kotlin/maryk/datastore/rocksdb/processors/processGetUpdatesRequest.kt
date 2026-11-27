@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Key
@@ -10,8 +11,11 @@ import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
@@ -20,13 +24,14 @@ import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
-import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
+import maryk.datastore.shared.findHardDeleteRevisions
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.updates.appendPointOpening
 import maryk.datastore.shared.checkToVersion
-import maryk.lib.recyclableByteArray
-import maryk.rocksdb.ReadOptions
 
 internal typealias GetUpdatesStoreAction<DM> = StoreAction<DM, GetUpdatesRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyGetUpdatesStoreAction = GetUpdatesStoreAction<IsRootDataModel>
@@ -47,21 +52,21 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
     val expectedSize = getRequest.keys.size.coerceAtLeast(4)
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
+    val viewRows = ArrayList<ValuesWithMetaData<DM>>(expectedSize)
     var lastResponseVersion = 0uL
     var insertionIndex = -1
 
     DBAccessor(this).use { dbAccessor ->
         val dbIndex = this.getDataModelId(getRequest.dataModel)
         val columnFamilies = this.getColumnFamilies(dbIndex)
+        val includeHardDeletes = getRequest.where == null && getRequest.fromVersion > 0uL
+        val hardDeleteCandidates = mutableSetOf<Key<DM>>()
 
-        val columnToScan = if ((getRequest.toVersion != null || getRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-            columnFamilies.historic.table
-        } else columnFamilies.table
-        val currentReadIterator = dbAccessor.getIterator(sequentialReadOptions, columnToScan)
-        val historicReadIterator = (columnFamilies as? HistoricTableColumnFamilies)?.let {
-            if (columnToScan === it.historic.table) null else dbAccessor.getIterator(sequentialReadOptions, it.historic.table)
-        }
-        currentReadIterator.use { currentIterator ->
+        val readHistory = !storeAction.isFlowSnapshotRead && (getRequest.toVersion != null || getRequest.maxVersions > 1u)
+        dbAccessor.getIterator(sequentialReadOptions, columnFamilies.table).use { currentIterator ->
+            val historicReadIterator = (columnFamilies as? HistoricTableColumnFamilies)
+                ?.takeIf { !storeAction.isFlowSnapshotRead || getRequest.toVersion != null }
+                ?.let { dbAccessor.getIterator(sequentialReadOptions, it.historic.table) }
             historicReadIterator.use { historicIterator ->
                 val historicalReader = getRequest.toVersion?.let { toVersion ->
                     (columnFamilies as? HistoricTableColumnFamilies)?.let {
@@ -76,19 +81,23 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                         getRequest.toVersion,
                         reader
                     )
-                    val objectIterator = if ((getRequest.toVersion != null || getRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-                        historicIterator ?: currentIterator
+                    val objectIterator = if (readHistory && columnFamilies is HistoricTableColumnFamilies) {
+                        requireNotNull(historicIterator)
                     } else {
                         currentIterator
                     }
-                    keyWalk@ for (key in getRequest.keys) {
-                        readCreationVersion(
+                    keyWalk@ for (key in getRequest.keys.distinct()) {
+                        val creation = readCreationVersion(
                             dbAccessor,
                             columnFamilies,
                             defaultReadOptions,
                             key.bytes,
                             getRequest.toVersion
-                        )?.let { creationVersion ->
+                        )
+                        if (includeHardDeletes && (creation == null || creation > getRequest.fromVersion)) {
+                            hardDeleteCandidates += key
+                        }
+                        creation?.let { creationVersion ->
                                 if (getRequest.shouldBeFiltered(
                                         dbAccessor,
                                         columnFamilies,
@@ -105,16 +114,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                                     continue@keyWalk
                                 }
 
-                                val latestKey = key.bytes + LAST_VERSION_INDICATOR
-                                val latestLength = dbAccessor.get(columnFamilies.table, defaultReadOptions, latestKey, recyclableByteArray)
-                                val lastVersion = recyclableByteArray.readVersionBytesIfExact(latestLength)
-                                    ?: getRequest.toVersion
-                                    ?: continue@keyWalk
-
                                 insertionIndex++
 
                                 matchingKeys.add(key)
-                                lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
 
                                 val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                                     cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -123,12 +125,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                                 fun getSingleValues(version: ULong?) =
                                     run {
                                         val readVersion = version.takeIf { columnFamilies is HistoricTableColumnFamilies }
-                                        val deepIterator =
-                                            if ((version != null || getRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
-                                                historicIterator ?: currentIterator
-                                            } else {
-                                                currentIterator
-                                            }
+                                        val deepIterator = if (readVersion == null) {
+                                            currentIterator
+                                        } else {
+                                            requireNotNull(historicIterator)
+                                        }
                                         getRequest.dataModel.readTransactionIntoValuesWithMetaData(
                                             deepIterator,
                                             this,
@@ -138,15 +139,19 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                                             getRequest.select,
                                             readVersion,
                                             cacheReader
-                                        )?.withSoftDeleteState(
-                                            dbAccessor = dbAccessor,
-                                            columnFamilies = columnFamilies,
-                                            readOptions = defaultReadOptions,
-                                            key = key.bytes,
-                                            toVersion = readVersion,
-                                            reader = reader.takeIf { readVersion == getRequest.toVersion }
-                                        )
+                                        )?.let { values ->
+                                            if (readVersion == null) values
+                                            else values.withHistoricalSoftDelete(
+                                                softDeleteCache.getHistoricalState(key.bytes, readVersion)
+                                            )
+                                        }
                                     }
+
+                                val snapshot = getSingleValues(getRequest.toVersion)
+                                    ?: throw StorageException("Missing primary record $key during point update read")
+                                viewRows += snapshot
+                                lastResponseVersion = maxOf(lastResponseVersion, snapshot.lastVersion)
+                                if (storeAction.isFlowSnapshotRead) continue@keyWalk
 
                                 val objectChange = getRequest.dataModel.readTransactionIntoObjectChanges(
                                     objectIterator,
@@ -207,12 +212,29 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                 }
             }
         }
+        val deletions = findHardDeleteRevisions(
+            hardDeleteCandidates, getRequest.fromVersion, getRequest.toVersion,
+            readLatest = { key -> dbAccessor.readPointHardDelete(columnFamilies, sequentialReadOptions, key.bytes) },
+            visitHistory = { visit ->
+                dbAccessor.visitHardDeleteHistory(getRequest, columnFamilies, sequentialReadOptions, visit = visit)
+            },
+            visitRetainedHistory = if (columnFamilies.updateHistory == null) { visit ->
+                dbAccessor.visitHardDeleteHistory(
+                    getRequest, columnFamilies, sequentialReadOptions, retainedIndex = true, visit = visit,
+                )
+            } else null,
+        )
+        for ((key, version) in deletions) {
+            updates += RemovalUpdate(key, version, HardDelete)
+            lastResponseVersion = maxOf(lastResponseVersion, version)
+        }
     }
 
     // Sort all updates on version, they are before sorted on data object order and then version
-    updates.sortBy { it.version }
+    updates.sortChronologicalUpdates()
 
-    lastResponseVersion = minOf(getRequest.toVersion ?: ULong.MAX_VALUE, lastResponseVersion)
+    lastResponseVersion = getRequest.responseCheckpoint(lastResponseVersion)
+    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, lastResponseVersion)
 
     updates.add(0,
         OrderedKeysUpdate(
@@ -226,32 +248,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
             dataModel = getRequest.dataModel,
             updates = updates,
             dataFetchType = FetchByKey,
+            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(lastResponseVersion, viewRows),
         )
     )
 }
 
 private fun GetUpdatesRequest<*>.needsSoftDeleteFallback() =
     toVersion != null || maxVersions > 1u || !filterSoftDeleted
-
-private fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.withSoftDeleteState(
-    dbAccessor: DBAccessor,
-    columnFamilies: TableColumnFamilies,
-    readOptions: ReadOptions,
-    key: ByteArray,
-    toVersion: ULong?,
-    reader: HistoricalTableReader?
-): ValuesWithMetaData<DM> {
-    if (toVersion == null) {
-        return this
-    }
-
-    val deleted = isSoftDeleted(
-        dbAccessor = dbAccessor,
-        columnFamilies = columnFamilies,
-        readOptions = readOptions,
-        toVersion = toVersion,
-        key = key,
-        historicalTableReader = reader
-    )
-    return if (isDeleted == deleted) this else copy(isDeleted = deleted)
-}

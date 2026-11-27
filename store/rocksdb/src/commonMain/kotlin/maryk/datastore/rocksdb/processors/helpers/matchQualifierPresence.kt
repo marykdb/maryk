@@ -32,7 +32,11 @@ internal fun DBAccessor.matchQualifierPresence(
         }
         if (referenced == null) {
             var index = 0
-            val actualReference = if (reference is SimpleTypedValueReference<*, *, *>) reference else
+            val localReference = when (qualifierMatcher) {
+                is QualifierExactMatcher -> qualifierMatcher.reference
+                is QualifierFuzzyMatcher -> qualifierMatcher.reference
+            }
+            val actualReference = if (localReference is SimpleTypedValueReference<*, *, *>) localReference else
                 dataStore.dataModelsById.getValue(columnFamilies.modelId).getPropertyReferenceByStorageBytes(qualifierBytes.size, { qualifierBytes[index++] })
             if (!hasActiveStoredType(columnFamilies, readOptions, key, actualReference, toVersion, if (reuseReader) historicalReader else null)) return false
             return getValue(columnFamilies, readOptions, toVersion, qualifier, if (reuseReader) historicalReader else null, decryptValue = false) { bytes, offset, length ->

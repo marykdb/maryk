@@ -2,19 +2,28 @@ package maryk.datastore.shared
 
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.ListDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
+import maryk.core.properties.references.AnyPropertyReference
+import maryk.core.properties.references.IsPropertyReferenceWithParent
 import maryk.core.properties.types.Bytes
+import maryk.core.properties.types.Key
 import maryk.core.protobuf.WriteCache
 import maryk.core.protobuf.LengthOnlyWriteCache
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.IncMapAddition
+import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.changes.SetChange
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.InitialChangesUpdate
 
@@ -80,6 +89,7 @@ internal data class RestoreEvent(
     val ordinal: ULong,
     val record: DataObjectVersionedChange<IsRootDataModel>,
     val serializedRecordBytes: Int,
+    val allocations: HistoryRestoreAllocation?,
 ) : Comparable<RestoreEvent> {
     val version get() = record.changes.single().version
     override fun compareTo(other: RestoreEvent): Int =
@@ -91,30 +101,102 @@ internal class StagedBackupReader(
     private val codec: RestoreCodec,
     private val options: DataStoreRestoreOptions,
 ) {
-    private val records = mutableListOf<Pair<String, ByteArray>>()
+    private data class StagedRecord(val modelName: String, val bytes: ByteArray, val allocations: HistoryBackupAllocations)
+
+    private val records = mutableListOf<StagedRecord>()
     private var bytes = 0
     private val identities = mutableSetOf<Pair<String, Bytes>>()
+    private val compatibleDefinitions = mutableMapOf<String, MutableMap<UInt, IsPropertyDefinition<*>>>()
 
-    fun add(modelName: String, record: DataObjectVersionedChange<IsRootDataModel>) {
+    fun add(
+        model: IsRootDataModel,
+        record: DataObjectVersionedChange<IsRootDataModel>,
+        allocations: HistoryBackupAllocations,
+        snapshotVersion: ULong,
+    ) {
+        val modelName = model.Meta.name
         if (records.size >= options.maxStagedRecords) {
             throw RequestException("Backup exceeds restore staging record limit; increase maxStagedRecords")
         }
-        if (!identities.add(modelName to Bytes(record.key.bytes.copyOf()))) {
+        if (!identities.add(modelName to record.key)) {
             throw RequestException("Backup contains duplicate record identities")
         }
+        fun validateReference(reference: AnyPropertyReference) {
+            var root = reference
+            while (root is IsPropertyReferenceWithParent<*, *, *, *>) {
+                root = root.parentReference ?: break
+            }
+            if (root !is IsPropertyReferenceForValues<*, *, *, *>) return
+            val source = root.propertyDefinition.definition
+            // The strict decoder reports references missing from the target.
+            val target = model[root.index]?.definition ?: return
+            if (source === target) return
+            val accepted = compatibleDefinitions.getOrPut(modelName) { mutableMapOf() }
+            if (accepted[root.index] !== source) {
+                if (!target.compatibleWith(source)) {
+                    throw RequestException("History backup uses an incompatible definition for `$modelName`")
+                }
+                accepted[root.index] = source
+            }
+        }
+        for (version in record.changes) {
+            validateReplicationChangeList(version.changes)
+            for (change in version.changes) when (change) {
+                is Change -> change.referenceValuePairs.forEach { validateReference(it.reference) }
+                is ListChange -> change.listValueChanges.forEach { validateReference(it.reference) }
+                is SetChange -> change.setValueChanges.forEach { validateReference(it.reference) }
+                is IncMapChange -> change.valueChanges.forEach { validateReference(it.reference) }
+                is IncMapAddition -> change.additions.forEach { validateReference(it.reference) }
+                else -> Unit
+            }
+        }
+        val ownedAllocations = if (allocations.isEmpty()) emptyMap() else stageAllocations(model, record, allocations, snapshotVersion)
         val encoded = codec.encode(modelName, record, options.maxStagedBytes - bytes)
-        records += modelName to encoded
+        records += StagedRecord(modelName, encoded, ownedAllocations)
         bytes += encoded.size
+    }
+
+    /** Merge checks must inspect the owned bytes that will be replayed. */
+    fun snapshotLastChunk(modelName: String, recordCount: Int): DataStoreBackupChunk {
+        val allocations = mutableMapOf<Key<IsRootDataModel>, HistoryBackupAllocations>()
+        val decoded = records.takeLast(recordCount).map { staged ->
+            check(staged.modelName == modelName)
+            val record = codec.decode(modelName, staged.bytes)
+            if (staged.allocations.isNotEmpty()) allocations[record.key] = staged.allocations
+            record
+        }
+        return DataStoreBackupChunk(modelName, decoded, allocations)
+    }
+
+    private fun stageAllocations(
+        model: IsRootDataModel,
+        record: DataObjectVersionedChange<IsRootDataModel>,
+        allocations: HistoryBackupAllocations,
+        snapshotVersion: ULong,
+    ): HistoryBackupAllocations {
+        val collector = HistoryAllocationCollector(model, record.changes.first().version, snapshotVersion - 1uL, Int.MAX_VALUE.toUInt())
+        for ((version, maxima) in allocations) {
+            if (version >= snapshotVersion || maxima.isEmpty()) throw RequestException("Invalid allocation revision in history backup")
+            bytes += (8L + stateAllocationBytes(maxima)).let {
+                if (it > options.maxStagedBytes - bytes) throw RequestException("Backup allocations exceed restore staging byte limit")
+                it.toInt()
+            }
+            for ((reference, maximum) in maxima) collector.add(version, reference.bytes, maximum.bytes)
+        }
+        return collector.snapshot()
     }
 
     fun orderedEvents(): List<RestoreEvent> {
         val events = mutableListOf<RestoreEvent>()
         var ordinal = 0uL
-        for ((modelName, bytes) in records) {
+        for ((modelName, bytes, allocations) in records) {
             val record = codec.decode(modelName, bytes)
             val serializedRecordBytes = if (record.hasStableStringPayload()) bytes.size else -1
-            for (change in record.changes) {
-                events += RestoreEvent(modelName, ordinal++, record.copy(changes = listOf(change)), serializedRecordBytes)
+            val visibleChanges = record.changes.associateBy { it.version }
+            for (version in (visibleChanges.keys + allocations.keys).sorted()) {
+                val change = visibleChanges[version] ?: VersionedChanges(version, emptyList())
+                val allocation = allocations[version]?.let { HistoryRestoreAllocation(record.changes.first().version, it) }
+                events += RestoreEvent(modelName, ordinal++, record.copy(changes = listOf(change)), serializedRecordBytes, allocation)
             }
         }
         return events.sorted()

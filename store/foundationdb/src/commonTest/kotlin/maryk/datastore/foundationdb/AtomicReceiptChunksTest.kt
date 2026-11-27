@@ -75,6 +75,39 @@ class AtomicReceiptChunksTest {
     }
 
     @Test
+    fun currentChunksRejectMissingDataAndCannotPublishInvalidLengths() = runTest {
+        val name = "atomic-chunks-integrity-${Random.nextInt()}"
+        val prefix = Tuple.from(name).pack()
+        val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = listOf("maryk", name), dataModelsById = dataModelsForTests)
+        try {
+            val receipt = ByteArray(160_001) { (it % 251).toByte() }
+            store.tc.run { writeAtomicReceipt(it, prefix, "valid", receipt) }
+            assertContentEquals(receipt, store.tc.run { readAtomicReceipt(it, prefix, "valid") })
+            val middle = prefix + Tuple.from("valid", 1L).pack()
+            val original = requireNotNull(store.tc.run { it.get(middle).awaitResult() })
+            for (damaged in listOf(null, original.copyOf(original.size - 1))) {
+                store.tc.run { if (damaged == null) it.clear(middle) else it.set(middle, damaged) }
+                val failure = assertFailsWith<Exception> { store.tc.run { readAtomicReceipt(it, prefix, "valid") } }
+                assertIs<StorageException>(failure.unwrapFdb())
+            }
+            store.tc.run { it.set(middle, original) }
+            assertContentEquals(receipt, store.tc.run { readAtomicReceipt(it, prefix, "valid") })
+
+            for (invalid in listOf(byteArrayOf(), ByteArray(MAX_ATOMIC_BYTES + 64))) {
+                val failure = assertFailsWith<Exception> {
+                    store.tc.run { writeAtomicReceipt(it, prefix, "invalid", invalid) }
+                }
+                assertIs<StorageException>(failure.unwrapFdb())
+                assertNull(store.tc.run { it.get(prefix + Tuple.from("invalid").pack()).awaitResult() })
+                assertNull(store.tc.run { it.get(prefix + Tuple.from("invalid", 0L).pack()).awaitResult() })
+            }
+        } finally {
+            store.tc.run { it.clear(Range.startsWith(prefix)) }
+            store.close()
+        }
+    }
+
+    @Test
     fun abandonedNativeTransactionPublishesNeitherManifestNorChunks() = runTest {
         val name = "atomic-chunks-rollback-${Random.nextInt()}"
         val prefix = Tuple.from(name).pack()

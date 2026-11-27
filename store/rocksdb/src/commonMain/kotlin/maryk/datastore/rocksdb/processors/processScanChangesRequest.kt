@@ -96,13 +96,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanChangesRequest(
                     objectChange
                 }
                 if (updatedObjectChange != null) {
-                    objectChanges += updatedObjectChange
+                    objectChanges.add(updatedObjectChange)
                 } else if (storeAction.isFlowSnapshotRead) {
-                    objectChanges += DataObjectVersionedChange(
-                        key = key,
-                        sortingKey = sortingKey?.let(::Bytes),
-                        changes = emptyList()
-                    )
+                    objectChanges.add(DataObjectVersionedChange(key, sortingKey?.let(::Bytes), emptyList()))
+                } else {
+                    false
                 }
             }
 

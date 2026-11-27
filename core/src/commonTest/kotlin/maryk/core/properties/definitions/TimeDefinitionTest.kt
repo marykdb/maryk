@@ -4,6 +4,7 @@ import kotlinx.datetime.LocalTime
 import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
+import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.properties.WriteCacheFailer
 import maryk.core.properties.types.TimePrecision
 import maryk.lib.exceptions.ParseException
@@ -12,6 +13,7 @@ import maryk.yaml.YamlReader
 import maryk.json.JsonReader
 import kotlin.test.assertNull
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.expect
@@ -72,8 +74,24 @@ internal class TimeDefinitionTest {
     }
 
     @Test
-    fun readsBoundsWithDefaultOrReorderedPrecision() {
+    fun rejectsBoundsOutsideDeclaredPrecision() {
+        assertFailsWith<IllegalArgumentException> { TimeDefinition(minValue = LocalTime(12, 13, 14, 500_000_000)) }
+        assertFailsWith<IllegalArgumentException> { TimeDefinition(maxValue = LocalTime(12, 13, 14, 500_000_000)) }
         val bound = "12:13:14.123456789"
+        assertFailsWith<IllegalArgumentException> {
+            TimeDefinition.Model.Serializer.readJson("""{"minValue":"$bound","precision":"SECONDS"}""").toDataObject()
+        }
+        val yaml = "precision: MILLIS\nmaxValue: '$bound'\n"
+        var offset = 0
+        assertFailsWith<IllegalArgumentException> {
+            TimeDefinition.Model.Serializer.readJson(YamlReader { yaml.getOrNull(offset++) }).toDataObject()
+        }
+        val canonical = LocalTime(12, 13, 14)
+        TimeDefinition(minValue = canonical, maxValue = canonical).validateWithRef(null, LocalTime(12, 13, 14, 500_000_000)) { null }
+    }
+
+    @Test
+    fun readsBoundsWithDefaultOrReorderedPrecision() {
         val cases = listOf(
             "" to LocalTime(12, 13, 14),
             "SECONDS" to LocalTime(12, 13, 14),
@@ -82,7 +100,7 @@ internal class TimeDefinitionTest {
         )
         for ((precision, expected) in cases) {
             for (precisionFirst in listOf(true, false)) {
-                val bounds = listOf("minValue", "maxValue", "default").map { it to bound }
+                val bounds = listOf("minValue", "maxValue", "default").map { it to expected.toString() }
                 val precisionField = if (precision.isEmpty()) emptyList() else listOf("precision" to precision)
                 val fields = if (precisionFirst) precisionField + bounds else bounds + precisionField
                 val json = fields.joinToString(",", "{", "}") { (key, value) -> "\"$key\":\"$value\"" }
@@ -162,6 +180,33 @@ internal class TimeDefinitionTest {
     }
 
     @Test
+    fun timeCodecRejectsWordsOutsideOneDay() {
+        val cases = listOf(def to 86_400L, defMilli to 86_400_000L, defNano to 86_400_000_000_000L)
+        for ((definition, endOfDay) in cases) {
+            for (invalid in listOf(endOfDay, endOfDay + 1, 1L shl (definition.byteSize * 8 - 1))) {
+                val storage = ByteCollector()
+                storage.reserve(definition.byteSize)
+                for (byteIndex in definition.byteSize - 1 downTo 0) {
+                    storage.write((invalid ushr (8 * byteIndex)).toByte())
+                }
+                assertFailsWith<ParseException>("$invalid at ${definition.precision} in storage") {
+                    definition.readStorageBytes(storage.size, storage::read)
+                }
+                val transport = buildList { invalid.writeVarBytes(::add) }
+                var offset = 0
+                assertFailsWith<ParseException>("$invalid at ${definition.precision} in transport") {
+                    definition.readTransportBytes(transport.size, { transport[offset++] })
+                }
+            }
+            val transport = buildList { (endOfDay - 1).writeVarBytes(::add) }
+            var offset = 0
+            val decoded = definition.readTransportBytes(transport.size, { transport[offset++] })
+            val nanosPerUnit = 86_400_000_000_000L / endOfDay
+            assertEquals(86_400_000_000_000L - nanosPerUnit, decoded.toNanosecondOfDay())
+        }
+    }
+
+    @Test
     fun convertSecondsPrecisionValuesToTransportBytesAndBack() {
         val bc = ByteCollector()
         val cacheFailer = WriteCacheFailer()
@@ -192,10 +237,10 @@ internal class TimeDefinitionTest {
         val bc = ByteCollector()
         val cacheFailer = WriteCacheFailer()
 
-        for (time in timesToTestMillis) {
-            bc.reserve(defMilli.calculateTransportByteLength(time, cacheFailer))
-            defMilli.writeTransportBytes(time, cacheFailer, bc::write)
-            expect(time) { defMilli.readTransportBytes(bc.size, bc::read) }
+        for (time in timesToTestNanos) {
+            bc.reserve(defNano.calculateTransportByteLength(time, cacheFailer))
+            defNano.writeTransportBytes(time, cacheFailer, bc::write)
+            expect(time) { defNano.readTransportBytes(bc.size, bc::read) }
             bc.reset()
         }
     }

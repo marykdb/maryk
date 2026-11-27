@@ -44,6 +44,11 @@ internal data class RemoteStoreInfo(
     val supportsVersionedRestore: Boolean = false,
     val valueStorageFormat: UInt = 1u,
     val supportsStateBackup: Boolean = false,
+    val supportsHistoryAllocations: Boolean = false,
+    val supportsHistoryBackupCoverage: Boolean = false,
+    val supportsRestoreTargetAbsence: Boolean = false,
+    val supportsRestoreTargetEmptiness: Boolean = false,
+    val supportsRestoreTargetCreation: Boolean = false,
 ) {
     init {
         require(!supportsAtomicRequests || atomicCapabilities != null) { "Atomic support requires capability metadata" }
@@ -104,6 +109,31 @@ internal data class RemoteStoreInfo(
             toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
         )
 
+        val supportsHistoryAllocations by boolean(
+            14u, RemoteStoreInfo::supportsHistoryAllocations, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
+        val supportsHistoryBackupCoverage by boolean(
+            15u, RemoteStoreInfo::supportsHistoryBackupCoverage, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
+        val supportsRestoreTargetAbsence by boolean(
+            16u, RemoteStoreInfo::supportsRestoreTargetAbsence, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
+        val supportsRestoreTargetEmptiness by boolean(
+            17u, RemoteStoreInfo::supportsRestoreTargetEmptiness, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
+        val supportsRestoreTargetCreation by boolean(
+            18u, RemoteStoreInfo::supportsRestoreTargetCreation, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
         override fun invoke(values: ObjectValues<RemoteStoreInfo, IsObjectDataModel<RemoteStoreInfo>>) = RemoteStoreInfo(
             definitions = values(definitions.index),
             modelIds = values(modelIds.index),
@@ -118,6 +148,11 @@ internal data class RemoteStoreInfo(
             supportsVersionedRestore = values(supportsVersionedRestore.index),
             valueStorageFormat = values(valueStorageFormat.index),
             supportsStateBackup = values(supportsStateBackup.index),
+            supportsHistoryAllocations = values(supportsHistoryAllocations.index),
+            supportsHistoryBackupCoverage = values(supportsHistoryBackupCoverage.index),
+            supportsRestoreTargetAbsence = values(supportsRestoreTargetAbsence.index),
+            supportsRestoreTargetEmptiness = values(supportsRestoreTargetEmptiness.index),
+            supportsRestoreTargetCreation = values(supportsRestoreTargetCreation.index),
         )
     }
 }

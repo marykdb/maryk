@@ -15,6 +15,7 @@ fun Throwable.rethrowIfFatal() {
 
 /** Returns true for malformed persisted data which callers may skip and continue past. */
 fun Throwable.isSkippableDataError() = when (this) {
+    is InvalidSoftDeleteFlag -> false
     is ParseException,
     is StorageException,
     is IllegalArgumentException,

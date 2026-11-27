@@ -51,7 +51,7 @@ private object RetainedEncryptedUpgradeModel : RootDataModel<RetainedEncryptedUp
     val secret by string(2u, sensitive = true, unique = true)
 }
 
-private object EmptyEncryptedUpgradeModel : RootDataModel<EmptyEncryptedUpgradeModel>() {
+internal object EmptyEncryptedUpgradeModel : RootDataModel<EmptyEncryptedUpgradeModel>() {
     val packed by valueObject(1u, dataModel = FloatingStorageValue)
     val secret by string(2u, sensitive = true)
 }
@@ -213,7 +213,13 @@ class StorageFormatUpgradeTest {
     @Test
     fun upgradesReleasedValuesAndIndexesOnce() = runTest {
         installIndexedDbForTests()
-        val database = "maryk-storage-upgrade-${Random.nextInt()}"
+        verifyReleasedValuesAndIndexes("maryk-storage-upgrade-${Random.nextInt()}")
+    }
+
+    internal suspend fun verifyReleasedValuesAndIndexes(
+        database: String,
+        beforeConversion: ((StorageUpgradeFixture) -> Unit)? = null,
+    ) {
         val provider = AesGcmHmacSha256EncryptionProvider(ByteArray(32) { it.toByte() }, ByteArray(32) { (it + 32).toByte() })
         suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to StorageUpgradeRecord, 3u to EmptyEncryptedUpgradeModel),
             keepAllVersions = true, keepUpdateHistoryIndex = true, fieldEncryptionProvider = provider)
@@ -284,6 +290,7 @@ class StorageFormatUpgradeTest {
             }
             store.byteStore.delete("meta", StorageFormatMetadataKey)
             store.close()
+            beforeConversion?.invoke(fixture)
             store = IndexedDbDataStore.open(database, mapOf(2u to SimpleMarykModel), keepAllVersions = true, keepUpdateHistoryIndex = true)
             store.close()
             store = open()

@@ -17,8 +17,10 @@ import maryk.core.values.MutableValueItems
 import maryk.core.query.ValuesWithMetaData
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataRecordHistoricValues
+import maryk.datastore.memory.records.DataRecordNode
 import maryk.datastore.memory.records.DataRecordValue
 import maryk.datastore.memory.records.DeletedValue
+import maryk.datastore.memory.records.IsDataRecordValue
 import maryk.datastore.memory.records.lastVersionIndex
 
 /**
@@ -38,7 +40,7 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
         return readSimpleRootValues(select, record)
     }
     var valueIndex = -1
-    var maxVersion = if (select == null && toVersion == null) record.lastVersion else record.firstVersion
+    var maxVersion = if (toVersion == null) record.lastVersion else record.historicalVersionAt(toVersion)
 
     val values = if (select != null && select.properties.isEmpty()) {
         // Don't read the values if no values are selected
@@ -72,38 +74,14 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
             },
             select = select,
             processValue = { _, _ ->
-                when (val node = record.values[valueIndex]) {
-                    is DataRecordValue<*> -> {
-                        // Only add if below expected version
-                        if (toVersion == null || node.version <= toVersion) {
-                            if (node.version > maxVersion) {
-                                maxVersion = node.version
-                            }
-                            node.value
-                        } else null // Signal that at this moment the value does not exist
-                    }
-                    is DataRecordHistoricValues<*> -> {
-                        val historyIndex = if (toVersion == null) node.history.lastIndex
-                            else node.history.lastVersionIndex(toVersion) { it.version }
-                        when (val latest = node.history.getOrNull(historyIndex)) {
-                            null -> null // skip because not a value
-                            is DataRecordValue<*> -> {
-                                if (latest.version > maxVersion) {
-                                    maxVersion = latest.version
-                                }
-                                latest.value
-                            }
-                            is DeletedValue<*> -> {
-                                if (latest.version > maxVersion) maxVersion = latest.version
-                                null
-                            }
-                            else -> throw TypeException("Unknown value type")
-                        }
-                    }
-                    is DeletedValue<*> -> {
-                        if ((toVersion == null || node.version <= toVersion) && node.version > maxVersion) maxVersion = node.version
-                        null
-                    }
+                val latest = record.values[valueIndex].visibleValue(toVersion)
+                if (toVersion == null && latest != null && latest.version > maxVersion) {
+                    maxVersion = latest.version
+                }
+                when (latest) {
+                    is DataRecordValue<*> -> latest.value
+                    is DeletedValue<*>, null -> null
+                    else -> throw TypeException("Unknown value type")
                 }
             }
         )
@@ -119,12 +97,29 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
     )
 }
 
+/** Historical revisions include unselected cells and replay revisions with no changed cells. */
+internal fun DataRecord<*>.historicalVersionAt(cutoff: HLC): HLC {
+    var latest = firstVersion
+    for (node in values) {
+        val version = node.visibleValue(cutoff)?.version ?: continue
+        if (version > latest) latest = version
+    }
+    val replay = replayWatermarks.lastOrNull { it <= cutoff.timestamp }
+    return if (replay != null && replay > latest.timestamp) HLC(replay) else latest
+}
+
+private fun DataRecordNode.visibleValue(cutoff: HLC?): IsDataRecordValue<*>? = when (this) {
+    is DataRecordValue<*> -> takeIf { cutoff == null || version <= cutoff }
+    is DeletedValue<*> -> takeIf { cutoff == null || version <= cutoff }
+    is DataRecordHistoricValues<*> -> if (cutoff == null) history.lastOrNull()
+        else history.getOrNull(history.lastVersionIndex(cutoff) { it.version })
+}
 
 private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     select: RootPropRefGraph<DM>?,
     record: DataRecord<DM>,
 ): ValuesWithMetaData<DM> {
-    var maxVersion = if (select == null) record.lastVersion else record.firstVersion
+    var maxVersion = record.lastVersion
     // The validated scalar qualifiers below have root indices 1 through 15.
     var selectedRoots = 0
     if (select != null) for (property in select.properties) {

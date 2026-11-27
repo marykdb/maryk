@@ -2,9 +2,7 @@ package maryk.core.properties.definitions.index
 
 import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.extensions.bytes.calculateVarByteLength
-import maryk.core.extensions.bytes.calculateVarIntWithExtraInfoByteSize
 import maryk.core.extensions.bytes.writeVarBytes
-import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.models.BaseDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.TypedObjectDataModel
@@ -21,10 +19,24 @@ import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
 
 /** Stable geohash-prefix index transform for a [GeoPoint] [reference]. */
-data class GeoHash(
+data class GeoHash private constructor(
     val reference: IsIndexablePropertyReference<GeoPoint>,
-    val precisionBits: UInt = 32u,
+    val precisionBits: UInt,
+    private val useStoredCoordinates: Boolean,
 ) : IsIndexable {
+    constructor(
+        reference: IsIndexablePropertyReference<GeoPoint>,
+        precisionBits: UInt = 32u,
+    ) : this(reference, precisionBits, true)
+
+    fun copy(
+        reference: IsIndexablePropertyReference<GeoPoint> = this.reference,
+        precisionBits: UInt = this.precisionBits,
+    ): GeoHash = GeoHash(reference, precisionBits, useStoredCoordinates)
+
+    private val coordinateFormat get() = if (useStoredCoordinates) STORED_COORDINATES else INPUT_COORDINATES
+    internal val usesInputCoordinates get() = !useStoredCoordinates
+
     override val indexKeyPartType = IndexKeyPartType.GeoHash
     override val referenceStorageByteArray by lazy { Bytes(toReferenceStorageByteArray()) }
 
@@ -35,10 +47,16 @@ data class GeoHash(
     }
 
     override fun toStorageByteArrays(values: IsValuesGetter): List<ByteArray> =
-        reference.getValueOrNull(values)?.let { listOf(it.geoHashBits(precisionBits)) } ?: emptyList()
+        reference.getValueOrNull(values)?.let { listOf(encodePoint(it)) } ?: emptyList()
 
     override fun forEachStorageByteArray(values: IsValuesGetter, emit: (ByteArray) -> Unit) {
-        reference.getValueOrNull(values)?.let { emit(it.geoHashBits(precisionBits)) }
+        reference.getValueOrNull(values)?.let { emit(encodePoint(it)) }
+    }
+
+    internal fun encodePoint(point: GeoPoint): ByteArray {
+        val indexed = if (!useStoredCoordinates) point
+        else GeoPoint(point.latitudeAsInt(), point.longitudeAsInt())
+        return indexed.geoHashBits(precisionBits)
     }
 
     override fun calculateStorageByteLengthForIndex(values: IsValuesGetter, keySize: Int?): Int {
@@ -71,15 +89,16 @@ data class GeoHash(
 
     override fun calculateReferenceStorageByteLength() =
         reference.calculateReferenceStorageByteLength().let { referenceLength ->
-            referenceLength.calculateVarIntWithExtraInfoByteSize() + referenceLength + 1
+            indexReferenceHeaderSize(referenceLength, !useStoredCoordinates) + referenceLength + 1
         }
 
     override fun writeReferenceStorageBytes(writer: (Byte) -> Unit) {
-        reference.calculateReferenceStorageByteLength().writeVarIntWithExtraInfo(
-            indexKeyPartType.index.toByte(),
-            writer,
-        )
-        reference.writeReferenceStorageBytes(writer)
+        writeReferenceDescriptor(reference.calculateReferenceStorageByteLength(), reference::writeReferenceStorageBytes, writer)
+    }
+
+    internal fun writeReferenceDescriptor(referenceLength: Int, writeReference: ((Byte) -> Unit) -> Unit, writer: (Byte) -> Unit) {
+        writeIndexReferenceHeader(referenceLength, !useStoredCoordinates, writer)
+        writeReference(writer)
         writer(precisionBits.toByte())
     }
 
@@ -112,9 +131,26 @@ data class GeoHash(
             default = 32u,
         )
 
+        val coordinateFormat by number(
+            index = 3u,
+            getter = GeoHash::coordinateFormat,
+            type = UInt32,
+            minValue = INPUT_COORDINATES,
+            maxValue = STORED_COORDINATES,
+            default = INPUT_COORDINATES,
+        )
+
         override fun invoke(values: ObjectValues<GeoHash, Model>) = GeoHash(
             reference = values(1u),
             precisionBits = values(2u),
+            useStoredCoordinates = when (val format = values<UInt>(3u)) {
+                INPUT_COORDINATES -> false
+                STORED_COORDINATES -> true
+                else -> throw IllegalArgumentException("Unsupported GeoHash coordinate format $format")
+            },
         )
     }
 }
+
+private const val INPUT_COORDINATES = 1u
+private const val STORED_COORDINATES = 2u

@@ -253,8 +253,6 @@ class MigrationStateTest {
 
     @Test
     fun phaseTransitionsAndCounts() {
-        assertEquals(MigrationPhase.Expand, MigrationPhase.Expand.normalizedRuntimePhase())
-        assertEquals(MigrationPhase.Backfill, MigrationPhase.Backfill.normalizedRuntimePhase())
         assertEquals(MigrationPhase.Contract, MigrationPhase.Verify.nextRuntimePhaseOrNull())
         assertEquals(null, MigrationPhase.Contract.nextRuntimePhaseOrNull())
 

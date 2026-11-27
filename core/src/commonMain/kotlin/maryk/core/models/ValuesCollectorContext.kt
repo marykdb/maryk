@@ -13,6 +13,16 @@ object ValuesCollectorContext {
     fun push(setDefaults: Boolean): MutableValueItems = MutableValueItems().also {
         stack.add(ValuesCollectorFrame(it, setDefaults))
     }
+    internal inline fun collect(setDefaults: Boolean, block: (MutableValueItems) -> Unit): MutableValueItems {
+        val items = push(setDefaults)
+        try {
+            block(items)
+            return items
+        } finally {
+            pop()
+        }
+    }
+
     fun currentItems(): MutableValueItems? = stack.lastOrNull()?.items
     fun currentSetDefaults(): Boolean = stack.lastOrNull()?.setDefaults ?: true
     fun pop(): MutableValueItems = stack.removeAt(stack.lastIndex).items

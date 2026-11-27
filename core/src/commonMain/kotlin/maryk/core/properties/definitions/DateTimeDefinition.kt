@@ -14,7 +14,6 @@ import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.serializers.ObjectDataModelSerializer
-import maryk.core.models.migration.readsLegacyNanosDateTime
 import maryk.core.models.migration.writesReleasedTransportForFingerprint
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextualValueDefinition
@@ -25,7 +24,10 @@ import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
+import maryk.core.properties.types.localDateTimeFromEpochSeconds
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.writeBytes
+import maryk.core.protobuf.BoundedProtoBufReader
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.ProtoBuf
@@ -60,6 +62,19 @@ data class DateTimeDefinition(
     override val wireType = if (precision == TimePrecision.NANOS) LENGTH_DELIMITED else VAR_INT
     override val byteSize = DateTimeDefinition.byteSize(precision)
 
+    init {
+        require(minValue == minValue?.atPrecision(precision)) { "DateTime minimum must be representable at $precision precision" }
+        require(maxValue == maxValue?.atPrecision(precision)) { "DateTime maximum must be representable at $precision precision" }
+    }
+
+    override fun validateWithRef(
+        previousValue: LocalDateTime?,
+        newValue: LocalDateTime?,
+        refGetter: () -> IsPropertyReference<LocalDateTime, IsPropertyDefinition<LocalDateTime>, *>?,
+    ) {
+        super<IsTimeDefinition>.validateWithRef(previousValue?.atPrecision(precision), newValue?.atPrecision(precision), refGetter)
+    }
+
     override fun readStorageBytes(length: Int, reader: () -> Byte): LocalDateTime {
         if (length != byteSize) {
             throw ParseException("Invalid storage byte length for DateTime: $length != $byteSize")
@@ -77,24 +92,24 @@ data class DateTimeDefinition(
         earlierValue: LocalDateTime?
     ): LocalDateTime =
         when (this.precision) {
-            TimePrecision.SECONDS -> Instant.fromEpochSeconds(initLongByVar(reader))
-            TimePrecision.MILLIS -> Instant.fromEpochMilliseconds(initLongByVar(reader))
-            TimePrecision.NANOS -> if (length == -1 || context.readsLegacyNanosDateTime()) {
+            TimePrecision.SECONDS -> localDateTimeFromEpochSeconds(initLongByVar(reader))
+            TimePrecision.MILLIS -> Instant.fromEpochMilliseconds(initLongByVar(reader)).toLocalDateTime(UTC)
+            TimePrecision.NANOS -> if (length == -1) {
                 // A known scalar legacy field used a VAR_INT tag followed by two varints.
                 val seconds = initLongByVar(reader)
                 val nanos = initIntByVar(reader)
                 requireValidNanos(nanos)
-                Instant.fromEpochSeconds(seconds, nanos)
+                localDateTimeFromEpochSeconds(seconds, nanos)
             } else {
                 readNanosMessage(length, reader, (context as? RequestContext)?.rejectUnknownProtoBufFields == true)
             }
-        }.toLocalDateTime(UTC)
+        }
 
     override fun calculateTransportByteLength(value: LocalDateTime): Int {
         val utcValue = value.atPrecision(precision).toInstant(UTC)
         return when (this.precision) {
             TimePrecision.SECONDS -> utcValue.epochSeconds.calculateVarByteLength()
-            TimePrecision.MILLIS -> utcValue.toEpochMilliseconds().calculateVarByteLength()
+            TimePrecision.MILLIS -> utcValue.toTransportMilliseconds().calculateVarByteLength()
             TimePrecision.NANOS -> 2 + utcValue.epochSeconds.calculateVarByteLength() + utcValue.nanosecondsOfSecond.calculateVarByteLength()
         }
     }
@@ -112,7 +127,7 @@ data class DateTimeDefinition(
         val utcValue = value.atPrecision(precision).toInstant(UTC)
         when (this.precision) {
             TimePrecision.SECONDS -> utcValue.epochSeconds.writeVarBytes(writer)
-            TimePrecision.MILLIS -> utcValue.toEpochMilliseconds().writeVarBytes(writer)
+            TimePrecision.MILLIS -> utcValue.toTransportMilliseconds().writeVarBytes(writer)
             TimePrecision.NANOS -> {
                 if (!context.writesReleasedTransportForFingerprint()) ProtoBuf.writeKey(1u, VAR_INT, writer)
                 utcValue.epochSeconds.writeVarBytes(writer)
@@ -203,8 +218,8 @@ data class DateTimeDefinition(
                 final = values(final.index),
                 unique = values(unique.index),
                 precision = resolvedPrecision,
-                minValue = values<LocalDateTime?>(minValue.index)?.atPrecision(resolvedPrecision),
-                maxValue = values<LocalDateTime?>(maxValue.index)?.atPrecision(resolvedPrecision),
+                minValue = values<LocalDateTime?>(minValue.index),
+                maxValue = values<LocalDateTime?>(maxValue.index),
                 default = values<LocalDateTime?>(default.index)?.atPrecision(resolvedPrecision)
             )
         }
@@ -224,22 +239,27 @@ private fun requireValidNanos(nanos: Int) {
     if (nanos !in 0..999_999_999) throw ParseException("DateTime nanoseconds must be between 0 and 999999999")
 }
 
-private fun readNanosMessage(length: Int, reader: () -> Byte, rejectUnknownFields: Boolean): Instant {
-    if (length < 0) throw ParseException("Invalid NANOS DateTime message length")
-    var remaining = length
-    val boundedReader = {
-        if (remaining == 0) throw ParseException("NANOS DateTime exceeds its declared length")
-        remaining--
-        reader()
-    }
+private fun readNanosMessage(length: Int, reader: () -> Byte, rejectUnknownFields: Boolean): LocalDateTime {
+    val frame = BoundedProtoBufReader.create(reader, length, "NANOS DateTime exceeds its declared length")
+    val boundedReader = frame.read
     var seconds = 0L
     var nanos = 0
-    while (remaining > 0) {
+    var secondsSeen = false
+    var nanosSeen = false
+    while (frame.remaining > 0) {
         val key = ProtoBuf.readKey(boundedReader)
         when (key.tag) {
             1u, 2u -> {
                 if (key.wireType != VAR_INT) throw ParseException("Invalid NANOS DateTime field wire type")
-                if (key.tag == 1u) seconds = initLongByVar(boundedReader) else nanos = initIntByVar(boundedReader)
+                if (key.tag == 1u) {
+                    if (rejectUnknownFields && secondsSeen) throw ParseException("Duplicate NANOS DateTime seconds")
+                    seconds = initLongByVar(boundedReader)
+                    secondsSeen = true
+                } else {
+                    if (rejectUnknownFields && nanosSeen) throw ParseException("Duplicate NANOS DateTime fraction")
+                    nanos = initIntByVar(boundedReader)
+                    nanosSeen = true
+                }
             }
             else -> {
                 if (rejectUnknownFields) throw ParseException("Unknown NANOS DateTime field ${key.tag} cannot be decoded without data loss")
@@ -248,7 +268,16 @@ private fun readNanosMessage(length: Int, reader: () -> Byte, rejectUnknownField
         }
     }
     requireValidNanos(nanos)
-    return Instant.fromEpochSeconds(seconds, nanos)
+    return localDateTimeFromEpochSeconds(seconds, nanos)
+}
+
+/** The MILLIS wire value is signed 64-bit. toEpochMilliseconds saturates beyond that range. */
+private fun Instant.toTransportMilliseconds(): Long {
+    val millis = toEpochMilliseconds()
+    if ((millis == Long.MIN_VALUE || millis == Long.MAX_VALUE) && Instant.fromEpochMilliseconds(millis) != this) {
+        throw ParseException("DateTime exceeds the signed 64-bit epoch-millisecond range")
+    }
+    return millis
 }
 
 private fun LocalDateTime.atPrecision(precision: TimePrecision) = when (precision) {

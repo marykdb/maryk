@@ -99,7 +99,7 @@ data class IncMapAddition(
                             ?: throw RequestException("addedKeys need to be set on IncMapAddition")
                         if (values.size != keys.size) throw RequestException("addedValues and addedKeys need the same size")
                         for (index in keys.indices) {
-                            val value = values[index]
+                            val value = addition.reference.propertyDefinition.valueDefinition.withStoredValues(values[index])
                             map[keys[index]] = mutableValueCreator(value, preserveValues = true) ?: value
                         }
                         if (newValue == null && map.isNotEmpty()) map else null

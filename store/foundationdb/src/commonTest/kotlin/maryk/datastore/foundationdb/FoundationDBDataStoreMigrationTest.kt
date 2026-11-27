@@ -2,6 +2,7 @@
 
 package maryk.datastore.foundationdb
 
+import maryk.core.query.requests.get
 import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
@@ -17,6 +18,7 @@ import kotlinx.coroutines.withTimeout
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
@@ -37,6 +39,8 @@ import maryk.datastore.foundationdb.model.FoundationDBMigrationLeaseLostExceptio
 import maryk.datastore.foundationdb.model.FoundationDBMigrationStateStore
 import maryk.datastore.foundationdb.model.FoundationDBMigrationAuditLogStore
 import maryk.datastore.foundationdb.model.beginModelSchemaRebuild
+import maryk.datastore.foundationdb.model.modelDefinitionKey
+import maryk.datastore.foundationdb.model.modelDependentsDefinitionKey
 import maryk.datastore.foundationdb.model.modelSchemaStateKey
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
@@ -80,7 +84,95 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
+private object SeedWritingModel : RootDataModel<SeedWritingModel>(name = "SeedSchemaFence") {
+    val value by string(1u)
+}
+private object SeedIncorrectModel : RootDataModel<SeedIncorrectModel>(name = "SeedSchemaFence") {
+    val value by number(1u, type = SInt32)
+}
+
 class FoundationDBDataStoreMigrationTest {
+    @Test
+    fun missingDirectoryAndSchemaCannotBindSurvivingRecordsToAnotherSchema() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "fdb-missing-directory-and-schema", Uuid.random().toString())
+        val model = SeedWritingModel
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = mapOf(1u to model),
+        )
+        try {
+            val record = assertIs<AddSuccess<*>>(
+                store.execute(model.add(model.create { value with "ABCD" })).statuses.single()
+            )
+            val directories = store.getTableDirs(1u)
+            store.runTransaction(1u) { transaction ->
+                transaction.clear(packKey(directories.keysPrefix, record.key.bytes))
+                for (key in listOf(modelVersionKey, modelDefinitionKey, modelDependentsDefinitionKey)) {
+                    transaction.clear(packKey(directories.modelPrefix, key))
+                }
+            }
+        } finally {
+            store.close()
+        }
+        val failure = assertFailsWith<MigrationException> {
+            FoundationDBDataStore.open(
+                fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = mapOf(1u to SeedIncorrectModel),
+            ).close()
+        }
+        assertTrue(failure.message.orEmpty().contains("Recover its writing schema"))
+    }
+
+    @Test
+    fun interruptedInitialSeedRequiresItsOriginalSchema() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "fdb-initial-seed-fence", Uuid.random().toString())
+        val model = SeedWritingModel
+        val models = mapOf(1u to model)
+        val values = model.create { value with "ABCD" }
+        val key = model.key(values)
+        assertFailsWith<IllegalStateException> {
+            FoundationDBDataStore.open(
+                fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = models,
+                versionUpdateHandler = { store, _, _ ->
+                    assertIs<AddSuccess<*>>(store.execute(model.add(key to values)).statuses.single())
+                    error("Interrupted after writing the seed")
+                },
+            )
+        }
+        assertFailsWith<MigrationException> {
+            FoundationDBDataStore.open(
+                fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = mapOf(1u to SeedIncorrectModel),
+                versionUpdateHandler = { _, _, _ -> error("Incompatible hook must not run") },
+            ).close()
+        }
+        assertFailsWith<MigrationException> {
+            FoundationDBDataStore.open(fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = models).close()
+        }
+        FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = models,
+            versionUpdateHandler = { store, _, _ ->
+                assertEquals("ABCD", store.execute(model.get(key)).values.single().values { value })
+            },
+        ).close()
+        val reopened = FoundationDBDataStore.open(fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = models)
+        try {
+            assertEquals("ABCD", reopened.execute(model.get(key)).values.single().values { value })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun reopeningCannotRegisterAnExistingModelNameUnderAnotherId() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "model-id-reassignment", Uuid.random().toString())
+        FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to ModelV1)).close()
+        assertFailsWith<StorageException> {
+            FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(8u to ModelV1),
+                versionUpdateHandler = { _, _, _ -> error("Unexpected version hook") }).close()
+        }
+        val store = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to ModelV1))
+        try { assertEquals(mapOf(1u to ModelV1.Meta.name), store.readStoredModelNamesById()) }
+        finally { store.close() }
+    }
+
     @Test
     fun legacyRootOnlyRebuildTargetResumesWithoutDependents() = runTest {
         val store = FoundationDBDataStore.open(

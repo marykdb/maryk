@@ -14,11 +14,13 @@ import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
+import maryk.core.query.filters.GreaterThan
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.Not
 import maryk.core.query.filters.Or
 import maryk.core.query.filters.ValueIn
 import maryk.core.query.orders.ascending
+import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.delete
@@ -32,6 +34,7 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.shared.IsDataStore
+import maryk.lib.extensions.compare.compareTo
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
@@ -47,6 +50,65 @@ object FloatingFilterPlanRecord : RootDataModel<FloatingFilterPlanRecord>(indexe
     val values by map(7u, keyDefinition = StringDefinition(), valueDefinition = NumberDefinition(type = Float64))
     val sequence by list(8u, valueDefinition = NumberDefinition(type = Float64))
     val link by reference(9u, required = false, dataModel = { FloatingFilterPlanRecord })
+}
+
+suspend fun assertOrderedFloatingIndexBoundaries(store: IsDataStore, includeDistinctNaNPayloads: Boolean = true) {
+    val model = FloatingFilterPlanRecord
+    val orderedNumbers = listOf(
+        Double.NEGATIVE_INFINITY to Float.NEGATIVE_INFINITY,
+        -Double.MAX_VALUE to -Float.MAX_VALUE,
+        -1.0 to -1f,
+        -Double.MIN_VALUE to -Float.MIN_VALUE,
+        -0.0 to -0f,
+        0.0 to 0f,
+        Double.MIN_VALUE to Float.MIN_VALUE,
+        1.0 to 1f,
+        Double.MAX_VALUE to Float.MAX_VALUE,
+        Double.POSITIVE_INFINITY to Float.POSITIVE_INFINITY,
+    )
+    val nanValues = if (includeDistinctNaNPayloads) listOf(
+        Double.fromBits(0xfff8000000000001uL.toLong()) to Float.fromBits(0xffc00001u.toInt()),
+        Double.fromBits(0x7ff8000000000002L) to Float.fromBits(0x7fc00002),
+    ) else listOf(Double.NaN to Float.NaN)
+    val added = (orderedNumbers + nanValues).map { (doubleValue, floatValue) ->
+        assertIs<AddSuccess<FloatingFilterPlanRecord>>(store.execute(model.add(model.create {
+            double with doubleValue
+            float with floatValue
+            indexedDouble with doubleValue
+            indexedFloat with floatValue
+            members with emptySet()
+            keyed with emptyMap()
+            values with emptyMap()
+            sequence with emptyList()
+        })).statuses.single())
+    }
+    val keys = added.map { it.key }
+    val finiteAndInfinite = keys.take(orderedNumbers.size)
+    val orderedNaNs = keys.drop(orderedNumbers.size).sortedWith { a, b -> a.bytes compareTo b.bytes }
+    val expected = finiteAndInfinite + orderedNaNs
+    val doubleIndex = model.indexedDouble.ref()
+    val floatIndex = model.indexedFloat.ref()
+    for (version in listOf(null, added.last().version)) {
+        for (reference in listOf(doubleIndex, floatIndex)) {
+            val ascending = store.execute(model.scan(order = reference.ascending(), toVersion = version))
+            val descending = store.execute(model.scan(order = reference.descending(), toVersion = version))
+            assertIs<FetchByIndexScan>(ascending.dataFetchType)
+            assertIs<FetchByIndexScan>(descending.dataFetchType)
+            assertEquals(expected, ascending.values.map { it.key }, "ascending floating-point order")
+            assertEquals(expected.asReversed(), descending.values.map { it.key }, "descending floating-point order")
+        }
+        for ((filter, suffix) in listOf(
+            GreaterThan(doubleIndex with -0.0) to expected.drop(5),
+            GreaterThan(floatIndex with -0f) to expected.drop(5),
+            GreaterThan(doubleIndex with Double.POSITIVE_INFINITY) to orderedNaNs,
+            GreaterThan(floatIndex with Float.POSITIVE_INFINITY) to orderedNaNs,
+        )) {
+            val keysByFilter = store.execute(model.get(*keys.toTypedArray(), where = filter, toVersion = version)).values.map { it.key }
+            assertEquals(suffix.toSet(), keysByFilter.toSet(), "floating-point residual $filter")
+            val order = if (filter.referenceValuePairs.single().reference == doubleIndex) doubleIndex.ascending() else floatIndex.ascending()
+            assertEquals(suffix, store.execute(model.scan(where = filter, order = order, toVersion = version)).values.map { it.key }, "floating-point range $filter")
+        }
+    }
 }
 
 /** A result set must not depend on choosing a unique, secondary, primary or point-read path. */

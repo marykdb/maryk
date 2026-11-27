@@ -55,11 +55,11 @@ class RocksDBApiWorkloadTest {
                 val before = assertNotNull(store.db.get(family, context.defaultReadOptions, messageKey))
                 val changes = keys.take(200).mapIndexed { index, key -> key.change(Change(Log.ref { message } with "changed-$index")) }
                 store.execute(Log.change(*changes.toTypedArray()))
-                FlushOptions().setWaitForFlush(true).use { store.db.flush(it, store.storageUpgradeHandles) }
+                FlushOptions().setWaitForFlush(true).use { store.db.flush(it, store.columnFamilyHandles) }
                 assertTrue(store.db.tableProperties(family).isNotEmpty())
                 assertTrue(store.db.effectiveColumnFamilyOptions(family).containsKey("write_buffer_size"))
                 assertTrue(store.db.getSortedWalFiles().all { it.sizeFileBytes() >= 0 })
-                store.storageUpgradeHandles.forEach { store.db.compactRange(it) }
+                store.columnFamilyHandles.forEach { store.db.compactRange(it) }
                 assertContentEquals(before, store.db.get(family, context.defaultReadOptions, messageKey))
                 store.verifyStorageChecksums()
             }

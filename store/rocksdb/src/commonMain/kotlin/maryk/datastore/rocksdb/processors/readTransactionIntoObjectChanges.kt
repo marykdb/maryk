@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
@@ -30,9 +31,12 @@ import maryk.datastore.rocksdb.processors.helpers.historicQualifierRetriever
 import maryk.datastore.rocksdb.processors.helpers.isHistoricDeleteMarker
 import maryk.datastore.rocksdb.processors.helpers.nonHistoricQualifierRetriever
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
+import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.rocksdb.ReadOptions
 import maryk.datastore.shared.readStoredValue
 import maryk.datastore.shared.readStoredCount
+import maryk.datastore.shared.withReplayWatermarks
 
 /** Process values for [key] from transaction to a DataObjectWithChanges object */
 internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
@@ -49,8 +53,10 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
     dataStore: RocksDBDataStore,
     dbAccessor: DBAccessor,
     readOptions: ReadOptions,
+    onRetainedVersion: ((ULong) -> Unit)? = null,
 ): DataObjectVersionedChange<DM>? {
     val changes: List<VersionedChanges>
+    val watermarks = mutableListOf<ULong>()
     val readValuesAtVersion = { version: ULong, snapshotSelect: RootPropRefGraph<DM> ->
         val snapshotVersion = if (columnFamilies is HistoricTableColumnFamilies) version else null
         val family = if (snapshotVersion != null) (columnFamilies as HistoricTableColumnFamilies).historic.table else columnFamilies.table
@@ -67,6 +73,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
 
         // Will start by going to next key so will miss the creation timestamp
         val getQualifier = iterator.nonHistoricQualifierRetriever(key)
+        var recordHead: ULong? = null
 
         changes = this.readStorageToChanges(
             getQualifier = getQualifier,
@@ -79,6 +86,9 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                     ObjectDelete -> {
                         val valueBytes = iterator.value()
                         if (valueBytes.size != VERSION_BYTE_SIZE + 1) {
+                            if (iterator.key()[key.size] == LAST_VERSION_INDICATOR) {
+                                recordHead = valueBytes.readVersionBytesIfExact()
+                            }
                             currentVersion = 0uL
                             null
                         } else {
@@ -86,7 +96,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
 
                             cachedRead(reference, currentVersion) {
                                 if (currentVersion >= fromVersion && iterator.key()[key.size] == 0.toByte()) {
-                                    valueBytes.last() == TRUE
+                                    decodeStoredSoftDeleteFlag(valueBytes.last())
                                 } else null
                             }
                         }
@@ -151,6 +161,16 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                 }
             }
         )
+        val head = recordHead
+        if (select == null && columnFamilies is HistoricTableColumnFamilies && head != null &&
+            head >= fromVersion && head > (changes.lastOrNull()?.version ?: creationVersion)
+        ) {
+            // An acknowledged no-op has a head but no current property cell at that revision.
+            val watermarkKey = key.bytes + LAST_VERSION_INDICATOR + head.toReversedVersionBytes()
+            if (dbAccessor.get(columnFamilies.historic.table, readOptions, watermarkKey)?.isEmpty() == true) {
+                watermarks += head
+            }
+        }
     } else {
         if (columnFamilies !is HistoricTableColumnFamilies) {
             throw RequestException("No historic table present so cannot use `toVersion` on get changes")
@@ -163,6 +183,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
         // Will start by going to next key so will miss the creation timestamp
         val getQualifier = iterator.historicQualifierRetriever(key, toVersion ?: ULong.MAX_VALUE, maxVersions) { version ->
             currentVersion = version
+            onRetainedVersion?.invoke(version)
         }
 
         changes = this.readStorageToChanges(
@@ -172,12 +193,19 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
             readSelectedValuesAtVersion = readValuesAtVersion,
             processValue = { storageType, reference, valueWithVersionReader ->
                 if (currentVersion >= fromVersion) {
+                    if (storageType == ObjectDelete) {
+                        val storedKey = iterator.key()
+                        if (storedKey.size == key.size + 1 + VERSION_BYTE_SIZE && storedKey[key.size] == LAST_VERSION_INDICATOR) {
+                            if (select == null) watermarks += currentVersion
+                            return@readStorageToChanges
+                        }
+                    }
                     val value = cachedRead(reference, currentVersion) {
                         when (storageType) {
                             ObjectDelete -> {
                                 if (iterator.key()[key.size] == SOFT_DELETE_INDICATOR) {
                                     val value = iterator.value()
-                                    if (value.isNotEmpty()) value[0] == TRUE else true
+                                    if (value.isNotEmpty()) decodeStoredSoftDeleteFlag(value[0]) else true
                                 } else null
                             }
                             Value -> {
@@ -226,13 +254,14 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
         )
     }
 
-    if (changes.isEmpty()) {
+    val retainedChanges = changes.withReplayWatermarks(watermarks)
+    if (retainedChanges.isEmpty()) {
         // Return null if no ValueItems were found
         return null
     }
     return DataObjectVersionedChange(
         key = key,
         sortingKey = sortingKey?.let(::Bytes),
-        changes = changes
+        changes = retainedChanges
     )
 }

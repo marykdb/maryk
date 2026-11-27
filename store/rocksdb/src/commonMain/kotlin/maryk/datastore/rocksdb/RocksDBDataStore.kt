@@ -1,8 +1,34 @@
 package maryk.datastore.rocksdb
 
+import maryk.datastore.shared.checkRecordDirectory
+import maryk.datastore.shared.hasSecondaryIndexCoverage
+import maryk.datastore.shared.secondaryIndexCoverageStamp
+import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.isSkippableDataError
+import maryk.datastore.rocksdb.processors.isSoftDeleted
+import maryk.datastore.rocksdb.processors.StoreValuesGetter
+import maryk.core.processors.datastore.StorageTypeEnum.Value
+import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.definitions.IsStorageBytesEncodable
+import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.extensions.bytes.toByteArray
+import maryk.datastore.shared.HistoryAllocationCollector
+import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryAllocationsResponse
+import maryk.datastore.shared.HistoryBackupAllocationSource
+import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.datastore.shared.HistoryBackupCoverageRequest
+import maryk.datastore.shared.HistoryBackupCoverageResponse
+import maryk.datastore.shared.HistoryBackupAllocations
+import maryk.datastore.shared.ALLOCATION_COVERAGE_VERSION
+import maryk.datastore.shared.allocationVersionBytes
+import maryk.datastore.shared.allocationHistoryUpperBound
+import maryk.datastore.shared.incrementingMapHistoryPrefix
+import maryk.datastore.shared.requireAllocationHistoryCoverage
 import maryk.datastore.shared.StateBackupAllocationCollector
+import maryk.datastore.rocksdb.processors.helpers.writeIncrementingMapMaximum
+import maryk.datastore.shared.forEachHistoryAllocation
 import maryk.datastore.shared.incrementingMapWatermarkPrefix
-import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 
 import maryk.datastore.shared.collectSensitiveReferences
 import maryk.datastore.shared.collectUniqueReferences
@@ -11,7 +37,13 @@ import maryk.datastore.shared.SensitiveModelReferences
 
 import maryk.datastore.rocksdb.processors.helpers.setCreatedVersion
 import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.RestoreCreationContext
+import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.checkRestoreCreationVersion
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceRequest
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceResponse
 import maryk.datastore.shared.applyRestoreVersion
+import maryk.datastore.rocksdb.processors.helpers.deleteUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.core.query.requests.get
 import maryk.core.query.responses.ValuesResponse
@@ -29,6 +61,15 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import maryk.datastore.shared.SecondaryIndexCheck
+import maryk.datastore.shared.SecondaryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryIndexMaintenance
+import maryk.datastore.shared.UpdateHistoryScanIntegrity
+import maryk.datastore.shared.VerifiedUpdateHistoryRequest
+import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import kotlin.uuid.Uuid
+import maryk.datastore.shared.UpdateHistoryVerificationScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +94,7 @@ import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
+import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.StoreAction
 import maryk.core.clock.HLC
 import maryk.core.definitions.MarykPrimitive
@@ -62,7 +104,6 @@ import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.decodeVarUInt
-import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
@@ -82,14 +123,8 @@ import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.models.migration.StoredRootDataModelDefinition
 import maryk.core.models.migration.VersionUpdateHandler
 import maryk.core.models.migration.orderMigrationModelIds
-import maryk.core.properties.definitions.IsComparableDefinition
-import maryk.core.properties.definitions.IsPropertyDefinition
-import maryk.core.properties.definitions.IsStorageBytesEncodable
 import maryk.core.properties.definitions.index.IsIndexable
-import maryk.core.properties.references.AnyPropertyReference
-import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Key
-import maryk.core.processors.datastore.StorageTypeEnum.Value
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.loadStoredModelDefinitions
 import maryk.core.query.requests.AddRequest
@@ -112,6 +147,7 @@ import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.rocksdb.TableType.HistoricIndex
 import maryk.datastore.rocksdb.TableType.HistoricTable
+import maryk.datastore.rocksdb.TableType.FramedHistoricUnique
 import maryk.datastore.rocksdb.TableType.HistoricUnique
 import maryk.datastore.rocksdb.TableType.Index
 import maryk.datastore.rocksdb.TableType.Keys
@@ -133,10 +169,19 @@ import maryk.datastore.rocksdb.model.RocksDBMigrationStateStore
 import maryk.datastore.rocksdb.model.checkModelIfMigrationIsNeeded
 import maryk.datastore.rocksdb.model.readStoredModelDefinition
 import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
+import maryk.datastore.rocksdb.model.modelHistoryGapKey
+import maryk.datastore.rocksdb.model.modelInitializationSchemaKey
+import maryk.datastore.rocksdb.model.modelIndexTransitionKey
+import maryk.datastore.rocksdb.model.modelSecondaryIndexCoverageKey
+import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
+import maryk.datastore.rocksdb.processors.recordHardDelete
+import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.model.modelTransactionHlcWatermarkRepairCompleteKey
-import maryk.datastore.rocksdb.model.modelUpdateHistoryBackfillCompleteKey
 import maryk.datastore.rocksdb.model.modelReplicationTombstoneBackfillCompleteKey
 import maryk.datastore.rocksdb.model.storeModelDefinition
+import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.shared.migration.requireMigrationTargetIdentity
+import maryk.datastore.shared.retiredSecondaryIndexesFrom
 import maryk.datastore.rocksdb.processors.AnyAddStoreAction
 import maryk.datastore.rocksdb.processors.AnyChangeStoreAction
 import maryk.datastore.rocksdb.processors.AnyDeleteStoreAction
@@ -161,14 +206,13 @@ import maryk.datastore.rocksdb.processors.processGetRequest
 import maryk.datastore.rocksdb.processors.processGetUpdatesRequest
 import maryk.datastore.rocksdb.processors.processInitialChangesUpdate
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
-import maryk.datastore.rocksdb.processors.StoreValuesGetter
-import maryk.datastore.rocksdb.processors.isSoftDeleted
 import maryk.datastore.rocksdb.processors.processScanChangesRequest
 import maryk.datastore.rocksdb.processors.processScanRequest
 import maryk.datastore.rocksdb.processors.processScanUpdateHistoryRequest
 import maryk.datastore.rocksdb.processors.processScanUpdatesRequest
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfPresent
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
@@ -182,16 +226,17 @@ import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionContext
 import maryk.datastore.shared.encryption.FieldEncryptionEnvelope
 import maryk.datastore.shared.encryption.SensitiveIndexTokenProvider
+import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
+import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.MigrationRuntimeDetails
 import maryk.datastore.shared.migration.MigrationAdmin
-import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.mutationKeys
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
+import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
-import maryk.datastore.shared.TypeIndicator
 import maryk.file.File
 import maryk.rocksdb.ColumnFamilyDescriptor
 import maryk.rocksdb.ColumnFamilyHandle
@@ -206,11 +251,14 @@ import maryk.rocksdb.StatsLevel
 import maryk.rocksdb.setWriteBufferManager
 import maryk.rocksdb.OptimisticTransactionDB
 import maryk.rocksdb.Options
+import maryk.rocksdb.WriteBatch
 import maryk.rocksdb.WriteOptions
 import maryk.rocksdb.defaultColumnFamily
 import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.openOptimisticTransactionDB
+import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
+import maryk.lib.extensions.compare.nextByteInSameLength
 import maryk.lib.recyclableByteArray
 import kotlin.time.TimeSource
 
@@ -232,17 +280,17 @@ class RocksDBDataStore private constructor(
     coroutineContext = Dispatchers.IO,
     maxConcurrentReads = maxConcurrentReads,
     readWorkerCoroutineContext = Dispatchers.IO.limitedParallelism(maxConcurrentReads),
-), MigrationAdmin, SnapshotVersionProvider, ReplicationTombstoneCompactor {
+), MigrationAdmin, SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
     private val columnFamilyHandlesByDataModelIndex = mutableMapOf<UInt, TableColumnFamilies>()
     internal val transactionMetadataHandle get() = retainedColumnFamilyHandles.first()
     private var retainedColumnFamilyHandles: List<ColumnFamilyHandle> = emptyList()
-    internal var storageUpgradeHandles: List<ColumnFamilyHandle> = emptyList()
+    internal var columnFamilyHandles: List<ColumnFamilyHandle> = emptyList()
         private set
     private val prefixSizesByColumnFamilyHandlesIndex = mutableMapOf<Int, Int>()
     private val uniqueIndicesByDataModelIndex = atomic(mapOf<UInt, List<ByteArray>>())
     private val resourcesClosed = atomic(false)
     private val physicalBackupMutex = Mutex()
-    // 0 = idle, 1 = backup owns the DB, -1 = closing/closed. Also guards direct closeResources callers.
+    // 0 = idle, 1 = a backup or snapshot reservation owns the DB, -1 = closing/closed.
     private val physicalBackupState = atomic(0)
     private val sensitiveReferencesByModelId: Map<UInt, SensitiveModelReferences> =
         dataModelsById.mapValues { (modelId, model) ->
@@ -258,15 +306,35 @@ class RocksDBDataStore private constructor(
     override val supportsFuzzyQualifierFiltering: Boolean = true
     override val supportsSubReferenceFiltering: Boolean = true
 
-    override suspend fun captureSnapshotVersion(): ULong = captureLocalSnapshotVersion()
+    override suspend fun captureSnapshotVersion(): ULong = withContext(Dispatchers.IO) {
+        withOpenNativeResources {
+            reserveSnapshotVersion { current ->
+                val boundary = if (current == ULong.MAX_VALUE) current else current + 1uL
+                WriteOptions().setSync(true).use { options ->
+                    db.put(transactionMetadataHandle, options, SnapshotVersionWatermarkKey, HLC.toStorageBytes(HLC(boundary)))
+                }
+                boundary
+            }
+        }
+    }
 
     private val storePath: String = relativePath.also {
-        check(!backupPathExists("$it/$INCOMPLETE_RESTORE_DIRECTORY")) {
+        check(!hasIncompletePhysicalRestore(it)) {
             "Incomplete RocksDB restore at $it; discard this destination and restore into a new path"
         }
     }
     private val defaultMigrationLease = RocksDBLocalMigrationLease(storePath)
     private var storeMeta: StoreMeta = readStoreMetaFile(storePath).also { meta ->
+        val storedIdsByName = meta.models.entries.associate { (id, model) -> model.name to id }
+        for ((id, model) in dataModelsById) {
+            val existing = meta.models[id]
+            if (existing == null) {
+                val existingId = storedIdsByName[model.Meta.name] ?: continue
+                throw StorageException("Model ${model.Meta.name} is stored with id $existingId but configured with id $id")
+            } else if (existing.name != model.Meta.name) {
+                throw StorageException("Model id $id is stored as ${existing.name} but configured as ${model.Meta.name}")
+            }
+        }
         if (meta.indexKeyFormatVersion > CURRENT_INDEX_KEY_FORMAT_VERSION) {
             throw StorageException(
                 "Unsupported RocksDB index key format version ${meta.indexKeyFormatVersion}; " +
@@ -388,10 +456,9 @@ class RocksDBDataStore private constructor(
                 }
             }
             retainedColumnFamilyHandles = listOf(handles.first()) + handles.drop(handleIndex)
-            storageUpgradeHandles = handles.toList()
-            decodeStorageFormat(db.get(handles.first(), StorageFormatMetadataKey))
-
-            validateStoredModelsBeforeIndexFormatMigration()
+            columnFamilyHandles = handles.toList()
+            decodeStorageFormat(db.get(handles.first(), StorageFormatMetadataKey), db.get(handles.first(), StorageFormatUpgradeStateKey))
+            validateStoredModelsBeforeMigration()
         } catch (e: Throwable) {
             closeResources()
             throw e
@@ -399,6 +466,13 @@ class RocksDBDataStore private constructor(
     }
 
     private suspend fun initAsync() {
+        if (keepAllVersions) {
+            for ((id, families) in columnFamilyHandlesByDataModelIndex) {
+                if (db.keyExists(families.model, modelHistoryGapKey)) {
+                    throw StorageException("Model ${dataModelsById.getValue(id).Meta.name} has writes without retained history and requires a new history baseline")
+                }
+            }
+        }
         if (sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() } && fieldEncryptionProvider == null) {
             throw RequestException(
                 "Sensitive properties configured but no fieldEncryptionProvider set on RocksDBDataStore.open"
@@ -411,6 +485,7 @@ class RocksDBDataStore private constructor(
         }
 
         val startupStarted = TimeSource.Monotonic.markNow()
+        if (!keepUpdateHistoryIndex) invalidateUpdateHistoryCoverage()
         val effectiveMigrationLease = migrationConfiguration.migrationLease ?: defaultMigrationLease
         val migrationStateStore = RocksDBMigrationStateStore(
             db,
@@ -418,8 +493,10 @@ class RocksDBDataStore private constructor(
             dataModelsById,
         )
         for ((index, dataModel) in dataModelsById) {
+            val families = getColumnFamilies(index)
+            db.get(families.model, modelIndexTransitionKey)?.let { requireMigrationTargetIdentity(it, dataModel) }
             val (state, identity) = migrationStateStore.readProgress(index) ?: continue
-            val storedModel = readStoredModelDefinition(db, getColumnFamilies(index).model, storedDefinitionsContext)
+            val storedModel = readStoredModelDefinition(db, families.model, storedDefinitionsContext)
             if (validatePendingModelMigration(state, storedModel, dataModel, identity)) {
                 migrationStateStore.clear(index)
             }
@@ -451,6 +528,38 @@ class RocksDBDataStore private constructor(
                 }
             },
         )
+        if (keepAllVersions) {
+            val rebuilt = mutableListOf<ColumnFamilyHandle>()
+            val retired = mutableListOf<ColumnFamilyHandle>()
+            for ((id, dataModel) in dataModelsById) {
+                val legacyName = HistoricUnique.getName(id)
+                val legacy = retainedColumnFamilyHandles.firstOrNull { it.getName().contentEquals(legacyName) } ?: continue
+                val families = getColumnFamilies(id) as HistoricTableColumnFamilies
+                if (!db.keyExists(families.model, FramedHistoricUniqueReadyKey)) {
+                    if (hasRequiredModelMigration) {
+                        throw MigrationException("Open with compatible source models to rebuild historical unique indexes before changing schemas")
+                    }
+                    rebuildHistoricUniqueIndex(dataModel, families)
+                    rebuilt += families.model
+                }
+                retired += legacy
+            }
+            if (rebuilt.isNotEmpty()) {
+                // Before this point an older runtime can reopen and write. Any unpublished
+                // scratch rows are rebuilt on the next attempt, including after a crash.
+                writeStoreMetaFile(storePath, storeMeta)
+                WriteBatch().use { batch ->
+                    rebuilt.forEach { batch.put(it, FramedHistoricUniqueReadyKey, byteArrayOf(1)) }
+                    WriteOptions().setSync(true).use { db.write(it, batch) }
+                }
+            }
+            for (legacy in retired) {
+                db.dropColumnFamily(legacy)
+                retainedColumnFamilyHandles = retainedColumnFamilyHandles - legacy
+                columnFamilyHandles = columnFamilyHandles - legacy
+                legacy.close()
+            }
+        }
         initializeDurableClockWatermark()
         // Compatible schemas can convert legacy index bytes before dependency version hooks
         // use the normal request API. Incompatible schemas must still backfill first.
@@ -466,6 +575,18 @@ class RocksDBDataStore private constructor(
         ) {
             val dataModel = dataModelsById.getValue(index)
             columnFamilyHandlesByDataModelIndex[index]?.let { tableColumnFamilies ->
+                val indexes = dataModel.Meta.indexes.orEmpty()
+                val needsIndexRepair = !hasRebuiltSecondaryIndexes(tableColumnFamilies)
+                fun indexesToBuild(added: List<IsIndexable>?) = if (needsIndexRepair) indexes else added.orEmpty()
+                val repairCoverage = if (needsIndexRepair) secondaryIndexCoverage(tableColumnFamilies) else null
+                fun coverageAfterBuild() = repairCoverage ?: if (!keepAllVersions) secondaryIndexCoverage(tableColumnFamilies) else null
+                suspend fun fenceIndexRemoval(retired: List<IsIndexable>) {
+                    if (retired.isEmpty()) return
+                    val identity = migrationTargetIdentity(dataModel)
+                    WriteOptions().setSync(true).use { options ->
+                        db.put(tableColumnFamilies.model, options, modelIndexTransitionKey, identity)
+                    }
+                }
                 when (
                     val migrationStatus = checkModelIfMigrationIsNeeded(
                         db,
@@ -477,24 +598,33 @@ class RocksDBDataStore private constructor(
                         storedDefinitionsContext
                     )
                 ) {
-                    UpToDate, MigrationStatus.AlreadyProcessed -> Unit // Do nothing since no work is needed
+                    UpToDate, MigrationStatus.AlreadyProcessed -> if (needsIndexRepair) {
+                        fillIndex(indexes, tableColumnFamilies, replaceAll = true)
+                        markSecondaryIndexesRebuilt(tableColumnFamilies)
+                    }
                     NewModel -> {
                         deferFinalization {
-                            versionUpdateHandler?.invoke(this, null, dataModel)
-                            storeDataModelDefinition(index, tableColumnFamilies.model, dataModel)
+                            initializeModelDefinition(index, tableColumnFamilies, dataModel, repairCoverage)
                         }
                     }
                     is OnlySafeAdds -> {
+                        val stored = migrationStatus.storedDataModel as StoredRootDataModelDefinition
+                        val retired = dataModel.retiredSecondaryIndexesFrom(stored)
+                        fenceIndexRemoval(retired)
+                        fillIndex(indexesToBuild(null), tableColumnFamilies, retired, replaceAll = needsIndexRepair)
                         deferFinalization {
-                            versionUpdateHandler?.invoke(this, migrationStatus.storedDataModel as StoredRootDataModelDefinition, dataModel)
-                            storeDataModelDefinition(index, tableColumnFamilies.model, dataModel)
+                            versionUpdateHandler?.invoke(this, stored, dataModel)
+                            storeDataModelDefinition(index, tableColumnFamilies.model, dataModel, repairCoverage)
                         }
                     }
                     is NewIndicesOnExistingProperties -> {
-                        fillIndex(migrationStatus.indexesToIndex, tableColumnFamilies)
+                        val stored = migrationStatus.storedDataModel as StoredRootDataModelDefinition
+                        val retired = dataModel.retiredSecondaryIndexesFrom(stored)
+                        fenceIndexRemoval(retired)
+                        fillIndex(indexesToBuild(migrationStatus.indexesToIndex), tableColumnFamilies, retired, replaceAll = needsIndexRepair)
                         deferFinalization {
-                            versionUpdateHandler?.invoke(this, migrationStatus.storedDataModel as StoredRootDataModelDefinition, dataModel)
-                            storeModelDefinition(db, modelMetas, index, tableColumnFamilies.model, dataModel)
+                            versionUpdateHandler?.invoke(this, stored, dataModel)
+                            storeDataModelDefinition(index, tableColumnFamilies.model, dataModel, coverageAfterBuild())
                         }
                     }
                     is NeedsMigration -> handleRequiredMigration(
@@ -516,11 +646,15 @@ class RocksDBDataStore private constructor(
                             )
                         },
                         finalizeMigration = { storedModel ->
-                            migrationStatus.indexesToIndex?.let { fillIndex(it, tableColumnFamilies) }
+                            val rebuilt = indexesToBuild(migrationStatus.indexesToIndex)
+                            fillIndex(rebuilt, tableColumnFamilies, dataModel.retiredSecondaryIndexesFrom(storedModel), replaceAll = needsIndexRepair)
                             versionUpdateHandler?.invoke(this, storedModel, dataModel)
                             ensureUpdateHistoryIndexReady(index, tableColumnFamilies)
                             writeStoreMeta()
-                            storeDataModelDefinition(index, tableColumnFamilies.model, dataModel)
+                            storeDataModelDefinition(
+                                index, tableColumnFamilies.model, dataModel,
+                                if (rebuilt.isNotEmpty()) coverageAfterBuild() else repairCoverage,
+                            )
                         },
                         deferStartupFinalization = deferFinalization,
                     )
@@ -607,6 +741,7 @@ class RocksDBDataStore private constructor(
             }
         }
 
+
         storeInitializationComplete.value = true
         migrateStoredIndexKeyFormatIfReady()
 
@@ -632,13 +767,52 @@ class RocksDBDataStore private constructor(
         }
     }
 
+    private suspend fun initializeModelDefinition(
+        id: UInt,
+        families: TableColumnFamilies,
+        dataModel: IsRootDataModel,
+        secondaryIndexCoverage: ByteArray?,
+    ) {
+        val pending = db.get(families.model, modelInitializationSchemaKey)
+        val handler = versionUpdateHandler
+        if (pending == null) {
+            val recordFamilies = listOfNotNull(families.keys, families.table, retainedPrimaryTable(families), families.replicationTombstones)
+            val hasRetainedData = recordFamilies.any { family ->
+                DBIterator(db.newIterator(family, maintenanceReadOptions)).use { iterator ->
+                    iterator.seekToFirst()
+                    iterator.isValid()
+                }
+            }
+            if (hasRetainedData) {
+                throw MigrationException(
+                    "Model ${dataModel.Meta.name} has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
+                )
+            }
+            if (handler != null) {
+                val identity = migrationTargetIdentity(dataModel)
+                WriteBatch().use { batch ->
+                    batch.put(families.model, modelInitializationSchemaKey, identity)
+                    WriteOptions().setSync(true).use { options -> db.write(options, batch) }
+                }
+            }
+        } else {
+            if (!pending.contentEquals(migrationTargetIdentity(dataModel))) {
+                throw MigrationException("Pending initialization schema changed for ${dataModel.Meta.name}")
+            }
+            if (handler == null) throw MigrationException("Resume initialization of ${dataModel.Meta.name} with its original version update handler")
+        }
+        handler?.invoke(this, null, dataModel)
+        storeDataModelDefinition(id, families.model, dataModel, secondaryIndexCoverage)
+    }
+
     private suspend fun storeDataModelDefinition(
         modelId: UInt,
         modelColumnFamily: ColumnFamilyHandle,
         dataModel: IsRootDataModel,
+        secondaryIndexCoverage: ByteArray?,
     ) {
         storeMetaMutex.withLock {
-            storeModelDefinition(db, modelMetas, modelId, modelColumnFamily, dataModel)
+            storeModelDefinition(db, modelMetas, modelId, modelColumnFamily, dataModel, secondaryIndexCoverage)
         }
     }
 
@@ -693,10 +867,10 @@ class RocksDBDataStore private constructor(
         }
     }
 
-    private fun validateStoredModelsBeforeIndexFormatMigration() {
+    private fun validateStoredModelsBeforeMigration() {
         // Reference protobuf metadata names its target without repeating its schema.
         // Load every persisted source root before asking a reference for its width.
-        loadStoredModelDefinitions(storageUpgradeHandles.filter { it.getName().firstOrNull() == TableType.Model.byte }) { handle ->
+        loadStoredModelDefinitions(columnFamilyHandles.filter { it.getName().firstOrNull() == TableType.Model.byte }) { handle ->
             readStoredModelDefinition(db, handle, storedDefinitionsContext)
         }
         for (index in orderMigrationModelIds(dataModelsById)) {
@@ -727,6 +901,7 @@ class RocksDBDataStore private constructor(
     private suspend fun migrateStoredIndexKeyFormat() {
         Transaction(this).use { transaction ->
             for ((_, columnFamilies) in columnFamilyHandlesByDataModelIndex) {
+                verifyPrimaryCreationMetadata(transaction, columnFamilies, maintenanceReadOptions)
                 clearColumnFamily(transaction, columnFamilies.index)
                 clearColumnFamily(transaction, columnFamilies.unique)
                 if (columnFamilies is HistoricTableColumnFamilies) {
@@ -760,7 +935,7 @@ class RocksDBDataStore private constructor(
         Transaction(this).use { transaction ->
             val storeGetter = StoreValuesGetter(
                 null,
-                db,
+                this,
                 columnFamilies,
                 maintenanceReadOptions,
                 captureVersion = true,
@@ -832,7 +1007,8 @@ class RocksDBDataStore private constructor(
             val versionBytes = storeGetter.lastVersion?.toByteArray() ?: return
 
             createUniqueIndexIfNotExists(modelId, columnFamilies.unique, reference)
-            setUniqueIndexValue(columnFamilies, transaction, uniqueReferenceWithValue, versionBytes, key)
+            setUniqueIndexValue(columnFamilies, transaction, uniqueReferenceWithValue, reference.size, versionBytes, key,
+                retainOwnershipHistory = false)
         } catch (error: Throwable) {
             error.rethrowIfFatal()
             if (!error.isSkippableDataError()) {
@@ -888,6 +1064,18 @@ class RocksDBDataStore private constructor(
                 processStoreActions(
                     createReadContext = ::createReadContext,
                     closeReadContext = RocksDBReadContext::close,
+                    verifyStateBackupPrimaryData = { context ->
+                        val coroutineContext = currentCoroutineContext()
+                        val snapshot = requireNotNull(context)
+                        snapshot.withAccessor(this@RocksDBDataStore) { accessor ->
+                            for (modelId in dataModelsById.keys) {
+                                verifyPrimaryCreationMetadata(
+                                    accessor, getColumnFamilies(modelId), snapshot.sequentialReadOptions,
+                                    coroutineContext::ensureActive, useRetainedHistory = false,
+                                )
+                            }
+                        }
+                    },
                     readStateAllocations = { model, key, context ->
                         val collector = StateBackupAllocationCollector(model)
                         val families = getColumnFamilies(model)
@@ -912,10 +1100,10 @@ class RocksDBDataStore private constructor(
                     val cache = Cache.forRequest(storeAction.request)
                     try {
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
-                            clock = nextMutationClock(
-                                clock,
-                                (storeAction.request as? UpdateResponse<*>)?.update?.version,
-                            )
+                            val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
+                            val next = nextMutationClock(clock, sourceVersion)
+                            if (sourceVersion == null) requireSafeUpdateVersion(next.timestamp)
+                            clock = next
                             persistDurableClockWatermark(
                                 getDataModelId(storeAction.request.dataModel),
                                 clock.timestamp,
@@ -931,6 +1119,77 @@ class RocksDBDataStore private constructor(
                                 processChangeRequest(clock, storeAction as AnyChangeStoreAction)
                             is DeleteRequest<*> ->
                                 processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, cache)
+                            is HistoryAllocationsRequest -> {
+                                val request = storeAction.request as HistoryAllocationsRequest
+                                val context = requireNotNull(readContext)
+                                val result = context.withAccessor(this@RocksDBDataStore) { accessor ->
+                                    val families = getColumnFamilies(request.dataModel)
+                                    val id = families.modelId
+                                    val key = request.key.bytes
+                                    val creation = accessor.get(families.keys, context.defaultReadOptions, key)?.readVersionBytesIfExact()
+                                    if (creation != request.creationVersion) throw RequestException("Record lifetime changed during history backup")
+                                    val headVersion = accessor.get(families.table, context.defaultReadOptions, key + LAST_VERSION_INDICATOR)
+                                        ?.readVersionBytesIfExact()
+                                    val currentMaxima = if (headVersion != null && headVersion <= request.toVersion) {
+                                        StateBackupAllocationCollector(request.dataModel)
+                                    } else null
+                                    val current = incrementingMapWatermarkPrefix(id, key)
+                                    val history = incrementingMapHistoryPrefix(id, key)
+                                    val coverage = history + allocationVersionBytes(ALLOCATION_COVERAGE_VERSION)
+                                    accessor.getIterator(context.sequentialReadOptions, families.model).use { iterator ->
+                                        iterator.seek(current)
+                                        while (iterator.isValid()) {
+                                            val row = iterator.key()
+                                            if (!row.matchesRangePart(0, current)) break
+                                            val reference = row.copyOfRange(current.size, row.size)
+                                            requireAllocationHistoryCoverage(accessor.get(families.model, context.defaultReadOptions, coverage + reference) != null)
+                                            currentMaxima?.add(reference, iterator.value())
+                                            iterator.next()
+                                        }
+                                        val collector = HistoryAllocationCollector(request.dataModel, creation, request.toVersion, request.maxVersions)
+                                        iterator.seek(history)
+                                        val limit = allocationHistoryUpperBound(history, request.toVersion)
+                                        while (iterator.isValid()) {
+                                            val row = iterator.key()
+                                            if ((row compareTo limit) >= 0) break
+                                            collector.addRow(row, history.size, iterator.value())
+                                            iterator.next()
+                                        }
+                                        collector.snapshot(currentMaxima?.snapshot())
+                                    }
+                                }
+                                (storeAction.response as CompletableDeferred<HistoryAllocationsResponse>).complete(HistoryAllocationsResponse(result))
+                            }
+                            is HistoryBackupCoverageRequest -> {
+                                val request = storeAction.request as HistoryBackupCoverageRequest
+                                val context = requireNotNull(readContext)
+                                request.checkCoverage {
+                                    val coroutineContext = currentCoroutineContext()
+                                    context.withAccessor(this@RocksDBDataStore) { accessor ->
+                                        verifyPrimaryCreationMetadata(
+                                            accessor, getColumnFamilies(request.dataModel), context.sequentialReadOptions,
+                                            coroutineContext::ensureActive, useRetainedHistory = request.historyCutoff != null,
+                                            historyCutoff = request.historyCutoff,
+                                        )
+                                    }
+                                    val cutoff = request.historyCutoff
+                                    val modelId = getDataModelId(request.dataModel)
+                                    if (cutoff != null && canUseUpdateHistoryIndex(modelId) &&
+                                        !checkUpdateHistoryIndex(modelId, repair = false, readOptions = context.sequentialReadOptions, backupCutoff = cutoff)
+                                    ) {
+                                        throw StorageException("Backup update-history index for ${request.dataModel.Meta.name} refers to revisions missing from primary history")
+                                    }
+                                }
+                                (storeAction.response as CompletableDeferred<HistoryBackupCoverageResponse>).complete(HistoryBackupCoverageResponse)
+                            }
+                            is VerifyRestoreTargetAbsenceRequest -> {
+                                val request = storeAction.request as VerifyRestoreTargetAbsenceRequest
+                                val context = requireNotNull(readContext)
+                                context.withAccessor(this@RocksDBDataStore) { accessor ->
+                                    verifyAbsentRestoreKeys(accessor, getColumnFamilies(request.dataModel), context.sequentialReadOptions, request.keys, request.creations)
+                                }
+                                (storeAction.response as CompletableDeferred<VerifyRestoreTargetAbsenceResponse>).complete(VerifyRestoreTargetAbsenceResponse)
+                            }
                             is GetRequest<*> ->
                                 processGetRequest(storeAction as AnyGetStoreAction, cache, requireNotNull(readContext))
                             is GetChangesRequest<*> ->
@@ -941,7 +1200,7 @@ class RocksDBDataStore private constructor(
                                 processScanRequest(storeAction as AnyScanStoreAction, cache, requireNotNull(readContext))
                             is ScanChangesRequest<*> ->
                                 processScanChangesRequest(storeAction as AnyScanChangesStoreAction, cache, requireNotNull(readContext))
-                            is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*> ->
+                            is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*>, is VerifiedUpdateHistoryRequest<*> ->
                                 processScanUpdateHistoryRequest(storeAction as AnyScanUpdateHistoryStoreAction, cache, requireNotNull(readContext))
                             is ScanUpdatesRequest<*> ->
                                 processScanUpdatesRequest(storeAction as AnyScanUpdatesStoreAction, cache, requireNotNull(readContext))
@@ -973,34 +1232,178 @@ class RocksDBDataStore private constructor(
         }
     }
 
+    internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
+
+    override suspend fun verifyUpdateHistoryIndex(dataModelId: UInt): Boolean =
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = false) }
+
+    override suspend fun repairUpdateHistoryIndex(dataModelId: UInt) {
+        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = true) }
+    }
+
+    override suspend fun verifySecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = false)
+
+    override suspend fun repairSecondaryIndexes(dataModelId: UInt) = executeSecondaryIndexMaintenance(dataModelId, repair = true)
+
+    override suspend fun processSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck {
+        if (!storeInitializationReady.isCompleted) throw RequestException("Index maintenance requires an open RocksDB datastore")
+        val families = getColumnFamilies(dataModelId)
+        val indexes = dataModelsById.getValue(dataModelId).Meta.indexes.orEmpty()
+        val context = currentCoroutineContext()
+        val report = walkDataRecordsAndFillIndex(this, families, indexes, verify = true, checkActive = context::ensureActive)
+        if (repair && !report.isComplete) {
+            // Delete and regenerate the derived rows in one transaction. Existing readers keep their snapshots.
+            walkDataRecordsAndFillIndex(this, families, indexes, replaceExisting = true, checkActive = context::ensureActive)
+        }
+        return report
+    }
+
     /** Walk all current values in [tableColumnFamilies] and fill [indexesToIndex] */
     private fun fillIndex(
         indexesToIndex: List<IsIndexable>,
-        tableColumnFamilies: TableColumnFamilies
+        tableColumnFamilies: TableColumnFamilies,
+        retiredIndexes: List<IsIndexable> = emptyList(),
+        replaceAll: Boolean = false,
     ) {
-        Transaction(this).use { transaction ->
-            for (indexable in indexesToIndex) {
-                deleteCompleteIndexContents(transaction, tableColumnFamilies, indexable)
-            }
-            transaction.commit()
+        val historicFamilies = tableColumnFamilies as? HistoricTableColumnFamilies
+        val activeHistory = historicFamilies?.historic?.index
+        val retainedHistory = if (retiredIndexes.isEmpty()) activeHistory else
+            activeHistory ?: retainedFamily(tableColumnFamilies.modelId, HistoricIndex)
+        if (replaceAll || indexesToIndex.isNotEmpty()) {
+            Transaction(this).use { verifyPrimaryCreationMetadata(it, tableColumnFamilies, maintenanceReadOptions) }
         }
+        if (replaceAll) {
+            clearSecondaryIndexFamily(tableColumnFamilies.index)
+            activeHistory?.let(::clearSecondaryIndexFamily)
+        }
+        val selected = if (replaceAll) emptyList() else indexesToIndex
+        if (selected.isNotEmpty() || retiredIndexes.isNotEmpty()) {
+            Transaction(this).use { transaction ->
+                for (indexable in selected) deleteCompleteIndexContents(transaction, tableColumnFamilies, indexable)
+                for (indexable in retiredIndexes) {
+                    deleteCompleteIndexContents(transaction, tableColumnFamilies, indexable, retainedHistory)
+                }
+                transaction.commit()
+            }
+        }
+        if (indexesToIndex.isNotEmpty()) walkDataRecordsAndFillIndex(this, tableColumnFamilies, indexesToIndex)
+    }
 
-        walkDataRecordsAndFillIndex(this, tableColumnFamilies, indexesToIndex)
+    private fun clearSecondaryIndexFamily(family: ColumnFamilyHandle) {
+        DBIterator(db.newIterator(family, maintenanceReadOptions)).use { iterator ->
+            iterator.seekToFirst()
+            while (iterator.isValid()) {
+                WriteBatch().use { batch ->
+                    repeat(INDEX_FORMAT_MIGRATION_DELETE_BATCH_SIZE) {
+                        if (iterator.isValid()) {
+                            batch.delete(family, iterator.key())
+                            iterator.next()
+                        }
+                    }
+                    db.write(defaultWriteOptions, batch)
+                }
+            }
+        }
+    }
+
+    private fun hasRebuiltSecondaryIndexes(families: TableColumnFamilies): Boolean =
+        hasSecondaryIndexCoverage(db.get(families.model, modelSecondaryIndexCoverageKey), families is HistoricTableColumnFamilies)
+
+    private fun secondaryIndexCoverage(families: TableColumnFamilies) =
+        secondaryIndexCoverageStamp(families is HistoricTableColumnFamilies)
+
+    private fun markSecondaryIndexesRebuilt(families: TableColumnFamilies) {
+        WriteOptions().setSync(true).use { options ->
+            db.put(families.model, options, modelSecondaryIndexCoverageKey, secondaryIndexCoverage(families))
+        }
     }
 
     internal fun canUseUpdateHistoryIndex(dbIndex: UInt) =
         keepUpdateHistoryIndex && dbIndex in updateHistoryReadyModelIds.value
 
+    private fun invalidateUpdateHistoryCoverage() {
+        // RocksDB's exclusive open means this happens before any unindexed write can commit.
+        WriteBatch().use { batch ->
+            for (families in columnFamilyHandlesByDataModelIndex.values) {
+                val completed = db.get(families.model, StorageMaintenanceMetadataKey) ?: continue
+                val flags = completed.getOrNull(1)?.toInt() ?: continue
+                if (flags and UPDATE_HISTORY_COVERAGE_FLAGS != 0) {
+                    completed[1] = (flags and UPDATE_HISTORY_COVERAGE_FLAGS.inv()).toByte()
+                    batch.put(families.model, StorageMaintenanceMetadataKey, completed)
+                }
+            }
+            if (batch.count() != 0) {
+                WriteOptions().setSync(true).use { options -> db.write(options, batch) }
+            }
+        }
+    }
+
     private fun ensureOpeningHistoryReady(dbIndex: UInt, families: TableColumnFamilies) {
         if (!keepUpdateHistoryIndex || families.updateHistory == null) return
         val completed = db.get(families.model, StorageMaintenanceMetadataKey)
-        if (completed?.getOrNull(0) == StorageFormat.CURRENT.toByte() && completed.getOrNull(1)?.toInt()?.and(2) == 2) {
+            ?.takeIf { it.firstOrNull() == StorageFormat.CURRENT.toByte() }
+        val flags = completed?.getOrNull(1)?.toInt() ?: 0
+        if (flags and UPDATE_HISTORY_COVERAGE_VERIFIED != 0) {
             updateHistoryReadyModelIds.value += dbIndex
             return
         }
+        if (flags and REPLICATION_TOMBSTONES_BACKFILLED == 0) backfillReplicationTombstones(families)
         ensureUpdateHistoryIndexReady(dbIndex, families)
-        backfillReplicationTombstones(families)
-        db.put(families.model, StorageMaintenanceMetadataKey, byteArrayOf(StorageFormat.CURRENT.toByte(), ((completed?.getOrNull(1)?.toInt() ?: 0) or 2).toByte()))
+        val verifiedFlags = (flags and UPDATE_HISTORY_COVERAGE_FLAGS.inv()) or
+            REPLICATION_TOMBSTONES_BACKFILLED or UPDATE_HISTORY_COVERAGE_VERIFIED
+        WriteOptions().setSync(true).use { options ->
+            db.put(families.model, options, StorageMaintenanceMetadataKey, byteArrayOf(StorageFormat.CURRENT.toByte(), verifiedFlags.toByte()))
+        }
+    }
+
+    private fun backfillHardDeletesIntoUpdateHistory(families: TableColumnFamilies) {
+        val updateHistory = families.updateHistory ?: return
+        DBIterator(db.newIterator(families.replicationTombstones, maintenanceReadOptions)).use { iterator ->
+            iterator.seekToFirst()
+            while (iterator.isValid()) {
+                val key = iterator.key()
+                val version = iterator.value().readVersionBytesIfExact()
+                if (key.size == families.keyByteSize && version != null) {
+                    val creation = creationForDeletionEvidence(readAccessor, families, maintenanceReadOptions, key)
+                    if (creation == null || creation > version) {
+                        db.put(updateHistory, version.toReversedVersionBytes() + key, byteArrayOf(1))
+                    }
+                }
+                iterator.next()
+            }
+        }
+    }
+
+    private fun publishPendingHardDeletes(families: TableColumnFamilies) {
+        val updateHistory = families.updateHistory ?: return
+        val prefix = modelPendingHistoryDeletePrefix
+        val pending = ArrayList<ByteArray>(256)
+        fun flush() {
+            if (pending.isEmpty()) return
+            WriteBatch().use { batch ->
+                for (key in pending) {
+                    batch.put(updateHistory, key.copyOfRange(prefix.size, key.size), byteArrayOf(1))
+                    batch.delete(families.model, key)
+                }
+                db.write(defaultWriteOptions, batch)
+            }
+            pending.clear()
+        }
+        DBIterator(db.newIterator(families.model, maintenanceReadOptions)).use { iterator ->
+            iterator.seek(prefix)
+            while (iterator.isValid()) {
+                val key = iterator.key()
+                if (!key.matchesRangePart(0, prefix, sourceLength = key.size, length = prefix.size)) break
+                if (key.size != prefix.size + ULong.SIZE_BYTES + families.keyByteSize ||
+                    iterator.value().singleOrNull() != 1.toByte()) {
+                    throw StorageException("Invalid pending hard delete in model ${families.modelId}")
+                }
+                pending += key
+                if (pending.size == 256) flush()
+                iterator.next()
+            }
+            flush()
+        }
     }
 
     private fun ensureUpdateHistoryIndexReady(
@@ -1008,52 +1411,190 @@ class RocksDBDataStore private constructor(
         tableColumnFamilies: TableColumnFamilies,
     ) {
         if (!keepUpdateHistoryIndex || tableColumnFamilies.updateHistory == null || canUseUpdateHistoryIndex(dbIndex)) return
-        if (db.get(tableColumnFamilies.model, modelUpdateHistoryBackfillCompleteKey)?.firstOrNull() == 1.toByte()) {
-            updateHistoryReadyModelIds.value += dbIndex
-            return
-        }
-
         backfillUpdateHistoryIndex(tableColumnFamilies)
-        db.put(tableColumnFamilies.model, modelUpdateHistoryBackfillCompleteKey, byteArrayOf(1))
+        backfillHardDeletesIntoUpdateHistory(tableColumnFamilies)
+        publishPendingHardDeletes(tableColumnFamilies)
         updateHistoryReadyModelIds.value += dbIndex
+    }
+
+    internal suspend fun checkUpdateHistoryIndex(
+        modelId: UInt, repair: Boolean, readOptions: ReadOptions = maintenanceReadOptions,
+        scope: UpdateHistoryVerificationScope? = null,
+        backupCutoff: ULong? = null,
+    ): Boolean {
+        val families = getColumnFamilies(modelId)
+        val history = families.updateHistory
+        if (!storeInitializationReady.isCompleted || history == null || !canUseUpdateHistoryIndex(modelId)) {
+            throw RequestException("Index maintenance requires a ready update-history index")
+        }
+        val context = currentCoroutineContext()
+        if (scope == null && backupCutoff == null) {
+            DBAccessor(this).use { accessor ->
+                verifyPrimaryCreationMetadata(accessor, families, readOptions, context::ensureActive, historyCutoff = ULong.MAX_VALUE)
+            }
+        }
+        var complete = true
+        val verifyRetainedRevisions = scope == null && families is HistoricTableColumnFamilies
+        var matchedRevisions = 0L
+        var previousKey: Key<IsRootDataModel>? = null
+        val seenVersions = HashSet<ULong>()
+        fun checkEntry(row: ByteArray, value: ByteArray): Boolean {
+            context.ensureActive()
+            val valid = if (scope != null && value.isEmpty()) db.keyExists(history, readOptions, row)
+                else db.get(history, readOptions, row)?.contentEquals(value) == true
+            if (!valid && backupCutoff == null) {
+                complete = false
+                if (repair) {
+                    WriteBatch().use { batch ->
+                        batch.put(history, row, value)
+                        batch.put(families.model, UpdateHistoryErasureRevisionKey.bytes, Uuid.random().toByteArray())
+                        db.write(defaultWriteOptions, batch)
+                    }
+                }
+            }
+            return valid || repair
+        }
+        backfillUpdateHistoryIndex(families, readOptions, scope, context::ensureActive, backupCutoff) { key, version ->
+            if ((backupCutoff == null || version <= backupCutoff) && scope?.includes(key.bytes, version) != false) {
+                if (verifyRetainedRevisions && previousKey != key) {
+                    previousKey = key
+                    seenVersions.clear()
+                }
+                if (!verifyRetainedRevisions || seenVersions.add(version)) {
+                    val matched = checkEntry(version.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
+                    if (verifyRetainedRevisions && matched) matchedRevisions++
+                }
+            }
+        }
+        if (verifyRetainedRevisions) {
+            // We counted only distinct primary revisions with an actual index row.
+            // A larger count of live index rows proves some have no primary evidence.
+            var remaining = matchedRevisions
+            DBAccessor(this).use { accessor ->
+                accessor.getIterator(readOptions, history).use { rows ->
+                    if (backupCutoff == null) rows.seekToFirst() else rows.seek(backupCutoff.toReversedVersionBytes())
+                    while (rows.isValid()) {
+                        context.ensureActive()
+                        val row = rows.key()
+                        if (row.size == ULong.SIZE_BYTES + families.keyByteSize && rows.value().isEmpty()) {
+                            val version = row.readReversedVersionBytes(0)
+                            val key = row.copyOfRange(ULong.SIZE_BYTES, row.size)
+                            val creation = accessor.get(families.keys, readOptions, key)?.readVersionBytesIfExact()
+                            if (creation != null && creation <= version) {
+                                remaining--
+                                if (remaining < 0L) {
+                                    val name = dataModelsById.getValue(modelId).Meta.name
+                                    if (repair) throw StorageException("Update-history index for $name refers to revisions missing from primary history")
+                                    complete = false
+                                    break
+                                }
+                            }
+                        }
+                        rows.next()
+                    }
+                }
+            }
+        }
+        if (backupCutoff != null) return complete
+        fun checkMetadata(
+            table: ColumnFamilyHandle, isTombstone: Boolean = false, marker: (ByteArray, ULong) -> ByteArray?,
+        ) {
+            DBIterator(db.newIterator(table, readOptions)).use { iterator ->
+                val scopedKey = scope?.key
+                if (scopedKey == null) iterator.seekToFirst() else iterator.seek(scopedKey)
+                while (iterator.isValid()) {
+                    context.ensureActive()
+                    val key = iterator.key()
+                    if (scopedKey != null && !key.contentEquals(scopedKey)) break
+                    if (key.size == families.keyByteSize) {
+                        val version = iterator.value().readVersionBytesIfExact()
+                        if (version == null && isTombstone && scope == null) {
+                            if (repair) throw StorageException("Invalid RocksDB replication tombstone version for ${Bytes(key)}")
+                            complete = false
+                        } else if (version != null && scope?.includes(key, version) != false) {
+                            marker(key, version)?.let { checkEntry(version.toReversedVersionBytes() + key, it) }
+                        }
+                    }
+                    iterator.next()
+                }
+            }
+        }
+        // A current creation timestamp also attests to a revision if the historic owner rows are gone.
+        if (scope != null) checkMetadata(families.keys) { _, _ -> EMPTY_ARRAY }
+        checkMetadata(families.replicationTombstones, isTombstone = true) { key, version ->
+            val anchor = if (scope != null && families is HistoricTableColumnFamilies) families.historic.table else families.keys
+            val creation = db.get(anchor, readOptions, key)?.readVersionBytesIfExact()
+            if (creation == null || creation > version) byteArrayOf(1) else null
+        }
+        return complete
     }
 
     private fun backfillUpdateHistoryIndex(
         tableColumnFamilies: TableColumnFamilies,
+        readOptions: ReadOptions = maintenanceReadOptions,
+        scope: UpdateHistoryVerificationScope? = null,
+        checkActive: () -> Unit = {},
+        backupCutoff: ULong? = null,
+        visit: (Key<IsRootDataModel>, ULong) -> Unit = { key, version ->
+            writeSingleUpdateHistoryVersion(tableColumnFamilies, key, version)
+        },
     ) {
         if (tableColumnFamilies.updateHistory == null) return
 
+        val anchor = if (scope != null && tableColumnFamilies is HistoricTableColumnFamilies) {
+            tableColumnFamilies.historic.table
+        } else tableColumnFamilies.keys
         DBAccessor(this).use { dbAccessor ->
-            dbAccessor.getIterator(maintenanceReadOptions, tableColumnFamilies.keys).use { keyIterator ->
-                keyIterator.seekToFirst()
+            dbAccessor.getIterator(readOptions, anchor).use { keyIterator ->
+                val scopedKey = scope?.key
+                if (scopedKey != null) keyIterator.seek(scopedKey) else keyIterator.seekToFirst()
 
                 if (keepAllVersions && tableColumnFamilies is HistoricTableColumnFamilies) {
+                    val keySize = tableColumnFamilies.keyByteSize
                     while (keyIterator.isValid()) {
-                        val key = Key<IsRootDataModel>(keyIterator.key().copyOf())
-                        val creationVersion = keyIterator.value().readVersionBytesIfExact() ?: run {
+                        checkActive()
+                        val row = keyIterator.key()
+                        if (row.size < keySize || scope == null && row.size != keySize) {
+                            keyIterator.next()
+                            continue
+                        }
+                        val keyBytes = if (row.size == keySize) row else row.copyOf(keySize)
+                        if (scopedKey != null && !keyBytes.contentEquals(scopedKey)) break
+                        val key = Key<IsRootDataModel>(keyBytes)
+                        // During audit, the first row for an owner can be a retained qualifier whose anchor is gone.
+                        val creationVersion = if (row.size == keySize) keyIterator.value().readVersionBytesIfExact() else null
+                        val creation = creationVersion ?: if (scope == null) {
+                            dbAccessor.get(tableColumnFamilies.historic.table, readOptions, keyBytes)?.readVersionBytesIfExact()
+                        } else null
+                        if (creation == null && scope == null) {
                             keyIterator.next()
                             continue
                         }
 
-                        writeSingleUpdateHistoryVersion(tableColumnFamilies, key, creationVersion)
+                        if (backupCutoff != null && creation != null && creation > backupCutoff) {
+                            keyIterator.next()
+                            continue
+                        }
+                        if (creation != null) visit(key, creation)
 
-                        dbAccessor.getIterator(maintenanceReadOptions, tableColumnFamilies.historic.table).use { historicIterator ->
+                        fun includeVersion(version: ULong): Boolean = scope?.includesRetainedVersion(keyBytes, version, creation)
+                            ?: (creation != null && version >= creation)
+
+                        dbAccessor.getIterator(readOptions, tableColumnFamilies.historic.table).use { historicIterator ->
                             historicIterator.seek(key.bytes)
                             while (historicIterator.isValid()) {
+                                checkActive()
                                 val historicKey = historicIterator.key()
                                 if (!historicKey.matchesRangePart(0, key.bytes)) break
 
                                 val versionOffset = historicKey.size - ULong.SIZE_BYTES
-                                if (versionOffset < key.bytes.size) {
+                                if (versionOffset <= key.bytes.size) {
                                     historicIterator.next()
                                     continue
                                 }
 
-                                writeSingleUpdateHistoryVersion(
-                                    tableColumnFamilies,
-                                    key,
-                                    historicKey.readReversedVersionBytes(versionOffset)
-                                )
+                                val version = historicKey.readReversedVersionBytes(versionOffset)
+                                if (includeVersion(version)) visit(key, version)
                                 historicIterator.next()
                             }
                         }
@@ -1061,26 +1602,38 @@ class RocksDBDataStore private constructor(
                         val softDeleteQualifier = key.bytes + SOFT_DELETE_INDICATOR
                         val softDeleteValueLength = dbAccessor.get(
                             tableColumnFamilies.table,
-                            maintenanceReadOptions,
+                            readOptions,
                             softDeleteQualifier,
                             recyclableByteArray
                         )
                         if (softDeleteValueLength == ULong.SIZE_BYTES + 1) {
-                            writeSingleUpdateHistoryVersion(tableColumnFamilies, key, recyclableByteArray.readVersionBytes())
+                            val version = recyclableByteArray.readVersionBytes()
+                            if (includeVersion(version)) visit(key, version)
                         }
 
-                        keyIterator.next()
+                        if (scopedKey != null) break
+                        if (scope != null) {
+                            val next = keyBytes.nextByteInSameLength()
+                            if (keyBytes.contentEquals(next)) break
+                            keyIterator.seek(next)
+                        } else keyIterator.next()
                     }
                 } else {
                     while (keyIterator.isValid()) {
-                        val key = Key<IsRootDataModel>(keyIterator.key().copyOf())
+                        checkActive()
+                        val keyBytes = keyIterator.key()
+                        if (keyBytes.size != tableColumnFamilies.keyByteSize) {
+                            keyIterator.next()
+                            continue
+                        }
+                        val key = Key<IsRootDataModel>(keyBytes)
                         val latestKey = key.bytes + LAST_VERSION_INDICATOR
-                        val latestLength = dbAccessor.get(tableColumnFamilies.table, maintenanceReadOptions, latestKey, recyclableByteArray)
+                        val latestLength = dbAccessor.get(tableColumnFamilies.table, readOptions, latestKey, recyclableByteArray)
                         val lastVersion = recyclableByteArray.readVersionBytesIfExact(latestLength) ?: run {
                             keyIterator.next()
                             continue
                         }
-                        writeSingleUpdateHistoryVersion(tableColumnFamilies, key, lastVersion)
+                        visit(key, lastVersion)
                         keyIterator.next()
                     }
                 }
@@ -1110,25 +1663,29 @@ class RocksDBDataStore private constructor(
             while (iterator.isValid()) {
                 val historyKey = iterator.key()
                 val historyValue = iterator.value()
-                if (historyKey.size >= ULong.SIZE_BYTES + tableColumnFamilies.keyByteSize &&
-                    historyValue.size == 1 && historyValue[0] == 1.toByte()
-                ) {
-                    val version = historyKey.readReversedVersionBytes()
-                    val key = historyKey.copyOfRange(ULong.SIZE_BYTES, historyKey.size)
-                    val current = db.get(tableColumnFamilies.replicationTombstones, maintenanceReadOptions, key)
-                        ?.readVersionBytesIfExact()
-                    if (current == null || version > current) {
-                        db.put(tableColumnFamilies.replicationTombstones, key, HLC.toStorageBytes(HLC(version)))
-                    }
-                }
                 iterator.next()
+                if (historyKey.size != ULong.SIZE_BYTES + tableColumnFamilies.keyByteSize ||
+                    historyValue.singleOrNull() != 1.toByte()
+                ) continue
+                val key = historyKey.copyOfRange(ULong.SIZE_BYTES, historyKey.size)
+                // An older lifetime can have a history marker even while this key exists again.
+                if (db.get(tableColumnFamilies.keys, maintenanceReadOptions, key) != null) continue
+                requireAbsentRecord(readAccessor, tableColumnFamilies, key, maintenanceReadOptions)
+                val version = historyKey.readReversedVersionBytes()
+                val current = db.get(tableColumnFamilies.replicationTombstones, maintenanceReadOptions, key)
+                    ?.readVersionBytesIfExact()
+                if (current == null || version > current) {
+                    db.put(tableColumnFamilies.replicationTombstones, key, HLC.toStorageBytes(HLC(version)))
+                }
             }
         }
         db.put(tableColumnFamilies.model, modelReplicationTombstoneBackfillCompleteKey, byteArrayOf(1))
     }
 
     private fun initializeDurableClockWatermark() {
-        var storeWatermark = 0uL
+        var storeWatermark = db.get(transactionMetadataHandle, maintenanceReadOptions, SnapshotVersionWatermarkKey)?.let {
+            it.readVersionBytesIfExact() ?: throw StorageException("Invalid RocksDB snapshot version watermark")
+        } ?: 0uL
         for (columnFamilies in columnFamilyHandlesByDataModelIndex.values) {
             val storedWatermark = db.get(columnFamilies.model, maintenanceReadOptions, modelHlcWatermarkKey)
                 ?.readVersionBytesIfExact()
@@ -1208,11 +1765,11 @@ class RocksDBDataStore private constructor(
 
             val indexOptionsHistoric = blockCache.createVersionedColumnFamilyOptions(db.Meta.keyByteSize, metadata = true)
 
-            val uniqueOptionsHistoric = blockCache.createVersionedColumnFamilyOptions(db.Meta.keyByteSize, metadata = true)
+            val uniqueOptionsHistoric = blockCache.createColumnFamilyOptions(metadata = true)
 
             descriptors += HistoricTable.getDescriptor(tableIndex, nameSize, tableOptionsHistoric)
             descriptors += HistoricIndex.getDescriptor(tableIndex, nameSize, indexOptionsHistoric)
-            descriptors += HistoricUnique.getDescriptor(tableIndex, nameSize, uniqueOptionsHistoric)
+            descriptors += FramedHistoricUnique.getDescriptor(tableIndex, nameSize, uniqueOptionsHistoric)
         }
     }
 
@@ -1227,8 +1784,8 @@ class RocksDBDataStore private constructor(
             add(defaultColumnFamily)
             dataModelsById.keys.forEach { modelId ->
                 TableType.entries.forEach { tableType ->
-                    if (tableType != UpdateHistory || keepUpdateHistoryIndex) {
-                        if (tableType !in setOf(HistoricTable, HistoricIndex, HistoricUnique) || keepAllVersions) {
+                    if (tableType != HistoricUnique && (tableType != UpdateHistory || keepUpdateHistoryIndex)) {
+                        if (tableType !in setOf(HistoricTable, HistoricIndex, FramedHistoricUnique) || keepAllVersions) {
                             add(tableType.getName(modelId))
                         }
                     }
@@ -1257,7 +1814,40 @@ class RocksDBDataStore private constructor(
             }
     }
 
+    private fun retainedFamily(modelId: UInt, type: TableType): ColumnFamilyHandle? {
+        val name = type.getName(modelId)
+        return retainedColumnFamilyHandles.firstOrNull { it.getName().contentEquals(name) }
+    }
+
+    internal fun retainedUpdateHistory(modelId: UInt): ColumnFamilyHandle? = retainedFamily(modelId, UpdateHistory)
+
+    internal fun historyForHardDelete(families: TableColumnFamilies): HistoricTableColumnFamilies? {
+        if (families is HistoricTableColumnFamilies) return families
+        fun retained(type: TableType) = retainedFamily(families.modelId, type)
+        val table = retained(HistoricTable)
+        val index = retained(HistoricIndex)
+        val legacyUnique = retained(HistoricUnique)
+        if (legacyUnique != null) {
+            DBIterator(db.newIterator(legacyUnique, maintenanceReadOptions)).use { iterator ->
+                iterator.seekToFirst()
+                if (iterator.isValid()) throw StorageException(
+                    "Complete the historical unique index upgrade before permanently deleting records for model ${families.modelId}",
+                )
+            }
+        }
+        val unique = retained(FramedHistoricUnique) ?: legacyUnique
+        if (table == null && index == null && unique == null) return null
+        if (table == null || index == null || unique == null) {
+            throw StorageException("Incomplete retained history for model ${families.modelId}; recover its history namespaces before hard deletion")
+        }
+        return HistoricTableColumnFamilies(
+            families.modelId, families.keyByteSize, families.model, families.keys, families.table, families.index,
+            families.unique, families.replicationTombstones, families.updateHistory, BasicTableColumnFamilies(table, index, unique),
+        )
+    }
+
     override suspend fun compactReplicationTombstones(upToVersionInclusive: ULong) {
+        check(currentTransaction(this) == null) { "Tombstone compaction cannot run inside a transaction" }
         for (columnFamilies in columnFamilyHandlesByDataModelIndex.values) {
             var nextStart: ByteArray? = null
             while (true) {
@@ -1270,14 +1860,27 @@ class RocksDBDataStore private constructor(
                         while (iterator.isValid() && scanned < 256) {
                             lastKey = iterator.key()
                             scanned++
-                            val version = iterator.value().readVersionBytesIfExact()
-                            if (version != null && version <= upToVersionInclusive) {
+                            if (lastKey.size == columnFamilies.keyByteSize &&
+                                iterator.value().readReplicationTombstoneVersion() <= upToVersionInclusive
+                            ) {
                                 keysToDelete += lastKey
                             }
                             iterator.next()
                         }
                     }
-                    keysToDelete.forEach { transaction.delete(columnFamilies.replicationTombstones, it) }
+                    for (key in keysToDelete) {
+                        val version = transaction.getForUpdate(defaultReadOptions, columnFamilies.replicationTombstones, key)
+                            ?.readReplicationTombstoneVersion() ?: continue
+                        if (version > upToVersionInclusive) continue
+                        val creation = readCreationVersion(transaction, columnFamilies, defaultReadOptions, key)
+                        if (creation == null) requireAbsentRecord(transaction, columnFamilies, key, defaultReadOptions)
+                        if ((columnFamilies.updateHistory != null || columnFamilies is HistoricTableColumnFamilies) &&
+                            (creation == null || creation > version)
+                        ) {
+                            transaction.recordHardDelete(columnFamilies, version, key, repair = true)
+                        }
+                        transaction.delete(columnFamilies.replicationTombstones, key)
+                    }
                     transaction.commit()
                     if (scanned == 256) lastKey?.let { it + byteArrayOf(0) } else null
                 }
@@ -1304,7 +1907,7 @@ class RocksDBDataStore private constructor(
 
     fun closeResources() {
         if (!physicalBackupState.compareAndSet(0, -1)) {
-            check(physicalBackupState.value == -1) { "Cannot close datastore resources during a physical backup; use suspend close()" }
+            check(physicalBackupState.value == -1) { "Cannot close datastore resources during a backup or snapshot reservation; use suspend close()" }
             return
         }
         if (resourcesClosed.getAndSet(true)) return
@@ -1410,7 +2013,61 @@ class RocksDBDataStore private constructor(
 
     override val supportsStateBackup = true
 
+    override suspend fun readHistoryAllocations(
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        creationVersion: ULong,
+        toVersion: ULong,
+        maxVersions: UInt,
+    ): HistoryBackupAllocations = execute(HistoryAllocationsRequest(model, key, creationVersion, toVersion, maxVersions)).allocations
+
     override val supportsVersionedRestore = true
+
+    private fun retainedPrimaryTable(families: TableColumnFamilies): ColumnFamilyHandle? =
+        (families as? HistoricTableColumnFamilies)?.historic?.table ?: retainedFamily(families.modelId, HistoricTable)
+
+    private fun creationForDeletionEvidence(
+        accessor: DBAccessor, families: TableColumnFamilies, options: ReadOptions, key: ByteArray,
+    ): ULong? {
+        val creation = readCreationVersion(accessor, families, options, key, ULong.MAX_VALUE)
+        if (creation == null) requireAbsentRecord(accessor, families, key, options)
+        return creation
+    }
+
+    internal fun requireAbsentRecord(
+        accessor: DBAccessor, families: TableColumnFamilies, key: ByteArray, options: ReadOptions,
+    ) {
+        checkRecordDirectory(key, directoryPresent = false, { hasPrimaryRecordRows(accessor, families, key, options) })
+    }
+
+    private fun DBIterator.hasRowsFor(key: ByteArray): Boolean {
+        seek(key)
+        return isValid() && key().matchesRangePart(0, key)
+    }
+
+    internal fun hasPrimaryRecordRows(
+        accessor: DBAccessor, families: TableColumnFamilies, key: ByteArray, options: ReadOptions = defaultReadOptions,
+    ): Boolean {
+        fun hasRows(table: ColumnFamilyHandle, readOptions: ReadOptions) =
+            accessor.getIterator(readOptions, table).use { it.hasRowsFor(key) }
+        return hasRows(families.table, options) || retainedPrimaryTable(families)?.let { table ->
+            val historicalOptions = if (families !is HistoricTableColumnFamilies && options === defaultReadOptions) maintenanceReadOptions else options
+            hasRows(table, historicalOptions)
+        } == true
+    }
+
+    private fun verifyAbsentRestoreKeys(accessor: DBAccessor, families: TableColumnFamilies, options: ReadOptions, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
+        for (key in keys) {
+            val deletion = accessor.get(families.replicationTombstones, options, key.bytes)?.readReplicationTombstoneVersion()
+            checkRestoreCreationVersion(key, creations[key], deletion)
+        }
+        val tables = listOfNotNull(families.table, retainedPrimaryTable(families))
+        for (table in tables) accessor.getIterator(options, table).use { rows ->
+            for (key in keys) {
+                checkRecordDirectory(key.bytes, directoryPresent = false, { rows.hasRowsFor(key.bytes) })
+            }
+        }
+    }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) {
         val transaction = Transaction(this).also { it.atomicOwner = true }
@@ -1424,7 +2081,9 @@ class RocksDBDataStore private constructor(
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                             val getRequest = model.get(key, filterSoftDeleted = false)
                             processGetRequest(StoreAction(getRequest, response), Cache.forRequest(getRequest), readContext)
-                            response.await().values.singleOrNull()
+                            response.await().values.singleOrNull().also { current ->
+                                if (current == null) verifyAbsentRestoreKeys(transaction, getColumnFamilies(model), readContext.sequentialReadOptions, listOf(key))
+                            }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
                             val id = getDataModelId(claim.model)
@@ -1433,7 +2092,7 @@ class RocksDBDataStore private constructor(
                                 val reference = claim.qualifier + value
                                 val existing = transaction.get(families.unique, defaultReadOptions, reference)
                                 if (existing?.size == 8 + claim.key.size && existing.copyOfRange(8, existing.size).contentEquals(claim.key.bytes)) {
-                                    transaction.delete(families.unique, reference)
+                                    deleteUniqueIndexValue(transaction, families, claim.qualifier, value, 0, value.size, versionBytes)
                                 }
                             }
                         } },
@@ -1452,8 +2111,14 @@ class RocksDBDataStore private constructor(
                                     throw RequestException("Restore conflicts with existing unique ownership")
                                 }
                             }
-                            setUniqueIndexValue(families, transaction, claim.qualifier + candidates.first(), versionBytes, claim.key)
+                            setUniqueIndexValue(families, transaction, claim.qualifier + candidates.first(), claim.qualifier.size, versionBytes, claim.key)
                         } },
+                        installHistoryAllocations = { allocations ->
+                            allocations.forEachHistoryAllocation { model, key, reference, maximum ->
+                                val families = getColumnFamilies(model)
+                                writeIncrementingMapMaximum(transaction, families, key.bytes, reference, versionBytes, maximum.bytes, fromArchive = true)
+                            }
+                        },
                     )
                 }
             }
@@ -1478,7 +2143,8 @@ class RocksDBDataStore private constructor(
             transaction.atomicOwner = false
             transaction.commit()
             observeCommittedVersion(request.version)
-            publishCommittedTransactionUpdates { atomic.updates.forEach { emitFlowUpdate(it) } }
+            val creation = RestoreCreationContext(request)
+            publishCommittedTransactionUpdates { atomic.updates.forEach { emitFlowUpdate(creation.withCreationVersion(it)) } }
         } finally {
             uniqueIndicesByDataModelIndex.update { it - request.targets.keys.map(::getDataModelId).toSet() }
             transaction.close()
@@ -1497,12 +2163,10 @@ class RocksDBDataStore private constructor(
         val atomic = AtomicMutationContext(this, transaction)
         var committed = false
         try {
-            transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)
-                ?.takeUnless { receiptKey.contentEquals(LegacyTransactionRevisionKey) && it.size == 16 }?.let {
-                return codec.replayTransaction(it, fingerprints, request)
+            transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)?.let { receipt ->
+                return codec.replayTransaction(receipt, fingerprints, request)
             }
             val revision = Bytes(transaction.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey)
-                ?: transaction.get(transactionMetadataHandle, defaultReadOptions, LegacyTransactionRevisionKey)?.takeIf { it.size == 16 }
                 ?: byteArrayOf(0))
             val executionVersion = if (request.commit) version else HLC(request.stagingVersion ?: version.timestamp)
             val result = RocksDBReadContext.create(db, transaction).use { readContext ->
@@ -1705,23 +2369,28 @@ class RocksDBDataStore private constructor(
         return true
     }
 
-    internal suspend fun <T> withPhysicalBackup(block: (OptimisticTransactionDB, String, String) -> T): T =
+    private suspend fun <T> withOpenNativeResources(block: suspend () -> T): T =
         physicalBackupMutex.withLock {
             check(physicalBackupState.compareAndSet(0, 1)) { "Datastore is closed" }
             try {
-                storeMetaMutex.withLock {
-                    check(storeInitializationReady.isCompleted && !resourcesClosed.value) { "Datastore is not ready" }
-                    check(pendingMigrationModelIds.value.isEmpty() && pendingMigrationsInternal().isEmpty() && dependencyWaitingMigrationModelIds.value.isEmpty() && indexKeyFormatReady.value) {
-                        "Finish schema and index migrations before creating a physical backup"
-                    }
-                    val metadata = requireNotNull(File.readText("$storePath/MARYK_META.yml", 4 * 1024 * 1024)) {
-                        "Missing or oversized Maryk store metadata"
-                    }
-                    check(parseStoreMeta(metadata) == storeMeta) { "Maryk metadata changed outside the datastore" }
-                    block(db, storePath, metadata)
-                }
+                block()
             } finally {
                 physicalBackupState.value = 0
+            }
+        }
+
+    internal suspend fun <T> withPhysicalBackup(block: (OptimisticTransactionDB, String, String) -> T): T =
+        withOpenNativeResources {
+            storeMetaMutex.withLock {
+                check(storeInitializationReady.isCompleted && !resourcesClosed.value) { "Datastore is not ready" }
+                check(pendingMigrationModelIds.value.isEmpty() && pendingMigrationsInternal().isEmpty() && dependencyWaitingMigrationModelIds.value.isEmpty() && indexKeyFormatReady.value) {
+                    "Finish schema and index migrations before creating a physical backup"
+                }
+                val metadata = requireNotNull(File.readText("$storePath/MARYK_META.yml", 4 * 1024 * 1024)) {
+                    "Missing or oversized Maryk store metadata"
+                }
+                check(parseStoreMeta(metadata) == storeMeta) { "Maryk metadata changed outside the datastore" }
+                block(db, storePath, metadata)
             }
         }
 
@@ -1729,7 +2398,7 @@ class RocksDBDataStore private constructor(
     fun diagnostics(): RocksDBDiagnostics {
         check(!resourcesClosed.value) { "Datastore is closed" }
         val memory = approximateMemoryUsage(listOf(db), listOf(blockCache.cache))
-        fun sum(property: String) = storageUpgradeHandles.sumOf { db.getLongProperty(it, property) }
+        fun sum(property: String) = columnFamilyHandles.sumOf { db.getLongProperty(it, property) }
         val counters = ownStatistics?.let { statistics ->
             mapOf(
                 "blockCacheHits" to statistics.getTickerCount(TickerType.BLOCK_CACHE_HIT),
@@ -1746,7 +2415,7 @@ class RocksDBDataStore private constructor(
             tableReaderBytes = memory.getValue(MemoryUsageType.kTableReadersTotal),
             pendingCompactionBytes = sum("rocksdb.estimate-pending-compaction-bytes"),
             immutableMemtables = sum("rocksdb.num-immutable-mem-table"),
-            writeStopped = storageUpgradeHandles.any { db.getLongProperty(it, "rocksdb.is-write-stopped") != 0L },
+            writeStopped = columnFamilyHandles.any { db.getLongProperty(it, "rocksdb.is-write-stopped") != 0L },
             memtableBudgetManaged = managesMemtableBudget,
             counters = counters,
         )
@@ -1928,5 +2597,9 @@ class RocksDBDataStore private constructor(
     }
 }
 
+private val SnapshotVersionWatermarkKey = "maryk.history/snapshot-watermark".encodeToByteArray()
 private const val INDEX_FORMAT_MIGRATION_DELETE_BATCH_SIZE = 1024
 private const val DEFAULT_MAX_CONCURRENT_READS = 4
+private const val REPLICATION_TOMBSTONES_BACKFILLED = 2
+private const val UPDATE_HISTORY_COVERAGE_VERIFIED = 8
+private const val UPDATE_HISTORY_COVERAGE_FLAGS = 4 or UPDATE_HISTORY_COVERAGE_VERIFIED

@@ -22,6 +22,15 @@ internal fun ByteArray.readHLCTimestampIfExact(offset: Int = 0): ULong? {
     }
 }
 
+internal fun ByteArray?.requireStoredLatestVersion(key: Key<*>, creationVersion: ULong): ULong {
+    val latestVersion = this?.readHLCTimestampIfExact()
+        ?: throw StorageException("Missing or invalid stored latest version for $key")
+    if (latestVersion < creationVersion) {
+        throw StorageException("Stored latest version $latestVersion precedes creation version $creationVersion for $key")
+    }
+    return latestVersion
+}
+
 /** Read last stored version timestamp for a key. Returns 0u if absent. */
 internal fun getLastVersion(
     tr: Transaction,
@@ -34,3 +43,6 @@ internal fun getLastVersion(
     }
     return HLC.fromStorageBytes(latest).timestamp
 }
+
+internal fun ByteArray.readReplicationTombstoneVersion(): ULong =
+    readHLCTimestampIfExact() ?: throw StorageException("Invalid FoundationDB replication tombstone version")

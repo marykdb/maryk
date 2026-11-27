@@ -7,9 +7,22 @@ import maryk.datastore.test.assertGeoParentFilterChanges
 import maryk.datastore.test.LiveSearchFilter
 import maryk.datastore.test.assertNamedFilterChanges
 import maryk.datastore.test.assertReferencedFilterAddition
+import maryk.datastore.test.assertSubmittedFilterMembership
 import kotlin.test.Test
 
 class LiveFilterMembershipTest {
+    @Test
+    fun submittedFiltersRemainStableDuringOpeningAndDelivery() = runTest {
+        for (getQuery in listOf(false, true)) {
+            val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to LiveReferencedRecord))
+            try {
+                assertSubmittedFilterMembership(store, getQuery)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
     @Test
     fun changesRespectGeoParentMembership() = runTest {
         for (kind in LiveGeoFilter.entries) for (getQuery in listOf(false, true)) {

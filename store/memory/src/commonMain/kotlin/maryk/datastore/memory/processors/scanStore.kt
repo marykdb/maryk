@@ -9,7 +9,7 @@ import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.responses.DataFetchType
-import maryk.core.query.responses.FetchByTableScan
+import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
 import maryk.lib.extensions.compare.compareTo
@@ -21,23 +21,18 @@ internal fun <DM : IsRootDataModel> scanStore(
     recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?,
     direction: Direction,
     scanRange: KeyScanRanges,
-    processStoreValue: (DataRecord<DM>, ByteArray?) -> Unit
+    processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val toVersion = scanRequest.toVersion?.let(::HLC)
     // The filter below already rejects records created after toVersion. Without archived
     // incarnations, scan the maintained key order directly and stop at the request limit.
-    val scanRecords = if (dataStore.hardDeletedRecords.isEmpty()) dataStore.records
+    val scanRecords = if (!dataStore.hasArchivedRecords) dataStore.records
         else dataStore.getRecordsAtVersion(toVersion)
 
-    var overallStartKey: ByteArray?
-    var overallEndKey: ByteArray?
     var currentSize = 0u
 
     when (direction) {
         ASC -> {
-            overallStartKey = scanRange.ranges.first().getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
-            overallEndKey = scanRange.ranges.last().getDescendingStartKey()
-
             for (range in scanRange.ranges) {
                 val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
 
@@ -68,18 +63,12 @@ internal fun <DM : IsRootDataModel> scanStore(
                         continue
                     }
 
-                    processStoreValue(record, null)
-
-                    // Break when limit is found
-                    if (++currentSize == scanRequest.limit) break
+                    if (processStoreValue(record, null) && ++currentSize == scanRequest.limit) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
         }
         DESC -> {
-            overallStartKey = scanRange.ranges.first().getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
-            overallEndKey = scanRange.ranges.last().getAscendingStartKey()
-
             for (range in scanRange.ranges.reversed()) {
                 val lastKey = range.getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
 
@@ -112,19 +101,12 @@ internal fun <DM : IsRootDataModel> scanStore(
                         continue
                     }
 
-                    processStoreValue(record, null)
-
-                    // Break when limit is found
-                    if (++currentSize == scanRequest.limit) break
+                    if (processStoreValue(record, null) && ++currentSize == scanRequest.limit) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
         }
     }
 
-    return FetchByTableScan(
-        direction = direction,
-        startKey = overallStartKey,
-        stopKey = overallEndKey,
-    )
+    return scanRange.tableScanFetchType(direction)
 }

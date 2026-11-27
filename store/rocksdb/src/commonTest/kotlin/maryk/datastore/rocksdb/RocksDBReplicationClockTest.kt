@@ -9,10 +9,12 @@ import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.AtomicRequest
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
@@ -26,6 +28,7 @@ import maryk.datastore.rocksdb.model.modelTransactionHlcWatermarkRepairCompleteK
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
+import maryk.datastore.shared.executeTransaction
 import maryk.test.models.Log
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -35,6 +38,50 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RocksDBReplicationClockTest {
+    @Test
+    fun exhaustedSnapshotRangeStillReturnsReceiptsAndRejectsNewWrites() = runTest {
+        val folder = createTestDBFolder("exhausted-snapshot-transaction-range")
+        val original = Log("original", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+        val imported = Log("imported", timestamp = LocalDateTime(2026, 2, 2, 1, 0))
+        val later = Log("must not commit", timestamp = LocalDateTime(2026, 2, 2, 2, 0))
+        val transaction = TransactionRequest("before-exhaustion", listOf(Log.add(original)), commit = true)
+        val atomic = AtomicRequest("before-exhaustion-atomic", listOf(Log.add(
+            Log("atomic", timestamp = LocalDateTime(2026, 2, 2, 3, 0)),
+        )))
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+        var store = open()
+        try {
+            val committed = store.executeTransaction(transaction)
+            val atomicReceipt = store.executeAtomic(atomic)
+            assertEquals(TransactionStatus.Committed, committed.status)
+            assertEquals(AtomicStatus.Committed, atomicReceipt.status)
+            val importedVersion = ULong.MAX_VALUE - 2uL
+            val importedKey = Log.key(imported)
+            store.processUpdate(UpdateResponse(Log, AdditionUpdate(
+                importedKey, importedVersion, importedVersion, 0, false, imported,
+            )))
+            assertEquals(ULong.MAX_VALUE, store.captureSnapshotVersion())
+            assertEquals(committed, store.executeTransaction(transaction))
+            assertEquals(atomicReceipt, store.executeAtomic(atomic))
+            store.close()
+            store = open()
+            assertEquals(committed, store.executeTransaction(transaction))
+            assertEquals(atomicReceipt, store.executeAtomic(atomic))
+
+            val rejected = store.executeTransaction(TransactionRequest("exhausted", listOf(Log.add(later)), commit = true))
+            assertEquals(TransactionStatus.Aborted, rejected.status)
+            assertEquals(AtomicFailureCode.InvalidState, rejected.failure?.code)
+            val rejectedAtomic = store.executeAtomic(AtomicRequest("exhausted-atomic", listOf(Log.add(later))))
+            assertEquals(AtomicStatus.Rejected, rejectedAtomic.status)
+            assertEquals(AtomicFailureCode.InvalidState, rejectedAtomic.failure?.code)
+            assertEquals(importedVersion, store.execute(Log.get(importedKey)).values.single().lastVersion)
+            assertTrue(store.execute(Log.get(Log.key(later))).values.isEmpty())
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun previewAndRejectedAtomicDoNotPublishWatermarksOrReceipts() = runTest {
         val folder = createTestDBFolder("uncommitted-hlc-watermark")
@@ -70,6 +117,29 @@ class RocksDBReplicationClockTest {
     @Test
     fun reopenedSnapshotIncludesTransactionCommits() = runTest {
         checkCommittedWatermark(useTransaction = true, repairLegacyWatermark = false)
+    }
+
+    @Test
+    fun reservedSnapshotExcludesNewWritesAfterReopen() = runTest {
+        val folder = createTestDBFolder("reserved-snapshot-watermark")
+        val models = mapOf(1u to Log)
+        val original = Log("before snapshot", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+        val key = Log.key(original)
+        val future = HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp
+        var store = RocksDBDataStore.open(relativePath = folder, dataModelsById = models, keepAllVersions = true)
+        try {
+            store.processUpdate(UpdateResponse(Log, AdditionUpdate(key, future, future, 0, false, original)))
+            repeat(5) { store.captureSnapshotVersion() }
+            val snapshot = store.captureSnapshotVersion()
+            store.close()
+            store = RocksDBDataStore.open(relativePath = folder, dataModelsById = models, keepAllVersions = true)
+            store.execute(Log.change(key.change(Change(Log.ref { message } with "after snapshot"))))
+            assertEquals("after snapshot", store.execute(Log.get(key)).values.single().values { message })
+            assertEquals("before snapshot", store.execute(Log.get(key, toVersion = snapshot - 1uL)).values.single().values { message })
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
     }
 
     @Test

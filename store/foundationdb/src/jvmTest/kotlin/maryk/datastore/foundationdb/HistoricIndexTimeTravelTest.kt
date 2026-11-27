@@ -5,6 +5,7 @@ import kotlinx.datetime.LocalDateTime
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
+import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
@@ -22,16 +23,58 @@ import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueModel.email
+import maryk.foundationdb.Range
+import maryk.test.models.Option
 import maryk.test.models.TestMarykModel
 import maryk.test.models.TestMarykModel.int
 import maryk.lib.extensions.compare.compareTo
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
 class HistoricIndexTimeTravelTest {
+    @Test
+    fun hardDeleteRemovesFormerIndexRowsAndTheirReleaseMarkers() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "historic-index-owned-revisions", Uuid.random().toString())
+        suspend fun open() = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to TestMarykModel))
+        fun FoundationDBDataStore.rows(): List<Pair<Bytes, Bytes>> {
+            val dirs = getTableDirs(1u) as HistoricTableDirectories
+            return runTransaction(1u) { tr ->
+                tr.getRange(Range.startsWith(dirs.historicIndexPrefix)).asList().awaitResult().map { Bytes(it.key) to Bytes(it.value) }
+            }
+        }
+        fun record(sequence: UInt) = TestMarykModel.create {
+            int with 5
+            uint with sequence
+            double with 1.2
+            dateTime with LocalDateTime(2024, 1, 1, 0, 0)
+            bool with true
+            enum with Option.V1
+        }
+        val store = open()
+        var reopened: FoundationDBDataStore? = null
+        try {
+            assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(1u))).statuses.single())
+            val survivingRows = store.rows()
+            val added = assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(2u))).statuses.single())
+            assertIs<ChangeSuccess<TestMarykModel>>(store.execute(TestMarykModel.change(added.key.change(
+                Change(int.ref() with 6),
+            ))).statuses.single())
+            assertNotEquals(survivingRows, store.rows())
+            assertIs<DeleteSuccess<TestMarykModel>>(store.execute(TestMarykModel.delete(added.key, hardDelete = true)).statuses.single())
+            assertEquals(survivingRows, store.rows())
+            store.close()
+            reopened = open()
+            assertEquals(survivingRows, reopened.rows())
+        } finally {
+            reopened?.close()
+            store.close()
+        }
+    }
+
     @Test
     fun historicIndexScanSkipsRemovedPrimaryQualifier() = runTest(timeout = 3.minutes) {
         val store = FoundationDBDataStore.open(

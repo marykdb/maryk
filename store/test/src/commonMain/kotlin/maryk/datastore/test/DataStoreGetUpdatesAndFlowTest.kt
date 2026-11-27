@@ -181,11 +181,17 @@ class DataStoreGetUpdatesAndFlowTest(
     private suspend fun executeGetUpdatesAsFlowRequest() = updateListenerTester(
         dataStore,
         SimpleMarykModel.getUpdates(testKeys[0], testKeys[1], fromVersion = highestInitVersion + 1uL),
-        4
+        7
     ) { responses ->
         assertIs<OrderedKeysUpdate<*>>(responses[0].await()).apply {
             assertEquals(listOf(testKeys[0], testKeys[1]), keys)
             assertEquals(highestInitVersion, version)
+        }
+        assertEquals(emptyList(), assertIs<InitialValuesUpdate<SimpleMarykModel>>(responses[1].await()).values)
+        for (index in 0..1) {
+            val row = assertIs<AdditionUpdate<SimpleMarykModel>>(responses[index + 2].await())
+            assertEquals(testKeys[index], row.key)
+            assertEquals(index, row.insertionIndex)
         }
 
         val change1 = Change(SimpleMarykModel.ref { value } with "haha5")
@@ -193,7 +199,7 @@ class DataStoreGetUpdatesAndFlowTest(
             testKeys[0].change(change1)
         ))
 
-        val changeUpdate1 = responses[1].await()
+        val changeUpdate1 = responses[4].await()
         assertIs<ChangeUpdate<*>>(changeUpdate1).apply {
             assertEquals(testKeys[0], key)
             assertEquals(listOf(change1), changes)
@@ -209,7 +215,7 @@ class DataStoreGetUpdatesAndFlowTest(
             testKeys[2].change(change2)
         ))
 
-        val changeUpdate2 = responses[2].await()
+        val changeUpdate2 = responses[5].await()
         assertIs<ChangeUpdate<*>>(changeUpdate2).apply {
             assertEquals(testKeys[1], key)
             assertEquals(listOf(change2), changes)
@@ -217,7 +223,7 @@ class DataStoreGetUpdatesAndFlowTest(
 
         dataStore.execute(SimpleMarykModel.delete(testKeys[1]))
 
-        val removalUpdate1 = responses[3].await()
+        val removalUpdate1 = responses[6].await()
         assertIs<RemovalUpdate<*>>(removalUpdate1).apply {
             assertEquals(testKeys[1], key)
             assertEquals(SoftDelete, reason)
@@ -232,11 +238,17 @@ class DataStoreGetUpdatesAndFlowTest(
             where = Not(Equals(SimpleMarykModel.ref { value } with "haha0")),
             fromVersion = highestInitVersion + 1uL
         ),
-        3
+        6
     ) { responses ->
         assertIs<OrderedKeysUpdate<*>>(responses[0].await()).apply {
             assertEquals(listOf(testKeys[0], testKeys[1]), keys)
             assertEquals(highestInitVersion, version)
+        }
+        assertEquals(emptyList(), assertIs<InitialValuesUpdate<SimpleMarykModel>>(responses[1].await()).values)
+        for (index in 0..1) {
+            val row = assertIs<AdditionUpdate<SimpleMarykModel>>(responses[index + 2].await())
+            assertEquals(testKeys[index], row.key)
+            assertEquals(index, row.insertionIndex)
         }
 
         val change1 = Change(SimpleMarykModel.ref { value } with "haha5")
@@ -244,7 +256,7 @@ class DataStoreGetUpdatesAndFlowTest(
             testKeys[0].change(change1)
         ))
 
-        val changeUpdate1 = responses[1].await()
+        val changeUpdate1 = responses[4].await()
         assertIs<ChangeUpdate<*>>(changeUpdate1).apply {
             assertEquals(testKeys[0], key)
             assertEquals(listOf(change1), changes)
@@ -255,7 +267,7 @@ class DataStoreGetUpdatesAndFlowTest(
             testKeys[1].change(change2)
         ))
 
-        val changeUpdate2 = responses[2].await()
+        val changeUpdate2 = responses[5].await()
         assertIs<RemovalUpdate<*>>(changeUpdate2).apply {
             assertEquals(testKeys[1], key)
             assertEquals(NotInRange, reason)
@@ -439,16 +451,18 @@ class DataStoreGetUpdatesAndFlowTest(
     private suspend fun executeGetUpdatesWithInitChangesAsFlowRequest() = updateListenerTester(
         dataStore,
         SimpleMarykModel.getUpdates(testKeys[0], testKeys[2]),
-        4
+        5
     ) { responses ->
         assertIs<OrderedKeysUpdate<*>>(responses[0].await()).apply {
             assertEquals(listOf(testKeys[0], testKeys[2]), keys)
             assertEquals(highestInitVersion, version)
         }
 
-        assertIs<AdditionUpdate<SimpleMarykModel>>(responses[1].await()).apply {
+        assertEquals(emptyList(), assertIs<InitialValuesUpdate<SimpleMarykModel>>(responses[1].await()).values)
+        assertIs<AdditionUpdate<SimpleMarykModel>>(responses[2].await()).apply {
             assertEquals(testKeys[0], key)
-            assertEquals(lowestVersion, version)
+            assertEquals(highestInitVersion, version)
+            assertEquals(lowestVersion, recordVersion ?: version)
             assertEquals(
                 SimpleMarykModel.create {
                     value with "haha1"
@@ -456,7 +470,7 @@ class DataStoreGetUpdatesAndFlowTest(
                 values
             )
         }
-        assertIs<AdditionUpdate<SimpleMarykModel>>(responses[2].await()).apply {
+        assertIs<AdditionUpdate<SimpleMarykModel>>(responses[3].await()).apply {
             assertEquals(testKeys[2], key)
             assertEquals(highestInitVersion, version)
             assertEquals(
@@ -472,7 +486,7 @@ class DataStoreGetUpdatesAndFlowTest(
             testKeys[0].change(change1)
         ))
 
-        val changeUpdate1 = responses[3].await()
+        val changeUpdate1 = responses[4].await()
         assertIs<ChangeUpdate<*>>(changeUpdate1).apply {
             assertEquals(testKeys[0], key)
             assertEquals(listOf(change1), changes)

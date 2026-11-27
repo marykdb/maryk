@@ -82,10 +82,12 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
         migrationReasons: MutableList<String>,
     ): MigrationStatus {
         val indexesToIndex = mutableListOf<IsIndexable>()
+        var removesIndex = false
         if (storedDataModel is IsRootDataModel) {
-            // Only process indexes if they are present on new model.
-            // If they are present on stored but not on new, accept it.
-            Meta.indexes?.let { indexes ->
+            val indexes = Meta.indexes.orEmpty()
+            val targetDescriptors = indexes.mapTo(mutableSetOf()) { it.referenceStorageByteArray }
+            removesIndex = storedDataModel.Meta.indexes.orEmpty().any { it.referenceStorageByteArray !in targetDescriptors }
+            if (indexes.isNotEmpty()) {
                 val orderedIndices = indexes.sortedBy { it.referenceStorageByteArray }
 
                 if (storedDataModel.Meta.indexes == null) {
@@ -131,7 +133,8 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
         return if (parentResult == MigrationStatus.AlreadyProcessed) {
             parentResult
         } else if (indexesToIndex.isEmpty()) {
-            parentResult
+            if (removesIndex && parentResult == MigrationStatus.UpToDate) MigrationStatus.OnlySafeAdds(storedDataModel)
+            else parentResult
         } else when (parentResult) {
             is MigrationStatus.NeedsMigration -> MigrationStatus.NeedsMigration(
                 storedDataModel,

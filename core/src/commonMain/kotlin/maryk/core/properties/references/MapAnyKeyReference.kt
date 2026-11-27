@@ -4,12 +4,10 @@ import maryk.core.exceptions.RequestException
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
-import maryk.core.processors.datastore.matchers.FuzzyDynamicLengthMatch
-import maryk.core.processors.datastore.matchers.FuzzyExactLengthMatch
+import maryk.core.processors.datastore.matchers.storedMemberMatcher
 import maryk.core.processors.datastore.matchers.IsFuzzyMatcher
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsChangeableValueDefinition
-import maryk.core.properties.definitions.IsFixedStorageBytesEncodable
 import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsStorageBytesEncodable
@@ -53,14 +51,7 @@ class MapAnyKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal cons
     infix fun <T : Any> with(value: T) =
         ReferenceValuePair(this as IsPropertyReference<T, IsChangeableValueDefinition<T, IsPropertyContext>, *>, value)
 
-    override fun fuzzyMatcher(): IsFuzzyMatcher {
-        val keyDefinition = mapDefinition.keyDefinition
-        return if (keyDefinition is IsFixedStorageBytesEncodable<*>) {
-            FuzzyExactLengthMatch(keyDefinition.byteSize)
-        } else {
-            FuzzyDynamicLengthMatch
-        }
-    }
+    override fun fuzzyMatcher(): IsFuzzyMatcher = mapDefinition.keyDefinition.storedMemberMatcher()
 
     override fun calculateTransportByteLength(cacher: WriteCacheWriter): Int {
         val parentLength = this.parentReference?.calculateTransportByteLength(cacher) ?: 0

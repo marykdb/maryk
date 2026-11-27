@@ -16,6 +16,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.MigrationException
 import maryk.core.models.migration.MigrationLease
@@ -28,10 +29,14 @@ import maryk.core.models.migration.MigrationStateStatus
 import maryk.core.models.migration.NoopMigrationLease
 import maryk.datastore.rocksdb.metadata.LEGACY_INDEX_KEY_FORMAT_VERSION
 import maryk.datastore.rocksdb.metadata.StoreMeta
-import maryk.datastore.rocksdb.metadata.readMetaFile
 import maryk.datastore.rocksdb.metadata.writeStoreMetaFile
+import maryk.datastore.rocksdb.metadata.readMetaFile
 import maryk.datastore.rocksdb.model.RocksDBLocalMigrationLease
+import maryk.datastore.rocksdb.model.modelDefinitionKey
+import maryk.datastore.rocksdb.model.modelDependentsDefinitionKey
 import maryk.datastore.rocksdb.model.modelMigrationStateKey
+import maryk.datastore.rocksdb.model.modelNameKey
+import maryk.datastore.rocksdb.model.modelVersionKey
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.reference
@@ -70,7 +75,94 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
+private object SeedWritingModel : RootDataModel<SeedWritingModel>(name = "SeedSchemaFence") {
+    val value by string(1u)
+}
+private object SeedIncorrectModel : RootDataModel<SeedIncorrectModel>(name = "SeedSchemaFence") {
+    val value by number(1u, type = SInt32)
+}
+
 class RocksDBDataStoreMigrationTest {
+    @Test
+    fun missingDirectoryAndSchemaCannotBindSurvivingRecordsToAnotherSchema() = runTest {
+        val path = createTestDBFolder("missingDirectoryAndSchema")
+        val model = SeedWritingModel
+        try {
+            val store = RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to model))
+            try {
+                val record = assertIs<AddSuccess<*>>(
+                    store.execute(model.add(model.create { value with "ABCD" })).statuses.single()
+                )
+                val families = store.getColumnFamilies(1u)
+                store.db.delete(families.keys, record.key.bytes)
+                for (key in listOf(modelNameKey, modelVersionKey, modelDefinitionKey, modelDependentsDefinitionKey)) {
+                    store.db.delete(families.model, key)
+                }
+            } finally {
+                store.close()
+            }
+            val failure = assertFailsWith<MigrationException> {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to SeedIncorrectModel)).close()
+            }
+            assertTrue(failure.message.orEmpty().contains("Recover its writing schema"))
+        } finally {
+            deleteFolder(path)
+        }
+    }
+
+    @Test
+    fun interruptedInitialSeedRequiresItsOriginalSchema() = runTest {
+        val path = createTestDBFolder("initialSeedSchemaFence")
+        val model = SeedWritingModel
+        val models = mapOf(1u to model)
+        val values = model.create { value with "ABCD" }
+        val key = model.key(values)
+        assertFailsWith<IllegalStateException> {
+            RocksDBDataStore.open(
+                relativePath = path, dataModelsById = models,
+                versionUpdateHandler = { store, _, _ ->
+                    assertIs<AddSuccess<*>>(store.execute(model.add(key to values)).statuses.single())
+                    error("Interrupted after writing the seed")
+                },
+            )
+        }
+        assertFailsWith<MigrationException> {
+            RocksDBDataStore.open(
+                relativePath = path, dataModelsById = mapOf(1u to SeedIncorrectModel),
+                versionUpdateHandler = { _, _, _ -> error("Incompatible hook must not run") },
+            ).close()
+        }
+        assertFailsWith<MigrationException> {
+            RocksDBDataStore.open(relativePath = path, dataModelsById = models).close()
+        }
+        RocksDBDataStore.open(
+            relativePath = path, dataModelsById = models,
+            versionUpdateHandler = { store, _, _ ->
+                assertEquals("ABCD", store.execute(model.get(key)).values.single().values { value })
+            },
+        ).close()
+        val reopened = RocksDBDataStore.open(relativePath = path, dataModelsById = models)
+        try {
+            assertEquals("ABCD", reopened.execute(model.get(key)).values.single().values { value })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun reopeningCannotRegisterAnExistingModelNameUnderAnotherId() = runTest {
+        val path = createTestDBFolder("model-id-reassignment")
+        try {
+            RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to ModelV1)).close()
+            assertFailsWith<StorageException> {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(8u to ModelV1),
+                    versionUpdateHandler = { _, _, _ -> error("Unexpected version hook") }).close()
+            }
+            RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to ModelV1)).close()
+            assertEquals(setOf(1u), readMetaFile(path).keys)
+        } finally { deleteFolder(path) }
+    }
+
 
     @Test
     fun dependentNewModelVersionHookCanReadOwnModel() = runTest {
@@ -1014,7 +1106,7 @@ class RocksDBDataStoreMigrationTest {
 
     @Test
     fun compatibleLegacyDependenciesCanReadInsideVersionHooks() = runTest {
-        val path = createTestDBFolder("legacyCompatibleDependencyHooks")
+        val path = createTestDBFolder("compatibleDependencyHooks")
         try {
             RocksDBDataStore.open(
                 relativePath = path,

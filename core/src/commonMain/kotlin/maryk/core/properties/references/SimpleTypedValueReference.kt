@@ -10,7 +10,9 @@ import maryk.core.properties.definitions.IsChangeableValueDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsSimpleValueDefinition
 import maryk.core.properties.definitions.index.IndexKeyPartType
+import maryk.core.properties.definitions.index.indexReferenceHeaderSize
 import maryk.core.properties.definitions.index.toReferenceStorageByteArray
+import maryk.core.properties.definitions.index.writeIndexReferenceHeader
 import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.exceptions.RequiredException
@@ -32,7 +34,7 @@ import kotlin.js.JsName
  */
 class SimpleTypedValueReference<E : TypeEnum<T>, T: Any, in CX : IsPropertyContext> internal constructor(
     val type: E,
-    multiTypeDefinition: IsMultiTypeDefinition<E, T, CX>,
+    private val multiTypeDefinition: IsMultiTypeDefinition<E, T, CX>,
     parentReference: CanHaveComplexChildReference<*, *, *, *>?
 ) : CanHaveSimpleChildReference<
         T,
@@ -46,8 +48,14 @@ class SimpleTypedValueReference<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
     IsIndexablePropertyReference<T>,
     IsPropertyReferenceWithParent<T, IsSimpleValueDefinition<T, CX>, CanHaveComplexChildReference<*, *, *, *>, TypedValue<E, T>> {
 
+    private var legacyIndexDescriptor = false
     override val indexKeyPartType = IndexKeyPartType.Reference
+    internal val versionedDescriptorType: IndexKeyPartType<IsIndexablePropertyReference<*>>
+        get() = if (legacyIndexDescriptor) IndexKeyPartType.Reference else IndexKeyPartType.TypedBranch
     override val referenceStorageByteArray by lazy { Bytes(this.toReferenceStorageByteArray()) }
+
+    internal fun withLegacyIndexDescriptor(): SimpleTypedValueReference<E, T, CX> =
+        SimpleTypedValueReference(type, multiTypeDefinition, parentReference).also { it.legacyIndexDescriptor = true }
 
     override val completeName: String by lazy {
         this.parentReference?.let {
@@ -129,11 +137,27 @@ class SimpleTypedValueReference<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
     override fun toQualifierStorageByteArray() = parentReference?.toStorageByteArray()
 
     override fun calculateReferenceStorageByteLength(): Int {
-        return this.parentReference?.calculateStorageByteLength() ?: 0
+        val parentLength = parentReference?.calculateStorageByteLength() ?: 0
+        if (legacyIndexDescriptor) return parentLength
+        val bodyLength = indexBodyLength(parentLength)
+        return indexReferenceHeaderSize(bodyLength, legacy = false) + bodyLength
     }
 
     override fun writeReferenceStorageBytes(writer: (Byte) -> Unit) {
-        this.parentReference?.writeStorageBytes(writer)
+        writeReferenceDescriptor(parentReference?.calculateStorageByteLength() ?: 0, { parentReference?.writeStorageBytes(it) }, writer)
+    }
+
+    private fun indexBodyLength(parentLength: Int) = parentLength.calculateVarByteLength() + parentLength + type.index.calculateVarByteLength()
+
+    internal fun writeReferenceDescriptor(parentLength: Int, writeParent: ((Byte) -> Unit) -> Unit, writer: (Byte) -> Unit) {
+        if (legacyIndexDescriptor) {
+            writeParent(writer)
+        } else {
+            writeIndexReferenceHeader(indexBodyLength(parentLength), legacy = false, writer)
+            parentLength.writeVarBytes(writer)
+            writeParent(writer)
+            type.index.writeVarBytes(writer)
+        }
     }
 
     override fun isCompatibleWithModel(dataModel: IsRootDataModel): Boolean =

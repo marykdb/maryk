@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
@@ -44,7 +45,7 @@ internal fun <DM : IsRootDataModel> addSoftDeleteChangeIfMissing(
     // In finite history, the window is the single indexed revision.
     if (version < fromVersion || (toVersion != null && version > toVersion)) return objectChange
 
-    val isDeleted = value[valueLength - 1] == TRUE
+    val isDeleted = decodeStoredSoftDeleteFlag(value[valueLength - 1])
     val updatedChanges = addChangeVersion(
         changes = objectChange?.changes.orEmpty(),
         version = version,
@@ -58,8 +59,8 @@ internal fun <DM : IsRootDataModel> addSoftDeleteChangeIfMissing(
         if (versioned.version in retainedSoftDeleteVersions) versioned else {
             val remaining = versioned.changes.filterNot { it is ObjectSoftDeleteChange }
             when {
-                remaining.isEmpty() -> null
                 remaining.size == versioned.changes.size -> versioned
+                remaining.isEmpty() -> null
                 else -> versioned.copy(changes = remaining)
             }
         }

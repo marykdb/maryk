@@ -1,5 +1,7 @@
 package maryk.core.processors.datastore.scanRange
 
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.Prefix
@@ -10,7 +12,19 @@ import kotlin.test.Test
 import kotlin.test.expect
 import kotlin.test.fail
 
+private object LinkedUniqueModel : RootDataModel<LinkedUniqueModel>() {
+    val link by reference(1u, dataModel = { CompleteMarykModel })
+}
+
 class KeyScanRangesUniqueTest {
+    @Test
+    fun uniqueFieldsAcrossARecordLinkUseNormalFiltering() {
+        val ref = LinkedUniqueModel.ref { link { string } }
+        for (filter in listOf(Equals(ref with "linked"), ValueIn(ref with setOf("linked")))) {
+            expect(0) { LinkedUniqueModel.createScanRange(filter, null).uniques?.size }
+        }
+    }
+
     @Test
     fun convertSimpleEqualFilterToScanRange() {
         val filter = Equals(

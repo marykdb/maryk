@@ -30,6 +30,19 @@ data class ListValueChanges<T : Any> internal constructor(
     val addValuesAtIndex: Map<UInt, T>? = null,
     val addValuesToEnd: List<T>? = null
 ) : DefinedByReference<List<T>> {
+    /** Remove the first stored occurrence of each requested value, in request order. */
+    fun removeFrom(list: MutableList<in T>) {
+        val requested = deleteValues ?: return
+        val definition = (reference.comparablePropertyDefinition as IsListDefinition<*, *>).valueDefinition
+        for (value in requested) {
+            val stored = definition.withStoredValues(value)
+            val index = list.indexOfFirst { item ->
+                item == stored || (item != null && definition.withStoredValues(item) == stored)
+            }
+            if (index >= 0) list.removeAt(index)
+        }
+    }
+
     companion object : QueryModel<ListValueChanges<*>, Companion>() {
         val reference by addReference(ListValueChanges<*>::reference)
 

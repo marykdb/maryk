@@ -8,7 +8,8 @@ import maryk.core.values.ObjectValues
 internal fun TypedValue<IndexKeyPartType<*>, *>.toIndexable(): IsIndexable = when (val typedValue = this.value) {
     is IsIndexable -> typedValue
     is ObjectValues<*, *> -> when (this.type) {
-        IndexKeyPartType.Multiple -> Multiple.Model.invoke(typedValue as ObjectValues<Multiple, Multiple.Model>)
+        IndexKeyPartType.Multiple -> Multiple.LegacyModel.invoke(typedValue as ObjectValues<Multiple, Multiple.LegacyModel>)
+        IndexKeyPartType.MultipleV2 -> Multiple.Model.invoke(typedValue as ObjectValues<Multiple, Multiple.Model>)
         IndexKeyPartType.Normalize -> LegacyNormalize.Model.invoke(
             typedValue as ObjectValues<LegacyNormalize, LegacyNormalize.Model>
         )

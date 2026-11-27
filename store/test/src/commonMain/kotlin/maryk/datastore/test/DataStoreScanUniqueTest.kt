@@ -1,13 +1,19 @@
 package maryk.datastore.test
 
 import kotlinx.datetime.LocalDate
+import maryk.core.models.IsRootDataModel
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
+import maryk.core.query.requests.get
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.invoke
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
+import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.Prefix
+import maryk.core.query.orders.Order.Companion.descending
 import maryk.core.query.filters.ValueIn
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
@@ -20,6 +26,7 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
+import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
 import maryk.test.models.CompleteMarykModel
 import maryk.test.models.MarykEnumEmbedded.E1
@@ -28,7 +35,70 @@ import maryk.test.models.SimpleMarykModel
 import maryk.test.models.SimpleMarykTypeEnum.S1
 import kotlin.test.assertTrue
 import kotlin.test.assertIs
+import kotlin.test.assertEquals
 import kotlin.test.expect
+
+suspend fun <DM : IsRootDataModel, S : IsDataStore> assertUniqueLookupSurvivesStaleToken(
+    model: DM,
+    record: Values<DM>,
+    filter: IsFilter,
+    open: suspend (rotated: Boolean) -> S,
+    insertStaleToken: suspend (S, ULong) -> Unit,
+) {
+    val initial = open(false)
+    val added = try {
+        assertIs<AddSuccess<DM>>(initial.execute(model.add(record)).statuses.single())
+    } finally {
+        initial.close()
+    }
+    val rotated = open(true)
+    try {
+        suspend fun checkOwner() {
+            val results = listOf(null, added.version).map { version ->
+                rotated.execute(model.scan(where = filter, toVersion = version)).also {
+                    assertIs<FetchByUniqueKey>(it.dataFetchType)
+                }.values.map { it.key }
+            }
+            assertEquals(listOf(listOf(added.key), listOf(added.key)), results)
+        }
+        checkOwner()
+        insertStaleToken(rotated, added.version)
+        checkOwner()
+    } finally {
+        rotated.close()
+    }
+}
+
+object MissingUniqueIndexRecord : RootDataModel<MissingUniqueIndexRecord>() {
+    val name by string(1u, unique = true)
+}
+
+suspend fun assertUniqueScanRecoversMissingEntry(store: IsDataStore, remove: suspend (ULong) -> Unit) {
+    val model = MissingUniqueIndexRecord
+    val record = model.create { name with "retained" }
+    val added = assertIs<AddSuccess<MissingUniqueIndexRecord>>(store.execute(model.add(record)).statuses.single())
+    val filter = Equals(model.ref { name } with "retained")
+    for (version in listOf(null, added.version)) {
+        val scan = store.execute(model.scan(where = filter, toVersion = version, allowTableScan = true))
+        assertIs<FetchByUniqueKey>(scan.dataFetchType)
+        assertEquals(listOf(added.key), scan.values.map { it.key })
+    }
+
+    remove(added.version)
+    val recovered = listOf(null, added.version).map { version ->
+        assertEquals(record, store.execute(model.get(added.key, toVersion = version)).values.single().values)
+        store.execute(model.scan(where = filter, toVersion = version, allowTableScan = true))
+    }
+    assertEquals(List(2) { listOf(added.key) }, recovered.map { scan -> scan.values.map { it.key } })
+    recovered.forEach { assertIs<FetchByTableScan>(it.dataFetchType) }
+    val outsideRange = store.execute(model.scan(where = filter, allowTableScan = true, startKey = added.key, includeStart = false))
+    assertEquals(emptyList(), outsideRange.values)
+    assertIs<FetchByTableScan>(outsideRange.dataFetchType)
+
+    val indexOnly = store.execute(model.scan(where = filter))
+    assertEquals(emptyList(), indexOnly.values)
+    assertIs<FetchByUniqueKey>(indexOnly.dataFetchType)
+}
 
 class DataStoreScanUniqueTest(
     val dataStore: IsDataStore
@@ -38,6 +108,7 @@ class DataStoreScanUniqueTest(
 
     override val allTests = mapOf(
         "executeSimpleScanFilterRequest" to ::executeSimpleScanFilterRequest,
+        "executeBoundedUniqueScan" to ::executeBoundedUniqueScan,
         "executeUniquePrefixReturnsAllMatches" to ::executeUniquePrefixReturnsAllMatches,
         "executeUniqueValueInReturnsAllMatches" to ::executeUniqueValueInReturnsAllMatches,
         "executeUniqueValueInWithAbsentFirstValue" to ::executeUniqueValueInWithAbsentFirstValue,
@@ -105,6 +176,21 @@ class DataStoreScanUniqueTest(
         scanResponse.values[0].let {
             expect(objects[0]) { it.values }
             expect(keys[0]) { it.key }
+        }
+    }
+
+    private suspend fun executeBoundedUniqueScan() {
+        val filter = Equals(CompleteMarykModel.string.ref() with "haas")
+        val key = keys.single()
+        val upper = Key<CompleteMarykModel>(ByteArray(key.size) { -1 })
+        expect(listOf(key)) {
+            dataStore.execute(CompleteMarykModel.scan(where = filter, startKey = upper, order = descending)).values.map { it.key }
+        }
+        expect(emptyList()) {
+            dataStore.execute(CompleteMarykModel.scan(where = filter, startKey = key, includeStart = false)).values
+        }
+        expect(emptyList()) {
+            dataStore.execute(CompleteMarykModel.scan(where = filter, startKey = upper)).values
         }
     }
 

@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
@@ -31,7 +32,7 @@ internal fun isSoftDeleted(
     if (toVersion != null && tableDirectories is HistoricTableDirectories) {
         val current = transaction.get(packKey(tableDirectories.tablePrefix, softDeleteQualifier)).awaitResult()
         if (current != null && current.size == ULong.SIZE_BYTES + 1 && current.readVersionBytes() <= toVersion) {
-            return current.last() == TRUE
+            return decodeStoredSoftDeleteFlag(current.last())
         }
     }
 
@@ -44,7 +45,7 @@ internal fun isSoftDeleted(
         preparedValue = if (toVersion == null) preparedValue else null,
     ) { b, o, l ->
         if (l != 1) return@getValue false
-        b[o + l - 1] == TRUE
+        decodeStoredSoftDeleteFlag(b[o + l - 1])
     } == true
 }
 
@@ -56,4 +57,4 @@ internal fun isCurrentSoftDeleted(
     decryptValue: DecryptValue?,
 ): Boolean = value?.handleCurrentValue(
     decryptValue, tableDirectories.modelId, key, byteArrayOf(SOFT_DELETE_INDICATOR),
-) { bytes, offset, length -> length == 1 && bytes[offset] == TRUE } == true
+) { bytes, offset, length -> length == 1 && decodeStoredSoftDeleteFlag(bytes[offset]) } == true

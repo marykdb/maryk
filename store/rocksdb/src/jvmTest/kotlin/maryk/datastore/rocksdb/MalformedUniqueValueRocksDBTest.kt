@@ -1,8 +1,13 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.models.RootDataModel
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsComparableDefinition
+import maryk.core.properties.definitions.fixedBytes
+import maryk.core.properties.definitions.string
+import maryk.core.properties.exceptions.AlreadyExistsException
+import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
@@ -31,6 +36,28 @@ import kotlin.test.assertIs
 
 @Suppress("UNCHECKED_CAST")
 class MalformedUniqueValueRocksDBTest {
+    @Test
+    fun duplicateUniqueValueReportsTheOwnerWithAWidePrimaryKey() = runTest {
+        val folder = createTestDBFolder("wide-primary-key-unique-conflict")
+        val model = WideKeyUniqueRecord
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model), keepAllVersions = false)
+            try {
+                fun record(fill: Byte) = model.create {
+                    id with Bytes(ByteArray(model.Meta.keyByteSize) { fill })
+                    email with "same@example.com"
+                }
+                val added = assertIs<AddSuccess<WideKeyUniqueRecord>>(store.execute(model.add(record(1))).statuses.single())
+                val conflict = assertIs<ValidationFail<WideKeyUniqueRecord>>(store.execute(model.add(record(2))).statuses.single())
+                assertEquals(added.key, assertIs<AlreadyExistsException>(conflict.exceptions.single()).key)
+            } finally {
+                store.close()
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun malformedCurrentUniqueValueIsSkippedDuringUniqueScan() = runTest {
         val folder = createTestDBFolder("malformed-current-unique-value")
@@ -456,4 +483,11 @@ class MalformedUniqueValueRocksDBTest {
 
         return reference + uniqueValue
     }
+}
+
+private object WideKeyUniqueRecord : RootDataModel<WideKeyUniqueRecord>(
+    keyDefinition = { WideKeyUniqueRecord.id.ref() },
+) {
+    val id by fixedBytes(index = 1u, byteSize = 10_000, final = true)
+    val email by string(index = 2u, unique = true)
 }

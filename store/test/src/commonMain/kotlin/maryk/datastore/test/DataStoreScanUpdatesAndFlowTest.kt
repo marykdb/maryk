@@ -876,28 +876,29 @@ class DataStoreScanUpdatesAndFlowTest(
                 fromVersion = highestInitVersion + 1uL,
                 orderedKeys = listOf(testKeys[0], testKeys[1], testKeys[2], testKeys[4])
             ),
-            7
+            13
         ) { responses ->
             assertIs<OrderedKeysUpdate<*>>(responses[0].await()).apply {
                 assertEquals(listOf(testKeys[1], testKeys[2], testKeys[3], testKeys[4]), keys)
                 assertEquals(highestInitVersion, version)
             }
 
-            // Based on passed ordered keys to the server
-            val removalUpdate0 = responses[1].await()
-            assertIs<RemovalUpdate<*>>(removalUpdate0).apply {
-                assertEquals(testKeys[0], key)
-                assertEquals(NotInRange, reason)
-                assertEquals(highestInitVersion, version)
+            // The opening clears every declared key, then rebuilds the new window.
+            for ((position, expectedKey) in listOf(testKeys[0], testKeys[1], testKeys[2], testKeys[4]).withIndex()) {
+                assertIs<RemovalUpdate<*>>(responses[1 + position].await()).apply {
+                    assertEquals(expectedKey, key)
+                    assertEquals(NotInRange, reason)
+                    assertEquals(highestInitVersion, version)
+                }
             }
 
-            // Based on passed ordered keys to the server
-            val additionUpdate0 = responses[2].await()
-            assertIs<AdditionUpdate<*>>(additionUpdate0).apply {
-                assertEquals(testKeys[3], key)
-                assertEquals(highestInitVersion, version)
-                assertEquals(2, insertionIndex)
-                assertEquals<Values<*>>(t3, values)
+            for ((position, expectedKey) in testKeys.subList(1, 5).withIndex()) {
+                assertIs<AdditionUpdate<*>>(responses[5 + position].await()).apply {
+                    assertEquals(expectedKey, key)
+                    assertEquals(highestInitVersion, version)
+                    assertEquals(position, insertionIndex)
+                    if (expectedKey == testKeys[3]) assertEquals<Values<*>>(t3, values)
+                }
             }
 
             val change1 = Change(TestMarykModel.ref { string } with "ha new message 1")
@@ -907,7 +908,7 @@ class DataStoreScanUpdatesAndFlowTest(
                 assertStatusIs<ChangeSuccess<*>>(it.statuses.first())
             }
 
-            val changeUpdate1 = responses[3].await()
+            val changeUpdate1 = responses[9].await()
             assertIs<ChangeUpdate<*>>(changeUpdate1).apply {
                 assertEquals(testKeys[1], key)
                 assertEquals(listOf(change1), changes)
@@ -928,7 +929,7 @@ class DataStoreScanUpdatesAndFlowTest(
                 testKeys[2].change(change2)
             ))
 
-            val changeUpdate2 = responses[4].await()
+            val changeUpdate2 = responses[10].await()
             assertIs<ChangeUpdate<*>>(changeUpdate2).apply {
                 assertEquals(testKeys[2], key)
                 assertEquals(listOf(change2), changes)
@@ -939,7 +940,7 @@ class DataStoreScanUpdatesAndFlowTest(
                 assertStatusIs<DeleteSuccess<*>>(it.statuses.first())
             }
 
-            val removalUpdate1 = responses[5].await()
+            val removalUpdate1 = responses[11].await()
             assertIs<RemovalUpdate<*>>(removalUpdate1).apply {
                 assertEquals(testKeys[2], key)
                 assertEquals(HardDelete, reason)
@@ -960,7 +961,7 @@ class DataStoreScanUpdatesAndFlowTest(
                 assertStatusIs<AddSuccess<*>>(it.statuses.first())
             }
 
-            val additionUpdate = responses[6].await()
+            val additionUpdate = responses[12].await()
             assertIs<AdditionUpdate<TestMarykModel>>(additionUpdate).apply {
                 assertEquals(newDataObject, values)
                 assertEquals(1, insertionIndex)
@@ -1262,7 +1263,7 @@ class DataStoreScanUpdatesAndFlowTest(
                 },
                 fromVersion = highestInitVersion + 1uL
             ),
-            2
+            3
         ) { responses ->
             assertIs<OrderedKeysUpdate<*>>(responses[0].await()).apply {
                 assertEquals(listOf(testKeys[1], testKeys[2], testKeys[3], testKeys[4]), keys)
@@ -1294,17 +1295,19 @@ class DataStoreScanUpdatesAndFlowTest(
                 ), changes)
             }
 
-            dataStore.execute(TestMarykModel.change(
+            val hiddenEdit = dataStore.execute(TestMarykModel.change(
                 testKeys[1].change(
                     Change(
                         TestMarykModel.ref { double } with 2.5
                     )
                 )
-            )).also {
-                assertStatusIs<ChangeSuccess<*>>(it.statuses.first())
+            ))
+            val revision = assertStatusIs<ChangeSuccess<*>>(hiddenEdit.statuses.first()).version
+            assertIs<ChangeUpdate<*>>(responses[2].await()).apply {
+                assertEquals(testKeys[1], key)
+                assertEquals(revision, version)
+                assertEquals(emptyList(), changes)
             }
-
-            // No update should be handled, otherwise crashes since there is only 1 response slot, and it has been used
         }
     }
 
@@ -1529,7 +1532,7 @@ class DataStoreScanUpdatesAndFlowTest(
                     change3,
                     IndexChange(listOf(
                         IndexUpdate(
-                            index = Bytes("BAILKQIKOQIKEQ"),
+                            index = TestMarykModel.Meta.indexes!!.first().referenceStorageByteArray,
                             indexKey = Bytes("f___sNzFfwABgAAAAAQCBwAAzGMAAAE"),
                             previousIndexKey = Bytes("f___sNzFfwABf___-wQCBwAAzGMAAAE")
                         ),

@@ -22,6 +22,8 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.datastore.foundationdb.model.modelMigrationStateKey
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -43,6 +45,22 @@ private class PendingOtherTarget(version: Version) : RootDataModel<PendingOtherT
 }
 
 class PendingMigrationSchemaTest {
+    @Test
+    fun publishedBundleRetainsEmbeddedReservations() = runTest {
+        val directory = listOf("maryk", "embedded-schema-reservations", Uuid.random().toString())
+        assertEmbeddedReservationsArePublished { model ->
+            FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to model))
+        }
+    }
+
+    @Test
+    fun retiredSchemaIdentifiersCannotResurfaceStoredValues() = runTest {
+        val directory = listOf("maryk", "schema-reservations", Uuid.random().toString())
+        assertSchemaReservationPreservesStoredValues { model ->
+            FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to model))
+        }
+    }
+
     @Test
     fun oldUnboundProgressCannotInvokeTheConfiguredTarget() = runTest(timeout = 3.minutes) {
         val directory = listOf("maryk", "pending-without-target", Uuid.random().toString())

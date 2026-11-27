@@ -1,6 +1,7 @@
 package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.assertGeneratedSetHistoryMatchesPrimary
 import maryk.datastore.test.assertMultiEntryIndexFlowRefill
 import maryk.datastore.test.assertScanUpdatesOldRecordRefill
 import maryk.datastore.test.assertFrozenIndexFlowBoundary
@@ -8,10 +9,25 @@ import maryk.datastore.test.assertIndexCursorFlowMembership
 import maryk.datastore.test.IndexCursorFlowChange
 import maryk.datastore.test.IndexFlowBoundaryOrigin
 import maryk.test.models.AnyValueMapIndexModel
+import maryk.test.models.AnyValueSetIndexModel
 import kotlin.test.Test
 import kotlin.random.Random
 
 class MultiEntryIndexFlowTest {
+    @Test
+    fun generatedSetHistoryMatchesPrimary() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            "set-index-history-${Random.nextInt()}",
+            mapOf(1u to AnyValueSetIndexModel), keepAllVersions = true,
+        )
+        try {
+            assertGeneratedSetHistoryMatchesPrimary(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun incrementalChangesRetainCursorMembership() = runTest {
         installIndexedDbForTests()

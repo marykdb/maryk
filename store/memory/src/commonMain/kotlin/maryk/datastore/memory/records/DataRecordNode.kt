@@ -49,7 +49,9 @@ internal class DataRecordHistoricValues<T : Any>(
 
     override fun commit() {
         toAdd?.let {
-            (history as MutableList<IsDataRecordValue<T>>).add(it)
+            val revisions = history as MutableList<IsDataRecordValue<T>>
+            if (revisions.lastOrNull()?.version == it.version) revisions[revisions.lastIndex] = it
+            else revisions.add(it)
             toAdd = null
         }
     }

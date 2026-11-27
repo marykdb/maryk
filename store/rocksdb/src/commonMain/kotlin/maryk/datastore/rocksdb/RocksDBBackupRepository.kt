@@ -111,13 +111,21 @@ class RocksDBBackupRepository private constructor(
      * RocksDB verifies restored file checksums. A failure may leave a partial destination; do not open it.
      * On success reopen through Maryk with the returned settings and validate before publishing it.
      */
-    suspend fun restoreBackup(id: Int, destination: String): RocksDBBackupInfo = access {
+    suspend fun restoreBackup(id: Int, destination: String): RocksDBBackupInfo =
+        restoreBackup(id, destination, null)
+
+    internal suspend fun restoreBackup(id: Int, destination: String, onBoundary: ((RestoreBoundary) -> Unit)?): RocksDBBackupInfo = access {
         val backup = engine.getBackupInfo().singleOrNull { it.backupId() == id }
             ?: throw IllegalArgumentException("Backup $id is unavailable: missing or structurally corrupt")
         val metadata = decodeBackupMetadata(backup.appMetadata())
         val path = newRestorePath(destination)
         requireSeparateBackupDirectories(directory, path)
+        require(!backupPathExists(path)) { "Restore destination must not exist: $path" }
+        val publicationGuard = restorePublicationGuard(path)
+        createNewBackupDirectory(publicationGuard)
+        check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync restore publication guard" }
         createNewBackupDirectory(path)
+        onBoundary?.invoke(RestoreBoundary.DestinationCreated)
         // RocksDB removes ordinary files before restoring. A directory survives its DeleteFile pass.
         val incomplete = "$path/$INCOMPLETE_RESTORE_DIRECTORY"
         createNewBackupDirectory(incomplete)
@@ -125,10 +133,15 @@ class RocksDBBackupRepository private constructor(
         val restoreOptions = RestoreOptions(false)
         try {
             engine.restoreDbFromBackup(id, path, path, restoreOptions)
+            onBoundary?.invoke(RestoreBoundary.EngineRestored)
             // This payload is part of the same engine backup, not a separately copied live sidecar.
             File.writeText("$path/MARYK_META.yml", metadata.storeMeta)
             check(File.syncFile("$path/MARYK_META.yml")) { "Cannot sync restored Maryk metadata" }
             finishPhysicalRestore(path)
+            onBoundary?.invoke(RestoreBoundary.MetadataPublished)
+            removeBackupDirectory(publicationGuard)
+            check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync restore publication" }
+            onBoundary?.invoke(RestoreBoundary.Published)
         } finally {
             restoreOptions.close()
         }
@@ -242,6 +255,19 @@ private fun newRestorePath(path: String): String {
     require(name.isNotEmpty() && name != "." && name != "..") { "Restore destination must name a new directory" }
     val parent = normalized.substringBeforeLast('/', ".").ifEmpty { "/" }
     return canonicalBackupDirectory(parent).trimEnd('/') + "/" + name
+}
+
+internal enum class RestoreBoundary { DestinationCreated, EngineRestored, MetadataPublished, Published }
+
+private fun restorePublicationGuard(path: String): String =
+    "${path.substringBeforeLast('/')}/.${path.substringAfterLast('/')}-maryk-restore-incomplete"
+
+internal fun hasIncompletePhysicalRestore(path: String): Boolean {
+    if (backupPathExists("$path/$INCOMPLETE_RESTORE_DIRECTORY")) return true
+    val canonical = runCatchingNonFatal { canonicalBackupDirectory(path) }.getOrNull()
+        ?: runCatchingNonFatal { newRestorePath(path) }.getOrNull()
+        ?: return false
+    return backupPathExists(restorePublicationGuard(canonical))
 }
 
 internal expect fun canonicalBackupDirectory(path: String): String

@@ -9,6 +9,15 @@ import kotlinx.coroutines.withTimeout
 import maryk.core.models.RootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
+import maryk.core.properties.definitions.number
+import maryk.core.properties.types.numeric.UInt32
+import maryk.core.query.filters.GreaterThan
+import maryk.core.query.filters.ValueIn
+import maryk.core.query.orders.Direction.DESC
+import maryk.core.query.requests.scanChanges
+import maryk.core.query.requests.scanUpdates
+import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.properties.definitions.string
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
@@ -32,6 +41,41 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.seconds
+
+object NumericTableRecord : RootDataModel<NumericTableRecord>(
+    keyDefinition = { NumericTableRecord.id.ref() }, minimumKeyScanByteRange = 0u,
+) {
+    val id by number(1u, type = UInt32, final = true)
+}
+
+suspend fun assertDisjointTableRanges(store: IsDataStore) {
+    val model = NumericTableRecord
+    val additions = store.execute(model.add(*(1u..5u).map { n -> model.create { id with n } }.toTypedArray()))
+        .statuses.map { assertIs<AddSuccess<NumericTableRecord>>(it) }
+    val member = ValueIn(model.ref { id } with setOf(1u, 2u, 4u))
+    val expected = listOf(4, 2, 1).map { additions[it - 1].key }
+    val descending = Order.descending
+    for (version in listOf(null, additions.last().version)) {
+        val scan = model.scan(where = member, order = descending, toVersion = version)
+        val response = store.execute(scan)
+        assertEquals(expected, response.values.map { it.key }, "disjoint descending ranges at version=$version")
+        val expectedFetch = FetchByTableScan(DESC, additions[4].key.bytes, additions[0].key.bytes)
+        assertEquals(expectedFetch, response.dataFetchType)
+        val first = store.execute(model.scan(where = member, order = descending, toVersion = version, limit = 1u))
+        val rest = store.execute(model.scan(where = member, order = descending, toVersion = version, cursor = assertNotNull(first.nextCursor)))
+        assertEquals(expected, (first.values + rest.values).map { it.key })
+
+        val changes = store.execute(model.scanChanges(where = member, order = descending, toVersion = version))
+        assertEquals(expected, changes.changes.map { it.key })
+        assertEquals(expectedFetch, changes.dataFetchType)
+        val updates = store.execute(model.scanUpdates(where = member, order = descending, toVersion = version))
+        assertEquals(expected, assertIs<OrderedKeysUpdate<*>>(updates.updates.first()).keys)
+        assertEquals(expectedFetch, updates.dataFetchType)
+    }
+    val beyondOne = GreaterThan(model.ref { id } with 1u)
+    val changes = store.execute(model.scanChanges(where = beyondOne))
+    assertEquals(additions.drop(1).map { it.key }, changes.changes.map { it.key })
+}
 
 object TableCursorFlowRecord : RootDataModel<TableCursorFlowRecord>() {
     val label by string(1u)

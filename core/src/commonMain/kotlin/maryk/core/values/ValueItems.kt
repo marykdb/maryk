@@ -3,6 +3,7 @@ package maryk.core.values
 
 import maryk.core.models.IsDataModel
 import maryk.core.models.IsTypedDataModel
+import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
 import maryk.core.properties.graph.IsPropRefGraph
 import maryk.core.properties.graph.selectionReference
@@ -51,11 +52,7 @@ interface IsValueItemsImpl : IsValueItems {
 }
 
 internal fun List<ValueItem>.searchItemByIndex(index: UInt) =
-    // Index can never be at a higher spot in list than index itself
-    binarySearch(toIndex = minOf(index.toIntOrListSize(size), size)) { it.index compareTo index }
-
-private fun UInt.toIntOrListSize(size: Int): Int =
-    if (this > Int.MAX_VALUE.toUInt()) size else toInt()
+    binarySearch { it.index compareTo index }
 
 val EmptyValueItems: IsValueItems get() = MutableValueItems()
 @Suppress("FunctionName")
@@ -65,6 +62,13 @@ fun ValueItems(vararg item: ValueItem): IsValueItems = MutableValueItems(*item)
 value class MutableValueItems(
     override val list: MutableList<ValueItem>
 ) : IsValueItemsImpl {
+    init {
+        if ((1 until list.size).any { list[it - 1].index >= list[it].index }) {
+            require(list.distinctBy { it.index }.size == list.size) { "Duplicate value item index" }
+            list.sortBy { it.index }
+        }
+    }
+
     override val size get() = list.size
 
     constructor() : this(mutableListOf())
@@ -77,17 +81,12 @@ value class MutableValueItems(
      */
     operator fun plusAssign(valueItem: ValueItem) {
         val index = list.searchItemByIndex(valueItem.index)
+        val value = valueItem.value
         when {
-            index < 0 -> if (valueItem.value != Unit) {
-                list.add(-index - 1, valueItem)
-            } else Unit // Is deleted so do nothing
-            else -> when {
-                valueItem.value is Unit || (valueItem.value as? TypedValue<*, *>)?.value is Unit -> list.removeAt(index)
-                else -> list[index] = when (val value = valueItem.value) {
-                    is Values<*> -> ValueItem(valueItem.index, (list[index].value as Values<*>).copy(value.values))
-                    else -> valueItem
-                }
-            }
+            value is Unit || (value as? TypedValue<*, *>)?.value is Unit -> if (index >= 0) list.removeAt(index)
+            index < 0 -> list.add(-index - 1, valueItem)
+            value is Values<*> -> list[index] = ValueItem(valueItem.index, (list[index].value as Values<*>).copy(value.values))
+            else -> list[index] = valueItem
         }
     }
 
@@ -149,7 +148,7 @@ value class MutableValueItems(
     private fun setWithDefaults(dataModel: IsTypedDataModel<*>) {
         dataModel.allWithDefaults
             .filter { this[it.index] == null }
-            .forEach { this[it.index] = (it.definition as HasDefaultValueDefinition<*>).default!! }
+            .forEach { this[it.index] = (it.definition as HasDefaultValueDefinition<*>).copyDefaultValue()!! }
     }
 
     override fun toString() = list.joinToString(separator = ", ", prefix = "{", postfix = "}")

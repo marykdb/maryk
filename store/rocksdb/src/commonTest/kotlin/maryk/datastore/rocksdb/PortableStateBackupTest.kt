@@ -1,6 +1,8 @@
 package maryk.datastore.rocksdb
 
 import maryk.datastore.test.assertDeletedStateAllocations
+import maryk.datastore.test.StateAllocationRecord
+import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -36,6 +38,22 @@ import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 
 class PortableStateBackupTest {
+    @Test
+    fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runTest {
+        for (missingFooter in listOf(false, true)) {
+            val path = createTestDBFolder("state-restore-prefix")
+            val target = RocksDBDataStore.open(
+                relativePath = path, dataModelsById = mapOf(1u to StateAllocationRecord), keepAllVersions = false,
+            )
+            try {
+                assertInterruptedStateRestoreKeepsCommittedPrefix(target, missingFooter)
+            } finally {
+                target.close()
+                deleteFolder(path)
+            }
+        }
+    }
+
     @Test
     fun allModelsMustBeReadyBeforePinningTheCapture() = runTest {
         val path = createTestDBFolder("state-pending-migration")

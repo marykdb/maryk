@@ -4,6 +4,7 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.properties.definitions.geoPoint
 import maryk.core.properties.types.GeoPoint
 import maryk.core.properties.types.GeoBounds
@@ -16,9 +17,16 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class GeoHashTest {
+    private object BoundaryKey : RootDataModel<BoundaryKey>(
+        keyDefinition = { GeoHash(BoundaryKey.location.ref(), 8u) },
+    ) {
+        val location by geoPoint(index = 1u, final = true)
+    }
+
     object GeoModel : RootDataModel<GeoModel>(
         indexes = { listOf(GeoHash(GeoModel.location.ref(), 32u)) }
     ) {
@@ -36,6 +44,32 @@ class GeoHashTest {
         assertContentEquals(point.geoHashBits(32u), index.toStorageByteArrays(values).single())
         assertEquals(4, index.toStorageByteArrays(values).single().size)
         assertFailsWith<IllegalArgumentException> { GeoHash(GeoModel.location.ref(), 0u) }
+    }
+
+    @Test
+    fun hashesTheStoredCoordinatesForKeysAndSecondaryIndexes() {
+        val supplied = GeoPoint(0.0, -0.00000004)
+        val stored = GeoPoint(supplied.latitudeAsInt(), supplied.longitudeAsInt())
+        val expected = byteArrayOf(0xc0.toByte())
+        assertContentEquals(byteArrayOf(0x6a), supplied.geoHashBits(8u))
+        for (point in listOf(supplied, stored)) {
+            val index = GeoHash(GeoModel.location.ref(), 8u)
+            assertContentEquals(expected, index.toStorageByteArrays(GeoModel.create { location with point }).single())
+            assertContentEquals(expected, BoundaryKey.key(BoundaryKey.create { location with point }).bytes)
+        }
+    }
+
+    @Test
+    fun legacyCoordinateEncodingHasASeparateDescriptor() {
+        val canonical = GeoHash(GeoModel.location.ref(), 8u)
+        val json = checkJsonConversion(canonical, GeoHash.Model, { context })
+        val legacyJson = json.replace(Regex(",\\s*\"coordinateFormat\"\\s*:\\s*2"), "")
+        val legacy = GeoHash.Model.Serializer.readJson(JsonReader(legacyJson), context).toDataObject()
+        assertNotEquals(canonical.referenceStorageByteArray, legacy.referenceStorageByteArray)
+        assertNotEquals(canonical, legacy)
+        assertEquals(legacy.referenceStorageByteArray, legacy.copy().referenceStorageByteArray)
+        val values = GeoModel.create { location with GeoPoint(0.0, -0.00000004) }
+        assertContentEquals(byteArrayOf(0x6a), legacy.toStorageByteArrays(values).single())
     }
 
     @Test
@@ -87,6 +121,16 @@ class GeoHashTest {
         assertTrue(prefixes.any { prefix ->
             point.geoHashBits(32u).copyOf(prefix.size).contentEquals(prefix)
         })
+    }
+
+    @Test
+    fun coverUsesTheSameCellAtTheFloatingPointSplit() {
+        val index = GeoHash(GeoModel.location.ref(), 48u)
+        for (coordinate in listOf(-Double.MIN_VALUE, 0.0, Double.MIN_VALUE)) {
+            val point = GeoPoint(coordinate, coordinate)
+            val bounds = GeoBounds(coordinate, coordinate, coordinate, coordinate)
+            assertContentEquals(point.geoHashBits(48u), index.coveringPrefixes(bounds).single())
+        }
     }
 
     @Test

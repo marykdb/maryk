@@ -1,7 +1,8 @@
 package maryk.datastore.foundationdb.processors.helpers
 
 import maryk.foundationdb.Range
-import maryk.foundationdb.ReadTransaction
+import maryk.foundationdb.Transaction
+import maryk.datastore.shared.requiresStoredStructure
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.references.IsMapReference
@@ -11,14 +12,20 @@ import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.foundationdb.IsTableDirectories
 
 /** Read direct map entries for [mapReference] at [keyBytes] from latest table rows. */
-internal fun ReadTransaction.readMapByReference(
+internal fun Transaction.readMapByReference(
     tableDirs: IsTableDirectories,
     keyBytes: ByteArray,
     mapReference: IsMapReference<Any, Any, IsPropertyContext, *>,
-    decryptValue: DecryptValue? = null
+    decryptValue: DecryptValue? = null,
+    toVersion: ULong? = null
 ): Map<Any, Any>? {
     val mapDefinition = mapReference.propertyDefinition.definition
     val mapValueDefinition = mapDefinition.valueDefinition
+    if (toVersion != null || mapValueDefinition.requiresStoredStructure()) {
+        @Suppress("UNCHECKED_CAST")
+        return readFilterStructure(tableDirs, keyBytes, mapReference, toVersion, decryptValue) as? Map<Any, Any>
+    }
+    val qualifierOffset = tableDirs.tablePrefix.size + keyBytes.size
     val mapPrefix = packKey(tableDirs.tablePrefix, keyBytes, mapReference.toStorageByteArray())
     val map = linkedMapOf<Any, Any>()
 
@@ -43,7 +50,7 @@ internal fun ReadTransaction.readMapByReference(
 
         try {
             val stored = kv.value
-            val value = stored.withCurrentPayload(decryptValue, tableDirs.modelId, keyBytes, qualifier.copyOfRange(mapPrefix.size, qualifier.size)) { payload, offset, length ->
+            val value = stored.withCurrentPayload(decryptValue, tableDirs.modelId, { keyBytes }, { qualifier.copyOfRange(qualifierOffset, qualifier.size) }) { payload, offset, length ->
                 var valueReadIndex = offset
                 readValue(mapValueDefinition, { payload[valueReadIndex++] }) { offset + length - valueReadIndex }
             } ?: continue

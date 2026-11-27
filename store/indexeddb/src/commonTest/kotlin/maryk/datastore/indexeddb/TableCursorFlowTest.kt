@@ -1,12 +1,25 @@
 package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.NumericTableRecord
+import maryk.datastore.test.assertDisjointTableRanges
 import maryk.datastore.test.TableCursorFlowRecord
 import maryk.datastore.test.assertTableCursorFlow
 import kotlin.test.Test
 import kotlin.random.Random
 
 class TableCursorFlowTest {
+    @Test
+    fun disjointTableRangesReturnEachMemberOnce() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open("disjoint-table-ranges-${Random.nextInt()}", mapOf(1u to NumericTableRecord), keepAllVersions = true)
+        try {
+            assertDisjointTableRanges(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun livePagesRetainTheirCursorBoundary() = runTest() {
         installIndexedDbForTests()

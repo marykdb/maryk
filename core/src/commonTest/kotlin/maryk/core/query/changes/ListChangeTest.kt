@@ -10,6 +10,7 @@ import maryk.core.properties.exceptions.InvalidSizeException
 import maryk.core.properties.exceptions.ValidationException
 import maryk.core.query.RequestContext
 import maryk.core.values.div
+import maryk.lib.exceptions.ParseException
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -32,6 +33,15 @@ class ListChangeTest {
         ),
         dataModel = TestMarykModel
     )
+
+    @Test
+    fun mappedChangeCannotReplaceItsTargetInsideThePayload() {
+        val json = """{"list":{"reference":"listOfString","addValuesToEnd":["redirected"]}}"""
+        for (strict in listOf(false, true)) {
+            context.requireKnownJsonFields = strict
+            assertFailsWith<ParseException> { ListChange.Serializer.readJson(json, context) }
+        }
+    }
 
     @Test
     fun convertToProtoBufAndBack() {

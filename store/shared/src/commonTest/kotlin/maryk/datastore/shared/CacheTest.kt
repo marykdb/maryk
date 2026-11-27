@@ -11,6 +11,8 @@ import maryk.core.properties.types.Bytes
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotSame
+import kotlin.test.assertTrue
 import kotlin.test.assertSame
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -254,19 +256,68 @@ internal class CacheTest {
     }
 
     @Test
-    fun knownScalarAndSmallArrayValuesRemainCacheable() {
+    fun knownScalarValuesRemainCacheable() {
         val key = Key<IsValuesDataModel>(byteArrayOf(1))
         for (value in listOf(
             true, 'x', 1.toByte(), 1.toShort(), 1, 1L, 1f, 1.0, 1u, 1uL,
             LocalDate(2026, 1, 1), LocalTime(12, 0), LocalDateTime(2026, 1, 1, 12, 0),
             Instant.fromEpochMilliseconds(1000), Uuid.fromLongs(1, 2),
-            Bytes(ByteArray(16)), ByteArray(16), IntArray(4), LongArray(4),
-            CharArray(4), BooleanArray(4), ShortArray(4), FloatArray(4), DoubleArray(4),
+            Bytes(ByteArray(16)),
         )) {
             val cache = Cache()
             val reference = testReference()
             cache.readValue(1u, key, reference, 1uL) { value }
             assertSame(value, cache.readValue(1u, key, reference, 1uL) { error("Known value bypassed cache: $value") })
+        }
+    }
+
+    @Test
+    fun everyCacheablePrimitiveArrayKeepsItsTypeAndContents() {
+        val key = Key<IsValuesDataModel>(byteArrayOf(1))
+        val ref = testReference()
+        val arrays = listOf<Any>(booleanArrayOf(true), charArrayOf('a'), byteArrayOf(2), shortArrayOf(3),
+            intArrayOf(4), longArrayOf(5), floatArrayOf(6f), doubleArrayOf(7.0))
+        for (cache in listOf(Cache(), Cache.forRequest())) {
+            for ((index, value) in arrays.withIndex()) {
+                val version = index.toULong()
+                cache.readValue(1u, key, ref, version) { value }
+                val hit = cache.readValue(1u, key, ref, version) { error("Expected a cache hit") }
+                assertNotSame(value, hit)
+                assertTrue(arrayOf<Any?>(value).contentDeepEquals(arrayOf(hit)))
+            }
+        }
+    }
+
+    @Test
+    fun cachedArraysAreIndependentAcrossReads() {
+        val key = Key<IsValuesDataModel>(byteArrayOf(1))
+        val ref = testReference()
+        for (cache in listOf(Cache(), Cache.forRequest())) {
+            val original = byteArrayOf(1)
+            cache.readValue(1u, key, ref, 1uL) { original }
+            original[0] = 2
+            fun hit() = cache.readValue(1u, key, ref, 1uL) { error("Expected a cache hit") } as ByteArray
+            assertEquals(1.toByte(), hit()[0])
+            hit()[0] = 3
+            assertEquals(1.toByte(), hit()[0])
+        }
+    }
+
+    @Test
+    fun recursiveReaderCannotUndoANewerReadOrExplicitInvalidation() {
+        val key = Key<IsValuesDataModel>(byteArrayOf(1))
+        val ref = testReference()
+        for (cache in listOf(Cache(), Cache.forRequest())) {
+            cache.readValue(1u, key, ref, 1uL) {
+                cache.readValue(1u, key, ref, 2uL) { "newer" }
+                "older"
+            }
+            assertEquals("newer", cache.readValue(1u, key, ref, 2uL) { error("Newer value evicted") })
+            cache.readValue(1u, key, ref, 3uL) {
+                cache.delete(1u, key)
+                "invalidated"
+            }
+            assertEquals("fresh", cache.readValue(1u, key, ref, 3uL) { "fresh" })
         }
     }
 

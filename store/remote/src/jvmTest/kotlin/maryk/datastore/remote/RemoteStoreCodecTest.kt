@@ -2,9 +2,16 @@ package maryk.datastore.remote
 
 import maryk.core.query.requests.AtomicCapabilities
 import kotlinx.coroutines.CancellationException
+import maryk.core.models.DataModel
 import maryk.core.models.IsObjectDataModel
+import maryk.core.models.RootDataModel
+import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.models.serializers.IsObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
+import maryk.core.properties.definitions.boolean
+import maryk.core.properties.definitions.embed
+import maryk.core.properties.definitions.number
+import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
@@ -22,6 +29,19 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RemoteStoreCodecTest {
+    @Test
+    fun schemaAdvertisementRejectsConflictingEmbeddedModelsWithTheSameName() {
+        val failure = assertFailsWith<IllegalArgumentException> {
+            RemoteDataStore.collectDefinitions(listOf(BooleanPayload, NumericPayload))
+        }
+        assertTrue(failure.message.orEmpty().contains("SharedPayload"))
+    }
+
+    @Test
+    fun schemaAdvertisementSharesIdenticalEmbeddedDefinitions() {
+        val definitions = RemoteDataStore.collectDefinitions(listOf(BooleanPayload, EquivalentBooleanPayload)).definitions
+        assertEquals(listOf("SharedPayload", "BooleanPayload", "EquivalentBooleanPayload"), definitions.map { it.Meta.name })
+    }
     @Test
     fun stateBackupCapabilityIsAdditiveAndDefaultsOffForOlderServers() {
         val info = RemoteStoreInfo(
@@ -239,6 +259,31 @@ class RemoteStoreCodecTest {
         assertEquals(6u, RemoteStoreInfo.keepUpdateHistoryIndex.index)
         assertEquals(7u, RemoteStoreInfo.supportsSnapshotVersion.index)
     }
+}
+
+private object BooleanPayloadFields : DataModel<BooleanPayloadFields>({ DataModelDefinition(name = "SharedPayload") }) {
+    val value by boolean(1u)
+}
+
+private object EquivalentBooleanPayloadFields :
+    DataModel<EquivalentBooleanPayloadFields>({ DataModelDefinition(name = "SharedPayload") }) {
+    val value by boolean(1u)
+}
+
+private object NumericPayloadFields : DataModel<NumericPayloadFields>({ DataModelDefinition(name = "SharedPayload") }) {
+    val value by number(1u, type = UInt32)
+}
+
+private object BooleanPayload : RootDataModel<BooleanPayload>() {
+    val payload by embed(1u, dataModel = { BooleanPayloadFields })
+}
+
+private object EquivalentBooleanPayload : RootDataModel<EquivalentBooleanPayload>() {
+    val payload by embed(1u, dataModel = { EquivalentBooleanPayloadFields })
+}
+
+private object NumericPayload : RootDataModel<NumericPayload>() {
+    val payload by embed(1u, dataModel = { NumericPayloadFields })
 }
 
 private object NegativeLengthSerializer : ThrowingSerializer() {

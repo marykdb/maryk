@@ -31,6 +31,7 @@ import maryk.datastore.shared.restore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 private object UnindexedRestoreModel : RootDataModel<UnindexedRestoreModel>() {
@@ -131,6 +132,24 @@ class SingleRecordRestoreTest {
             assertFailsWith<RequestException> { store.restoreVersion(request(creation(key, 100uL, listOf("oversized")))) }
             assertTrue(store.execute(UnindexedRestoreModel.get(key)).values.isEmpty())
             assertTrue(store.execute(UnindexedRestoreModel.getUpdateHistory(key)).updates.isEmpty())
+        } finally { store.close() }
+    }
+
+    @Test
+    fun restoreRejectsRecordIdentityThatDiffersFromTheAdmittedGroup() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to UnindexedRestoreModel), keepAllVersions = true)
+        try {
+            val original = key(1)
+            val replacement = key(2)
+            val replay = request(creation(original, 100uL))
+            val update = replay.updates.single().update as InitialChangesUpdate
+            val records = update.changes as MutableList
+            records[0] = records.single().copy(key = replacement)
+
+            val failure = runCatching { store.restoreVersion(replay) }
+            val installed = store.execute(UnindexedRestoreModel.get(original, replacement)).values.map { it.key }
+            assertEquals(emptyList(), installed, "Restore must not install a different key")
+            assertIs<RequestException>(failure.exceptionOrNull())
         } finally { store.close() }
     }
 

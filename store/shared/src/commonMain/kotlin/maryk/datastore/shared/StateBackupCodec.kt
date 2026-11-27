@@ -2,6 +2,7 @@ package maryk.datastore.shared
 
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.migration.MigrationStatus
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.contextual.IsDataModelReference
 import maryk.core.protobuf.WriteCache
@@ -12,6 +13,7 @@ import maryk.core.query.ValuesWithMetaData
 /** The state format uses the existing contextual, portable record encoding. */
 internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>) {
     private val references: Map<String, IsDataModelReference<*>> = models.mapValues { DataModelReference(it.value) }
+    private val acceptedSources = mutableMapOf<String, IsRootDataModel>()
 
     private fun context(name: String, model: IsRootDataModel = models.getValue(name)) = RequestContext(
         DefinitionsContext(references.toMutableMap().also {
@@ -35,7 +37,16 @@ internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>
         var index = 0
         return ByteArray(size).also { bytes ->
             ValuesWithMetaData.Serializer.writeObjectProtoBuf(record, cache, { bytes[index++] = it }, context)
-            if (record.values.dataModel !== model) decode(name, bytes)
+            if (record.values.dataModel !== model) {
+                decode(name, bytes)
+                val source = record.values.dataModel
+                if (acceptedSources[name] !== source) {
+                    if (model.isMigrationNeeded(source) is MigrationStatus.NeedsMigration) {
+                        throw RequestException("State backup record uses an incompatible definition for `$name`")
+                    }
+                    acceptedSources[name] = source
+                }
+            }
         }
     }
 

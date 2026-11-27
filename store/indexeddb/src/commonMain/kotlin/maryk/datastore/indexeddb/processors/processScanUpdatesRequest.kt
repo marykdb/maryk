@@ -7,8 +7,10 @@ import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.types.Bytes
+import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
@@ -18,30 +20,42 @@ import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
 import maryk.core.query.responses.UpdatesResponse
-import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.toAdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.indexeddb.firstRowOfSize
+import maryk.datastore.indexeddb.scanTableRanges
+import maryk.datastore.shared.canUseUpdateHistoryIndex
+import maryk.datastore.shared.includesHardDeletesInTableWindow
+import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.indexeddb.scanInBatches
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.checkToVersion
+import maryk.datastore.shared.responseCheckpoint
+import maryk.datastore.shared.sortChronologicalUpdates
+import maryk.datastore.shared.stampMembershipRemovals
+import maryk.datastore.shared.updates.appendOrderedOpeningSnapshots
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 
-internal var hardDeleteHistoryRowReadObserver: ((ByteArray) -> Unit)? = null
+internal var hardDeleteHistoryRowReadObserver: (suspend (ByteArray) -> Unit)? = null
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdatesRequest(
     storeAction: ScanUpdatesStoreAction<DM>,
 ) {
     val request = storeAction.request
+    val reconcileOpening = storeAction.isFlowSnapshotRead && request.orderedKeys != null
     request.checkToVersion(keepAllVersions)
     if (!keepAllVersions && request.maxVersions > 1u) {
         throw RequestException("Cannot use maxVersions > 1 on a table which has keepAllVersions set to false")
@@ -53,7 +67,6 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
     val historicTableStoreName = "ht:$modelId"
     val indexStoreName = "i:$modelId"
     val historicIndexStoreName = "hi:$modelId"
-    val changeStoreName = "c:$modelId"
     val keyScanRange = request.dataModel.createScanRange(request.where, request.startKey?.bytes, request.includeStart)
     val indexKeyScanRange = if (request.startKey == null) {
         keyScanRange
@@ -65,19 +78,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
         throw RequestException("Scans including soft-deleted records require primary-key ordering; secondary-index ordering is not supported")
     }
 
-    val includeHardDeletes = keepUpdateHistoryIndex &&
-        request.fromVersion > 0uL &&
-        request.where == null &&
+    val includeHardDeletes = !reconcileOpening && keepUpdateHistoryIndex &&
+        request.includesHardDeletesInTableWindow() &&
         scanType !is IndexScan
-    val usesUpdateHistoryIndex = request.canUseUpdateHistoryIndex() && keepUpdateHistoryIndex && !includeHardDeletes
+    val usesUpdateHistoryIndex = request.canUseUpdateHistoryIndex() && keepUpdateHistoryIndex
     val scanRows = when {
         usesUpdateHistoryIndex -> collectUpdateHistoryScanUpdateRows(
             request = request,
             keyStoreName = keyStoreName,
             tableStoreName = tableStoreName,
-            historicTableStoreName = historicTableStoreName,
             keyScanRange = keyScanRange,
-            limit = request.limit,
         )
         scanType is IndexScan -> collectIndexScanUpdateRows(
             request = request,
@@ -113,48 +123,35 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
     val selectedScanRows = selectScanUpdateCandidates(scanRows, hardDeletes, request.limit)
 
     val rows = selectedScanRows.rows
-    val highestVersion = minOf(
-        request.toVersion ?: ULong.MAX_VALUE,
+    val checkpointRows = if (request.orderedKeys != null) scanRows.rows else rows
+    var highestVersion = request.responseCheckpoint(
         maxOf(
-            rows.maxOfOrNull { it.lastVersion } ?: 0uL,
+            checkpointRows.maxOfOrNull { it.lastVersion } ?: 0uL,
             selectedScanRows.hardDeletes.maxOfOrNull { it.version } ?: 0uL,
         ),
     )
     val updates = mutableListOf<IsUpdateResponse<DM>>()
     val matchingKeys = rows.map { it.key }
-    val matchingKeyIndices = matchingKeys.withIndex().associate { it.value to it.index }
-    val orderedKeysUpdate = OrderedKeysUpdate(
-        matchingKeys,
-        highestVersion,
-        if (usesUpdateHistoryIndex) rows.map { Bytes(it.lastVersion.toByteArray()) }
-        else selectedScanRows.sortingKeys,
-    )
+    val replaceChangedRows = !keepAllVersions && !storeAction.isFlowSnapshotRead &&
+        request.fromVersion > 0uL && request.orderedKeys != null
     rows.forEachIndexed { index, record ->
-        val versionedChanges = byteStore.readChangeLog(
+        if (reconcileOpening) return@forEachIndexed
+        if (request.orderedKeysSet?.contains(record.key) == false) return@forEachIndexed
+        // A limited or projected delta may omit fields or the row's latest revision.
+        // The ordered finite response can replace a cached row with this scan's snapshot.
+        if (replaceChangedRows && record.lastVersion >= request.fromVersion) return@forEachIndexed
+        val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
-            changeStoreName = changeStoreName,
-            historicTableStoreName = historicTableStoreName.takeIf { keepAllVersions },
-            currentRecord = record.takeUnless { keepAllVersions },
-            keyBytes = record.key.bytes,
+            record = record,
             fromVersion = request.fromVersion,
             toVersion = request.toVersion,
             maxVersions = request.maxVersions,
+            preserveCreationValues = true,
             select = request.select,
-            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(modelId, record.key.bytes, qualifier, value) },
-            decryptChangePayload = { version, value ->
-                sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, record.key.bytes, version, value)
-            },
         )
         for (versionedChange in versionedChanges) {
-            if (versionedChange.changes.any { it is ObjectCreate } || request.orderedKeysSet?.contains(record.key) == false) {
-                updates += AdditionUpdate(
-                    key = record.key,
-                    version = versionedChange.version,
-                    firstVersion = record.firstVersion,
-                    insertionIndex = index,
-                    isDeleted = record.isDeleted,
-                    values = record.values,
-                )
+            if (versionedChange.changes.any { it is ObjectCreate }) {
+                updates += creationUpdate(request.dataModel, historicTableStoreName, record, versionedChange, index, request.select)
             } else {
                 updates += ChangeUpdate(
                     key = record.key,
@@ -170,44 +167,62 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
         val matchingSet = matchingKeys.toSet()
         val orderedSet = request.orderedKeysSet ?: return@let
         val hardDeletedKeys = selectedScanRows.hardDeletes.mapTo(HashSet()) { it.key }
-        for (removedKey in orderedKeys.filter { it !in matchingSet }) {
+        for (removedKey in orderedKeys.subtract(matchingSet)) {
             if (removedKey in hardDeletedKeys) continue
-            val meta = byteStore.get(keyStoreName, removedKey.bytes)?.let(::decodeRecordMeta)
-            val hardDeleteVersion = if (keepUpdateHistoryIndex) {
-                findHardDeleteVersion(modelId, removedKey.bytes, request)
+            val toVersion = request.toVersion
+            val snapshot = if (toVersion == null) byteStore.get(keyStoreName, removedKey.bytes)
+                else byteStore.readHistoricSnapshotBytes(historicTableStoreName, removedKey.bytes, toVersion)
+            val meta = snapshot?.let(::decodeRecordMeta)
+            if (meta == null && (toVersion == null || byteStore.get(keyStoreName, removedKey.bytes) == null)) {
+                requireAbsentRecord(byteStore, modelId, removedKey.bytes)
+            }
+            val hardDeleteVersion = if (meta == null) {
+                findHardDeleteVersion(modelId, removedKey.bytes, request.fromVersion, request.toVersion)
             } else {
                 null
             }
+            val softDeleteVersion = meta?.takeIf { request.filterSoftDeleted && it.isDeleted }?.let {
+                findSoftDeleteRevision(modelId, request.dataModel, removedKey, it, request.fromVersion)
+            }
+            val deletion = hardDeleteVersion ?: softDeleteVersion
+            if (deletion != null) highestVersion = maxOf(highestVersion, deletion)
             updates += RemovalUpdate(
                 key = removedKey,
-                version = hardDeleteVersion ?: highestVersion,
+                version = deletion ?: highestVersion,
                 reason = when {
-                    hardDeleteVersion != null || meta == null -> HardDelete
-                    meta.isDeleted -> SoftDelete
+                    hardDeleteVersion != null -> HardDelete
+                    softDeleteVersion != null -> SoftDelete
                     else -> NotInRange
                 },
             )
         }
-        for (addedRecord in rows.filter { it.key !in orderedSet }) {
-            if (updates.none { it is AdditionUpdate<*> && it.key == addedRecord.key }) {
-                updates += AdditionUpdate(
-                    key = addedRecord.key,
-                    version = highestVersion,
-                    firstVersion = addedRecord.firstVersion,
-                    insertionIndex = matchingKeyIndices.getValue(addedRecord.key),
-                    isDeleted = addedRecord.isDeleted,
-                    values = addedRecord.values,
-                )
+        if (reconcileOpening) {
+            updates.appendOrderedOpeningSnapshots(orderedKeys, rows, highestVersion)
+        } else {
+            rows.forEachIndexed { index, record ->
+                if (record.key !in orderedSet || replaceChangedRows && record.lastVersion >= request.fromVersion) {
+                    updates += record.toAdditionUpdate(highestVersion, index)
+                }
             }
         }
     }
 
-    updates.sortBy { it.version }
+    if (request.orderedKeys != null) updates.stampMembershipRemovals(highestVersion)
+    updates.sortChronologicalUpdates()
+    val orderedKeysUpdate = OrderedKeysUpdate(
+        matchingKeys,
+        highestVersion,
+        if (usesUpdateHistoryIndex) rows.map { Bytes(it.lastVersion.toByteArray()) }
+        else selectedScanRows.sortingKeys,
+    )
     storeAction.response.complete(
         UpdatesResponse(
             dataModel = request.dataModel,
             updates = listOf(orderedKeysUpdate) + updates,
             dataFetchType = scanRows.dataFetchType,
+            orderedView = if (!storeAction.isFlowSnapshotRead && request.orderedKeys != null) {
+                InitialValuesUpdate(highestVersion, scanRows.rows)
+            } else null,
         )
     )
 }
@@ -224,50 +239,32 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectTableScanU
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, null)
     val direction = tableScan.direction
     val rows = mutableListOf<ValuesWithMetaData<DM>>()
-    val ranges = if (direction == ASC) keyScanRange.ranges else keyScanRange.ranges.asReversed()
-
-    rangeLoop@ for (range in ranges) {
-        byteStore.scanInBatches(
-            storeName = keyStoreName,
-            startKey = if (direction == ASC) range.getAscendingStartKey(keyScanRange.startKey, keyScanRange.includeStart) else range.start.takeUnless { it.isEmpty() },
-            endKey = if (direction == ASC) range.end else range.getDescendingStartKey(keyScanRange.startKey),
-            includeEnd = direction == DESC || range.endInclusive,
-            reverse = direction == DESC,
-            targetLimit = UInt.MAX_VALUE,
-        ) { keyBytes, snapshotBytes ->
-            if (direction == ASC && range.keyOutOfRange(keyBytes)) return@scanInBatches false
-            if (direction == DESC && range.keyBeforeStart(keyBytes)) return@scanInBatches false
-            if (direction == ASC && keyScanRange.keyBeforeStart(keyBytes)) return@scanInBatches true
-            if (direction == DESC && keyScanRange.keyAfterStart(keyBytes)) return@scanInBatches true
-            if (!keyScanRange.keyWithinRanges(keyBytes, 0) || !keyScanRange.matchesPartials(keyBytes, 0)) return@scanInBatches true
-
-            val toVersion = request.toVersion
-            val record = if (toVersion == null) {
-                decodeCurrentSnapshotRecord(
-                    request.dataModel,
-                    keyBytes,
-                    snapshotBytes,
-                    readSelect,
-                    decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(getDataModelId(request.dataModel), keyBytes, qualifier, value) },
-                )
-                    ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
-            } else {
-                readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
-            }
-                ?: return@scanInBatches true
-            if (request.filterSoftDeleted && record.isDeleted) return@scanInBatches true
-            if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanInBatches true
-
-            rows += record.copy(values = record.values.filterWithSelect(request.select))
-            rows.size.toUInt() < limit
+    byteStore.scanTableRanges(keyStoreName, keyScanRange, direction) { keyBytes, snapshotBytes ->
+        val toVersion = request.toVersion
+        val record = if (toVersion == null) {
+            decodeCurrentSnapshotRecord(
+                request.dataModel,
+                keyBytes,
+                snapshotBytes,
+                readSelect,
+                decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(getDataModelId(request.dataModel), keyBytes, qualifier, value) },
+            )
+                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
+        } else {
+            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
         }
-        if (rows.size.toUInt() == limit) break@rangeLoop
+            ?: return@scanTableRanges true
+        if (request.filterSoftDeleted && record.isDeleted) return@scanTableRanges true
+        if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanTableRanges true
+
+        rows += record.copy(values = record.values.filterWithSelect(request.select))
+        rows.size.toUInt() < limit
     }
 
     return ScanUpdateRows(
         rows = rows,
         sortingKeys = null,
-        dataFetchType = FetchByTableScan(direction, request.startKey?.bytes, null),
+        dataFetchType = keyScanRange.tableScanFetchType(direction),
     )
 }
 
@@ -282,7 +279,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
     indexScan: IndexScan,
     limit: UInt = request.limit,
 ): ScanUpdateRows<DM> {
-    val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, null)
+    val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, null, indexScan.index)
     val rows = ArrayList<ValuesWithMetaData<DM>>(request.limit.coerceIn(4u, 256u).toInt())
     val sortingKeys = ArrayList<Bytes>(request.limit.coerceIn(4u, 256u).toInt())
     val seenKeys = mutableSetOf<Bytes>()
@@ -391,7 +388,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
             if (!keyScanRange.keyWithinRanges(keyBytes, 0) || !keyScanRange.matchesPartials(keyBytes, 0)) return true
 
             val dedupe = Bytes(keyBytes)
-            if (!seenKeys.add(dedupe)) return true
+            if (dedupe in seenKeys) return true
 
             val toVersion = request.toVersion
             val record = (if (toVersion != null) {
@@ -407,8 +404,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
             })
                 ?: return true
             if (request.filterSoftDeleted && record.isDeleted) return true
+            if (!indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)) return true
             if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion, indexScan.index)) return true
 
+            seenKeys.add(dedupe)
             rows += record.copy(values = record.values.filterWithSelect(request.select))
             sortingKeys += Bytes(valueAndKey)
             return rows.size.toUInt() < limit
@@ -457,41 +456,41 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
     )
 }
 
-internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectUpdateHistoryScanUpdateRows(
+private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectUpdateHistoryScanUpdateRows(
     request: ScanUpdatesRequest<DM>,
     keyStoreName: String,
     tableStoreName: String,
-    historicTableStoreName: String,
     keyScanRange: KeyScanRanges,
-    limit: UInt = request.limit,
 ): ScanUpdateRows<DM> {
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, null)
     val rows = mutableListOf<ValuesWithMetaData<DM>>()
-    val toVersion = request.toVersion
+    val limit = request.limit.toInt()
+    val newestFirst = Comparator<ValuesWithMetaData<DM>> { left, right ->
+        val versionOrder = right.lastVersion.compareTo(left.lastVersion)
+        if (versionOrder != 0) versionOrder else right.key.compareTo(left.key)
+    }
+    fun retainNewest() {
+        rows.sortWith(newestFirst)
+        if (rows.size > limit) rows.subList(limit, rows.size).clear()
+    }
     byteStore.scanInBatches(storeName = keyStoreName, targetLimit = UInt.MAX_VALUE) { keyBytes, snapshotBytes ->
-        if (!keyScanRange.keyWithinRanges(keyBytes, 0) || !keyScanRange.matchesPartials(keyBytes, 0)) return@scanInBatches true
-        val record = if (toVersion == null) {
-            decodeCurrentSnapshotRecord(
-                request.dataModel,
-                keyBytes,
-                snapshotBytes,
-                readSelect,
-                decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(getDataModelId(request.dataModel), keyBytes, qualifier, value) },
-            ) ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
-        } else {
-            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
-        } ?: return@scanInBatches true
+        if (keyBytes.size != keyScanRange.keySize || !keyScanRange.keyWithinRanges(keyBytes, 0) ||
+            !keyScanRange.matchesPartials(keyBytes, 0)) return@scanInBatches true
+        val record = decodeCurrentSnapshotRecord(
+            request.dataModel, keyBytes, snapshotBytes, readSelect,
+            decryptValue = { qualifier, value -> sensitiveFields.decryptValueIfNeeded(getDataModelId(request.dataModel), keyBytes, qualifier, value) },
+        ) ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, tableStoreName, keyBytes, readSelect)
+            ?: return@scanInBatches true
         if (request.filterSoftDeleted && record.isDeleted) return@scanInBatches true
         if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanInBatches true
-        rows += record.copy(values = record.values.filterWithSelect(request.select))
+        rows += record
+        // Once a row falls outside the newest limit, later candidates cannot bring it back.
+        if (rows.size == limit * 2) retainNewest()
         true
     }
-    rows.sortWith { first, second ->
-        val versionComparison = second.lastVersion.compareTo(first.lastVersion)
-        if (versionComparison != 0) versionComparison else second.key.bytes.compareTo(first.key.bytes)
-    }
+    retainNewest()
     return ScanUpdateRows(
-        rows = if (limit == UInt.MAX_VALUE) rows else rows.take(limit.toInt()),
+        rows = rows.map { it.copy(values = it.values.filterWithSelect(request.select)) },
         sortingKeys = null,
         dataFetchType = FetchByUpdateHistoryIndex(),
     )
@@ -504,6 +503,7 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
     direction: Direction,
 ): List<RemovalUpdate<DM>> {
     val hardDeletes = mutableListOf<RemovalUpdate<DM>>()
+    val rowSize = keyScanRange.keySize + ULong.SIZE_BYTES
     val toVersion = request.toVersion ?: ULong.MAX_VALUE
     val ranges = if (direction == ASC) keyScanRange.ranges else keyScanRange.ranges.asReversed()
     rangeLoop@ for (range in ranges) {
@@ -522,14 +522,13 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
                 if (keyScanRange.includeStart) keyPrefixUpperBound(startKey) else startKey
             } ?: range.getDescendingStartKey()
         }
-        var rawHistoryRow = byteStore.scan(
+        var rawHistoryRow = byteStore.firstRowOfSize(
             storeName = "hdk:$modelId",
+            rowSize = rowSize,
             startKey = rangeStart,
             endKey = rangeEnd,
-            includeEnd = false,
             reverse = direction == DESC,
-            limit = 1u,
-        ).firstOrNull()
+        )
 
         while (rawHistoryRow != null && hardDeletes.size.toUInt() < request.limit) {
             hardDeleteHistoryRowReadObserver?.invoke(rawHistoryRow.first)
@@ -542,45 +541,34 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
                 keyScanRange.matchesPartials(keyBytes, 0) &&
                 request.includesHardDeleteStartKey(keyBytes, direction)
             ) {
-                val matchingDelete = byteStore.scan(
-                    storeName = "hdk:$modelId",
-                    startKey = createHardDeleteHistoryRowKey(keyBytes, toVersion),
-                    endKey = keyPrefixUpperBound(keyBytes),
-                    includeEnd = false,
-                    limit = 1u,
-                ).firstOrNull()
-                if (matchingDelete != null) {
-                    hardDeleteHistoryRowReadObserver?.invoke(matchingDelete.first)
-                    val version = matchingDelete.first.readTrailingInvertedVersion()
-                    if (version >= request.fromVersion) {
-                        hardDeletes += RemovalUpdate(
-                            key = request.dataModel.key(keyBytes),
-                            version = version,
-                            reason = HardDelete,
-                        )
-                    }
+                val version = findHardDeleteVersion(modelId, keyBytes, request.fromVersion, toVersion)
+                if (version != null) {
+                    hardDeleteHistoryRowReadObserver?.invoke(createHardDeleteHistoryRowKey(keyBytes, version))
+                    hardDeletes += RemovalUpdate(
+                        key = request.dataModel.key(keyBytes),
+                        version = version,
+                        reason = HardDelete,
+                    )
                 }
             }
 
             rawHistoryRow = if (direction == ASC) {
                 // The maximum key has no following prefix; a null start would restart the scan.
                 val nextKey = keyPrefixUpperBound(keyBytes) ?: break
-                byteStore.scan(
+                byteStore.firstRowOfSize(
                     storeName = "hdk:$modelId",
+                    rowSize = rowSize,
                     startKey = nextKey,
                     endKey = rangeEnd,
-                    includeEnd = false,
-                    limit = 1u,
-                ).firstOrNull()
+                )
             } else {
-                byteStore.scan(
+                byteStore.firstRowOfSize(
                     storeName = "hdk:$modelId",
+                    rowSize = rowSize,
                     startKey = rangeStart,
                     endKey = keyBytes,
-                    includeEnd = false,
                     reverse = true,
-                    limit = 1u,
-                ).firstOrNull()
+                )
             }
         }
         if (hardDeletes.size.toUInt() == request.limit) break@rangeLoop
@@ -597,26 +585,62 @@ private fun ScanUpdatesRequest<*>.includesHardDeleteStartKey(keyBytes: ByteArray
     }
 }
 
-private suspend fun IndexedDbDataStore.findHardDeleteVersion(
+private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.findSoftDeleteRevision(
+    modelId: UInt, model: DM, key: Key<DM>, meta: IndexedDbRecordMeta, fromVersion: ULong,
+): ULong? {
+    if (fromVersion > meta.lastVersion) return null
+    val keyBytes = key.bytes
+    val lower = createChangeLogRowKey(keyBytes, maxOf(meta.firstVersion, fromVersion))
+    val upper = createChangeLogRowKey(keyBytes, meta.lastVersion)
+    var deletion: ULong? = null
+    byteStore.scanInBatches(
+        "c:$modelId", startKey = lower, endKey = upper, reverse = true, targetLimit = UInt.MAX_VALUE,
+    ) { row, bytes ->
+        if (row.size != upper.size) return@scanInBatches true
+        val version = row.readTrailingVersion()
+        if (bytes.isUnserializableChangeLogMarker()) {
+            val creation = if (keepAllVersions && version == meta.firstVersion) {
+                byteStore.readHistoricSnapshotBytes("ht:$modelId", keyBytes, version)?.let(::decodeRecordMeta)
+            } else null
+            if (creation?.firstVersion == version && creation.lastVersion == version && creation.isDeleted) deletion = version
+            return@scanInBatches false
+        }
+        val payload = sensitiveFields.decryptChangeLogPayloadIfNeeded(modelId, keyBytes, version, bytes)
+        val change = decodeStoredVersionedChange(model, payload, keyBytes, version).changes.single()
+        change.checkCreationRevision(key, meta.firstVersion)
+        val transition = change.changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull() ?: return@scanInBatches true
+        if (keepAllVersions) validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, bytes, requireSnapshot = false)
+        if (transition.isDeleted) deletion = version
+        false
+    }
+    return deletion
+}
+
+internal suspend fun IndexedDbDataStore.findHardDeleteVersion(
     modelId: UInt,
     keyBytes: ByteArray,
-    request: ScanUpdatesRequest<*>,
+    fromVersion: ULong,
+    toVersion: ULong?,
 ): ULong? {
-    if (request.fromVersion == 0uL) return null
-
-    val toVersion = request.toVersion
-    val version = if (toVersion == null) {
-        byteStore.get("hd:$modelId", keyBytes)?.readTrailingVersion()
-    } else {
-        byteStore.scan(
-            storeName = "hdk:$modelId",
-            startKey = createHardDeleteHistoryRowKey(keyBytes, toVersion),
-            endKey = keyPrefixUpperBound(keyBytes),
-            includeEnd = false,
-            limit = 1u,
-        ).firstOrNull()?.first?.readTrailingInvertedVersion()
+    val firstVersion = byteStore.get("k:$modelId", keyBytes)?.let(::decodeRecordMeta)?.firstVersion
+    if (firstVersion == 0uL) return null
+    val upper = minOf(toVersion ?: ULong.MAX_VALUE, firstVersion?.let { it - 1uL } ?: ULong.MAX_VALUE)
+    if (upper < fromVersion) return null
+    val point = byteStore.get("hd:$modelId", keyBytes)?.readTombstoneVersion()
+    if (point != null && point in fromVersion..upper) {
+        if (firstVersion == null) requireAbsentRecord(byteStore, modelId, keyBytes)
+        return point
     }
-    return version?.takeIf { it >= request.fromVersion }
+    if (!keepUpdateHistoryIndex) return null
+    val version = byteStore.firstRowOfSize(
+        storeName = "hdk:$modelId",
+        rowSize = keyBytes.size + ULong.SIZE_BYTES,
+        startKey = createHardDeleteHistoryRowKey(keyBytes, upper),
+        endKey = keyPrefixUpperBound(keyBytes),
+        acceptValue = { it.isHardDeleteTombstone() },
+    )?.first?.readTrailingInvertedVersion()?.takeIf { it >= fromVersion }
+    if (version != null && firstVersion == null) requireAbsentRecord(byteStore, modelId, keyBytes)
+    return version
 }
 
 private data class ScanUpdateCandidates<DM : IsRootDataModel>(

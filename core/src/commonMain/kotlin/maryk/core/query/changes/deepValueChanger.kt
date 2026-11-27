@@ -1,6 +1,7 @@
 package maryk.core.query.changes
 
 import maryk.core.exceptions.RequestException
+import maryk.core.properties.definitions.resolveCollectionMember
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
@@ -69,16 +70,17 @@ internal fun deepValueChanger(originalValue: Any?, newValue: Any?, reference: An
             is MapValueReference<*, *, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 val newMapValue = (newValue as MutableMap<Any, Any>)
+                val key = reference.mapDefinition.keyDefinition.resolveCollectionMember(reference.key, newMapValue.keys)
 
                 @Suppress("UNCHECKED_CAST")
                 val changedValue = valueChanger(
-                    (originalValue as? Map<Any, Any>)?.get(reference.key),
-                    newMapValue[reference.key]
+                    (originalValue as? Map<Any, Any>)?.get(key),
+                    newMapValue[key]
                 )
                 when(changedValue) {
-                    Unit -> newMapValue.remove(reference.key)
+                    Unit -> newMapValue.remove(key)
                     null -> {} // Do nothing
-                    else -> newMapValue[reference.key] = mutableValueCreator(changedValue, preserveValues = true) ?: changedValue
+                    else -> newMapValue[key] = mutableValueCreator(changedValue, preserveValues = true) ?: changedValue
                 }
             }
             is MapAnyValueReference<*, *, *> -> {
@@ -110,22 +112,16 @@ internal fun deepValueChanger(originalValue: Any?, newValue: Any?, reference: An
             is SetItemReference<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 val newSetValue = newValue as MutableSet<Any>
-
-                @Suppress("UNCHECKED_CAST")
-                val currentValue = (originalValue as? Set<Any>)?.let {
-                    if (it.contains(reference.value)) reference.value else null
-                }
-                val newCurrentValue = if (newSetValue.contains(reference.value)) reference.value else null
-
-                @Suppress("UNCHECKED_CAST")
+                val definition = reference.setDefinition.valueDefinition
+                val member = definition.resolveCollectionMember(reference.value, newSetValue)
                 val changedValue = valueChanger(
-                    currentValue,
-                    newCurrentValue
+                    member.takeIf { originalValue is Set<*> && it in originalValue },
+                    member.takeIf { it in newSetValue }
                 )
                 when (changedValue) {
-                    Unit -> newSetValue.remove(reference.value)
+                    Unit -> newSetValue.remove(member)
                     null -> {} // Do nothing
-                    else -> newSetValue.add(changedValue)
+                    else -> newSetValue.add(definition.resolveCollectionMember(changedValue, newSetValue))
                 }
             }
             else -> throw RequestException("Unsupported reference type: $reference")

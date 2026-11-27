@@ -1,6 +1,9 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.StorageException
+import maryk.core.query.orders.Order
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
 import maryk.core.query.changes.Change
@@ -15,7 +18,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.statuses.AddSuccess
-import maryk.core.query.responses.statuses.DoesNotExist
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
@@ -24,6 +27,7 @@ import maryk.datastore.test.UniqueModel.email
 import maryk.deleteFolder
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class MalformedKeyMetadataRocksDBTest {
@@ -51,6 +55,15 @@ class MalformedKeyMetadataRocksDBTest {
 
             val columnFamilies = store.getColumnFamilies(UniqueModel)
             val current = store.db.get(columnFamilies.keys, addStatus.key.bytes)!!
+            store.db.put(columnFamilies.keys, addStatus.key.bytes + byteArrayOf(0), current)
+            store.db.put(columnFamilies.keys, addStatus.key.bytes.copyOf(addStatus.key.size - 1), current)
+            for (version in listOf(null, addStatus.version)) {
+                for (order in listOf(Order.ascending, Order.descending)) {
+                    val page = store.execute(UniqueModel.scan(order = order, toVersion = version, allowTableScan = true))
+                    assertEquals(listOf(addStatus.key), page.values.map { it.key })
+                }
+            }
+
             val latestKey = addStatus.key.bytes + LAST_VERSION_INDICATOR
             store.db.put(columnFamilies.keys, addStatus.key.bytes, current + byteArrayOf(1))
 
@@ -123,7 +136,7 @@ class MalformedKeyMetadataRocksDBTest {
                     )
                 ).values.size
             )
-            assertIs<DoesNotExist<UniqueModel>>(
+            assertIs<ServerFail<UniqueModel>>(
                 store.execute(
                     UniqueModel.change(
                         addStatus.key.change(
@@ -132,7 +145,7 @@ class MalformedKeyMetadataRocksDBTest {
                     )
                 ).statuses.single()
             )
-            assertIs<DoesNotExist<UniqueModel>>(
+            assertIs<ServerFail<UniqueModel>>(
                 store.execute(
                     UniqueModel.delete(addStatus.key)
                 ).statuses.single()
@@ -162,7 +175,7 @@ class MalformedKeyMetadataRocksDBTest {
                 ).keys
             )
 
-            assertIs<DoesNotExist<UniqueModel>>(
+            assertIs<ServerFail<UniqueModel>>(
                 store.execute(
                     UniqueModel.change(
                         addStatus.key.change(
@@ -171,14 +184,22 @@ class MalformedKeyMetadataRocksDBTest {
                     )
                 ).statuses.single()
             )
-            assertEquals(
-                emptyList(),
-                assertIs<OrderedKeysUpdate<UniqueModel>>(
-                    store.execute(
-                        UniqueModel.getUpdates(addStatus.key)
-                    ).updates.first()
-                ).keys
-            )
+            suspend fun assertInvalidCurrentRevision() {
+                assertFailsWith<StorageException> { store.execute(UniqueModel.get(addStatus.key)) }
+                assertFailsWith<StorageException> { store.execute(UniqueModel.getUpdates(addStatus.key)) }
+                assertFailsWith<StorageException> { store.executeFlow(UniqueModel.getUpdates(addStatus.key)).first() }
+                assertEquals(
+                    addStatus.version,
+                    store.execute(UniqueModel.get(addStatus.key, toVersion = addStatus.version)).values.single().lastVersion,
+                )
+            }
+            assertInvalidCurrentRevision()
+
+            store.db.put(columnFamilies.table, latestKey, ByteArray(ULong.SIZE_BYTES))
+            assertInvalidCurrentRevision()
+
+            store.db.delete(columnFamilies.table, latestKey)
+            assertInvalidCurrentRevision()
 
             store.close()
         } finally {

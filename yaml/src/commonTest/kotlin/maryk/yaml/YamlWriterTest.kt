@@ -10,6 +10,83 @@ import kotlin.test.assertTrue
 
 internal class YamlWriterTest {
     @Test
+    fun preservesKeysAndValuesThatLookLikeYamlSyntax() {
+        val keys = listOf("#note", "<<", ":prefix", "suffix:", "[item", "]item", "{item", "}item", ",item", "line\nbreak")
+        val values = listOf("-", ",item", "]item", "}item", "?item", "<<", "=", "item\u2028more", "item\u2029more")
+        for (compact in listOf(false, true)) {
+            val output = buildString {
+                YamlWriter(::append).apply {
+                    writeStartObject(compact)
+                    for ((index, key) in keys.withIndex()) {
+                        writeFieldName(key)
+                        writeString(values[index % values.size])
+                    }
+                    writeEndObject()
+                }
+            }
+            createYamlReader(output).apply {
+                assertStartObject()
+                for ((index, key) in keys.withIndex()) {
+                    assertFieldName(key)
+                    assertValue(values[index % values.size])
+                }
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
+    fun preservesDocumentMarkerPrefixesAtTheRoot() {
+        for (value in listOf("--- literal", "... literal", "---text", "...text", "--")) {
+            val output = buildString { YamlWriter(::append).writeString(value) }
+            createYamlReader(output).apply {
+                assertValue(value)
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
+    fun readsFirstQuotedKeyInSequenceItem() {
+        createYamlReader("- '#key': first\n  next: second\n- \"<<\": value\n").apply {
+            assertStartArray()
+            assertStartObject()
+            assertFieldName("#key")
+            assertValue("first")
+            assertFieldName("next")
+            assertValue("second")
+            assertEndObject()
+            assertStartObject()
+            assertFieldName("<<")
+            assertValue("value")
+            assertEndObject()
+            assertEndArray()
+            assertEndDocument()
+        }
+    }
+
+    @Test
+    fun preservesMultilineStringsWithLeadingIndentationOrTabs() {
+        val values = listOf("  first\nsecond", "\n   first\n second", "\tfirst\nsecond", "\t\n\t", "\u00a0first\nsecond", "\n\u2009\n")
+        for (compact in listOf(false, true)) {
+            val output = buildString {
+                YamlWriter(::append).apply {
+                    writeStartArray(compact)
+                    values.forEach(::writeString)
+                    writeEndArray()
+                }
+            }
+            createYamlReader(output).apply {
+                assertStartArray()
+                values.forEach { assertValue(it) }
+                assertEndArray()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun separatesTagsFromQuotedEmptyStringsInEveryContainerStyle() {
         for (compact in listOf(false, true)) {
             val objectOutput = buildString {
@@ -302,7 +379,7 @@ internal class YamlWriterTest {
             - true
             - test: false
               test2: value
-            - another: yes
+            - another: 'yes'
 
             """.trimIndent(),
             output

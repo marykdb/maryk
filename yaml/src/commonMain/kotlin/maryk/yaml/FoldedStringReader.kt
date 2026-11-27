@@ -26,7 +26,7 @@ internal class FoldedStringReader<P: IsYamlCharWithIndentsReader>(
                     read()
 
                     var currentIndentCount = 0
-                    whitespace@ while (this.lastChar.isWhitespace()) {
+                    whitespace@ while (this.lastChar == ' ' || this.lastChar.isLineBreak()) {
                         if (this.lastChar.isLineBreak()) {
                             currentIndentCount = 0
                             this.foundLineBreaks++

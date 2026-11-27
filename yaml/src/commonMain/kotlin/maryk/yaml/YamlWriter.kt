@@ -19,36 +19,37 @@ import maryk.json.JsonType.START_ARRAY
 import maryk.json.JsonType.START_OBJ
 import maryk.json.JsonType.TAG
 
+private val toSanitizeRegex = Regex("[\\[{]+.*|.*[#:\n]+.*")
+private val flowStructureRegex = Regex(".*[\\[\\]{},?].*")
+private val trueValues = setOf("True", "TRUE", "true", "yes", "Yes", "YES", "on", "On", "ON", "y", "Y")
+private val falseValues = setOf("False", "FALSE", "false", "no", "No", "NO", "off", "Off", "OFF", "n", "N")
+private val nullValues = setOf("~", "Null", "null", "NULL")
+private val nanValues = setOf(".nan", ".NAN", ".Nan")
+private val infinityRegEx = Regex("^([-+]?)(\\.inf|\\.Inf|\\.INF)$")
+private val base2RegEx = Regex("^[-+]?0b([0-1_]+)$")
+private val base8RegEx = Regex("^[-+]?0o?([0-7_]+)$")
+private val base10RegEx = Regex("^[-+]?(0|[1-9][0-9_]*)$")
+private val base16RegEx = Regex("^[-+]?0x([0-9a-fA-F_]+)$")
+private val base60RegEx = Regex("^[-+]?([1-9][0-9_]*)(:([0-5]?[0-9]))+$")
+private val floatRegEx = Regex("^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$")
+private val indicatorStartChars = setOf('*', '&', '!', '|', '>', '%', '@', '`', '\'', '"', '#', ',', '[', ']', '{', '}')
+private val timestampRegex = Regex(
+    "^([0-9][0-9][0-9][0-9])" + // year
+        "-([0-9][0-9]?)" + // month
+        "-([0-9][0-9]?)" + // day
+        "(([Tt]|[ \\t]+)([0-9][0-9]?)" + // hour
+        ":([0-9][0-9])" + // minute
+        ":([0-9][0-9])" + // second
+        "(\\.([0-9]*))?" + // fraction
+        "(([ \\t]*)Z|([-+][0-9][0-9])?(:([0-9][0-9]))?)?)?$"  // time zone
+)
+
 /** A Yaml writer which writes to [writer] */
 class YamlWriter(
     private val writer: (String) -> Unit
 ) : AbstractJsonLikeWriter() {
     private val spacing: String = "  "
     private val arraySpacing: String = "- "
-    private val toSanitizeRegex = Regex("[\\[{]+.*|.*[#:\n]+.*")
-    private val flowStructureRegex = Regex(".*[\\[\\]{},].*")
-    private val trueValues = setOf("True", "TRUE", "true")
-    private val falseValues = setOf("False", "FALSE", "false")
-    private val nullValues = setOf("~", "Null", "null", "NULL")
-    private val nanValues = setOf(".nan", ".NAN", ".Nan")
-    private val infinityRegEx = Regex("^([-+]?)(\\.inf|\\.Inf|\\.INF)$")
-    private val base2RegEx = Regex("^[-+]?0b([0-1_]+)$")
-    private val base8RegEx = Regex("^[-+]?0([0-7_]+)$")
-    private val base10RegEx = Regex("^[-+]?(0|[1-9][0-9_]*)$")
-    private val base16RegEx = Regex("^[-+]?0x([0-9a-fA-F_]+)$")
-    private val base60RegEx = Regex("^[-+]?([1-9][0-9_]*)(:([0-5]?[0-9]))+$")
-    private val floatRegEx = Regex("^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$")
-    private val indicatorStartChars = setOf('*', '&', '!', '|', '>', '%', '@', '`', '\'', '"')
-    private val timestampRegex = Regex(
-        "^([0-9][0-9][0-9][0-9])" + // year
-            "-([0-9][0-9]?)" + // month
-            "-([0-9][0-9]?)" + // day
-            "(([Tt]|[ \\t]+)([0-9][0-9]?)" + // hour
-            ":([0-9][0-9])" + // minute
-            ":([0-9][0-9])" + // second
-            "(\\.([0-9]*))?" + // fraction
-            "(([ \\t]*)Z|([-+][0-9][0-9])?(:([0-9][0-9]))?)?)?$"  // time zone
-    )
 
     private var prefix: String = ""
     private var prefixWasWritten = false
@@ -232,11 +233,17 @@ class YamlWriter(
     }
 
     /** Writes the field [name] for an object */
-    override fun writeFieldName(name: String) {
+    override fun writeFieldName(name: String) = writeFieldName(name, preserveStringType = false)
+
+    /** Writes a key whose YAML scalar type must remain a string. */
+    fun writeStringFieldName(name: String) = writeFieldName(name, preserveStringType = true)
+
+    private fun writeFieldName(name: String, preserveStringType: Boolean) {
         name.requirePairedSurrogates()
         writePendingObjectStart()
         val isCompact = this.lastIsCompact
-        val renderedName = sanitizeFieldName(name, quoteFlowDelimiters = isCompact)
+        val quote = shouldQuoteFieldName(name, isCompact) || (preserveStringType && hasImplicitScalarType(name))
+        val renderedName = renderScalar(name, quote, escapeLineBreaks = true)
         val lastType = this.lastType
 
         if (isCompact) {
@@ -350,7 +357,8 @@ class YamlWriter(
             1 -> ""
             else -> "+"
         }
-        val indentationIndicator = if (value.all { it.isWhitespace() }) "2" else ""
+        val firstContentLine = lines.firstOrNull { line -> line.any { it != ' ' } }
+        val indentationIndicator = if (firstContentLine == null || firstContentLine.startsWith(' ')) "2" else ""
         when (typeStack.last()) {
             is Object -> {
                 writer("|$chompIndicator$indentationIndicator")
@@ -460,13 +468,10 @@ class YamlWriter(
 
     /** If value contains yaml incompatible values it will be surrounded by quotes */
     private fun sanitizeValue(value: String, quoteFlowDelimiters: Boolean) =
-        renderScalar(value, shouldQuote(value, quoteFlowDelimiters))
+        renderScalar(value, shouldQuote(value, quoteFlowDelimiters), quoteFlowDelimiters || typeStack.isEmpty())
 
-    private fun sanitizeFieldName(value: String, quoteFlowDelimiters: Boolean) =
-        renderScalar(value, shouldQuoteFieldName(value, quoteFlowDelimiters))
-
-    private fun renderScalar(value: String, quote: Boolean): String = when {
-        requiresEscapedScalar(value) -> buildString {
+    private fun renderScalar(value: String, quote: Boolean, escapeLineBreaks: Boolean): String = when {
+        requiresEscapedScalar(value) || (escapeLineBreaks && '\n' in value) -> buildString {
             append('"')
             value.forEach { character ->
                 append(
@@ -480,6 +485,8 @@ class YamlWriter(
                         '\u000C' -> "\\f"
                         '\r' -> "\\r"
                         '\u001B' -> "\\e"
+                        '\u2028' -> "\\L"
+                        '\u2029' -> "\\P"
                         '"' -> "\\\""
                         '\\' -> "\\\\"
                         else -> if (character.code in 0x00..0x1F || character.code in 0x7F..0x9F) {
@@ -497,7 +504,7 @@ class YamlWriter(
     }
 
     private fun requiresEscapedScalar(value: String) = value.any {
-        it.code in 0x00..0x08 || it.code in 0x0B..0x1F || it.code in 0x7F..0x9F
+        it.code in 0x00..0x09 || it.code in 0x0B..0x1F || it.code in 0x7F..0x9F || it == '\u2028' || it == '\u2029'
     }
 
     private fun String.requirePairedSurrogates() {
@@ -521,13 +528,17 @@ class YamlWriter(
 
     private fun shouldQuote(value: String, quoteFlowDelimiters: Boolean): Boolean {
         if (value.isEmpty() || value != value.trim()) return true
-        if (value == "---" || value == "...") return true
+        if (value == "--" || value.startsWith("---") || value.startsWith("...")) return true
         if (value.first() in indicatorStartChars) return true
-        if (value == "?") return true
+        if (value == "?" || value == "-") return true
         if (value.startsWith("- ") || value.startsWith("? ") || value.startsWith(": ")) return true
         if (value.matches(toSanitizeRegex)) return true
         if (quoteFlowDelimiters && value.matches(flowStructureRegex)) return true
-        if (value in nullValues || value in trueValues || value in falseValues || value in nanValues) return true
+        return hasImplicitScalarType(value)
+    }
+
+    private fun hasImplicitScalarType(value: String): Boolean {
+        if (value in nullValues || value in trueValues || value in falseValues || value in nanValues || value == "<<" || value == "=") return true
         if (infinityRegEx.matches(value)) return true
         if (base2RegEx.matches(value)
             || base8RegEx.matches(value)
@@ -544,9 +555,9 @@ class YamlWriter(
 
     private fun shouldQuoteFieldName(value: String, quoteFlowDelimiters: Boolean): Boolean {
         if (value.isEmpty() || value != value.trim()) return true
-        if (value == "---" || value == "...") return true
+        if (value.startsWith("---") || value.startsWith("...")) return true
         if (value.first() in indicatorStartChars) return true
-        if (value == "?") return true
+        if (value == "?" || value == "-" || value == "<<" || value.startsWith(':') || value.endsWith(':')) return true
         if (value.startsWith("- ") || value.startsWith("? ") || value.startsWith(": ")) return true
         if (value.contains('\n') || value.contains(": ") || value.contains(":\t") || value.contains(" #")) return true
         if (quoteFlowDelimiters && value.matches(flowStructureRegex)) return true

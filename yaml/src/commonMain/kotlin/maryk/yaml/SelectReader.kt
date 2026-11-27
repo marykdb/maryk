@@ -3,6 +3,7 @@ package maryk.yaml
 import maryk.json.ExceptionWhileReadingJson
 import maryk.json.JsonToken
 import maryk.json.TokenType
+import maryk.lib.extensions.isLineBreak
 import maryk.lib.extensions.isSpacing
 import maryk.yaml.PlainStyleMode.NORMAL
 
@@ -37,8 +38,15 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
                 else -> this.selectReaderAndRead(true, tag, indentCount - currentIndentCount, jsonTokenCreator)
             }
         }
-        '\'' -> this.singleQuoteString(tag, indents, jsonTokenCreator)
-        '\"' -> this.doubleQuoteString(tag, indents, jsonTokenCreator)
+        '\'', '"' -> {
+            val createToken = if (this is DocumentReader || this is SequenceItemsReader<*>) {
+                { value: String?, plain: Boolean, valueTag: TokenType?, indent: Int ->
+                    startMappingAtQuotedKey(value, valueTag, indent) ?: jsonTokenCreator(value, plain, valueTag, indent)
+                }
+            } else jsonTokenCreator
+            if (lastChar == '\'') singleQuoteString(tag, indents, createToken)
+            else doubleQuoteString(tag, indents, createToken)
+        }
         '[' -> this.flowSequenceReader(tag, 1)
         '{' -> this.flowMapReader(tag, 1)
         ',' -> throw InvalidYamlContent("Invalid char $lastChar at this position")
@@ -149,4 +157,27 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
         }
         else -> this.plainStringReader("", tag, NORMAL, indents, jsonTokenCreator)
     }
+}
+
+private fun IsYamlCharWithIndentsReader.startMappingAtQuotedKey(value: String?, tag: TokenType?, indent: Int): JsonToken? {
+    try {
+        if (!yamlReader.hasException && lastChar.isSpacing()) {
+            while (lastChar.isSpacing()) read()
+            if (lastChar == '#') {
+                while (!lastChar.isLineBreak()) read()
+            }
+        }
+    } catch (_: ExceptionWhileReadingJson) {
+        yamlReader.hasException = true
+    }
+    if (yamlReader.hasException || lastChar != ':') return null
+    try {
+        read()
+        if (!lastChar.isWhitespace()) throw InvalidYamlContent("There should be whitespace after :")
+    } catch (_: ExceptionWhileReadingJson) {
+        yamlReader.hasException = true
+    }
+    val start = foundMap(tag, indent) ?: return null
+    yamlReader.pushToken((currentReader as IsYamlCharWithIndentsReader).checkAndCreateFieldName(value, false))
+    return start
 }

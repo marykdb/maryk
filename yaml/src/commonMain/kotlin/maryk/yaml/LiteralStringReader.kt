@@ -42,7 +42,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
                     this.foundLineBreaks = 0
                     read()
                     var currentIndentCount = 0
-                    whitespace@ while (this.lastChar.isWhitespace()) {
+                    whitespace@ while (this.lastChar == ' ' || this.lastChar.isLineBreak()) {
                         if (this.lastChar.isLineBreak()) {
                             for (it in this.indentCount!! until currentIndentCount) {
                                 this.storedValue += ' '
@@ -83,7 +83,8 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
                     if (this.indentCount != null) {
                         throw InvalidYamlContent("Cannot define indentation twice")
                     }
-                    this.indentCount = this.lastChar.toString().toInt() + this.parentIndentCount
+                    val baseIndent = if (parentReader is DocumentReader) 0 else parentIndentCount
+                    this.indentCount = this.lastChar.digitToInt() + baseIndent
                 }
                 this.lastChar == '+' -> {
                     if (this.chompStyle != CLIP) {
@@ -118,7 +119,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
 
         var currentIndentCount = 0
         val blankLines = mutableListOf<Pair<Int, Char>>()
-        while (this.lastChar.isWhitespace()) {
+        while (this.lastChar == ' ' || this.lastChar.isLineBreak()) {
             if (this.lastChar.isLineBreak()) {
                 blankLines += currentIndentCount to this.lastChar
                 currentIndentCount = 0
@@ -144,7 +145,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
             this.storedValue += lineBreak
         }
         if (currentIndentCount > this.indentCount!!) {
-            for (it in 0..currentIndentCount - this.indentCount!!) {
+            for (it in this.indentCount!! until currentIndentCount) {
                 this.storedValue += ' '
             }
         }

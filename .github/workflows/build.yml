@@ -273,6 +273,12 @@ jobs:
         shell: bash
         run: npm test
 
+      - name: Verify IndexedDB process recovery
+        timeout-minutes: 5
+        working-directory: store/indexeddb/browser-smoke
+        shell: bash
+        run: node indexeddb-process-recovery.mjs
+
       - name: Capture browser diagnostics
         if: failure()
         shell: bash

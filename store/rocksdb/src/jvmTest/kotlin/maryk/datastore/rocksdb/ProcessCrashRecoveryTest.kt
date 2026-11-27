@@ -9,6 +9,9 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import maryk.core.clock.HLC
+import maryk.core.models.key
+import maryk.core.query.requests.add
+import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicStatus
 import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.executeAtomic
@@ -24,9 +27,11 @@ import maryk.datastore.test.seedInterruptedAtomicRecords
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
+import maryk.test.models.Log
 
 class ProcessCrashRecoveryTest {
     @Test
@@ -37,6 +42,30 @@ class ProcessCrashRecoveryTest {
     @Test
     fun killedAfterCommitReplaysReceiptWithoutRepeatingAllocations() = runTest(timeout = 2.minutes) {
         runCrashCase("committed", committed = true)
+    }
+
+    @Test
+    fun physicalRestoreCanOnlyOpenAfterPublicationAcrossProcessDeath() = runTest(timeout = 3.minutes) {
+        for (boundary in RestoreBoundary.entries) {
+            val directory = Files.createTempDirectory("maryk-native-restore-crash").toFile()
+            val destination = File(directory, "restored")
+            suspend fun open() = RocksDBDataStore.open(relativePath = destination.absolutePath, dataModelsById = mapOf(1u to Log))
+            try {
+                val signal = killRocksTestProcess(PhysicalRestoreProcessChild::class.java, boundary.name, destination, directory)
+                if (boundary == RestoreBoundary.Published) {
+                    val store = open()
+                    try {
+                        val key = signal.substringAfter('\t')
+                        val row = store.execute(Log.scan()).values.single()
+                        assertEquals(key, row.key.toString())
+                        assertEquals("restored after process death", row.values { message })
+                        store.verifyStorageChecksums()
+                    } finally { store.close() }
+                } else {
+                    assertFailsWith<IllegalStateException> { open() }
+                }
+            } finally { directory.deleteRecursively() }
+        }
     }
 
     @Test
@@ -57,25 +86,8 @@ class ProcessCrashRecoveryTest {
     private suspend fun runCrashCase(mode: String, committed: Boolean) {
         val directory = Files.createTempDirectory("maryk-process-crash-$mode").toFile()
         val data = File(directory, "store")
-        val barrier = File(directory, "barrier")
-        val output = File(directory, "child.log")
-        var child: Process? = null
         try {
-            child = ProcessBuilder(
-                File(System.getProperty("java.home"), "bin/java").absolutePath,
-                "-Xmx256m", "-cp", testRuntimeClasspath(), ProcessCrashRecoveryChild::class.java.name,
-                mode, data.absolutePath, barrier.absolutePath,
-            ).redirectErrorStream(true).redirectOutput(output).start()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40)
-            while (!barrier.isFile && child.isAlive && System.nanoTime() < deadline) Thread.sleep(20)
-            assertTrue(barrier.isFile, "Child did not reach $mode barrier: ${output.readText()}")
-            assertTrue(child.isAlive, "Child must still hold the open datastore at the barrier: ${output.readText()}")
-            val signal = barrier.readText()
-            assertTrue(signal.startsWith("$mode\t"), signal)
-            child.destroyForcibly()
-            assertTrue(child.waitFor(15, TimeUnit.SECONDS), "Killed child did not exit")
-            assertFalse(child.isAlive)
-
+            val signal = killRocksTestProcess(ProcessCrashRecoveryChild::class.java, mode, data, directory)
             val store = RocksDBDataStore.open(relativePath = data.absolutePath,
                 dataModelsById = interruptedAtomicModels, keepAllVersions = true, keepUpdateHistoryIndex = true,
                 fieldEncryptionProvider = AtomicInterruptionEncryptionProvider())
@@ -90,29 +102,57 @@ class ProcessCrashRecoveryTest {
                 store.close()
             }
         } finally {
-            child?.let {
-                if (it.isAlive) {
-                    it.destroyForcibly()
-                    it.waitFor(15, TimeUnit.SECONDS)
-                }
-            }
             directory.deleteRecursively()
         }
     }
 
-    private fun testRuntimeClasspath(): String {
-        val entries = linkedSetOf<String>()
-        entries += System.getProperty("java.class.path").split(File.pathSeparator).filter(String::isNotBlank)
-        var loader = Thread.currentThread().contextClassLoader
-        while (loader != null) {
-            if (loader is URLClassLoader) loader.getURLs().filter { it.protocol == "file" }.forEach {
-                entries += File(it.toURI()).absolutePath
-            }
-            loader = loader.parent
+}
+
+internal fun killRocksTestProcess(childClass: Class<*>, mode: String, data: File, directory: File): String {
+    val barrier = File(directory, "barrier")
+    val output = File(directory, "child.log")
+    val child = ProcessBuilder(
+        File(System.getProperty("java.home"), "bin/java").absolutePath,
+        "-Xmx256m", "-cp", testRuntimeClasspath(childClass), childClass.name,
+        mode, data.absolutePath, barrier.absolutePath,
+    ).redirectErrorStream(true).redirectOutput(output).start()
+    try {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40)
+        while (!barrier.isFile && child.isAlive && System.nanoTime() < deadline) Thread.sleep(20)
+        assertTrue(barrier.isFile, "Child did not reach $mode barrier: ${output.readText()}")
+        assertTrue(child.isAlive, "Child must still hold the open datastore: ${output.readText()}")
+        val signal = barrier.readText()
+        assertTrue(signal.startsWith("$mode\t"), signal)
+        child.destroyForcibly()
+        assertTrue(child.waitFor(15, TimeUnit.SECONDS), "Killed child did not exit")
+        assertFalse(child.isAlive)
+        return signal
+    } finally {
+        if (child.isAlive) {
+            child.destroyForcibly()
+            child.waitFor(15, TimeUnit.SECONDS)
         }
-        entries += File(ProcessCrashRecoveryChild::class.java.protectionDomain.codeSource.location.toURI()).absolutePath
-        return entries.joinToString(File.pathSeparator)
     }
+}
+
+private fun testRuntimeClasspath(childClass: Class<*>): String {
+    val entries = linkedSetOf<String>()
+    entries += System.getProperty("java.class.path").split(File.pathSeparator).filter(String::isNotBlank)
+    var loader = Thread.currentThread().contextClassLoader
+    while (loader != null) {
+        if (loader is URLClassLoader) loader.getURLs().filter { it.protocol == "file" }.forEach {
+            entries += File(it.toURI()).absolutePath
+        }
+        loader = loader.parent
+    }
+    entries += File(childClass.protectionDomain.codeSource.location.toURI()).absolutePath
+    return entries.joinToString(File.pathSeparator)
+}
+
+internal fun publishRocksProcessBarrier(target: File, value: String) {
+    val temporary = File(target.parentFile, "${target.name}.pending")
+    temporary.writeText(value)
+    Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
 }
 
 /** Launched only in a disposable child JVM; the parent kills it without running close/finally. */
@@ -132,7 +172,7 @@ object ProcessCrashRecoveryChild {
         if (mode == "pending") {
             provider.beforeEncrypt = { context ->
                 if (context?.recordKey?.contentEquals(interruptedAtomicKey(2).bytes) == true) {
-                    publishBarrier(File(args[2]), "pending\tprepared-second-member")
+                    publishRocksProcessBarrier(File(args[2]), "pending\tprepared-second-member")
                     awaitCancellation()
                 }
             }
@@ -141,14 +181,34 @@ object ProcessCrashRecoveryChild {
         } else {
             val response = store.executeAtomic(interruptedAtomicRequest())
             assertEquals(AtomicStatus.Committed, response.status)
-            publishBarrier(File(args[2]), "committed\t${interruptedAtomicVersion(response)}")
+            publishRocksProcessBarrier(File(args[2]), "committed\t${interruptedAtomicVersion(response)}")
             awaitCancellation()
         }
     }
 
-    private fun publishBarrier(target: File, value: String) {
-        val temporary = File(target.parentFile, "${target.name}.pending")
-        temporary.writeText(value)
-        Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+}
+
+
+object PhysicalRestoreProcessChild {
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        val (phase, destination, signal) = args
+        val root = File(signal).parentFile
+        val source = RocksDBDataStore.open(relativePath = File(root, "source").absolutePath, dataModelsById = mapOf(1u to Log))
+        val repository = RocksDBBackupRepository.open(File(root, "backups").apply { mkdir() }.absolutePath)
+        try {
+            val value = Log("restored after process death")
+            source.execute(Log.add(value))
+            val backup = repository.createBackup(source)
+            repository.restoreBackup(backup.id, destination) { boundary ->
+                if (boundary.name == phase) {
+                    publishRocksProcessBarrier(File(signal), "$phase\t${Log.key(value)}")
+                    runBlocking { awaitCancellation() }
+                }
+            }
+        } finally {
+            repository.close()
+            source.close()
+        }
     }
 }

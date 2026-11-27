@@ -3,6 +3,8 @@ package maryk.datastore.rocksdb
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.datetime.LocalDateTime
 import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
@@ -32,9 +34,13 @@ import maryk.core.query.filters.Equals
 import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
+import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.FetchByIndexScan
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.values.ObjectValues
 import maryk.core.values.Values
 import maryk.datastore.rocksdb.model.readStoredModelDefinition
@@ -52,6 +58,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.time.Duration.Companion.minutes
 
 val ReleasedNanosDefault = listOf(LocalDateTime(1970, 1, 1, 0, 0, 8, 1))
 
@@ -170,12 +177,27 @@ class ReleasedEngineCompatibilityTest {
 
     @Test
     fun upgradesExactReleasedEngineBytesAndReopensWithoutLosingBitsDefaultsOrHistory() = runTest {
+        verifyReleasedStore(crashDuringUpgrade = false)
+    }
+
+    @Test
+    fun killedAfterConversionRemovesSourceRowsResumesToTheSameView() = runTest(timeout = 2.minutes) {
+        verifyReleasedStore(crashDuringUpgrade = true)
+    }
+
+    private suspend fun verifyReleasedStore(crashDuringUpgrade: Boolean) {
         val directory = Files.createTempDirectory("maryk-released-engine-compatibility").toFile()
+        val data = File(directory, "store")
+        check(data.mkdir())
         val rows = manifest()
         try {
-            restoreRawReleasedRows(directory)
-            repeat(2) {
-                val store = RocksDBDataStore.open(relativePath = directory.absolutePath,
+            restoreRawReleasedRows(data)
+            if (crashDuringUpgrade) {
+                assertEquals("conversion\tremoved-source-rows",
+                    killRocksTestProcess(ReleasedConversionChild::class.java, "conversion", data, directory))
+            }
+            repeat(2) { reopen ->
+                val store = RocksDBDataStore.open(relativePath = data.absolutePath,
                     dataModelsById = mapOf(1u to ReleasedFixtureRoot), keepAllVersions = true, keepUpdateHistoryIndex = true)
                 try {
                     for (row in rows) {
@@ -210,8 +232,39 @@ class ReleasedEngineCompatibilityTest {
                     val dependent = assertIs<IsEmbeddedValuesDefinition<*, *>>(source[7u]!!.definition).dataModel
                     assertEquals(ReleasedNanosDefault, assertIs<IsListDefinition<*, *>>(dependent[1u]!!.definition).default)
                     assertEquals((-0.0).toRawBits(), (assertIs<NumberDefinition<*>>(dependent[2u]!!.definition).default as Double).toRawBits())
+                    if (reopen == 1) {
+                        val target = rows.first()
+                        val updatedLabel = "~first current write"
+                        val updated = assertIs<ChangeSuccess<ReleasedFixtureRoot>>(store.execute(ReleasedFixtureRoot.change(
+                            target.key.change(Change(ReleasedFixtureRoot.label.ref() with updatedLabel),
+                                lastVersion = target.changeVersion ?: target.addVersion),
+                        )).statuses.single())
+                        val result = store.execute(ReleasedFixtureRoot.scan(order = Orders(
+                            ReleasedFixtureRoot.ref { label }.ascending(), ReleasedFixtureRoot.ref { double }.ascending()),
+                        ))
+                        assertIs<FetchByIndexScan>(result.dataFetchType)
+                        assertEquals(rows.sortedBy { if (it == target) updatedLabel else it.currentLabel }.map { it.key },
+                            result.values.map { it.key })
+                        assertEquals(updated.version, result.values.single { it.key == target.key }.lastVersion)
+                        val historical = store.execute(ReleasedFixtureRoot.get(target.key, toVersion = finalVersion)).values.single()
+                        verifyValue(target, historical.values, target.currentLabel)
+                    }
                 } finally { store.close() }
             }
         } finally { directory.deleteRecursively() }
+    }
+}
+
+object ReleasedConversionChild {
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        require(args.size == 3 && args[0] == "conversion")
+        afterRocksStorageFormatCheckpointForTests.value = {
+            publishRocksProcessBarrier(File(args[2]), "conversion\tremoved-source-rows")
+            runBlocking { awaitCancellation() }
+        }
+        RocksDBDataStore.open(relativePath = args[1], dataModelsById = mapOf(1u to ReleasedFixtureRoot),
+            keepAllVersions = true, keepUpdateHistoryIndex = true).close()
+        error("Conversion never reached the source-removal checkpoint")
     }
 }

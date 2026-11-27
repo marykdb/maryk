@@ -19,13 +19,18 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
+import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.test.UniqueModel
+import maryk.datastore.test.assertRecoveredHistoryRejectsErasure
+import maryk.datastore.test.seedHistoryForRecovery
 import maryk.foundationdb.Range
 import maryk.test.models.Log
 import maryk.test.models.Severity
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 
 /** Explicit operator drill, outside jvmTest: never connects to the configured application/test cluster. */
 fun main() = runBlocking {
@@ -58,7 +63,8 @@ fun main() = runBlocking {
             writeText("$name:$name@127.0.0.1:$port\n")
         }
         daemon("fdbserver", "-C", clusterFile.path, "-p", "127.0.0.1:$port",
-            "-d", File(directory, "data").path, "-L", directory.path)
+            "-d", File(directory, "data").path, "-L", directory.path,
+            "--locality-machineid", name, "--locality-zoneid", name)
         command("fdbcli", "-C", clusterFile.path, "--timeout", "30", "--exec",
             "configure new single memory logs=1 commit_proxies=1 grv_proxies=1")
         command("fdbcli", "-C", clusterFile.path, "--timeout", "30", "--exec", "status minimal")
@@ -123,6 +129,15 @@ fun main() = runBlocking {
                 store.close()
             }
         }
+        val legacy = open(source, true)
+        val legacyKey = try {
+            val key = seedHistoryForRecovery(legacy)
+            val modelPrefix = legacy.getTableDirs(2u).modelPrefix
+            legacy.runTransaction(2u) { it.clear(packKey(modelPrefix, modelUpdateHistoryLifetimePrefix, key.bytes)) }
+            key
+        } finally {
+            legacy.close()
+        }
         val expected = userRows(source)
         check(expected.isNotEmpty())
         val backupBase = File(workspace, "backups").apply { mkdirs() }.toPath().toUri().toString()
@@ -170,7 +185,17 @@ fun main() = runBlocking {
                 restored.close()
             }
         }
-        println("PASS: exact user-keyspace recovery; Maryk reopen, current/history reads, soft deletes, unique claims and new writes, with history enabled and disabled.")
+        val restoredLegacy = open(target, true)
+        try {
+            val modelPrefix = restoredLegacy.getTableDirs(2u).modelPrefix
+            assertNull(restoredLegacy.runTransaction(2u) {
+                it.get(packKey(modelPrefix, modelUpdateHistoryLifetimePrefix, legacyKey.bytes)).awaitResult()
+            })
+            assertRecoveredHistoryRejectsErasure(restoredLegacy, restoredLegacy, legacyKey)
+        } finally {
+            restoredLegacy.close()
+        }
+        println("PASS: exact user-keyspace recovery; Maryk reopen, current/history reads, soft deletes, unique claims, new writes and legacy history cursor erasure detection.")
     } finally {
         children.asReversed().forEach { process ->
             if (process.isAlive) {

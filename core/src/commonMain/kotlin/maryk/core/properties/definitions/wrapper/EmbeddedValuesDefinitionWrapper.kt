@@ -59,11 +59,11 @@ data class EmbeddedValuesDefinitionWrapper<
     /** Shorthand for inline embedded values: property += { ... } */
     infix fun with(block: DM.() -> Unit) {
         val dm = this.definition.dataModel
-        val items = ValuesCollectorContext.collect(ValuesCollectorContext.currentSetDefaults()) {
+        val items = ValuesCollectorContext.collect(dm, ValuesCollectorContext.currentSetDefaults()) {
             dm.block()
         }
         items.fillWithPairs(dm, emptyArray(), ValuesCollectorContext.currentSetDefaults())
-        ValuesCollectorContext.add(ValueItem(this.index, Values(dm, items)))
+        ValuesCollectorContext.add(this, ValueItem(this.index, Values(dm, items)))
     }
 
     /** Select a property using an explicitly supplied [dataModel]. */

@@ -59,19 +59,20 @@ data class EmbeddedObjectDefinitionWrapper<
         )
     }
 
-    /** Create an index [value] pair for maps */
+    /** Assign prebuilt child values in a builder or return the item for explicit construction. */
     infix fun with(value: ObjectValues<EODO, DM>?) = value?.let {
-        ValueItem(this.index, value)
+        require(it.dataModel === definition.dataModel) { "Embedded values for $name belong to a different model" }
+        ValueItem(index, it).also { item -> ValuesCollectorContext.add(this, item) }
     }
 
     /** Shorthand for inline embedded values: property += { ... } */
     operator fun plusAssign(block: DM.() -> Unit) {
         val dm = this.definition.dataModel
-        val items = ValuesCollectorContext.collect(ValuesCollectorContext.currentSetDefaults()) {
+        val items = ValuesCollectorContext.collect(dm, ValuesCollectorContext.currentSetDefaults()) {
             dm.block()
         }
         items.fillWithPairs(dm, emptyArray(), ValuesCollectorContext.currentSetDefaults())
-        ValuesCollectorContext.add(ValueItem(this.index, ObjectValues(dm, items)))
+        ValuesCollectorContext.add(this, ValueItem(this.index, ObjectValues(dm, items)))
     }
 
     /** Get a top level reference on a model with [propertyDefinitionGetter] */

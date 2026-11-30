@@ -41,6 +41,8 @@ val key = Person.key(johnSmith)
 ```
 
 Builder blocks (`create { ... }` and `Values.copy { ... }`) run synchronously.
+Use the fields of the current model inside each block. Inside an embedded block,
+assign the child model’s fields even when the parent uses the same field number.
 Finish construction before passing results to another thread; mutable results
 still need application-level synchronization.
 

@@ -68,7 +68,7 @@ interface IsDefinitionWrapper<T : Any, TO : Any, in CX : IsPropertyContext, in D
     }
 
     /** DSL support: add value via += inside a create { } block */
-    operator fun minusAssign(value: T?) { ValuesCollectorContext.add(value?.let {
+    operator fun minusAssign(value: T?) { ValuesCollectorContext.add(this, value?.let {
         ValueItem(this.index, value)
     }) }
 
@@ -92,13 +92,13 @@ interface IsDefinitionWrapper<T : Any, TO : Any, in CX : IsPropertyContext, in D
                 )
             }
 
-            ValueItem(this.index, serializedValue).also { ValuesCollectorContext.add(it) }
+            ValueItem(this.index, serializedValue).also { ValuesCollectorContext.add(this, it) }
         }
     }
 
     /** DSL support: inject via += inside a create { } block */
     infix fun with(inject: Inject<*, *>) {
-        inject.let { ValuesCollectorContext.add(ValueItem(this.index, it)) }
+        inject.let { ValuesCollectorContext.add(this, ValueItem(this.index, it)) }
     }
 
     /** Get a reference to this definition inside [parentRef] */

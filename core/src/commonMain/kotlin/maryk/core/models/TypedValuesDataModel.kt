@@ -87,7 +87,7 @@ abstract class TypedValuesDataModel<DM: IsValuesDataModel> : BaseDataModel<Any>(
         block: DM.() -> Unit
     ): Values<DM> {
         val dm = this as DM
-        val items = ValuesCollectorContext.collect(setDefaults) {
+        val items = ValuesCollectorContext.collect(dm, setDefaults) {
             dm.block()
         }
         items.fillWithPairs(dm, emptyArray(), setDefaults)

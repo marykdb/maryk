@@ -9,6 +9,8 @@ import maryk.core.values.ValueItems
 import maryk.core.values.Values
 import maryk.core.values.div
 import maryk.lib.exceptions.ParseException
+import maryk.test.models.EmbeddedMarykModel
+import maryk.test.models.EmbeddedMarykObject
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -29,6 +31,35 @@ private class ExtraProperties : DataModel<ExtraProperties>() {
 }
 
 class ValuesDslTest {
+    @Test
+    fun assignmentsUseTheModelOfTheActiveBuilder() {
+        val source = TestMarykModel.create(setDefaults = false) { string with "haha-outer" }
+        assertFailsWith<IllegalArgumentException> {
+            source.copy { EmbeddedMarykModel.value with "wrong field" }
+        }
+        val result = TestMarykModel.create(setDefaults = false) {
+            embeddedValues with {
+                assertFailsWith<IllegalArgumentException> { TestMarykModel.string with "wrong scope" }
+                value with "inner"
+            }
+            string with "haha-outer"
+        }
+        assertEquals("haha-outer", result { string })
+        assertEquals("inner", result { embeddedValues } / { value })
+        assertEquals("haha-outer", source { string })
+        assertNull(ValuesCollectorContext.currentItems())
+    }
+
+    @Test
+    fun embeddedObjectBuilderKeepsPrebuiltChildValues() {
+        val child = EmbeddedMarykObject.create { value with "inner" }
+        val root = EmbeddedMarykObject.create {
+            value with "outer"
+            model with child
+        }
+        assertEquals(EmbeddedMarykObject("outer", EmbeddedMarykObject("inner")), root.toDataObject())
+    }
+
     @Test
     fun defaultValuesBelongToEachRecordIncludingFallbackReads() {
         val model = EditableDefaultsModel()

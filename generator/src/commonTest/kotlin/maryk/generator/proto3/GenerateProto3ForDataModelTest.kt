@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
 
 val generatedProto3ForSimpleMarykModel = """
 message SimpleMarykModel {
-  string value = 1;
+  optional string value = 1;
 }
 """.trimIndent()
 
@@ -35,7 +35,7 @@ val generatedProto3ForEmbeddedMarykModel = """
 message EmbeddedMarykModel {
   reserved 999;
   reserved "reserved";
-  string value = 1;
+  optional string value = 1;
   EmbeddedMarykModel model = 2;
   TestMarykModel marykModel = 3;
 }
@@ -43,16 +43,16 @@ message EmbeddedMarykModel {
 
 val generatedProto3ForNumericMarykModel = """
 message NumericMarykModel {
-  sint32 sInt8 = 1;
-  sint32 sInt16 = 2;
-  sint32 sInt32 = 3;
-  sint64 sInt64 = 4;
-  uint64 uInt8 = 5;
-  uint64 uInt16 = 6;
-  uint64 uInt32 = 7;
-  uint64 uInt64 = 8;
-  float float32 = 9;
-  double float64 = 10;
+  optional sint32 sInt8 = 1;
+  optional sint32 sInt16 = 2;
+  optional sint32 sInt32 = 3;
+  optional sint64 sInt64 = 4;
+  optional uint64 uInt8 = 5;
+  optional uint64 uInt16 = 6;
+  optional uint64 uInt32 = 7;
+  optional uint64 uInt64 = 8;
+  optional float float32 = 9;
+  optional double float64 = 10;
 }
 """.trimIndent()
 
@@ -73,22 +73,22 @@ message TestMarykModel {
       EmbeddedMarykModel s3 = 3;
     }
   }
-  string string = 1;
-  sint32 int = 2;
-  uint64 uint = 3;
-  double double = 4;
-  int64 dateTime = 5;
-  bool bool = 6;
-  Option enum = 7;
+  optional string string = 1;
+  optional sint32 int = 2;
+  optional uint64 uint = 3;
+  optional double double = 4;
+  optional int64 dateTime = 5;
+  optional bool bool = 6;
+  optional Option enum = 7;
   repeated sint32 list = 8;
   repeated sint32 set = 9;
   map<uint32, string> map = 10;
-  bytes valueObject = 11;
+  optional bytes valueObject = 11;
   EmbeddedMarykModel embeddedValues = 12;
   MultiType multi = 13;
-  bytes reference = 14;
+  optional bytes reference = 14;
   repeated string listOfString = 15;
-  bytes selfReference = 16;
+  optional bytes selfReference = 16;
   repeated string setOfString = 17;
   map<uint64, string> incMap = 18;
 }
@@ -113,8 +113,8 @@ message CompleteMarykModel {
   }
   // Only one of the properties can be set. Is not a `oneof` because of a repeated type or map
   message MultiType {
-    string t1 = 1;
-    sint32 t2 = 2;
+    optional string t1 = 1;
+    optional sint32 t2 = 2;
     EmbeddedMarykModel t3 = 3;
     repeated string t4 = 4;
     repeated string t5 = 5;
@@ -135,47 +135,47 @@ message CompleteMarykModel {
     E3 = 3;
   }
   message MapWithEnumEntry {
-    MarykEnumEmbedded key = 1;
-    string value = 2;
+    optional MarykEnumEmbedded key = 1;
+    optional string value = 2;
   }
   message MapWithListEntry {
-    string key = 1;
+    optional string key = 1;
     repeated string value = 2;
   }
   message MapWithSetEntry {
-    string key = 1;
+    optional string key = 1;
     repeated string value = 2;
   }
   message MapWithMapEntry {
-    string key = 1;
+    optional string key = 1;
     map<string, string> value = 2;
   }
-  string string = 1;
-  uint64 number = 2;
-  bool boolean = 3;
-  Option enum = 4;
-  sint32 date = 5;
-  int64 dateTime = 6;
-  uint32 time = 7;
-  bytes fixedBytes = 8;
-  bytes flexBytes = 9;
-  bytes reference = 10;
+  optional string string = 1;
+  optional uint64 number = 2;
+  optional bool boolean = 3;
+  optional Option enum = 4;
+  optional sint32 date = 5;
+  optional int64 dateTime = 6;
+  optional uint32 time = 7;
+  optional bytes fixedBytes = 8;
+  optional bytes flexBytes = 9;
+  optional bytes reference = 10;
   SimpleMarykModel subModel = 11;
-  bytes valueModel = 12;
+  optional bytes valueModel = 12;
   repeated string list = 13;
   repeated sint32 set = 14;
   map<sint32, sint32> map = 15;
   MultiType multi = 16;
-  bool booleanForKey = 17;
-  sint32 dateForKey = 18;
+  optional bool booleanForKey = 17;
+  optional sint32 dateForKey = 18;
   MultiForKeyType multiForKey = 19;
-  MarykEnumEmbedded enumEmbedded = 20;
+  optional MarykEnumEmbedded enumEmbedded = 20;
   repeated MapWithEnumEntry mapWithEnum = 21;
   repeated MapWithListEntry mapWithList = 22;
   repeated MapWithSetEntry mapWithSet = 23;
   repeated MapWithMapEntry mapWithMap = 24;
   map<uint64, EmbeddedMarykModel> incMap = 25;
-  fixed64 location = 26;
+  optional fixed64 location = 26;
 }
 """.trimIndent()
 
@@ -188,7 +188,7 @@ class GenerateProto3ForDataModelTest {
                 DefinitionsConversionContext(),
             ).toDataObject()
             val schema = buildString { model.generateProto3Schema(GenerationContext(), ::append) }
-            assertEquals("message TimeModel {\n  $type time = 1;\n}", schema)
+            assertEquals("message TimeModel {\n  optional $type time = 1;\n}", schema)
         }
     }
 
@@ -235,7 +235,7 @@ class GenerateProto3ForDataModelTest {
             """
             message ReservedNamesEscapingModel {
               reserved "quote\" and newline\n";
-              string value = 1;
+              optional string value = 1;
             }
             """.trimIndent(),
             output,
@@ -423,7 +423,7 @@ class GenerateProto3ForDataModelTest {
         assertEquals(
             """
             message DecimalGeneratorModel {
-              string amount = 1;
+              optional string amount = 1;
             }
             """.trimIndent(),
             output,

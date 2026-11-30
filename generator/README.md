@@ -53,6 +53,9 @@ millisecond fields use `uint32`. Regenerate older Proto3 schemas before exchangi
 nanosecond time values beyond the first few seconds of the day. Nanosecond
 `DateTime` fields use a message with `seconds` and `nanos`; maps with these keys
 use repeated entry messages. Generated helper names are checked for collisions.
+Generated scalar fields outside standard maps and oneofs use explicit presence.
+Regenerate schemas when round-tripping explicitly set defaults such as zero,
+false, or an empty string through a Proto3 client.
 
 The library APIs remain useful when the caller owns file discovery or output.
 The Gradle integration uses the same parser and Kotlin generator.

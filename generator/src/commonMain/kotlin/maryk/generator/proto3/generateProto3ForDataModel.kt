@@ -84,7 +84,7 @@ private fun IsStorableDataModel<*>.generateSchemaForProperties(
         for (property in this@generateSchemaForProperties) {
             val name = property.name.requireProto3Identifier()
             val index = property.index.requireProto3FieldNumber()
-            val type = property.definition.toProtoBufType(name, generationContext, messageAdder)
+            val type = property.definition.toProto3FieldType(name, generationContext, messageAdder)
             append(type).append(' ').append(name).append(" = ").append(index).append(";\n")
         }
     }.trimEnd()
@@ -125,7 +125,7 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
         }
         is EnumDefinition<*> -> {
             val enumName = this.enum.name.requireProto3Identifier()
-            if (!generationContext.enums.contains(this.enum)) {
+            if (!generationContext.hasMatchingProto3Enum(this.enum)) {
                 val enumSchema = buildString {
                     this@toProtoBufType.enum.generateProto3Schema(::append)
                 }
@@ -156,8 +156,8 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
             // Separate object
             "map<${this.keyDefinition.toProtoBufType(name, generationContext, messageAdder)}, ${this.valueDefinition.toProtoBufType(name, generationContext, messageAdder)}>"
         }
-        is EmbeddedValuesDefinition<*> -> this.dataModel.Meta.name.requireProto3Identifier()
-        is EmbeddedObjectDefinition<*, *, *, *> -> (this.dataModel as IsStorableDataModel<*>).Meta.name.requireProto3Identifier()
+        is EmbeddedValuesDefinition<*> -> generationContext.proto3MessageName(this.dataModel.Meta.name)
+        is EmbeddedObjectDefinition<*, *, *, *> -> generationContext.proto3MessageName((this.dataModel as IsStorableDataModel<*>).Meta.name)
         is MultiTypeDefinition<*, *> -> {
             val multiTypeName = "${name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }}Type"
 
@@ -169,7 +169,9 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
             for (typeCase in this.typeEnum.cases()) {
                 val typeCaseName = typeCase.name.requireProto3Identifier()
                 val typeCaseIndex = typeCase.index.requireProto3FieldNumber()
-                val type = typeCase.definition!!.toProtoBufType(typeCaseName, generationContext, messageAdder)
+                val definition = typeCase.definition!!
+                val type = if (canBeAOneOf) definition.toProtoBufType(typeCaseName, generationContext, messageAdder)
+                else definition.toProto3FieldType(typeCaseName, generationContext, messageAdder)
                 multiTypes += "$type ${typeCaseName.replaceFirstChar { it.lowercase() }} = $typeCaseIndex;"
             }
 
@@ -202,6 +204,22 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
     }
 }
 
+private fun GenerationContext.proto3MessageName(name: String): String =
+    name.requireProto3Identifier().let { if (qualifiedProtoMessageNames) ".$it" else it }
+
+private fun IsSerializablePropertyDefinition<*, *>.toProto3FieldType(
+    name: String,
+    generationContext: GenerationContext,
+    messageAdder: (String) -> Unit,
+): String {
+    val type = toProtoBufType(name, generationContext, messageAdder)
+    // Proto3 implicit scalars omit defaults when re-encoded. Maryk distinguishes a
+    // missing field from an explicit zero, false or empty scalar.
+    return if (this is IsSimpleValueDefinition<*, *> && (this !is DateTimeDefinition || precision != NANOS)) {
+        "optional $type"
+    } else type
+}
+
 private fun createEmbeddedMapModel(
     name: String,
     keyDefinition: IsSimpleValueDefinition<*, *>,
@@ -209,8 +227,8 @@ private fun createEmbeddedMapModel(
     generationContext: GenerationContext,
     messageAdder: (String) -> Unit
 ): String {
-    val keyType = keyDefinition.toProtoBufType(name, generationContext, messageAdder)
-    val valueType = valueDefinition.toProtoBufType(name, generationContext, messageAdder)
+    val keyType = keyDefinition.toProto3FieldType(name, generationContext, messageAdder)
+    val valueType = valueDefinition.toProto3FieldType(name, generationContext, messageAdder)
     val entryObjectName = "${name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }}Entry"
     messageAdder("""
     message $entryObjectName {

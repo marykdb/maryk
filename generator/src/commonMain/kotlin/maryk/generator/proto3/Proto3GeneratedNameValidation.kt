@@ -15,6 +15,7 @@ import maryk.core.properties.definitions.MultiTypeDefinition
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.ReferenceDefinition
 import maryk.core.properties.definitions.SetDefinition
+import maryk.core.properties.definitions.ValueObjectDefinition
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.generator.kotlin.GenerationContext
@@ -102,26 +103,27 @@ private fun IsSerializablePropertyDefinition<*, *>.collectNestedProto3Symbols(
                 propertyName, "nanos datetime", NANOS,
             )
         }
-        is EnumDefinition<*> -> if (!generationContext.enums.contains(enum)) {
+        is EnumDefinition<*> -> if (!generationContext.hasMatchingProto3Enum(enum)) {
             val enumName = enum.name.requireProto3Identifier()
+            val signature = enum.proto3Signature()
             output += Proto3NestedSymbol(
                 name = enumName,
                 propertyName = propertyName,
                 kind = "enum",
-                definition = enum,
+                definition = signature,
             )
             output += Proto3NestedSymbol(
                 name = "UNKNOWN_${enumName.uppercase()}",
                 propertyName = propertyName,
                 kind = "enum value",
-                definition = enum,
+                definition = signature,
             )
             enum.cases().forEach { case ->
                 output += Proto3NestedSymbol(
                     name = case.name.requireProto3Identifier(),
                     propertyName = propertyName,
                     kind = "enum value",
-                    definition = enum,
+                    definition = signature,
                 )
             }
         }
@@ -160,6 +162,7 @@ internal fun IsMapDefinition<*, *, *>.requiresEmbeddedProto3MapEntry(): Boolean 
         is EnumDefinition<*>,
         is FlexBytesDefinition,
         is FixedBytesDefinition,
+        is ValueObjectDefinition<*, *>,
         is ReferenceDefinition<*> -> true
         is DateTimeDefinition -> key.precision == NANOS
         is NumberDefinition<*> -> key.type is Float32 || key.type is Float64

@@ -8,8 +8,8 @@ import kotlin.test.assertEquals
 
 val generatedProto3ForValueDataModel = """
 message ValueMarykObject {
-  sint32 int = 1;
-  sint32 date = 2;
+  optional sint32 int = 1;
+  optional sint32 date = 2;
 }
 """.trimIndent()
 

@@ -1,6 +1,22 @@
 package maryk.generator.proto3
 
 import maryk.core.properties.enum.IsIndexedEnumDefinition
+import maryk.generator.kotlin.GenerationContext
+
+internal data class Proto3EnumSignature(val name: String, val cases: List<Pair<UInt, String>>)
+
+internal fun IsIndexedEnumDefinition<*>.proto3Signature(): Proto3EnumSignature =
+    Proto3EnumSignature(name, cases().map { it.index to it.name })
+
+internal fun GenerationContext.hasMatchingProto3Enum(enum: IsIndexedEnumDefinition<*>): Boolean {
+    val declarations = enums.filter { it.name == enum.name }
+    if (declarations.isEmpty()) return false
+    val expected = enum.proto3Signature()
+    require(declarations.all { it.proto3Signature() == expected }) {
+        "Conflicting Proto3 declarations for enum ${enum.name}"
+    }
+    return true
+}
 
 /** Generates ProtoBuf schema string for IndexedEnumDefinition */
 fun IsIndexedEnumDefinition<*>.generateProto3Schema(writer: (String) -> Unit) {

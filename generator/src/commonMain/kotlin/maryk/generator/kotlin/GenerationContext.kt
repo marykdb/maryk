@@ -7,4 +7,6 @@ import maryk.core.properties.enum.IsIndexedEnumDefinition
  */
 class GenerationContext(
     internal val enums: MutableList<IsIndexedEnumDefinition<*>> = mutableListOf()
-)
+) {
+    internal var qualifiedProtoMessageNames = false
+}

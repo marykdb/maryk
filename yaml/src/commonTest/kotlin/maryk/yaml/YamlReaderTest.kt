@@ -12,6 +12,82 @@ import kotlin.test.expect
 
 class YamlReaderTest {
     @Test
+    fun blockScalarHeadersMayHaveInlineComments() {
+        for ((style, expected) in listOf("|" to "one\ntwo\n", ">2-" to "one two")) {
+            for (lineBreak in listOf("\n", "\r\n", "\r")) {
+                val document = listOf("text: $style # comment", "  one", "  two", "after: kept", "")
+                    .joinToString(lineBreak)
+                createYamlReader(document).apply {
+                    assertStartObject()
+                    assertFieldName("text")
+                    assertValue(expected)
+                    assertFieldName("after")
+                    assertValue("kept")
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+        createYamlReader("text: |# missing separation\n  one\n").apply {
+            assertStartObject()
+            assertFieldName("text")
+            assertInvalidYaml()
+        }
+    }
+
+    @Test
+    fun blockScalarsRetainOnlyActualLineBreaksAtEndOfInput() {
+        for (style in listOf("|", ">")) {
+            for ((tail, expected) in listOf(
+                "" to "", "\n" to "", "\n\n" to "", "+\n\n" to "\n", "+\n  \n" to "\n",
+                "\n  one" to "one", "\n  one\n" to "one\n",
+            )) {
+                createYamlReader("text: $style$tail").apply {
+                    assertStartObject()
+                    assertFieldName("text")
+                    assertValue(expected)
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+            createYamlReader("text: $style\n\nafter: kept\n").apply {
+                assertStartObject()
+                assertFieldName("text")
+                assertValue("")
+                assertFieldName("after")
+                assertValue("kept")
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
+    fun emptyBlockScalarsDoNotConsumeSiblingFieldsOrItems() {
+        for (style in listOf("|", ">", "|2", ">2-", "|+2")) {
+            createYamlReader("outer:\n  text: $style\n  after: kept\n").apply {
+                assertStartObject()
+                assertFieldName("outer")
+                assertStartObject()
+                assertFieldName("text")
+                assertValue("")
+                assertFieldName("after")
+                assertValue("kept")
+                assertEndObject()
+                assertEndObject()
+                assertEndDocument()
+            }
+            createYamlReader("- $style\n- kept\n").apply {
+                assertStartArray()
+                assertValue("")
+                assertValue("kept")
+                assertEndArray()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun readsLongBlankAndCommentOnlyDocumentWithoutOverflowing() {
         val yaml = buildString {
             repeat(10_000) {

@@ -25,7 +25,7 @@ internal fun IsYamlCharReader.tagReader(onDone: (tag: TokenType) -> JsonToken): 
     var tagLength = 0
 
     try {
-        while (!this.lastChar.isWhitespace() && (foundUrlTag || this.lastChar != ',')) {
+        while (!this.lastChar.isYamlSeparation() && (foundUrlTag || this.lastChar != ',')) {
             tagLength++
             if (tagLength > MAX_YAML_TAG_LENGTH) {
                 throw InvalidYamlContent(

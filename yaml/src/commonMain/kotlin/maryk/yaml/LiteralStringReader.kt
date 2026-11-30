@@ -1,6 +1,7 @@
 package maryk.yaml
 
 import maryk.json.JsonToken
+import maryk.json.ExceptionWhileReadingJson
 import maryk.json.TokenType
 import maryk.lib.extensions.isLineBreak
 import maryk.lib.extensions.isSpacing
@@ -23,6 +24,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
     protected var storedValue: String = ""
     protected var indentCount: Int? = null
     protected var foundLineBreaks: Int = 0
+    protected var bodyEndedAtLineBreak = false
     private var chompStyle: ChompStyle = CLIP
 
     override fun readUntilToken(extraIndent: Int, tag: TokenType?): JsonToken {
@@ -38,6 +40,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
         loop@ while (true) {
             when (this.lastChar) {
                 '\n', '\r' -> {
+                    bodyEndedAtLineBreak = true
                     this.storedValue += this.lastChar
                     this.foundLineBreaks = 0
                     read()
@@ -106,8 +109,13 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
         }
 
         // Previous reader left it just after |
-        while (this.lastChar.isSpacing()) {
-            read()
+        if (this.lastChar.isSpacing()) {
+            do {
+                read()
+            } while (this.lastChar.isSpacing())
+            if (this.lastChar == '#') {
+                while (!this.lastChar.isLineBreak()) read()
+            }
         }
         if (!this.lastChar.isLineBreak()) {
             throw InvalidYamlContent("$description should always be followed by a linebreak")
@@ -115,35 +123,40 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
     }
 
     protected fun findAndSetStartingIndentation(): Int {
-        read() // go past line break
-
+        val inDocument = this.parentReader is DocumentReader
+        val minimumContentIndent = if (inDocument) maxOf(1, this.parentIndentCount) else this.parentIndentCount + 1
+        val explicitIndent = this.indentCount
         var currentIndentCount = 0
         val blankLines = mutableListOf<Pair<Int, Char>>()
-        while (this.lastChar == ' ' || this.lastChar.isLineBreak()) {
-            if (this.lastChar.isLineBreak()) {
-                blankLines += currentIndentCount to this.lastChar
-                currentIndentCount = 0
-            } else {
-                currentIndentCount++
+        try {
+            read() // go past the header line break
+            while (this.lastChar == ' ' || this.lastChar.isLineBreak()) {
+                if (this.lastChar.isLineBreak()) {
+                    blankLines += currentIndentCount to this.lastChar
+                    currentIndentCount = 0
+                } else {
+                    currentIndentCount++
+                }
+                read()
             }
-            read()
+        } catch (end: ExceptionWhileReadingJson) {
+            val indent = explicitIndent ?: emptyBlockIndent(blankLines, minimumContentIndent)
+            appendLeadingBlankLines(blankLines, indent, explicitIndent != null, hasContent = false)
+            throw end
         }
-        if (currentIndentCount < this.parentIndentCount) {
-            throw InvalidYamlContent("Literal scalar with | should contain a value")
+        val mayEndDocument = currentIndentCount == 0 && (lastChar == '-' || lastChar == '.' || lastChar == '#')
+        if (inDocument && currentIndentCount < minimumContentIndent && !mayEndDocument) {
+            throw InvalidYamlContent("Block scalar content is indented less than its document")
         }
+        val hasContent = currentIndentCount >= minimumContentIndent
         if (this.indentCount == null) {
-            this.indentCount = currentIndentCount
-        } else if (this.indentCount!! > currentIndentCount) {
+            this.indentCount = if (hasContent) currentIndentCount else emptyBlockIndent(blankLines, minimumContentIndent)
+        } else if (hasContent && this.indentCount!! > currentIndentCount) {
             if (blankLines.isEmpty()) {
                 throw InvalidYamlContent("Expected a continuation of block")
             }
         }
-        blankLines.forEach { (indentCount, lineBreak) ->
-            for (it in this.indentCount!! until indentCount) {
-                this.storedValue += ' '
-            }
-            this.storedValue += lineBreak
-        }
+        appendLeadingBlankLines(blankLines, this.indentCount!!, explicitIndent != null, hasContent)
         if (currentIndentCount > this.indentCount!!) {
             for (it in this.indentCount!! until currentIndentCount) {
                 this.storedValue += ' '
@@ -152,8 +165,29 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
         return currentIndentCount
     }
 
+    private fun emptyBlockIndent(lines: List<Pair<Int, Char>>, minimum: Int): Int =
+        maxOf(minimum, lines.maxOfOrNull { it.first } ?: 0)
+
+    private fun appendLeadingBlankLines(
+        lines: List<Pair<Int, Char>>,
+        indent: Int,
+        explicitIndent: Boolean,
+        hasContent: Boolean,
+    ) {
+        // The writer can explicitly indent whitespace-only content. An empty
+        // implicit block with blank lines only retains them in keep mode.
+        if (!hasContent && chompStyle != KEEP && !(explicitIndent && lines.any { it.first >= indent })) return
+        for ((lineIndent, lineBreak) in lines) {
+            repeat(maxOf(0, lineIndent - indent)) { this.storedValue += ' ' }
+            this.storedValue += lineBreak
+        }
+        bodyEndedAtLineBreak = lines.isNotEmpty()
+    }
+
     protected fun storeCharAndProceed() {
         validateRawYamlScalarCharacter(lastChar)
+        bodyEndedAtLineBreak = false
+        foundLineBreaks = 0
         this.storedValue += lastChar
         read()
     }
@@ -169,7 +203,7 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
             }
             CLIP -> {
                 this.storedValue = this.storedValue.trimEnd('\n')
-                this.storedValue += '\n'
+                if (bodyEndedAtLineBreak) this.storedValue += '\n'
             }
             STRIP -> {
                 this.storedValue = this.storedValue.trimEnd('\n')

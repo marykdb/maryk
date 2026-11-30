@@ -49,7 +49,7 @@ internal class FlowMapReader<out P: IsYamlCharWithIndentsReader>(
             }
             COMPLEX_KEY -> this.jsonTokenCreator(null, false, tag, extraIndent)
             else -> {
-                while (this.lastChar.isWhitespace()) {
+                while (this.lastChar.isYamlSeparation()) {
                     read()
                 }
 
@@ -72,7 +72,7 @@ internal class FlowMapReader<out P: IsYamlCharWithIndentsReader>(
                     }
                     '-' -> {
                         read()
-                        if (this.lastChar.isWhitespace()) {
+                        if (this.lastChar.isYamlSeparation()) {
                             throw InvalidYamlContent("Cannot have regular sequence items in a flow map")
                         } else this.plainStringReader("-", tag, FLOW_MAP, 0, this::jsonTokenCreator)
                     }
@@ -114,7 +114,7 @@ internal class FlowMapReader<out P: IsYamlCharWithIndentsReader>(
                     }
                     '?' -> {
                         read()
-                        return if (this.lastChar.isWhitespace()) {
+                        return if (this.lastChar.isYamlSeparation()) {
                             if (stateAtStart == EXPLICIT_KEY) {
                                 throw InvalidYamlContent("Cannot have two ? explicit keys in a row")
                             }

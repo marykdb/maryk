@@ -47,6 +47,7 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
         } else {
             if (this.lastChar.isLineBreak()) {
                 val currentIndentCount = this.yamlReader.skipEmptyLinesAndCommentsAndCountIndents()
+                if (this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
                 val readerIndentCount = this.indentCount()
                 if (currentIndentCount < readerIndentCount) {
                     this.endIndentLevel(currentIndentCount, tag, null)
@@ -60,6 +61,7 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
                         }
                 }
             } else {
+                if (this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
                 this.selectReaderAndRead(false, tag, extraIndent, this::jsonTokenCreator).also(::setState)
             }
         }
@@ -105,6 +107,7 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
     override fun continueIndentLevel(extraIndent: Int, tag: TokenType?): JsonToken {
         this.stateWasSetOnRead = false
         this.currentReader = this
+        if (this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
         val token = this.selectReaderAndRead(true, tag, extraIndent, this::jsonTokenCreator)
 
         return checkAndSetState(extraIndent == 0, tag, token)
@@ -122,7 +125,7 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
 
         if (this.lastChar == ':' && !this.yamlReader.hasUnclaimedIndenting()) {
             read()
-            if (this.lastChar.isWhitespace()) {
+            if (this.lastChar.isYamlSeparation()) {
                 if (!this.lastChar.isLineBreak()) {
                     read()
                 }

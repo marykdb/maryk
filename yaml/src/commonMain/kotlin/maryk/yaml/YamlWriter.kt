@@ -30,8 +30,8 @@ private val base2RegEx = Regex("^[-+]?0b([0-1_]+)$")
 private val base8RegEx = Regex("^[-+]?0o?([0-7_]+)$")
 private val base10RegEx = Regex("^[-+]?(0|[1-9][0-9_]*)$")
 private val base16RegEx = Regex("^[-+]?0x([0-9a-fA-F_]+)$")
-private val base60RegEx = Regex("^[-+]?([1-9][0-9_]*)(:([0-5]?[0-9]))+$")
-private val floatRegEx = Regex("^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$")
+private val base60RegEx = Regex("^[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+(\\.[0-9_]*)?$")
+private val floatRegEx = Regex("^[-+]?(\\.[0-9][0-9_]*|[0-9][0-9_]*(\\.[0-9_]*)?)([eE][-+]?[0-9]+)?$")
 private val indicatorStartChars = setOf('*', '&', '!', '|', '>', '%', '@', '`', '\'', '"', '#', ',', '[', ']', '{', '}')
 private val timestampRegex = Regex(
     "^([0-9][0-9][0-9][0-9])" + // year
@@ -357,8 +357,11 @@ class YamlWriter(
             1 -> ""
             else -> "+"
         }
-        val firstContentLine = lines.firstOrNull { line -> line.any { it != ' ' } }
-        val indentationIndicator = if (firstContentLine == null || firstContentLine.startsWith(' ')) "2" else ""
+        val firstContentIndex = lines.indexOfFirst { line -> line.any { it != ' ' } }
+        // With inferred indentation, leading blank lines cannot be wider than the first content line.
+        val needsExplicitIndent = firstContentIndex < 0 || lines[firstContentIndex].startsWith(' ') ||
+            lines.subList(0, firstContentIndex).any { it.isNotEmpty() }
+        val indentationIndicator = if (needsExplicitIndent) "2" else ""
         when (typeStack.last()) {
             is Object -> {
                 writer("|$chompIndicator$indentationIndicator")
@@ -487,6 +490,7 @@ class YamlWriter(
                         '\u001B' -> "\\e"
                         '\u2028' -> "\\L"
                         '\u2029' -> "\\P"
+                        '\uFEFF' -> "\\uFEFF"
                         '"' -> "\\\""
                         '\\' -> "\\\\"
                         else -> if (character.code in 0x00..0x1F || character.code in 0x7F..0x9F) {
@@ -503,8 +507,10 @@ class YamlWriter(
         else -> value
     }
 
-    private fun requiresEscapedScalar(value: String) = value.any {
-        it.code in 0x00..0x09 || it.code in 0x0B..0x1F || it.code in 0x7F..0x9F || it == '\u2028' || it == '\u2029'
+    // The default literal-block chomping drops a newline when the scalar has no content.
+    private fun requiresEscapedScalar(value: String) = value == "\n" || value.any {
+        it.code in 0x00..0x09 || it.code in 0x0B..0x1F || it.code in 0x7F..0x9F ||
+            it == '\u2028' || it == '\u2029' || it == '\uFEFF'
     }
 
     private fun String.requirePairedSurrogates() {

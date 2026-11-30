@@ -4,6 +4,7 @@ import maryk.json.ExceptionWhileReadingJson
 import maryk.json.JsonToken
 import maryk.json.TokenType
 import maryk.lib.extensions.isLineBreak
+import maryk.lib.extensions.isSpacing
 import maryk.yaml.PlainStyleMode.FLOW_MAP
 import maryk.yaml.PlainStyleMode.FLOW_SEQUENCE
 
@@ -35,7 +36,7 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
     }
 
     fun createToken(): JsonToken {
-        val value = storedValue.toString().trim()
+        val value = storedValue.toString().trim(Char::isSpacing)
         validateYamlScalar(value)
         return jsonTokenCreator(value, true, tag, extraIndent)
     }
@@ -44,7 +45,7 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
         loop@ while (true) {
             when (this.lastChar) {
                 '\n', '\r' -> {
-                    while (storedValue.lastOrNull()?.isWhitespace() == true) {
+                    while (storedValue.lastOrNull()?.isSpacing() == true) {
                         storedValue.deleteAt(storedValue.lastIndex)
                     }
 
@@ -55,28 +56,30 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
                         return this.endIndentLevel(currentIndentCount, tag) {
                             createToken()
                         }
-                    } else {
-                        storedValue.append(' ')
                     }
+
+                    if (this is DocumentReader && this.yamlReader.isAtDocumentMarker()) return createToken()
+                    storedValue.append(' ')
                 }
                 ':' -> {
                     read()
-                    if (this.lastChar.isWhitespace()) {
+                    if (this.lastChar.isYamlSeparation()) {
                         // Only override token creators with non flow maps
                         if (flowMode != FLOW_MAP) {
                             if (!this.lastChar.isLineBreak()) {
                                 read()
                             }
 
+                            val fieldName = storedValue.toString().trim(Char::isSpacing)
                             // If new map return Object Start and push new token
                             this.foundMap(tag, extraIndent)?.let {
                                 this.yamlReader.pushToken(
-                                    (this.currentReader as IsYamlCharWithIndentsReader).checkAndCreateFieldName(storedValue.toString().trim(), true)
+                                    (this.currentReader as IsYamlCharWithIndentsReader).checkAndCreateFieldName(fieldName, true)
                                 )
                                 return it
                             }
 
-                            return this.checkAndCreateFieldName(storedValue.toString().trim(), true)
+                            return this.checkAndCreateFieldName(fieldName, true)
                         }
 
                         // Else return specific token
@@ -86,6 +89,9 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
                     read()
                 }
                 '#' -> {
+                    if (this is DocumentReader && storedValue.lastOrNull()?.isSpacing() == true) {
+                        return createToken()
+                    }
                     if (storedValue.last() == ' ') {
                         this.commentReader {
                             this.readUntilToken(0, tag)

@@ -51,7 +51,6 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
         '{' -> this.flowMapReader(tag, 1)
         ',' -> throw InvalidYamlContent("Invalid char $lastChar at this position")
         '|' -> {
-            read()
             return LiteralStringReader(
                 this.yamlReader,
                 this
@@ -59,11 +58,11 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
                 jsonTokenCreator(it, false, tag, 0)
             }.let {
                 this.currentReader = it
+                read()
                 it.readUntilToken(0)
             }
         }
         '>' -> {
-            read()
             return FoldedStringReader(
                 this.yamlReader,
                 this
@@ -71,6 +70,7 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
                 jsonTokenCreator(it, false, tag, 0)
             }.let {
                 this.currentReader = it
+                read()
                 it.readUntilToken(0)
             }
         }
@@ -81,9 +81,9 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
         '%' -> throw InvalidYamlContent("Directive % indicator not allowed in this position")
         ']' -> throw InvalidYamlContent("Invalid char $lastChar at this position")
         '-' -> {
-            read()
+            readAfterSequenceIndicator()
 
-            if (this.lastChar.isWhitespace()) {
+            if (this.lastChar.isYamlSeparation()) {
                 // Sequences can start at same level as map
                 val mapCorrection = if (this is MapItemsReader<*> && !startsAtNewLine) -1 else 0
                 SequenceItemsReader(
@@ -112,7 +112,7 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
                 throw e
             }
             // If it turns out to not be an explicit key make it a Plain String reader
-            if (!this.lastChar.isWhitespace()) {
+            if (!this.lastChar.isYamlSeparation()) {
                 return (this.currentReader as IsYamlCharWithIndentsReader).plainStringReader(
                     "?",
                     tag,
@@ -140,7 +140,7 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
         }
         ':' -> {
             read()
-            if (this.lastChar.isWhitespace()) {
+            if (this.lastChar.isYamlSeparation()) {
                 this.foundMap(tag, indents)?.let {
                     this.yamlReader.pushToken(this.readUntilToken(0))
                     return it
@@ -173,7 +173,7 @@ private fun IsYamlCharWithIndentsReader.startMappingAtQuotedKey(value: String?, 
     if (yamlReader.hasException || lastChar != ':') return null
     try {
         read()
-        if (!lastChar.isWhitespace()) throw InvalidYamlContent("There should be whitespace after :")
+    if (!lastChar.isYamlSeparation()) throw InvalidYamlContent("There should be whitespace after :")
     } catch (_: ExceptionWhileReadingJson) {
         yamlReader.hasException = true
     }

@@ -4,12 +4,24 @@ import kotlin.test.Test
 
 class StringInSingleQuoteReaderTest {
     @Test
-    fun normalizesRawLineBreaks() {
+    fun foldsRawLineBreaks() {
         listOf("\n", "\r\n", "\r").forEach { lineBreak ->
             createYamlReader("'first${lineBreak}second'").apply {
-                assertValue("first\nsecond")
+                assertValue("first second")
                 assertEndDocument()
             }
+        }
+    }
+
+    @Test
+    fun foldsEmptyLinesAndTrimsWhitespaceAtLineBoundaries() {
+        createYamlReader("'first\n\n  second\n  '").apply {
+            assertValue("first\nsecond ")
+            assertEndDocument()
+        }
+        createYamlReader("' first \n  \n\t  \n   second \t'").apply {
+            assertValue(" first\n\nsecond \t")
+            assertEndDocument()
         }
     }
 

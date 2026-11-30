@@ -6,7 +6,7 @@ class StringInDoubleQuoteReaderTest {
     @Test
     fun escapedRawLineBreaksRemainContinuations() {
         listOf("\n", "\r\n", "\r").forEach { lineBreak ->
-            createYamlReader("\"first\\${lineBreak}second\"").apply {
+            createYamlReader("\"first\\${lineBreak}  \tsecond\"").apply {
                 assertValue("firstsecond")
                 assertEndDocument()
             }
@@ -14,12 +14,20 @@ class StringInDoubleQuoteReaderTest {
     }
 
     @Test
-    fun normalizesRawLineBreaks() {
+    fun foldsRawLineBreaks() {
         listOf("\n", "\r\n", "\r").forEach { lineBreak ->
             createYamlReader("\"first${lineBreak}second\"").apply {
-                assertValue("first\nsecond")
+                assertValue("first second")
                 assertEndDocument()
             }
+        }
+    }
+
+    @Test
+    fun foldsAroundEscapedWhitespaceAndPreservesEmptyLinesAfterContinuation() {
+        createYamlReader("\"ab \t\\\n  \n  \\ cd\\t\t \n   ef \t\"").apply {
+            assertValue("ab \t\n cd\t ef \t")
+            assertEndDocument()
         }
     }
 

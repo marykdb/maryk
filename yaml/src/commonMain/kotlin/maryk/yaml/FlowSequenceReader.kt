@@ -65,7 +65,7 @@ internal class FlowSequenceReader<out P: IsYamlCharWithIndentsReader>(
             }
             COMPLEX_KEY -> this.jsonTokenCreator(null, false, null, 0)
             else -> {
-                while (this.lastChar.isWhitespace()) {
+                while (this.lastChar.isYamlSeparation()) {
                     read()
                 }
 
@@ -86,7 +86,7 @@ internal class FlowSequenceReader<out P: IsYamlCharWithIndentsReader>(
                     '*' -> this.aliasReader(FLOW_SEQUENCE)
                     '-' -> {
                         read()
-                        if (this.lastChar.isWhitespace()) {
+                        if (this.lastChar.isYamlSeparation()) {
                             throw InvalidYamlContent("Expected a comma")
                         } else {
                             this.plainStringReader("-", tag, FLOW_SEQUENCE, 0, this::jsonTokenCreator)
@@ -129,7 +129,7 @@ internal class FlowSequenceReader<out P: IsYamlCharWithIndentsReader>(
                     }
                     '?' -> {
                         read()
-                        if (this.lastChar.isWhitespace()) {
+                        if (this.lastChar.isYamlSeparation()) {
                             if (stateAtStart == EXPLICIT_KEY) {
                                 throw InvalidYamlContent("Cannot have two ? explicit keys in a row")
                             }

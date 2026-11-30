@@ -19,18 +19,48 @@ import maryk.json.MapType
 import maryk.json.TokenType
 import maryk.json.ValueType
 import maryk.lib.extensions.isLineBreak
+import maryk.lib.extensions.isSpacing
 
 /** Unknown tag name to reader, pass allowUnknownTags true in YamlReader to get them */
 class UnknownYamlTag(val name: String) : MapType, ValueType<Nothing>, ArrayType
 
 internal interface YamlCharSource {
     fun read(): Char
+    fun peek(offset: Int): Char?
+    fun unread(value: Char)
 }
 
 private class LambdaYamlCharSource(
     private val reader: () -> Char?
 ) : YamlCharSource {
-    override fun read(): Char = reader() ?: throw ExceptionWhileReadingJson()
+    private var lookahead: ArrayDeque<Char>? = null
+    private var exhausted = false
+
+    private fun readSource(): Char? {
+        if (exhausted) return null
+        return reader().also { if (it == null) exhausted = true }
+    }
+
+    override fun read(): Char {
+        val buffer = lookahead
+        if (buffer != null) {
+            val next = buffer.removeFirstOrNull()
+            if (buffer.isEmpty()) lookahead = null
+            if (next != null) return next
+        }
+        return readSource() ?: throw ExceptionWhileReadingJson()
+    }
+
+    override fun peek(offset: Int): Char? {
+        val buffer = lookahead ?: ArrayDeque<Char>(3).also { lookahead = it }
+        while (buffer.size <= offset) buffer.addLast(readSource() ?: return null)
+        return buffer[offset]
+    }
+
+    override fun unread(value: Char) {
+        val buffer = lookahead ?: ArrayDeque<Char>(3).also { lookahead = it }
+        buffer.addFirst(value)
+    }
 }
 
 private class StringYamlCharSource(
@@ -43,6 +73,13 @@ private class StringYamlCharSource(
             throw ExceptionWhileReadingJson()
         }
         return value[index++]
+    }
+
+    override fun peek(offset: Int): Char? = value.getOrNull(index + offset)
+
+    override fun unread(value: Char) {
+        check(index > 0 && this.value[index - 1] == value)
+        index--
     }
 }
 
@@ -159,6 +196,7 @@ internal class YamlReaderImpl(
     override var currentToken: JsonToken = StartDocument
 
     override var lastChar: Char = '\u0000'
+    private var skipLfAfterCr = false
     override var currentReader: IsYamlCharReader = DocumentReader(this)
         set(value) {
             if (value.structuralDepth > MAX_YAML_STRUCTURE_DEPTH) {
@@ -293,7 +331,7 @@ internal class YamlReaderImpl(
                 recordAnchorToken()
                 var completed = false
                 recorder.recordToken(currentToken, this.tokenDepth) { anchor, tokens, aliasDepth ->
-                    val name = anchor.trim()
+                    val name = anchor.trim(Char::isSpacing)
                     if (name in this.storedAnchors) {
                         throw InvalidYamlContent("Duplicate anchor &$name")
                     }
@@ -315,7 +353,7 @@ internal class YamlReaderImpl(
 
     internal fun skipEmptyLinesAndCommentsAndCountIndents(): Int {
         var currentIndentCount = 0
-        while (this.lastChar.isWhitespace()) {
+        while (this.lastChar.isYamlSeparation()) {
             if (this.lastChar == '\t') {
                 throw InvalidYamlContent("Tabs cannot be used for indentation")
             }
@@ -333,6 +371,24 @@ internal class YamlReaderImpl(
             }
         }
         return currentIndentCount
+    }
+
+    internal fun isAtDocumentMarker(): Boolean {
+        val marker = lastChar
+        if (columnNumber != 0 || (marker != '.' && marker != '-')) return false
+        if (reader.peek(0) != marker || reader.peek(1) != marker) return false
+        val following = reader.peek(2)
+        return following == null || following.isYamlSeparation()
+    }
+
+    /** A block sequence already reads past its dash. Only a complete start marker needs replay. */
+    internal fun rewindDocumentStartMarker(): Boolean {
+        if (columnNumber != 1 || lastChar != '-' || reader.peek(0) != '-') return false
+        val following = reader.peek(1)
+        if (following != null && !following.isYamlSeparation()) return false
+        reader.unread('-')
+        columnNumber = 0
+        return true
     }
 
     override fun skipUntilNextField(handleSkipToken: ((JsonToken) -> Unit)?) {
@@ -355,7 +411,12 @@ internal class YamlReaderImpl(
         } else {
             columnNumber += 1
         }
-        lastChar = reader.read()
+        // CRLF and bare CR are single logical line breaks. Escaped CR
+        // characters are still decoded by the quoted scalar reader.
+        var next = reader.read()
+        if (skipLfAfterCr && next == '\n') next = reader.read()
+        skipLfAfterCr = next == '\r'
+        lastChar = if (skipLfAfterCr) '\n' else next
     } catch (_: ExceptionWhileReadingJson) {
         throw ExceptionWhileReadingJson()
     }
@@ -417,7 +478,7 @@ internal class YamlReaderImpl(
     }
 
     fun getTokensForAlias(alias: String): Array<JsonToken> {
-        val trimmedAlias = alias.trim()
+        val trimmedAlias = alias.trim(Char::isSpacing)
         if (trimmedAlias.isEmpty()) {
             throw InvalidYamlContent("Alias (*) does not contain valid name")
         }

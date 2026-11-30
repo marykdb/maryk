@@ -57,7 +57,7 @@ class LiteralStringReaderTest {
             |  line
             |
             |  - haha
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertValue("\ntest\nanother\n line\n\n - haha\n")
         }
     }
@@ -69,7 +69,7 @@ class LiteralStringReaderTest {
             |  test
             |- |
             |  test2
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertStartArray()
             assertValue("test\n")
             assertValue("test2\n")
@@ -93,7 +93,7 @@ class LiteralStringReaderTest {
         createYamlReader("""
             | |7
             |         test
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertValue("  test\n")
         }
     }
@@ -103,7 +103,7 @@ class LiteralStringReaderTest {
         createYamlReader("""
             | |2
             |    test
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertValue("  test\n")
         }
     }

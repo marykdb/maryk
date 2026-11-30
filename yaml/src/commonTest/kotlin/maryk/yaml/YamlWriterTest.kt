@@ -48,6 +48,54 @@ internal class YamlWriterTest {
     }
 
     @Test
+    fun quotesStringsThatAnIndependentYamlReaderWouldResolveAsNumbers() {
+        val values = listOf("1_0.1", "10.5_5", ".1_2", "1:02.5", "-2:00.0")
+        for (value in values) {
+            assertEquals("'$value'", buildString { YamlWriter(::append).writeString(value) })
+            for (compact in listOf(false, true)) {
+                val output = buildString {
+                    YamlWriter(::append).apply {
+                        writeStartObject(compact)
+                        writeStringFieldName(value)
+                        writeString(value)
+                        writeEndObject()
+                    }
+                }
+                assertEquals(if (compact) "{'$value': '$value'}\n" else "'$value': '$value'\n", output)
+                createYamlReader(output).apply {
+                    assertStartObject()
+                    assertFieldName(value)
+                    assertValue(value)
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun preservesABomAsDataAndASingleNewlineAsContent() {
+        val value = "\uFEFFtext"
+        assertEquals("\"\\uFEFFtext\"", buildString { YamlWriter(::append).writeString(value) })
+        val output = buildString {
+            YamlWriter(::append).apply {
+                writeStartObject()
+                writeStringFieldName(value)
+                writeString("\n")
+                writeEndObject()
+            }
+        }
+        assertEquals("\"\\uFEFFtext\": \"\\n\"\n", output)
+        createYamlReader(output).apply {
+            assertStartObject()
+            assertFieldName(value)
+            assertValue("\n")
+            assertEndObject()
+            assertEndDocument()
+        }
+    }
+
+    @Test
     fun readsFirstQuotedKeyInSequenceItem() {
         createYamlReader("- '#key': first\n  next: second\n- \"<<\": value\n").apply {
             assertStartArray()
@@ -619,7 +667,7 @@ internal class YamlWriterTest {
         }
 
         assertEquals(
-            "clip: |2\n  \n  \nkeep: |+2\n  \n  \nspaces: |2\n    \n   \n  \nafter: preserved\n",
+            "clip: \"\\n\"\nkeep: |+2\n  \n  \nspaces: |2\n    \n   \n  \nafter: preserved\n",
             output
         )
 
@@ -652,7 +700,7 @@ internal class YamlWriterTest {
         }
 
         assertEquals(
-            "- |2\n  \n  \n- |+2\n  \n  \n- |2\n    \n   \n  \n- preserved\n",
+            "- \"\\n\"\n- |+2\n  \n  \n- |2\n    \n   \n  \n- preserved\n",
             output
         )
 
@@ -685,7 +733,7 @@ internal class YamlWriterTest {
         }
 
         assertEquals(
-            "internal: |-\n  a\n    \n  b\nleading: |-\n  \n    \n  text\ntrailing: |\n  a\n   \n  \nafter: preserved\n",
+            "internal: |-\n  a\n    \n  b\nleading: |-2\n  \n    \n  text\ntrailing: |\n  a\n   \n  \nafter: preserved\n",
             output
         )
 
@@ -718,7 +766,7 @@ internal class YamlWriterTest {
         }
 
         assertEquals(
-            "- |-\n  a\n    \n  b\n- |-\n  \n    \n  text\n- |\n  a\n   \n  \n- preserved\n",
+            "- |-\n  a\n    \n  b\n- |-2\n  \n    \n  text\n- |\n  a\n   \n  \n- preserved\n",
             output
         )
 

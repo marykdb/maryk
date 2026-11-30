@@ -36,6 +36,18 @@ internal class DocumentReader(
             }
         }
 
+        if (this.yamlReader.isAtDocumentMarker()) {
+            val marker = this.lastChar
+            read()
+            read()
+            try {
+                read()
+            } catch (_: ExceptionWhileReadingJson) {
+                this.yamlReader.hasException = true
+            }
+            return if (marker == '-') this.readDocumentStartMarker() else EndDocument
+        }
+
         return when (this.lastChar) {
             '%' -> {
                 if (this.finishedWithDirectives == true) {
@@ -50,37 +62,10 @@ internal class DocumentReader(
                 }
             }
             '-' -> {
-                try {
-                    this.read()
-                } catch (e: ExceptionWhileReadingJson) {
-                    return plainStringReader("")
-                }
+                this.readAfterSequenceIndicator()
 
                 when (this.lastChar) {
-                    '-' -> {
-                        try {
-                            this.read()
-                        } catch (e: ExceptionWhileReadingJson) {
-                            plainStringReader("-")
-                        }
-                        when (this.lastChar) {
-                            '-' -> {
-                                read()
-                                return if (this.firstDocumentContentWasFound) {
-                                    this.contentWasFound = false
-                                    this.indentCount = 0
-                                    this.finishedWithDirectives = null
-                                    this.yamlReader.resetDocumentDirectives()
-                                    StartDocument
-                                } else {
-                                    // First found document open before content
-                                    this.finishedWithDirectives = true
-                                    this.readUntilToken(0)
-                                }
-                            }
-                            else -> plainStringReader("--")
-                        }
-                    }
+                    '-' -> plainStringReader("-")
                     ' ', '\n', '\r' -> {
                         checkAlreadyOnIndent()
 
@@ -97,31 +82,7 @@ internal class DocumentReader(
                     }
                 }
             }
-            '.' -> {
-                try {
-                    this.read()
-                } catch (e: ExceptionWhileReadingJson) {
-                    return plainStringReader("")
-                }
-
-                when (this.lastChar) {
-                    '.' -> {
-                        try {
-                            this.read()
-                        } catch (e: ExceptionWhileReadingJson) {
-                            return plainStringReader(".")
-                        }
-                        when (this.lastChar) {
-                            '.' -> {
-                                read()
-                                EndDocument
-                            }
-                            else -> plainStringReader("..")
-                        }
-                    }
-                    else -> plainStringReader(".")
-                }
-            }
+            '.' -> plainStringReader("")
             '\t' -> throw InvalidYamlContent("Tabs cannot be used for indentation")
             ' ' -> {
                 val indentCount = this.yamlReader.skipEmptyLinesAndCommentsAndCountIndents()
@@ -143,7 +104,7 @@ internal class DocumentReader(
                 }
                 this.checkAlreadyOnIndent()
 
-                return this.selectReaderAndRead(true, tag, 0) { value, isPlainString, tagg, _ ->
+                this.selectReaderAndRead(true, tag, 0) { value, isPlainString, tagg, _ ->
                     createYamlValueToken(value, tagg, isPlainString)
                 }
             }
@@ -194,8 +155,19 @@ internal class DocumentReader(
 
     override fun indentCount() = this.indentCount
 
-    override fun handleReaderInterrupt(): JsonToken {
-        return EndDocument
+    override fun handleReaderInterrupt(): JsonToken = EndDocument
+
+    private fun readDocumentStartMarker(): JsonToken {
+        if (!this.firstDocumentContentWasFound || this.finishedWithDirectives == false) {
+            this.finishedWithDirectives = true
+            return if (this.yamlReader.hasException) EndDocument else this.readUntilToken(0)
+        }
+
+        this.contentWasFound = false
+        this.indentCount = 0
+        this.finishedWithDirectives = null
+        this.yamlReader.resetDocumentDirectives()
+        return StartDocument
     }
 
     private fun plainStringReader(startWith: String): JsonToken {

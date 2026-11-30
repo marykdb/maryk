@@ -31,11 +31,10 @@ internal fun IsYamlCharReader.doubleQuoteString(
 
         var skipChar: SkipCharType = None
         loop@ while (lastChar != '"' || skipChar == StartNewEscaped) {
-            if (lastChar == '\r' && (skipChar == None || skipChar == StartNewEscaped)) {
-                if (skipChar == None) foundValue.append('\n')
+            val escapedBreak = skipChar == StartNewEscaped && lastChar == '\n'
+            if (escapedBreak || (skipChar == None && lastChar.isQuotedWhitespace())) {
+                readQuotedWhitespace(foundValue, escapedBreak)
                 skipChar = None
-                read()
-                if (lastChar == '\n') read()
                 continue@loop
             }
             skipChar = when (skipChar) {
@@ -67,7 +66,6 @@ internal fun IsYamlCharReader.doubleQuoteString(
                     'x' -> UtfChar('x', 2)
                     'u' -> UtfChar('u', 4)
                     'U' -> SkipCharType.Utf32Char()
-                    '\n', '\r' -> None
                     else -> throw InvalidYamlContent("Unknown escaped character \\$lastChar")
                 }
                 is UtfChar -> if (lastChar.lowercaseChar().isLowerHexChar()) {

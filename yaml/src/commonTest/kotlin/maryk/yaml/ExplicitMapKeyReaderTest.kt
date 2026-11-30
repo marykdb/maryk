@@ -62,6 +62,34 @@ class ExplicitMapKeyReaderTest {
     }
 
     @Test
+    fun quotedScalarKeyHasOneFieldNameBeforeItsValue() {
+        createYamlReader("? \"a\\n \"\n: end\nnext: other\n").apply {
+            assertStartObject()
+            assertFieldName("a\n ")
+            assertValue("end")
+            assertFieldName("next")
+            assertValue("other")
+            assertEndObject()
+            assertEndDocument()
+        }
+    }
+
+    @Test
+    fun scalarKeyWithoutValueEndsAtEof() {
+        for (key in listOf("name", "'name'", "\"name\"")) {
+            for (suffix in listOf("", "\n", "  ")) {
+                createYamlReader("? $key$suffix").apply {
+                    assertStartObject()
+                    assertFieldName("name")
+                    assertValue(null)
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+    }
+
+    @Test
     fun plainStringMultilineKeyIndicatorWithValue() {
         createYamlReader("""
         | ? key

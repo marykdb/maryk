@@ -15,12 +15,17 @@ internal class FoldedStringReader<P: IsYamlCharWithIndentsReader>(
         readStartForOptionsAndReturnIndent("Folded >")
 
         val startIndentCount = findAndSetStartingIndentation()
+        if (startIndentCount < this.indentCount!!) {
+            this.yamlReader.setUnclaimedIndenting(startIndentCount)
+            return this.createTokenAndClose()
+        }
 
         var previousWasOnBaseIndent = this.indentCount?.let { it == startIndentCount } != false
 
         loop@ while (true) {
             when (this.lastChar) {
                 '\n', '\r' -> {
+                    bodyEndedAtLineBreak = true
                     this.foundLineBreaks = 1
                     val subtractLineBreak = previousWasOnBaseIndent || this.storedValue.isEmpty()
                     read()

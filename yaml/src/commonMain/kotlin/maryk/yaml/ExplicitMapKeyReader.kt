@@ -1,5 +1,6 @@
 package maryk.yaml
 
+import maryk.json.ExceptionWhileReadingJson
 import maryk.json.JsonToken
 import maryk.json.JsonToken.EndComplexFieldName
 import maryk.json.JsonToken.EndObject
@@ -13,11 +14,10 @@ import maryk.lib.extensions.isSpacing
 import maryk.yaml.ExplicitMapState.COMPLEX
 import maryk.yaml.ExplicitMapState.EMPTY_KEY_VALUE
 import maryk.yaml.ExplicitMapState.INTERNAL_MAP
-import maryk.yaml.ExplicitMapState.SIMPLE
 import maryk.yaml.ExplicitMapState.STARTED
 
 private enum class ExplicitMapState {
-    STARTED, INTERNAL_MAP, COMPLEX, SIMPLE, EMPTY_KEY_VALUE
+    STARTED, INTERNAL_MAP, COMPLEX, EMPTY_KEY_VALUE
 }
 
 /** Reads Explicit map keys started with ? */
@@ -50,14 +50,10 @@ internal class ExplicitMapKeyReader(
         val indentToAdd = if (this.state == STARTED) 0 else 1
 
         this.selectReaderAndRead(false, tag, extraIndent + indentToAdd, this::jsonTokenCreator).let {
-            if (this.state == STARTED) {
-                if (it !is FieldName) {
-                    this.yamlReader.pushToken(it)
-                    this.state = COMPLEX
-                    return StartComplexFieldName
-                } else {
-                    this.state = SIMPLE
-                }
+            if (this.state == STARTED && it !is FieldName) {
+                this.yamlReader.pushToken(it)
+                this.state = COMPLEX
+                return StartComplexFieldName
             }
             return it
         }
@@ -102,7 +98,7 @@ internal class ExplicitMapKeyReader(
                 }
                 EndComplexFieldName
             }
-            null, STARTED, SIMPLE -> {
+            null, STARTED -> {
                 tokenToReturn?.let {
                     return it()
                 }
@@ -140,13 +136,17 @@ internal class ExplicitMapKeyReader(
         tag: TokenType?,
         extraIndent: Int
     ): JsonToken {
-        while (this.lastChar.isSpacing()) {
-            read()
+        try {
+            while (this.lastChar.isSpacing() && !this.yamlReader.hasException) {
+                read()
+            }
+        } catch (_: ExceptionWhileReadingJson) {
+            this.yamlReader.hasException = true
         }
 
         if (this.lastChar == ':' && !this.yamlReader.hasUnclaimedIndenting()) {
             read()
-            if (this.lastChar.isWhitespace()) {
+            if (this.lastChar.isYamlSeparation()) {
                 if (!this.lastChar.isLineBreak()) {
                     read()
                 }
@@ -161,6 +161,7 @@ internal class ExplicitMapKeyReader(
                 throw InvalidYamlContent("There should be whitespace after :")
             }
         } else if (this.state == STARTED) {
+            this.currentReader = this.parentReader
             return this.parentReader.checkAndCreateFieldName(value, isPlainStringReader)
         }
 
@@ -181,7 +182,7 @@ internal class ExplicitMapKeyReader(
                 this.state = COMPLEX
                 EndObject
             }
-            EMPTY_KEY_VALUE, STARTED, SIMPLE -> {
+            EMPTY_KEY_VALUE, STARTED -> {
                 this.currentReader = this.parentReader
                 FieldName(null)
             }

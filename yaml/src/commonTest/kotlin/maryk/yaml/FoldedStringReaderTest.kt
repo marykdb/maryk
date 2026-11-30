@@ -41,7 +41,7 @@ class FoldedStringReaderTest {
         createYamlReader("""
             | >7
             |         test
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertValue("  test\n")
         }
     }
@@ -63,7 +63,7 @@ class FoldedStringReaderTest {
         |
         | last
         | line
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertValue("\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line\n")
         }
     }
@@ -75,7 +75,7 @@ class FoldedStringReaderTest {
             |  test
             |- >
             |  test2
-        """.trimMargin()).apply {
+        """.trimMargin() + "\n").apply {
             assertStartArray()
             assertValue("test\n")
             assertValue("test2\n")

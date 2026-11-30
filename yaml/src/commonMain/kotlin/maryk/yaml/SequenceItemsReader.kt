@@ -1,6 +1,7 @@
 package maryk.yaml
 
 import maryk.json.ArrayType
+import maryk.json.ExceptionWhileReadingJson
 import maryk.json.JsonToken
 import maryk.json.JsonToken.EndArray
 import maryk.json.JsonToken.NullValue
@@ -8,6 +9,15 @@ import maryk.json.JsonToken.SimpleStartArray
 import maryk.json.JsonToken.StartArray
 import maryk.json.TokenType
 import maryk.lib.extensions.isLineBreak
+
+internal fun IsYamlCharReader.readAfterSequenceIndicator() {
+    try {
+        read()
+    } catch (_: ExceptionWhileReadingJson) {
+        // Let the sequence reader open the empty item before it encounters EOF.
+        yamlReader.lastChar = ' '
+    }
+}
 
 /** Reader for Sequence Items */
 internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
@@ -76,6 +86,7 @@ internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
     }
 
     override fun continueIndentLevel(extraIndent: Int, tag: TokenType?): JsonToken {
+        if (this.lastChar != '-' && this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
         if (this.expectValueAfter == this.yamlReader.currentToken && extraIndent == 0) {
             this.yamlReader.setUnclaimedIndenting(this.indentCount())
             return returnExpectedNullValue(tag)
@@ -94,14 +105,20 @@ internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
             }
             throwSequenceException()
         }
+        val previousItem = this.expectValueAfter
         this.expectValueAfter = this.yamlReader.currentToken
         read()
-        if (!this.lastChar.isWhitespace()) {
+        if (this.lastChar == '-' && this.yamlReader.rewindDocumentStartMarker()) {
+            this.expectValueAfter = previousItem
+            return this.handleReaderInterrupt()
+        }
+        if (!this.lastChar.isYamlSeparation()) {
             throwSequenceException()
         }
 
         if (this.lastChar.isLineBreak()) {
             return this.readIndentsAndContinue(tag) {
+                if (this.yamlReader.isAtDocumentMarker()) return@readIndentsAndContinue this.handleReaderInterrupt()
                 this.selectReaderAndRead(true, tag, it) { value, isPlainString, tagg, _ ->
                     createYamlValueToken(value, tagg, isPlainString)
                 }.also {

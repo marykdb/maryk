@@ -3,6 +3,10 @@ package maryk.yaml
 import maryk.json.JsonToken
 import maryk.json.JsonToken.FieldName
 import maryk.json.TokenType
+import maryk.lib.extensions.isLineBreak
+import maryk.lib.extensions.isSpacing
+
+internal fun Char.isYamlSeparation() = isSpacing() || isLineBreak()
 
 /** Yaml Character reader to read until token and handle reader interrupts */
 internal interface IsYamlCharReader: IsInternalYamlReader {

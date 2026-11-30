@@ -5,8 +5,16 @@ import io.maryk.cli.CliState
 import io.maryk.cli.DirectoryResolution
 import io.maryk.cli.InteractionResult
 import io.maryk.cli.RocksDbStoreConnection
+import maryk.core.definitions.Definitions
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.IsReferenceDefinition
+import maryk.core.properties.definitions.reference
+import maryk.core.properties.definitions.string
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.DefinitionsConversionContext
+import maryk.core.yaml.MarykYamlReader
+import maryk.json.JsonReader
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
@@ -15,6 +23,20 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+
+private object TransferSource : RootDataModel<TransferSource>() {
+    val link by reference(1u, dataModel = { TransferLink }, alternativeNames = setOf("priorLink"))
+    val leaf by reference(2u, dataModel = { TransferLeaf })
+}
+
+private object TransferLink : RootDataModel<TransferLink>() {
+    val source by reference(1u, dataModel = { TransferSource })
+    val leaf by reference(2u, dataModel = { TransferLeaf })
+}
+
+private object TransferLeaf : RootDataModel<TransferLeaf>() {
+    val caption by string(1u)
+}
 
 class ModelCommandTest {
     private fun buildContext(
@@ -132,6 +154,45 @@ class ModelCommandTest {
             result.lines.any { it.startsWith("$dependencyName:") },
             "Expected dependency `$dependencyName` to be included as YAML key.",
         )
+    }
+
+    @Test
+    fun singleModelExportBindsRegisteredReferencesAcrossFormatsAndCycles() {
+        val store = FakeDataStore(dataModelsById = mapOf(
+            1u to TransferSource,
+            2u to TransferLink,
+            3u to TransferLeaf,
+            4u to SimpleMarykModel,
+        ))
+        val state = CliState().apply {
+            replaceConnection(RocksDbStoreConnection("/data/store", store))
+        }
+        val result = ModelCommand().execute(buildContext(state, FakeEnvironment { it }), listOf("--with-deps", "1"))
+        assertFalse(result.isError)
+        val payload = assertNotNull(result.saveContext)
+        fun context() = DefinitionsConversionContext(DefinitionsContext())
+        var jsonOffset = 0
+        var protoOffset = 0
+        val definitions = listOf(
+            Definitions.Serializer.readJson(JsonReader { payload.dataJson.getOrNull(jsonOffset++) }, context()),
+            Definitions.Serializer.readJson(MarykYamlReader(payload.dataYaml), context()),
+            Definitions.Serializer.readProtoBuf(payload.dataProto.size, { payload.dataProto[protoOffset++] }, context()),
+        )
+        for (decoded in definitions) {
+            val models = decoded.toDataObject().definitions.associateBy { it.Meta.name }
+            assertEquals(setOf("TransferSource", "TransferLink", "TransferLeaf"), models.keys)
+            val source = assertIs<RootDataModel<*>>(models["TransferSource"])
+            val link = assertIs<RootDataModel<*>>(models["TransferLink"])
+            val leaf = assertIs<RootDataModel<*>>(models["TransferLeaf"])
+            fun RootDataModel<*>.target(name: String) =
+                assertIs<IsReferenceDefinition<*, *>>(assertNotNull(this[name]).definition).dataModel
+            assertTrue(source.target("priorLink") === link)
+            assertTrue(source.target("leaf") === leaf)
+            assertTrue(link.target("leaf") === leaf)
+            assertTrue(link.target("source") === source)
+        }
+        val without = Definitions.Serializer.readJson(MarykYamlReader(assertNotNull(payload.noDepsYaml)), context())
+        assertEquals(listOf("TransferSource"), without.toDataObject().definitions.map { it.Meta.name })
     }
 
     @Test

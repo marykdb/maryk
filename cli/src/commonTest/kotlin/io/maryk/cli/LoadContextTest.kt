@@ -13,16 +13,36 @@ import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.definitions.ListDefinition
+import maryk.core.properties.definitions.NumberDefinition
+import maryk.core.properties.types.numeric.UInt32
 import maryk.file.File
 import maryk.test.models.SimpleMarykModel
 import maryk.yaml.YamlWriter
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertNotNull
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class LoadContextTest {
+    @Test
+    fun inlineCollectionEditsRequireOneCompleteYamlDocument() {
+        val model = SimpleMarykModel
+        val context = LoadContext(
+            label = model.Meta.name,
+            dataModel = model,
+            key = model.key(model.create { value with "record" }),
+            dataStore = FakeDataStore(dataModelsById = mapOf(1u to model)),
+        )
+        val definition = ListDefinition(valueDefinition = NumberDefinition(type = UInt32))
+        assertEquals(listOf(1u), context.parseValueForDefinition(definition, "--- [1]\n...\n# end\n"))
+        for (yaml in listOf("[1]\n--- [2]", "[1]\n...\n[2]")) {
+            assertFails(yaml) { context.parseValueForDefinition(definition, yaml) }
+        }
+    }
+
     @Test
     fun refreshReportsDataStoreFailure() {
         val values = SimpleMarykModel.create { value with "value" }

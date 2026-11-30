@@ -11,7 +11,13 @@ import maryk.core.definitions.Definitions
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.definitions.PrimitiveType
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.IsTypedDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.IsCollectionDefinition
+import maryk.core.properties.definitions.IsMapDefinition
+import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.definitions.IsReferenceDefinition
+import maryk.core.properties.definitions.MultiTypeDefinition
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.ReferenceToMax
@@ -71,7 +77,7 @@ class ModelCommand : Command {
 
         return when (val resolved = resolveModel(modelsById, query)) {
             is ResolveResult.Found -> {
-                val rendered = renderModelDefinition(resolved.model, options.includeDependencies, options.includeFormats)
+                val rendered = renderModelDefinition(resolved.model, modelsById, options.includeDependencies, options.includeFormats)
                 CommandResult(lines = rendered.lines, saveContext = rendered.saveContext)
             }
             is ResolveResult.Error -> CommandResult(lines = resolved.lines, isError = true)
@@ -146,7 +152,7 @@ class ModelCommand : Command {
         promptLabel = "model> ",
         introLines = listOf("Select a model (use up/down arrows and press Enter):"),
         onSelection = { option ->
-            val rendered = renderModelDefinition(option.value, includeDependencies, includeFormats)
+            val rendered = renderModelDefinition(option.value, modelsById, includeDependencies, includeFormats)
             InteractionResult.Complete(rendered.lines, saveContext = rendered.saveContext)
         },
         onCancel = { InteractionResult.Complete(listOf("Model command cancelled.")) },
@@ -254,6 +260,7 @@ private data class RenderedDefinition(
 
 private fun renderModelDefinition(
     model: IsRootDataModel,
+    modelsById: Map<UInt, IsRootDataModel>,
     includeDependencies: Boolean,
     includeFormats: Boolean,
 ): RenderedDefinition {
@@ -271,9 +278,9 @@ private fun renderModelDefinition(
             ),
         )
 
-    val displayDefinitions = buildDefinitions(rootDataModel, includeDependencies)
-    val fullDefinitions = buildDefinitions(rootDataModel, includeDependencies = true)
+    val fullDefinitions = buildDefinitions(rootDataModel, includeDependencies = true, modelsById.values.associateBy { it.Meta.name })
     val noDepsDefinitions = buildDefinitions(rootDataModel, includeDependencies = false)
+    val displayDefinitions = if (includeDependencies) fullDefinitions else noDepsDefinitions
 
     val displayYaml = serializeDefinitionsToYaml(displayDefinitions)
     val displayLines = displayYaml.trimEnd().lines()
@@ -412,22 +419,49 @@ private fun generateKotlinFiles(
 private fun buildDefinitions(
     rootDataModel: RootDataModel<*>,
     includeDependencies: Boolean,
+    referencedModelsByName: Map<String, IsRootDataModel> = emptyMap(),
 ): Definitions {
-    val dependencies = mutableListOf<MarykPrimitive>()
-    if (includeDependencies) {
-        rootDataModel.getAllDependencies(dependencies)
-    }
+    if (!includeDependencies) return Definitions(rootDataModel)
 
-    val dedupedDependencies = dependencies
-        .distinctBy { it.Meta.primitiveType to it.Meta.name }
-        .filterNot { it.Meta.primitiveType == PrimitiveType.RootModel && it.Meta.name == rootDataModel.Meta.name }
-        .sortedWith(compareBy({ it.Meta.primitiveType.name }, { it.Meta.name }))
-
-    val allDefinitions = buildList {
-        addAll(dedupedDependencies)
-        add(rootDataModel)
+    val definitions = mutableListOf<MarykPrimitive>()
+    val visitedRoots = mutableSetOf<String>()
+    fun collect(root: RootDataModel<*>) {
+        if (!visitedRoots.add(root.Meta.name)) return
+        val dependencies = mutableListOf<MarykPrimitive>()
+        root.getAllDependencies(dependencies)
+        if (referencedModelsByName.isNotEmpty()) {
+            val referencedNames = mutableSetOf<String>()
+            for (property in root) property.definition.collectReferencedModelNames(referencedNames)
+            for (model in dependencies.filterIsInstance<IsTypedDataModel<*>>()) {
+                for (property in model) property.definition.collectReferencedModelNames(referencedNames)
+            }
+            for (name in referencedNames.sorted()) {
+                (referencedModelsByName[name] as? RootDataModel<*>)?.let(::collect)
+            }
+        }
+        definitions += dependencies
+            .filterNot { it.Meta.primitiveType == PrimitiveType.RootModel && it.Meta.name == root.Meta.name }
+            .sortedWith(compareBy({ it.Meta.primitiveType.name }, { it.Meta.name }))
+        definitions += root
     }
-    return Definitions(allDefinitions)
+    collect(rootDataModel)
+    return Definitions(definitions.distinctBy { it.Meta.primitiveType to it.Meta.name })
+}
+
+private fun IsPropertyDefinition<*>.collectReferencedModelNames(names: MutableSet<String>) {
+    when (this) {
+        is IsReferenceDefinition<*, *> -> names.add(internalDataModelReference.name)
+        is IsMapDefinition<*, *, *> -> {
+            keyDefinition.collectReferencedModelNames(names)
+            valueDefinition.collectReferencedModelNames(names)
+        }
+        is IsCollectionDefinition<*, *, *, *> -> valueDefinition.collectReferencedModelNames(names)
+        is MultiTypeDefinition<*, *> -> {
+            for (case in typeEnum.cases()) {
+                case.definition?.collectReferencedModelNames(names)
+            }
+        }
+    }
 }
 
 private fun buildFormatLines(model: IsRootDataModel): List<String> {

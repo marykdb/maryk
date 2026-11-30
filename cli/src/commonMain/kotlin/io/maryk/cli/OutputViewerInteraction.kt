@@ -262,6 +262,7 @@ class OutputViewerInteraction(
                         packageName = saveOptions.packageName,
                         noDeps = saveOptions.noDeps,
                         legacyDirect = saveOptions.legacyDirect,
+                        record = loadContext,
                     )
                 } catch (e: Throwable) {
                     e.rethrowIfFatal()

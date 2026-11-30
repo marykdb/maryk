@@ -15,6 +15,24 @@ import kotlin.test.assertIs
 
 class RecordValueReaderTest {
     @Test
+    fun countsAnnotatedYamlDocumentStarts() {
+        val path = "cli-record-input-${Random.nextInt()}.yaml"
+        try {
+            File.writeText(path, "# Import notes\r--- # record\rlabel: one\r")
+            val record = readRecordValues(RecordInputModel, path, SaveFormat.YAML, useMeta = false)
+            assertEquals("one", record.values[RecordInputModel.label.ref()])
+
+            File.writeText(path, "# Import notes\r--- # first\rlabel: one\r--- # second\rlabel: two\r")
+            val error = assertFailsWith<IllegalArgumentException> {
+                readRecordValues(RecordInputModel, path, SaveFormat.YAML, useMeta = false)
+            }
+            assertEquals("Expected one YAML record document, found 2.", error.message)
+        } finally {
+            File.delete(path)
+        }
+    }
+
+    @Test
     fun yamlRecordPreservesTrailingScalarWhitespace() {
         val path = "cli-record-input-${Random.nextInt()}.yaml"
         try {

@@ -22,7 +22,6 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
-import maryk.core.yaml.MarykYamlReader
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.yaml.YamlWriter
@@ -132,15 +131,16 @@ data class LoadContext(
         val serializable = definition as? IsSerializablePropertyDefinition<Any, IsPropertyContext>
             ?: throw IllegalArgumentException("Property is not a serializable value.")
 
-        val context = createRequestContext(reference)
+        val context = createRequestContext(reference).also { it.requireKnownJsonFields = true }
         val trimmed = rawValue.trim()
         val allowSimpleFallback = baseDefinition is IsSimpleValueDefinition<*, *> &&
             trimmed.isNotEmpty() &&
             trimmed.first() != '{' &&
             trimmed.first() != '['
 
-        return try {
-            val reader = MarykYamlReader(rawValue)
+        val reader = singleYamlDocumentReader(rawValue, "value")
+        val value = try {
+            reader.nextToken()
             serializable.readJson(reader, context)
         } catch (e: Throwable) {
             e.rethrowIfFatal()
@@ -151,6 +151,8 @@ data class LoadContext(
             }
             throw e
         }
+        ensureJsonInputEnded(reader)
+        return value
     }
 
     fun applyChangesResult(

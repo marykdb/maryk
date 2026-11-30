@@ -8,6 +8,8 @@ import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
 import maryk.core.yaml.MarykYamlReader
+import maryk.core.yaml.marykYamlDocumentBody
+import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.file.File
 import maryk.json.IsJsonLikeReader
 import maryk.json.JsonToken
@@ -169,30 +171,14 @@ internal fun ensureJsonInputEnded(reader: IsJsonLikeReader) {
     }
 }
 
-private fun singleYamlDocumentReader(content: String, label: String): IsJsonLikeReader {
-    val documents = yamlDocumentStartMarker.split(content).filterNot(String::isBlank)
+internal fun singleYamlDocumentReader(content: String, label: String): IsJsonLikeReader {
+    val documents = splitMarykYamlDocuments(content).toList()
     if (documents.size != 1) {
         throw IllegalArgumentException("Expected one YAML $label document, found ${documents.size}.")
     }
     val document = documents.single()
-    ensureYamlDocumentTerminatedAtEnd(document)
-    return MarykYamlReader(document)
+    return MarykYamlReader(marykYamlDocumentBody(document))
 }
-
-private val yamlDocumentStartMarker = Regex("(?m)^---[ \\t]*(?:\\r?\\n|$)")
-
-private fun ensureYamlDocumentTerminatedAtEnd(document: String) {
-    val endMarker = yamlDocumentEndMarker.find(document) ?: return
-    val trailingContent = document.substring(endMarker.range.last + 1)
-        .lineSequence()
-        .map(String::trim)
-        .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-    if (trailingContent != null) {
-        throw IllegalArgumentException("Unexpected YAML content after document end marker.")
-    }
-}
-
-private val yamlDocumentEndMarker = Regex("(?m)^\\.\\.\\.[ \\t]*(?:#.*)?$")
 
 private fun readRecordMetaValues(
     dataModel: IsRootDataModel,

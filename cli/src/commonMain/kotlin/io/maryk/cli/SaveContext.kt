@@ -3,6 +3,7 @@ package io.maryk.cli
 import maryk.file.File
 import maryk.file.ManagedExportFile
 import maryk.file.publishManagedRevision
+import maryk.file.sha256Hex
 import maryk.file.writeBytesViaTemporaryFile
 import maryk.file.writeTextViaTemporaryFile
 
@@ -61,9 +62,19 @@ data class SaveContext(
         packageName: String?,
         noDeps: Boolean,
         legacyDirect: Boolean,
+    ): String = save(directory, format, includeMeta, packageName, noDeps, legacyDirect, record = null)
+
+    internal fun save(
+        directory: String,
+        format: SaveFormat,
+        includeMeta: Boolean,
+        packageName: String?,
+        noDeps: Boolean,
+        legacyDirect: Boolean,
+        record: LoadContext?,
     ): String {
         val basePath = normalizeSaveDirectory(directory)
-        val safeKey = sanitizeSaveFileName(key)
+        val safeKey = record?.exportFileStem() ?: sanitizeSaveFileName(key)
         if (format == SaveFormat.KOTLIN) {
             val generator = if (noDeps) kotlinNoDepsGenerator else kotlinGenerator
             generator ?: return if (noDeps) {
@@ -194,6 +205,14 @@ data class SaveContext(
         if (this == null || other == null) return false
         return this.contentEquals(other)
     }
+}
+
+private fun LoadContext.exportFileStem(): String {
+    val modelName = dataModel.Meta.name
+    val encodedKey = key.toString()
+    val digest = sha256Hex("$modelName\u0000$encodedKey".encodeToByteArray())
+    val label = sanitizeSaveFileName(modelName).take(64)
+    return "$label.${encodedKey.take(32)}~$digest"
 }
 
 private const val MAX_SAVE_FILE_NAME_LENGTH = 120

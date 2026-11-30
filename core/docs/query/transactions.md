@@ -43,7 +43,10 @@ work. A statement validation/limit failure can recover to an earlier savepoint;
 a revision conflict requires a new transaction. `rollback` discards staging.
 Cancelling a scoped savepoint discards its staged writes before the scope exits.
 Read-only scopes use `transaction(readOnly = true)` or
-`beginTransaction(readOnly = true)`. A nested scope uses a savepoint.
+`beginTransaction(readOnly = true)`. Use a savepoint to nest work on the same
+datastore. A nested scope on a different datastore has its own commit or
+rollback. Requests sent to the outer datastore from within that scope still
+obey the outer transaction and its read-only setting.
 
 ## Provisional results
 

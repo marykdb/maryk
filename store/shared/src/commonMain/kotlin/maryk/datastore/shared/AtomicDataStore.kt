@@ -42,7 +42,6 @@ import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.IsDataModelResponse
 import maryk.core.query.responses.IsResponse
-import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.StatusType
@@ -171,7 +170,7 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
     private class FingerprintBuffer(val bytes: ByteArray, var identical: Boolean = true)
 
     private fun context() = RequestContext(DefinitionsContext(
-        dataModels = models.values.associate { it.Meta.name to DataModelReference(it) }.toMutableMap(),
+        dataModels = models.values.associateTo(LinkedHashMap(models.size)) { it.Meta.name to DataModelReference(it) },
     ))
 
     private fun <T : Any> encode(
@@ -180,12 +179,13 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         limit: String,
         released: Boolean = false,
         reused: FingerprintBuffer? = null,
+        maximumBytes: Int = MAX_ATOMIC_BYTES,
     ): ByteArray {
         val context = context()
         fun write(): ByteArray {
             val cache = WriteCache()
             val length = model.Serializer.calculateObjectProtoBufLength(value, cache, context)
-            if (length > MAX_ATOMIC_BYTES) rejectAtomicLimit(limit, MAX_ATOMIC_BYTES.toULong(), length.toULong())
+            if (length > maximumBytes) rejectAtomicLimit(limit, maximumBytes.toULong(), length.toULong())
             val result = if (reused != null && reused.bytes.size == length) reused.bytes else ByteArray(length).also {
                 if (reused != null) reused.identical = false
             }
@@ -230,16 +230,23 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
 
     /** Own the submitted values, keys and predicates independently of caller-owned collections. */
     internal fun snapshotTransactionRequest(request: TransactionRequest): TransactionRequest =
-        snapshotRequest(TransactionRequest, request)
+        snapshotTransactionRequest(request, MAX_ATOMIC_BYTES)
+
+    internal fun snapshotTransactionRequest(request: TransactionRequest, maximumBytes: Int): TransactionRequest =
+        snapshotRequest(TransactionRequest, request, maximumBytes)
 
     internal fun snapshotAtomicRequest(request: AtomicRequest): AtomicRequest =
         snapshotRequest(AtomicRequest, request)
 
+    internal fun transactionResponseBytes(response: TransactionResponse): Int =
+        TransactionResponse.Serializer.calculateObjectProtoBufLength(response, WriteCache(), context())
+
     private fun <T : Any> snapshotRequest(
         model: IsTypedObjectDataModel<T, *, RequestContext, RequestContext>,
         request: T,
+        maximumBytes: Int = MAX_ATOMIC_BYTES,
     ): T {
-        val bytes = encode(model, request, "requestBytes")
+        val bytes = encode(model, request, "requestBytes", maximumBytes = maximumBytes)
         var offset = 0
         return model.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, context()).toDataObject()
     }
@@ -297,34 +304,12 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         val context = context()
         fun read() = TransactionResponse.Serializer.readProtoBuf(receipt.size - offset, { receipt[offset++] }, context).toDataObject()
         val response = if (version == ReleasedReceiptVersion) convertReleasedIndexMetadata(context.readLegacyTransportStorage(::read)) else read()
-        if (version == CurrentReceiptVersion) validateCommittedReceipt(response, request)
-        return restoreTransactionGeneratedValues(response, request)
-    }
-
-    /** A matching request fingerprint does not show that the stored result is complete. */
-    private fun validateCommittedReceipt(response: TransactionResponse, request: TransactionRequest) {
-        val mutations = request.requests.filter { it is AddRequest<*> || it is ChangeRequest<*> || it is DeleteRequest<*> }
-        if (response.status != TransactionStatus.Committed || response.responses.size != mutations.size) {
-            throw RequestException("Stored transaction receipt has an incomplete or invalid committed response")
-        }
-        for ((index, mutation) in mutations.withIndex()) {
-            val reply = response.responses[index]
-            val valid = when (mutation) {
-                is AddRequest<*> -> reply is AddResponse<*> && reply.statuses.size == mutation.objects.size &&
-                    reply.statuses.withIndex().all { (position, status) ->
-                        status is AddSuccess<*> && (mutation.keysForObjects?.get(position)?.let { it == status.key } ?: true)
-                    }
-                is ChangeRequest<*> -> reply is ChangeResponse<*> && reply.statuses.size == mutation.objects.size &&
-                    mutation.objects.zip(reply.statuses).all { (record, status) ->
-                        status is ChangeSuccess<*> && status.hasCompleteGeneratedAllocations(record.changes)
-                    }
-                is DeleteRequest<*> -> reply is DeleteResponse<*> && reply.statuses.size == mutation.keys.size &&
-                    reply.statuses.all { it.statusType == StatusType.DELETE_SUCCESS }
-                else -> false
-            }
-            if (!valid || reply.dataModel.Meta.name != mutation.dataModel.Meta.name) {
-                throw RequestException("Stored transaction receipt does not match mutation response at position $index")
-            }
+        if (version != CurrentReceiptVersion) return restoreTransactionGeneratedValues(response, request, validateCommit = false)
+        if (response.status != TransactionStatus.Committed) throw RequestException("Stored transaction receipt has an invalid status")
+        return try {
+            restoreTransactionGeneratedValues(response, request)
+        } catch (error: RequestException) {
+            throw RequestException("Stored transaction receipt is invalid. ${error.message}")
         }
     }
 

@@ -260,6 +260,55 @@ class TransactionTest {
     }
 
     @Test
+    fun nestedStoreCommitLeavesOuterStoreWriteSubjectToRollback() = runTest {
+        withStore { outer ->
+            withStore { inner ->
+                val model = SimpleMarykModel
+                val values = model.create { value with "haha-cross-store" }
+                val key = model.key(values)
+                val rollback = IllegalStateException("Roll back the outer transaction")
+
+                val failure = assertFailsWith<IllegalStateException> {
+                    outer.transaction {
+                        val result = inner.transaction {
+                            outer.execute(model.add(key to values))
+                            inner.execute(model.add(key to values))
+                        }
+                        assertEquals(TransactionStatus.Committed, result.commit.status)
+                        throw rollback
+                    }
+                }
+
+                assertEquals(rollback.message, failure.message)
+                assertEquals(values[ref], inner.execute(model.get(key)).values.single().values[ref])
+                assertTrue(outer.execute(model.get(key)).values.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun nestedStoreScopePreservesOuterReadOnlyAndSameStoreNestingChecks() = runTest {
+        withStore { outer ->
+            withStore { inner ->
+                val model = SimpleMarykModel
+                val values = model.create { value with "haha-read-only" }
+                val key = model.key(values)
+
+                val result = outer.transaction(readOnly = true) {
+                    val nested = inner.transaction {
+                        assertFailsWith<RequestException> { outer.execute(model.add(key to values)) }
+                        assertFailsWith<IllegalStateException> { outer.beginTransaction() }
+                    }
+                    assertEquals(TransactionStatus.Committed, nested.commit.status)
+                }
+
+                assertEquals(TransactionStatus.Committed, result.commit.status)
+                assertTrue(outer.execute(model.get(key)).values.isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun lostCommitResponseRetainsAResolvableHandle() = runTest {
         withStore { store ->
             var loseResponse = true

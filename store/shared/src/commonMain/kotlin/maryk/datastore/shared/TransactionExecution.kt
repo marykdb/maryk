@@ -116,14 +116,14 @@ suspend fun applyTransactionMembers(
                 val typed = original as ChangeRequest<IsRootDataModel>
                 typed.dataModel.change(*typed.objects.map { obj ->
                     obj.key.change(*obj.changes.toTypedArray(), lastVersion =
-                        rebound(typed.dataModel, Bytes(obj.key.bytes), obj.lastVersion))
+                        rebound(typed.dataModel, obj.key, obj.lastVersion))
                 }.toTypedArray())
             }
             is DeleteRequest<*> -> {
                 @Suppress("UNCHECKED_CAST")
                 val typed = original as DeleteRequest<IsRootDataModel>
                 typed.dataModel.delete(*typed.keys.toTypedArray(), hardDelete = typed.hardDelete, lastVersion =
-                    typed.keys.firstOrNull()?.let { rebound(typed.dataModel, Bytes(it.bytes), typed.lastVersion) } ?: typed.lastVersion)
+                    typed.keys.firstOrNull()?.let { rebound(typed.dataModel, it, typed.lastVersion) } ?: typed.lastVersion)
             }
             else -> original
         }
@@ -168,18 +168,18 @@ suspend fun applyTransactionMembers(
         }
         when (response) {
             is AddResponse<*> -> response.statuses.filterIsInstance<AddSuccess<*>>().forEach {
-                modified[member.dataModel.Meta.name to Bytes(it.key.bytes)] = provisionalVersion to it.version
+                modified[member.dataModel.Meta.name to it.key] = provisionalVersion to it.version
             }
             is ChangeResponse<*> -> {
                 val keys = (member as ChangeRequest<*>).objects.map { it.key }
                 response.statuses.forEachIndexed { i, status -> if (status is ChangeSuccess<*> && status.version == operationVersion.timestamp) {
-                    modified[member.dataModel.Meta.name to Bytes(keys[i].bytes)] = provisionalVersion to status.version
+                    modified[member.dataModel.Meta.name to keys[i]] = provisionalVersion to status.version
                 } }
             }
             is DeleteResponse<*> -> {
                 val keys = (member as DeleteRequest<*>).keys
                 response.statuses.forEachIndexed { i, status -> if (status is DeleteSuccess<*>) {
-                    modified[member.dataModel.Meta.name to Bytes(keys[i].bytes)] = provisionalVersion to status.version
+                    modified[member.dataModel.Meta.name to keys[i]] = provisionalVersion to status.version
                 } }
             }
         }
@@ -189,40 +189,37 @@ suspend fun applyTransactionMembers(
         revision, version.timestamp + request.requests.size.toULong())
 }
 
-fun TransactionRequest.mutationKeys(): Map<IsRootDataModel, Set<Bytes>> = requests.groupBy { it.dataModel }.mapValues { (_, members) ->
-    members.flatMap { member -> when (member) {
-        is AddRequest<*> -> member.keysForObjects!!.map { Bytes(it.bytes) }
-        is ChangeRequest<*> -> member.objects.filter { obj -> obj.changes.any { it !is Check } }.map { Bytes(it.key.bytes) }
-        is DeleteRequest<*> -> member.keys.map { Bytes(it.bytes) }
-        else -> emptyList()
-    } }.toSet()
-}
-
-/** Each nonempty map input must have exactly one result in the same order. */
-internal fun ChangeSuccess<*>.hasCompleteGeneratedAllocations(inputs: List<IsChange>): Boolean {
-    val expected = inputs.generatedAllocationInputs()
-    val allocations = changes.orEmpty().filterIsInstance<IncMapAddition>().flatMap { it.additions }
-    val latestByAddress = mutableMapOf<Bytes, Comparable<Any>>()
-    return allocations.size == expected.size && expected.zip(allocations).all { (input, allocation) ->
-        val keys = allocation.addedKeys ?: return@all false
-        val address = Bytes(allocation.reference.toStorageByteArray())
-        if (Bytes(input.reference.toStorageByteArray()) != address || keys.size != input.addValues?.size ||
-            keys.zipWithNext().any { (first, second) -> first >= second }
-        ) return@all false
-        val first = keys.first()
-        latestByAddress.put(address, keys.last())?.let { first > it } ?: true
+fun TransactionRequest.mutationKeys(): Map<IsRootDataModel, Set<Bytes>> =
+    buildMap<IsRootDataModel, MutableSet<Bytes>> {
+        for (member in requests) {
+            val keys = getOrPut(member.dataModel) { linkedSetOf() }
+            when (member) {
+                is AddRequest<*> -> keys.addAll(member.keysForObjects!!)
+                is ChangeRequest<*> -> for (obj in member.objects) {
+                    if (obj.changes.any { it !is Check }) keys.add(obj.key)
+                }
+                is DeleteRequest<*> -> keys.addAll(member.keys)
+            }
+        }
     }
-}
 
-private fun List<IsChange>.generatedAllocationInputs() = filterIsInstance<IncMapChange>()
+internal fun List<IsChange>.generatedAllocationInputs() = filterIsInstance<IncMapChange>()
     .flatMap { it.valueChanges }.filter { !it.addValues.isNullOrEmpty() }
 
 /** Generated values are echoed from their exact operation, without persisting request values in receipts. */
-fun restoreTransactionGeneratedValues(response: TransactionResponse, request: TransactionRequest): TransactionResponse {
+fun restoreTransactionGeneratedValues(response: TransactionResponse, request: TransactionRequest): TransactionResponse =
+    restoreTransactionGeneratedValues(response, request, validateCommit = true)
+
+internal fun restoreTransactionGeneratedValues(
+    response: TransactionResponse,
+    request: TransactionRequest,
+    validateCommit: Boolean,
+): TransactionResponse {
     if (response.status != TransactionStatus.Staged && response.status != TransactionStatus.Committed) return response
     val members = if (response.status == TransactionStatus.Committed) request.requests.filter {
         it is AddRequest<*> || it is ChangeRequest<*> || it is DeleteRequest<*>
     } else request.requests
+    if (validateCommit && response.status == TransactionStatus.Committed) CommittedResponseShape(members).validate(response.responses)
     if (response.responses.size != members.size) return response
     return response.copy(responses = response.responses.mapIndexed { memberIndex, memberResponse ->
         val member = members[memberIndex] as? ChangeRequest<*> ?: return@mapIndexed memberResponse

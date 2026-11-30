@@ -1,6 +1,8 @@
 package maryk.generator.build
 
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.io.IOException
 import kotlin.io.path.createSymbolicLinkPointingTo
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createTempDirectory
@@ -15,6 +17,55 @@ import kotlin.test.assertTrue
 import maryk.core.properties.definitions.ReferenceDefinition
 
 class SchemaBuildEngineTest {
+    @Test
+    fun failedPublicationAndRollbackPreserveTheRecoverableOutput() {
+        val parent = createTempDirectory()
+        val output = parent.resolve("generated")
+        val schema = parent.resolve("existing.yaml").also { it.writeText(schema("Existing")) }
+        SchemaBuildEngine.generate(listOf(schema), "example.generated", output)
+        val source = output.resolve("Existing.kt").readText()
+        val staging = parent.resolve("staging").createDirectories()
+        staging.resolve(".maryk-generator-output").writeText("Managed by the Maryk generator.")
+        val failure = assertFailsWith<IOException> {
+            SchemaBuildEngine.replaceManagedDirectory(staging, output) { from, to ->
+                if (to == output) throw IOException(if (from == staging) "publication failed" else "rollback failed")
+                Files.move(from, to, ATOMIC_MOVE)
+            }
+        }
+        assertEquals("publication failed", failure.message)
+        assertEquals("rollback failed", failure.suppressedExceptions.single().message)
+        assertFalse(Files.exists(output))
+        assertEquals(source, parent.resolve(".generated-maryk-generator-backup/Existing.kt").readText())
+
+        // Restart with an invalid input to demonstrate recovery occurs before generating new files.
+        assertFailsWith<SchemaBuildException> {
+            SchemaBuildEngine.generate(listOf(schema), "invalid-package", output)
+        }
+        assertEquals(source, output.resolve("Existing.kt").readText())
+    }
+
+    @Test
+    fun validatesTheEntireSchemaFileBeforeReplacingGeneratedOutput() {
+        val schemas = createTempDirectory()
+        val existing = schemas.resolve("existing.yaml").also { it.writeText(schema("Existing")) }
+        val output = createTempDirectory().resolve("generated")
+        SchemaBuildEngine.generate(listOf(existing), "example.generated", output)
+        val previous = output.resolve("Existing.kt").readText()
+        val candidates = listOf(
+            "extra.json" to (jsonSchema("Changed") + "\n" + jsonSchema("Omitted")),
+            "extra.yaml" to (schema("Changed") + "\n--- # second\n" + schema("Omitted")),
+            "tail.yaml" to (schema("Changed") + "\n... trailing"),
+        )
+        for ((name, contents) in candidates) {
+            val candidate = schemas.resolve(name).also { it.writeText(contents) }
+            assertFailsWith<SchemaBuildException>(name) {
+                SchemaBuildEngine.generate(listOf(candidate), "example.generated", output)
+            }
+            assertEquals(previous, output.resolve("Existing.kt").readText(), name)
+            assertFalse(Files.exists(output.resolve("Changed.kt")), name)
+        }
+    }
+
     @Test
     fun rejectsConflictingEnumsNestedInRepeatedTypeEnums() {
         val schema = createTempDirectory().resolve("nested.yaml")

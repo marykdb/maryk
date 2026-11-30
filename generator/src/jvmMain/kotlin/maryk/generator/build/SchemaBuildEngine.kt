@@ -11,14 +11,18 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.RootDataModel
 import maryk.core.models.migration.MigrationStatus
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.yaml.MarykYamlModelReader
+import maryk.core.yaml.marykYamlDocumentBody
+import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.generator.kotlin.GenerationContext
 import maryk.generator.kotlin.generateKotlin
 import maryk.generator.kotlin.kotlinIdentifier
 import maryk.json.JsonReader
+import maryk.json.JsonToken
 
 class SchemaBuildException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
 
@@ -71,12 +75,17 @@ object SchemaBuildEngine {
         val context = DefinitionsConversionContext()
         val loaded = schemaFiles.sortedBy { it.toAbsolutePath().normalize().toString() }.map { path ->
             val model = try {
+                val text = path.readText()
                 val reader = if (path.extension.lowercase() == "json") {
-                    JsonReader(path.readText())
+                    JsonReader(text)
                 } else {
-                    MarykYamlModelReader(path.readText())
+                    val document = splitMarykYamlDocuments(text).singleOrNull()
+                        ?: throw IllegalArgumentException("Expected one YAML schema document")
+                    MarykYamlModelReader(marykYamlDocumentBody(document))
                 }
-                maryk.core.models.RootDataModel.Model.Serializer.readJson(reader, context).toDataObject()
+                val values = RootDataModel.Model.Serializer.readJson(reader, context)
+                require(reader.nextToken() is JsonToken.EndDocument) { "Unexpected content after schema" }
+                values.toDataObject()
             } catch (throwable: Throwable) {
                 throw SchemaBuildException("Could not parse Maryk schema ${path.toAbsolutePath()}: ${throwable.message}", throwable)
             }
@@ -311,9 +320,13 @@ object SchemaBuildEngine {
         return existingParent.toRealPath().resolve(existingParent.relativize(absolutePath))
     }
 
-    private fun replaceManagedDirectory(stagingDirectory: Path, outputDirectory: Path) {
+    internal fun replaceManagedDirectory(
+        stagingDirectory: Path,
+        outputDirectory: Path,
+        move: (Path, Path) -> Unit = { source, target -> Files.move(source, target, ATOMIC_MOVE) },
+    ) {
         if (Files.notExists(outputDirectory)) {
-            Files.move(stagingDirectory, outputDirectory, ATOMIC_MOVE)
+            move(stagingDirectory, outputDirectory)
             return
         }
 
@@ -324,25 +337,22 @@ object SchemaBuildEngine {
         if (Files.list(outputDirectory).use { it.findAny().isEmpty }) {
             outputDirectory.resolve(managedOutputMarker).writeText(managedOutputMarkerContents)
         }
-        var hasBackup = false
+        move(outputDirectory, backupDirectory)
         try {
-            Files.move(outputDirectory, backupDirectory, ATOMIC_MOVE)
-            hasBackup = true
-            Files.move(stagingDirectory, outputDirectory, ATOMIC_MOVE)
-            clearManagedDirectory(backupDirectory)
-            Files.deleteIfExists(backupDirectory)
+            move(stagingDirectory, outputDirectory)
         } catch (throwable: Throwable) {
-            if (hasBackup && Files.notExists(outputDirectory)) {
-                Files.move(backupDirectory, outputDirectory, ATOMIC_MOVE)
-                hasBackup = false
+            if (Files.notExists(outputDirectory)) {
+                try {
+                    move(backupDirectory, outputDirectory)
+                } catch (rollbackFailure: Throwable) {
+                    // The next invocation can recover the only complete copy from this backup.
+                    throwable.addSuppressed(rollbackFailure)
+                }
             }
             throw throwable
-        } finally {
-            if (hasBackup && Files.exists(backupDirectory)) {
-                clearManagedDirectory(backupDirectory)
-                Files.deleteIfExists(backupDirectory)
-            }
         }
+        clearManagedDirectory(backupDirectory)
+        Files.deleteIfExists(backupDirectory)
     }
 
     private fun managedBackupDirectory(outputDirectory: Path): Path =

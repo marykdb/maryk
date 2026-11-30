@@ -6,15 +6,22 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponseContainer
+import io.ktor.client.statement.HttpResponsePipeline
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -67,6 +74,54 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class RemoteStateBackupTest {
+    @Test
+    fun cancellationAtVerifiedEndOfStreamSkipsWriterCompletion() = runBoundedIntegrationTest<Unit> {
+        val frames = mutableListOf<ByteArray>()
+        val archive = StateBackupArchiveWriter(emptyMap(), { frames += it }, {})
+        archive.begin(DataStoreStateBackupManifest(emptyList(), emptyMap()))
+        archive.complete()
+        val bytes = frames.reduce(ByteArray::plus)
+        val client = HttpClient(MockEngine {
+            respond(RemoteStoreCodec.lengthPrefix(bytes.size) + bytes, headers = headersOf(
+                HttpHeaders.ContentType to listOf(RemoteStoreProtocol.stateStreamContentType),
+                RemoteStoreProtocol.stateSchemaHeader to listOf("test-schema"),
+            ))
+        })
+        try {
+            lateinit var capture: Job
+            var readEndOfStream = false
+            client.responsePipeline.intercept(HttpResponsePipeline.After) {
+                val channel = subject.response as? ByteReadChannel ?: return@intercept
+                val observed = object : ByteReadChannel by channel {
+                    override val closedCause: Throwable? get() {
+                        if (channel.isClosedForRead) {
+                            readEndOfStream = true
+                            capture.cancel()
+                        }
+                        return channel.closedCause
+                    }
+                }
+                proceedWith(HttpResponseContainer(subject.expectedType, observed))
+            }
+            var completed = false
+            val writer = object : DataStoreStateBackupWriter {
+                override suspend fun begin(manifest: DataStoreStateBackupManifest) = Unit
+                override suspend fun write(chunk: DataStoreStateBackupChunk) = error("The archive is empty")
+                override suspend fun complete() { completed = true }
+            }
+            capture = launch(start = CoroutineStart.LAZY) {
+                receiveStateBackup(client.prepareGet("http://localhost/archive"), "test-schema", emptyMap(), writer)
+            }
+            capture.join()
+
+            assertTrue(readEndOfStream)
+            assertTrue(capture.isCancelled)
+            assertFalse(completed)
+        } finally {
+            client.close()
+        }
+    }
+
     @Test
     fun stateRestoreRejectsAnIncompatibleRecordBeforeWriting() = runBoundedIntegrationTest<Unit> {
         val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedStateRecord))

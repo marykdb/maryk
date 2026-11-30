@@ -2,6 +2,8 @@ package maryk.datastore.shared
 
 import dev.whyoleg.cryptography.CryptographyProvider
 import dev.whyoleg.cryptography.algorithms.SHA256
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Bytes
@@ -118,6 +120,7 @@ class StateBackupArchiveWriter(
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
             frame(CompleteFrame, byteArrayOf())
+            currentCoroutineContext().ensureActive()
             publish()
             finished = true
         } catch (error: Throwable) { failed = true; throw error }

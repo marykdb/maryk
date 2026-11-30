@@ -8,7 +8,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -57,6 +59,37 @@ class MemoryStateBackupTest {
 
     private val models = mapOf(1u to SimpleMarykModel)
     private fun store(history: Boolean = false) = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = history)
+
+
+    @Test
+    fun cancelledReaderCannotReportACompletedRestore() = runTest {
+        val source = store()
+        val target = store()
+        try {
+            val values = SimpleMarykModel.create { value with "ha source" }
+            source.execute(SimpleMarykModel.add(values))
+            val archive = SerializedStateBackup(source)
+            source.backupState(archive)
+            val reader = object : DataStoreStateBackupReader by archive {
+                override suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit) {
+                    archive.read(consumer)
+                    currentCoroutineContext().cancel()
+                }
+            }
+            var returned = false
+            val restore = launch {
+                target.restoreState(reader)
+                returned = true
+            }
+            restore.join()
+            assertTrue(restore.isCancelled)
+            assertFalse(returned)
+            assertEquals(values, target.execute(SimpleMarykModel.scan(allowTableScan = true)).values.single().values)
+        } finally {
+            target.close()
+            source.close()
+        }
+    }
 
     @Test
     fun emptyRegistryCaptureUsesTheSameCloseLifecycle() = runTest {

@@ -724,6 +724,12 @@ abstract class AbstractDataStore(
                                 page.await()
                             }, readAllocations = { model, key -> readStateAllocations(model, key, readContext) })
                         }
+                    } catch (e: CancellationException) {
+                        action.response.cancel(e)
+                        throw e
+                    } catch (e: Throwable) {
+                        e.rethrowIfFatal()
+                        action.response.completeExceptionally(e)
                     } finally {
                         if (readContext != null) {
                             try {

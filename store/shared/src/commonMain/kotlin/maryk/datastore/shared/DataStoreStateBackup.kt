@@ -193,6 +193,7 @@ internal suspend fun IsDataStore.captureStateBackup(
     }
     currentCoroutineContext().ensureActive()
     validateSnapshot()
+    currentCoroutineContext().ensureActive()
     request.writer.complete()
     return StateBackupResponse(manifest)
 }
@@ -245,6 +246,7 @@ suspend fun IsDataStore.restoreState(reader: DataStoreStateBackupReader): DataSt
         if (detached.records.isNotEmpty()) target.restoreStateVersion(model, detached.records, detached.allocations)
         restored += detached.records.size.toULong()
     }
+    currentCoroutineContext().ensureActive()
     return DataStoreRestoreResult(models.size, restored)
 }
 

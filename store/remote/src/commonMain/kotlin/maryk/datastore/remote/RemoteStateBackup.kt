@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -109,6 +110,7 @@ internal suspend fun receiveStateBackup(
         }
         writer.begin(reader.manifest)
         reader.read { writer.write(it) }
+        currentCoroutineContext().ensureActive()
         writer.complete()
         reader.manifest
     } catch (error: Throwable) {

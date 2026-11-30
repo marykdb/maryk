@@ -3,6 +3,11 @@ plugins {
     id("maryk.conventions.publishing")
 }
 
+tasks.matching { it.name == "jsBrowserTest" || it.name == "wasmJsBrowserTest" }.configureEach {
+    inputs.property("includeWebKit", providers.environmentVariable("MARYK_INDEXEDDB_WEBKIT").map { it == "1" }.orElse(false))
+    inputs.file(layout.projectDirectory.file("browser-smoke/karma-webkit.mjs"))
+}
+
 kotlin {
     sourceSets {
         commonMain {

@@ -1,4 +1,151 @@
 {
+  "Maryk.Storage.ProtoScalarPresence": [
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/ModelExportProtoCompilationTest.kt",
+      "class": "ModelExportProtoCompilationTest",
+      "method": "packedValueObjectMapKeysRoundTripThroughProtoc"
+    }
+  ],
+  "Maryk.Indexes.CollectionLookup": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/CollectionQualifierResolutionTest.kt",
+      "class": "CollectionQualifierResolutionTest",
+      "method": "referencesResolveTheSameIdentityAsStoredQualifiers"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/FilterWirePrecisionTest.kt",
+      "class": "FilterWirePrecisionTest",
+      "method": "nativeAndProtobufQueriesMatchAtStoredPrecision"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "comparisonsUseTheStoredAndTransportedPrecision"
+    }
+  ],
+  "Maryk.Recovery.OutputPublication": [
+    {
+      "project": "file",
+      "task": "jvmTest",
+      "source": "file/src/commonTest/kotlin/maryk/file/FileTest.kt",
+      "class": "FileTest",
+      "method": "failedTemporaryClaimLeavesTheOtherWritersFileIntact"
+    },
+    {
+      "project": "generator",
+      "task": "jvmTest",
+      "source": "generator/src/jvmTest/kotlin/maryk/generator/build/SchemaBuildEngineTest.kt",
+      "class": "SchemaBuildEngineTest",
+      "method": "failedPublicationAndRollbackPreserveTheRecoverableOutput"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/StateBackupArchiveCancellationTest.kt",
+      "class": "StateBackupArchiveCancellationTest",
+      "method": "cancellationDuringTheLastPrivateWritePreservesThePublishedArchive"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/StateBackupArchiveCancellationTest.kt",
+      "class": "StateBackupArchiveCancellationTest",
+      "method": "cancellationDuringSnapshotValidationSkipsWriterCompletion"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteStateBackupTest.kt",
+      "class": "RemoteStateBackupTest",
+      "method": "cancellationAtVerifiedEndOfStreamSkipsWriterCompletion"
+    }
+  ],
+  "Maryk.Storage.ProtoSchemaBinding": [
+    {
+      "project": "generator",
+      "task": "jvmTest",
+      "source": "generator/src/commonTest/kotlin/maryk/generator/proto3/Proto3EnumBindingTest.kt",
+      "class": "Proto3EnumBindingTest",
+      "method": "externalEnumWithEqualCasesDoesNotHideAReferencedName"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/ModelExportProtoCompilationTest.kt",
+      "class": "ModelExportProtoCompilationTest",
+      "method": "standaloneAndGroupedProtoExportsIncludeEmbeddedModels"
+    }
+  ],
+  "Maryk.Values.FilterPrecision": [
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/FilterWirePrecisionTest.kt",
+      "class": "FilterWirePrecisionTest",
+      "method": "nativeAndProtobufQueriesMatchAtStoredPrecision"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "comparisonsUseTheStoredAndTransportedPrecision"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "comparisonsUseTheStoredAndTransportedPrecision"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "comparisonsUseTheStoredAndTransportedPrecision"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "comparisonsUseTheStoredAndTransportedPrecision"
+    }
+  ],
+  "Maryk.Values.MillisecondTransport": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/jvmTest/kotlin/maryk/datastore/memory/MillisecondDateTimeRangeTest.kt",
+      "class": "MillisecondDateTimeRangeTest",
+      "method": "addAndChangeRespectTheProtobufRange"
+    }
+  ],
+  "Maryk.Recovery.TransferArtifactNames": [
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/ManagedDataExportTest.kt",
+      "class": "ManagedDataExportTest",
+      "method": "schemaExportCannotReplaceAnotherModelsRecordOrDataFile"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/ManagedDataExportTest.kt",
+      "class": "ManagedDataExportTest",
+      "method": "individualRowExportsPreserveTheModelExportAndCaseDistinctKeys"
+    }
+  ],
   "Maryk.Values.Aggregation": [
     {
       "project": "core",
@@ -8,7 +155,181 @@
       "method": "typedSumAndStatsRejectFinalOverflow"
     }
   ],
+  "Maryk.Values.TypedAggregation": [
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/BoundedStoredValueTest.kt",
+      "class": "BoundedStoredValueTest",
+      "method": "typedAggregationDistinguishesComplexSiblingsFromMissingScalarPayloads"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "class": "RemoteDataStoreTest",
+      "method": "aggregatesOnlyActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "aggregatesOnlyActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "aggregatesOnlyActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "reusesSharedAdvancedIndexTests"
+    }
+  ],
+  "Maryk.Values.FloatingMean": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/NumberDefinitionTest.kt",
+      "class": "NumberDefinitionTest",
+      "method": "float32AveragesRoundOnceWithTheExactCount"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/NumberDefinitionTest.kt",
+      "class": "NumberDefinitionTest",
+      "method": "float64AveragesRoundOnceWithTheExactCount"
+    },
+    {
+      "project": "core",
+      "task": "jsBrowserTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/NumberDefinitionTest.kt",
+      "class": "NumberDefinitionTest",
+      "method": "float32AveragesRoundOnceWithTheExactCount"
+    },
+    {
+      "project": "core",
+      "task": "jsBrowserTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/NumberDefinitionTest.kt",
+      "class": "NumberDefinitionTest",
+      "method": "float64AveragesRoundOnceWithTheExactCount"
+    }
+  ],
+  "Maryk.Storage.IndexedDbLeaseHandoff": [
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbByteStoreTest.kt",
+      "class": "IndexedDbByteStoreTest",
+      "method": "cancellingAfterFallbackAcquireReleasesLeaseBeforeHandoff"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbWriteLockTest.kt",
+      "class": "IndexedDbWriteLockTest",
+      "method": "cancelledLeaseTransactionReleasesLateAcquisitionOnce"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbWriteLockTest.kt",
+      "class": "IndexedDbWriteLockTest",
+      "method": "leaseCleanupRetriesWithoutChangingTheBlockResult"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbWriteLockTest.kt",
+      "class": "IndexedDbWriteLockTest",
+      "method": "leaseCleanupPreservesTheOriginalBlockFailure"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "competingBrowserContexts"
+    }
+  ],
   "Maryk.History.AllocationHistory": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistory"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistory"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistory"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistory"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistoryOverHttp"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/IncrementingMapLifetimeTest.kt",
+      "class": "IncrementingMapLifetimeTest",
+      "method": "sameRequestKeepsIssuedWatermark"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/IncrementingMapLifetimeTest.kt",
+      "class": "IncrementingMapLifetimeTest",
+      "method": "sameRequestKeepsIssuedWatermark"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/IncrementingMapLifetimeTest.kt",
+      "class": "IncrementingMapLifetimeTest",
+      "method": "sameRequestKeepsIssuedWatermark"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IncrementingMapLifetimeTest.kt",
+      "class": "IncrementingMapLifetimeTest",
+      "method": "sameRequestKeepsIssuedWatermark"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteStateBackupTest.kt",
+      "class": "RemoteStateBackupTest",
+      "method": "sameRequestKeepsIssuedWatermark"
+    },
     {
       "project": "store/remote",
       "task": "jvmTest",
@@ -162,6 +483,13 @@
       "source": "core/src/commonTest/kotlin/maryk/core/properties/types/DecimalRoundingTest.kt",
       "class": "DecimalRoundingTest",
       "method": "divisionMatchesNearestEvenRationalOracle"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/DecimalDefinitionTest.kt",
+      "class": "DecimalDefinitionTest",
+      "method": "averageRoundsNegativeFractionsAndAcceptsWideSums"
     }
   ],
   "Maryk.History.DeletionIdentity": [
@@ -202,6 +530,20 @@
     }
   ],
   "Maryk.Storage.EmbeddedSchemaPublication": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/models/migration/MigrationModelIdentityTest.kt",
+      "class": "MigrationModelIdentityTest",
+      "method": "directCompatibilityBetweenDecodedRecursiveDefinitionsChecksTheWholeModel"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/StatefulIntegrityConformanceTest.kt",
+      "class": "StatefulIntegrityConformanceTest",
+      "method": "generatedSequencesRetainTheirIndependentStateAndHistoryOverHttp"
+    },
     {
       "project": "store/rocksdb",
       "task": "jvmTest",
@@ -307,18 +649,179 @@
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
       "class": "AtomicRequestTest",
       "method": "generatedValuesMatchTheCommittedRemoteRequest"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "incompleteCommitAcknowledgementCanBeResolvedWithoutReapplyingWrites"
     }
   ],
   "Maryk.Indexes.GeoCoverage": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/InMemoryDataStoreTest.kt",
+      "class": "InMemoryDataStoreTest",
+      "method": "testDataStore"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreTest.kt",
+      "class": "RocksDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBDataStoreTest.kt",
+      "class": "FoundationDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "reusesSharedAddGetScanTests"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "indexedConjunctionsUsePrimarySemantics"
+    },
     {
       "project": "core",
       "task": "jvmTest",
       "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/index/GeoHashTest.kt",
       "class": "GeoHashTest",
       "method": "coverUsesTheSameCellAtTheFloatingPointSplit"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/types/GeoGeometryTest.kt",
+      "class": "GeoGeometryTest",
+      "method": "windingPolygonIncludesVerticesAndTheShortestClosingEdge"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/types/GeoGeometryTest.kt",
+      "class": "GeoGeometryTest",
+      "method": "distanceIsZeroAcrossTheSameMeridianAndAtEitherPole"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "geoRadiusCandidateCoverage"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "geoRadiusCandidateCoverage"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "geoRadiusCandidateCoverage"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "geoRadiusCandidateCoverage"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "geoRadiusCandidateCoverage"
     }
   ],
   "Maryk.Transactions.GuardedPrimaryWrite": [
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "class": "RemoteDataStoreTest",
+      "method": "checksUseActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "checksUseActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "checksUseActiveSimpleTypeOverHttp"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "reusesSharedAddGetScanTests"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/IndexDescriptorStorageUpgradeTest.kt",
+      "class": "IndexDescriptorStorageUpgradeTest",
+      "method": "batchAddRejectsOrphanedPrimaryRowsAndSeesItsPreviousCommits"
+    },
     {
       "project": "store/memory",
       "task": "jvmTest",
@@ -385,6 +888,13 @@
       "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/UpdateHistoryBackfillTest.kt",
       "class": "UpdateHistoryBackfillTest",
       "method": "backupRechecksCoverageWhenBothScansMissTheSameRecord"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataExportVersionHistoryTest.kt",
+      "class": "DataExportVersionHistoryTest",
+      "method": "preservesNestedSetReplacementsAcrossAllHistoryFormats"
     }
   ],
   "Maryk.History.HistoryMergeAdmission": [
@@ -410,6 +920,62 @@
       "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBBackupTest.kt",
       "class": "RocksDBBackupTest",
       "method": "historyPagingRejectsErasureAfterNativeRestoreWithoutLifetimeMarker"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/UpdateHistoryBackfillTest.kt",
+      "class": "UpdateHistoryBackfillTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/UpdateHistoryBackfillTest.kt",
+      "class": "UpdateHistoryBackfillTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/UpdateHistoryBackfillTest.kt",
+      "class": "UpdateHistoryBackfillTest",
+      "method": "tombstoneCompactionPreservesDamagedHardDeleteHistory"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/UpdateHistoryBackfillTest.kt",
+      "class": "UpdateHistoryBackfillTest",
+      "method": "tombstoneCompactionPreservesDamagedHardDeleteHistory"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "tombstoneCompactionPreservesDamagedHardDeleteHistory"
     }
   ],
   "Maryk.Recovery.ImportProgress": [
@@ -419,6 +985,41 @@
       "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
       "class": "DataImportProtoScopeTest",
       "method": "lostReplyReportsUnconfirmedBatchAndRetryKeepsRecordIdentity"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
+      "class": "DataImportProtoScopeTest",
+      "method": "swappedAcknowledgementsKeepTheBatchUnconfirmed"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
+      "class": "DataImportProtoScopeTest",
+      "method": "historyImportAppliesCollectionDeltasAtCreation"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
+      "class": "DataImportProtoScopeTest",
+      "method": "detectsAndImportsEmptyProtoModelExports"
+    },
+    {
+      "project": "app",
+      "task": "jvmTest",
+      "source": "app/src/jvmTest/kotlin/io/maryk/app/data/DataImportProtoScopeTest.kt",
+      "class": "DataImportProtoScopeTest",
+      "method": "rejectsInvalidEmptyProtoModelCorpus"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteAddAcknowledgementTest.kt",
+      "class": "RemoteAddAcknowledgementTest",
+      "method": "addsRejectIncompleteAndMisboundRepliesAfterDispatch"
     }
   ],
   "Maryk.Transactions.ImportedVersionRange": [
@@ -453,6 +1054,125 @@
   ],
   "Maryk.Indexes.IndexFraming": [
     {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingCurrent"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingHistorical"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingCurrent"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingHistorical"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingCurrent"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingHistorical"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingCurrent"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingHistorical"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingCurrent"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingHistorical"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingCurrent"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingHistorical"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingCurrent"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "ascendingHistorical"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingCurrent"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "descendingHistorical"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/definitions/index/MultipleTest.kt",
+      "class": "MultipleTest",
+      "method": "mixedStringFramesRoundTripAsCompoundIndexMetadata"
+    },
+    {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
@@ -469,13 +1189,225 @@
       "method": "fixedMiddleComponentPreservesLogicalPriceAndPhysicalPrimaryTieBreak"
     }
   ],
+  "Maryk.Indexes.IndexBackfill": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/requests/ScanRequestTest.kt",
+      "class": "ScanRequestTest",
+      "method": "cursorBindsFallbackIndexMaximum"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/IndexDescriptorStorageUpgradeTest.kt",
+      "class": "IndexDescriptorStorageUpgradeTest",
+      "method": "backfillsIndexesAcrossCompatibleSchemaChanges"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/IndexDescriptorStorageUpgradeTest.kt",
+      "class": "IndexDescriptorStorageUpgradeTest",
+      "method": "backfillsIndexesAcrossCompatibleSchemaChanges"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "backfillsIndexesAcrossCompatibleSchemaChanges"
+    }
+  ],
   "Maryk.Indexes.IndexPlanEquivalence": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/InMemoryDataStoreTest.kt",
+      "class": "InMemoryDataStoreTest",
+      "method": "testDataStore"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreTest.kt",
+      "class": "RocksDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBDataStoreTest.kt",
+      "class": "FoundationDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "reusesSharedAdvancedIndexTests"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "indexedConjunctionsUsePrimarySemantics"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "incrementalChangesRetainCursorMembership"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "refillRetainsFrozenStartAndCursorBoundaries"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "incrementalChangesRetainCursorMembership"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "refillRetainsFrozenStartAndCursorBoundaries"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "incrementalChangesRetainCursorMembership"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "refillRetainsFrozenStartAndCursorBoundaries"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "incrementalChangesRetainCursorMembership"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "refillRetainsFrozenStartAndCursorBoundaries"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexStartKeyTest.kt",
+      "class": "HistoricIndexStartKeyTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/requests/ScanRequestTest.kt",
+      "class": "ScanRequestTest",
+      "method": "indexWindowRoundTripsAndRejectsMalformedBounds"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexStartKeyTest.kt",
+      "class": "HistoricIndexStartKeyTest",
+      "method": "ascendingDirectExclusiveStartKeepsLaterOccurrence"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexStartKeyTest.kt",
+      "class": "HistoricIndexStartKeyTest",
+      "method": "descendingDirectExclusiveStartKeepsLaterOccurrence"
+    },
     {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "paginatedMultiEntryPlanMatchesPrimary"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "orderedSingletonScanPreservesPhysicalMembershipAndCursor"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "orderedSingletonScanPreservesPhysicalMembershipAndCursor"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "orderedSingletonScanPreservesPhysicalMembershipAndCursor"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "orderedSingletonScanPreservesPhysicalMembershipAndCursor"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "orderedSingletonScanPreservesPhysicalMembershipAndCursor"
     }
   ],
   "Maryk.Indexes.IndexRepairPublication": [
@@ -521,6 +1453,20 @@
       "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
       "class": "JournalReadOptimizationTest",
       "method": "activeConsumerWithoutAcknowledgementPreventsOrdinaryPruning"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "class": "JournalReadOptimizationTest",
+      "method": "bulkPruningAdvancesTheExactFloorAndGapsALaggingPeer"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "class": "JournalReadOptimizationTest",
+      "method": "nativePruneReadReturnsOnlyTheExactDeletablePrefix"
     }
   ],
   "Maryk.Storage.KeyRotation": [
@@ -534,6 +1480,13 @@
   ],
   "Maryk.Storage.MigrationPublication": [
     {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreMigrationTest.kt",
+      "class": "RocksDBDataStoreMigrationTest",
+      "method": "backgroundMigrationWaitsForDependencyCompletion"
+    },
+    {
       "project": "store/shared",
       "task": "jvmTest",
       "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/PendingModelMigrationTest.kt",
@@ -546,15 +1499,155 @@
       "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
       "class": "PendingMigrationSchemaTest",
       "method": "publishedTargetClearsOnlyAnObsoleteFinalizationMarker"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/PendingMigrationSchemaTest.kt",
+      "class": "PendingMigrationSchemaTest",
+      "method": "pendingTargetMigrationBlocksReadsThroughItsReferences"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
+      "class": "PendingMigrationSchemaTest",
+      "method": "pendingTargetMigrationBlocksReadsThroughItsReferences"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "referencedReadsUseTheRegisteredSchema"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PendingMigrationSchemaTest.kt",
+      "class": "PendingMigrationSchemaTest",
+      "method": "referencedReadsUseTheRegisteredSchema"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/PendingMigrationSchemaTest.kt",
+      "class": "PendingMigrationSchemaTest",
+      "method": "referencedReadsUseTheRegisteredSchema"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/PendingMigrationSchemaTest.kt",
+      "class": "PendingMigrationSchemaTest",
+      "method": "referencedReadsUseTheRegisteredSchema"
     }
   ],
   "Maryk.Indexes.NamedSearch": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "nestedNamedSearchPreservesMembershipAcrossPagesAndChanges"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "nestedNamedSearchPreservesMembershipAcrossPagesAndChanges"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "nestedNamedSearchPreservesMembershipAcrossPagesAndChanges"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "nestedNamedSearchPreservesMembershipAcrossPagesAndChanges"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "nestedNamedSearchPreservesMembershipAcrossPagesAndChanges"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "nestedNamedSearchPreservesMembershipOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "nestedNamedSearchPreservesMembershipOverHttp"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/NamedCollectionSearchTest.kt",
+      "class": "NamedCollectionSearchTest",
+      "method": "searchesEachCollectionMemberAndTheScalarBranch"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "backfillsIndexesAcrossCompatibleSchemaChanges"
+    },
     {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "namedSearchConjunctionUsesIndependentTokens"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reversedNamedSearchMatchesPrimaryValues"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reversedNamedSearchMatchesPrimaryValues"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reversedNamedSearchMatchesPrimaryValues"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reversedNamedSearchMatchesPrimaryValues"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reversedNamedSearchMatchesPrimaryValues"
     }
   ],
   "Maryk.Values.NanosFraming": [
@@ -567,6 +1660,13 @@
     }
   ],
   "Maryk.Storage.NestedMutationProjection": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/properties/graph/SelectionIntegrityTest.kt",
+      "class": "SelectionIntegrityTest",
+      "method": "projectionsCombineDuplicateIndexesAndOwnTheirValueItems"
+    },
     {
       "project": "store/memory",
       "task": "jvmTest",
@@ -601,15 +1701,241 @@
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "projectedCollectionsReplayUsesStoredQualifierIdentity"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/ValuesWorkingCopyTest.kt",
+      "class": "ValuesWorkingCopyTest",
+      "method": "clearingAndRecreatingCollectionsInOneBatchMatchesSequentialReplay"
+    }
+  ],
+  "Maryk.Replay.OrdinaryDeparture": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryWindowSoftDeleteTest.kt",
+      "class": "HistoryWindowSoftDeleteTest",
+      "method": "includedSoftDeleteMovesAnUncachedRowIntoTheWindow"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryWindowSoftDeleteTest.kt",
+      "class": "HistoryWindowSoftDeleteTest",
+      "method": "filteredSoftDeleteKeepsAnUncachedRowOutOfTheWindow"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "softDeleteRespectsNewestFirstWindowMembership"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "softDeleteRespectsNewestFirstWindowMembership"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "softDeleteRespectsNewestFirstWindowMembership"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "softDeleteRespectsNewestFirstWindowMembership"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "snapshotsDoNotReplayAlreadyIncludedDeltas"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "snapshotsDoNotReplayAlreadyIncludedDeltas"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "snapshotsDoNotReplayAlreadyIncludedDeltas"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "snapshotsDoNotReplayAlreadyIncludedDeltas"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "overtakingPeerDeletionWithoutClusterLogSignalsGap"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "ordinarySameKeyEditsAtOneRevisionKeepTheLiveViewConsistent"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "ordinarySameKeyEditsAtOneRevisionKeepTheLiveViewConsistent"
     }
   ],
   "Maryk.Replay.OrderedCatchUp": [
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/LeanOrderedOpeningKernelConformanceTest.kt",
+      "class": "LeanOrderedOpeningKernelConformanceTest",
+      "method": "orderedDeparturePreservesDeletionEvidence"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/LeanOrderedOpeningKernelConformanceTest.kt",
+      "class": "LeanOrderedOpeningKernelConformanceTest",
+      "method": "reconnectTransitionsMatchLeanVectors"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDisconnectTest.kt",
+      "class": "RemoteDisconnectTest",
+      "method": "ordinaryScanNetworkRetryDoesNotDuplicateAnUnchangedRow"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDisconnectTest.kt",
+      "class": "RemoteDisconnectTest",
+      "method": "ordinaryScanNetworkRetryClearsADeletedRow"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "class": "RemoteDataStoreTest",
+      "method": "ordinaryScanNetworkRetryReportsGapWhenPeerCannotRebuild"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/jvmTest/kotlin/maryk/datastore/shared/LeanOrderedOpeningKernelConformanceTest.kt",
+      "class": "LeanOrderedOpeningKernelConformanceTest",
+      "method": "openingEventsMatchLeanVectors"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "generatedEditOrdersResumeAfterAnInterruptedOpening"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "seededOrderedReplayChecksEveryEvent"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "generatedEditOrdersResumeAfterAnInterruptedOpening"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "seededOrderedReplayChecksEveryEvent"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "generatedEditOrdersResumeAfterAnInterruptedOpening"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "seededOrderedReplayChecksEveryEvent"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "generatedEditOrdersResumeAfterAnInterruptedOpening"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "seededOrderedReplayChecksEveryEvent"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "generatedEditOrdersResumeAfterAnInterruptedOpening"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "seededOrderedReplayChecksEveryEvent"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "includedSoftDeletionOnlyRemovesQueryMembership"
+    },
     {
       "project": "store/memory",
       "task": "jvmTest",
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
       "class": "LaggedSnapshotFlowTest",
       "method": "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup"
     },
     {
       "project": "store/rocksdb",
@@ -619,11 +1945,25 @@
       "method": "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
     },
     {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup"
+    },
+    {
       "project": "store/foundationdb",
       "task": "jvmTest",
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
       "class": "LaggedSnapshotFlowTest",
       "method": "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup"
     },
     {
       "project": "store/indexeddb",
@@ -633,11 +1973,95 @@
       "method": "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
     },
     {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LaggedSnapshotFlowTest.kt",
+      "class": "LaggedSnapshotFlowTest",
+      "method": "reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup"
+    },
+    {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "orderedReconnectAppliesEachEventAndMatchesThePrimaryView"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "repeatedPointKeysKeepLiveInsertionPositions"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "repeatedPointKeysKeepLiveInsertionPositions"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "repeatedPointKeysKeepLiveInsertionPositions"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "repeatedPointKeysKeepLiveInsertionPositions"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "repeatedPointKeysKeepLiveInsertionPositions"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/updates/ProcessUpdateResponseTest.kt",
+      "class": "ProcessUpdateResponseTest",
+      "method": "orderedSnapshotCanRefillSlotsOccupiedByRetainedHardDeletes"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/UpdatesResponseTest.kt",
+      "class": "UpdatesResponseTest",
+      "method": "orderedViewSharesOnlyExactRowsAndPreservesRepeatedPositions"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/UpdatesResponseTest.kt",
+      "class": "UpdatesResponseTest",
+      "method": "orderedViewPreservesDistinctFloatingPayloadBits"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/UpdatesResponseTest.kt",
+      "class": "UpdatesResponseTest",
+      "method": "compactRowsHaveIndependentMutableValues"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "finiteUpdatesShareAnIdenticalLargeSnapshotOverHttp"
     }
   ],
   "Maryk.Transactions.OrdinaryReceiptCleanup": [
@@ -677,6 +2101,64 @@
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "historicalIndexPagesKeepSnapshotThroughLaterWrites"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexStartKeyTest.kt",
+      "class": "HistoricIndexStartKeyTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MixedFrameCursorTest.kt",
+      "class": "MixedFrameCursorTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "anchoredMultiEntryPagesMatchOneShotScan"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "tableScanFillsBothDirectionsAfterAnOpeningBatchOfSoftDeletes"
+    }
+  ],
+  "Maryk.Replay.FiniteRefillValidation": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/UpdatesResponseTest.kt",
+      "class": "UpdatesResponseTest",
+      "method": "orderedViewRefillRequiresDistinctRowsFromSurvivingLifetimes"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/responses/updates/ProcessUpdateResponseTest.kt",
+      "class": "ProcessUpdateResponseTest",
+      "method": "orderedSnapshotCanRefillSlotsOccupiedByRetainedHardDeletes"
     }
   ],
   "Maryk.Recovery.PhysicalBackupRetention": [
@@ -727,6 +2209,50 @@
       "method": "prefixScanKeepsMatchingSuffixesAndResidualPredicates"
     }
   ],
+  "Maryk.Indexes.HistoricIndexBounds": [
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoricIndexIntegrityTest.kt",
+      "class": "HistoricIndexIntegrityTest",
+      "method": "boundedAscendingPagesMatchTheRetainedPrimaryView"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoricIndexIntegrityTest.kt",
+      "class": "HistoricIndexIntegrityTest",
+      "method": "fixedWidthMarkerGroupsSurviveNativePageSplitsAndMalformedNeighbors"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "historicIndexedScanUsesOneCommitAcrossSnapshotReads"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricBoundedIndexScanTest.kt",
+      "class": "HistoricBoundedIndexScanTest",
+      "method": "boundedAscendingPagesMatchTheRetainedPrimaryView"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexSeekBoundsTest.kt",
+      "class": "HistoricIndexSeekBoundsTest",
+      "method": "historicIndexQueriesMatchPrimaryReadsAcrossNamespaceWidths"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/HistoricIndexSeekBoundsTest.kt",
+      "class": "HistoricIndexSeekBoundsTest",
+      "method": "retiringAnIndexPreservesAdjacentHistoricalNamespaces"
+    }
+  ],
   "Maryk.Transactions.PrimaryChangePublication": [
     {
       "project": "store/foundationdb",
@@ -741,6 +2267,20 @@
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
       "class": "AtomicRequestTest",
       "method": "interruptedBulkWindowReportsGapAndKeepsTheCommittedRows"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "bulkAddOwnsValuesBeforeProcessingLaterWindows"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "bulkAddRejectsMismatchedExplicitKeysBeforeCommitting"
     }
   ],
   "Maryk.Storage.ProjectedCollectionCounts": [
@@ -768,6 +2308,20 @@
   ],
   "Maryk.Replay.ProjectedMapReplay": [
     {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ProjectedMapHistoryTest.kt",
+      "class": "ProjectedMapHistoryTest",
+      "method": "getChangesReplaysRecreatedMapAndOmitsAnUnchangedProjection"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ProjectedMapHistoryTest.kt",
+      "class": "ProjectedMapHistoryTest",
+      "method": "indexedHistoryReplaysRecreatedMapAndOmitsAnUnchangedProjection"
+    },
+    {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
@@ -791,6 +2345,13 @@
       "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/AtomicReceiptValuesTest.kt",
       "class": "AtomicReceiptValuesTest",
       "method": "matchingRequestFingerprintDoesNotAdmitAnIncompleteOrMisdirectedReceipt"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "ordinaryCommitNeedsEverySubmittedRecordAcknowledged"
     }
   ],
   "Maryk.History.RecordHistoryPaging": [
@@ -800,6 +2361,27 @@
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
       "class": "AtomicRestoreTest",
       "method": "sparseHistoryPagesPreserveEveryRevisionAndWatermark"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "pointHistoryAdvancesPastAnEntirePageOfOtherKeys"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "repairsMissingKeyOrderedDeletionAfterTombstoneCompaction"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBChangeReadBudgetTest.kt",
+      "class": "FoundationDBChangeReadBudgetTest",
+      "method": "incrementalHistoryBudgetsOnlyRequestedChangeVersions"
     }
   ],
   "Maryk.Recovery.RecordInventory": [
@@ -811,13 +2393,71 @@
       "method": "currentCaptureRejectsAReplacementAtTheSameRecordRevisions"
     }
   ],
+  "Maryk.Storage.RecordKeyComponents": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "immutableValuesAndKeysCannotChange"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "immutableValuesAndKeysCannotChange"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "immutableValuesAndKeysCannotChange"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ValueIntegrityTest.kt",
+      "class": "ValueIntegrityTest",
+      "method": "immutableValuesAndKeysCannotChange"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "referenceKeySurvivesOrdinaryAndReplayedChanges"
+    }
+  ],
   "Maryk.History.RecordRevision": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/RepeatedSoftDeleteHistoryTest.kt",
+      "class": "RepeatedSoftDeleteHistoryTest",
+      "method": "consecutiveSoftDeletesRetainTheAcknowledgedRevisions"
+    },
     {
       "project": "store/foundationdb",
       "task": "jvmTest",
       "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/MalformedKeyMetadataFoundationDBTest.kt",
       "class": "MalformedKeyMetadataFoundationDBTest",
       "method": "malformedOverlongKeyMetadataIsIgnoredByGetAndScan"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBChangeReadBudgetTest.kt",
+      "class": "FoundationDBChangeReadBudgetTest",
+      "method": "projectedSnapshotsBudgetOnlyVisibleSelectedPayloads"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBChangeReadBudgetTest.kt",
+      "class": "FoundationDBChangeReadBudgetTest",
+      "method": "historicalBatchFallbackOnlyChargesTheReturnedSnapshot"
     }
   ],
   "Maryk.Replay.ReplicationPrefix": [
@@ -866,6 +2506,120 @@
       "method": "allocationOnlyRevisionIsAdmittedWithItsEntireGroup"
     }
   ],
+  "Maryk.Recovery.GroupedUniqueRestore": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteAtomicRestoreTest.kt",
+      "class": "RemoteAtomicRestoreTest",
+      "method": "groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeChecksEveryHistoricalUniqueInterval"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeContinuesAUniqueOwnerLifetime"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeChecksEveryHistoricalUniqueInterval"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeContinuesAUniqueOwnerLifetime"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeChecksEveryHistoricalUniqueInterval"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeContinuesAUniqueOwnerLifetime"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeChecksEveryHistoricalUniqueInterval"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/AtomicRestoreTest.kt",
+      "class": "AtomicRestoreTest",
+      "method": "populatedHistoryMergeContinuesAUniqueOwnerLifetime"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteAtomicRestoreTest.kt",
+      "class": "RemoteAtomicRestoreTest",
+      "method": "populatedHistoryMergeChecksEveryHistoricalUniqueInterval"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteAtomicRestoreTest.kt",
+      "class": "RemoteAtomicRestoreTest",
+      "method": "populatedHistoryMergeContinuesAUniqueOwnerLifetime"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBChangeReadBudgetTest.kt",
+      "class": "FoundationDBChangeReadBudgetTest",
+      "method": "historyMergeReadsOnlyPotentialUniqueRootsOnTheTarget"
+    }
+  ],
   "Maryk.Recovery.RestoreGroups": [
     {
       "project": "store/memory",
@@ -873,6 +2627,13 @@
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/AtomicRestoreTest.kt",
       "class": "AtomicRestoreTest",
       "method": "oversizedLateVersionGroupFailsBeforeAnyReplay"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/DataStoreBackupTest.kt",
+      "class": "DataStoreBackupTest",
+      "method": "allocationOnlyRevisionsFitLargerReplayByteBudgets"
     }
   ],
   "Maryk.History.RetiredChangeReplay": [
@@ -882,6 +2643,57 @@
       "source": "core/src/commonTest/kotlin/maryk/core/query/changes/StoredChangeDecodingTest.kt",
       "class": "StoredChangeDecodingTest",
       "method": "replayKeepsBothNeighborsAndAnEmptyRevision"
+    }
+  ],
+  "Maryk.Storage.RequestFieldBinding": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "requestFieldsBelongToTheirModel"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "requestFieldsBelongToTheirModel"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "requestFieldsBelongToTheirModel"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "requestFieldsBelongToTheirModel"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/ModelContractRegressionTest.kt",
+      "class": "ModelContractRegressionTest",
+      "method": "requestFieldsBelongToTheirModel"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/requests/ChangeRequestTest.kt",
+      "class": "ChangeRequestTest",
+      "method": "embeddedFieldOperandsBelongToTheChildModel"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/models/ValuesDslTest.kt",
+      "class": "ValuesDslTest",
+      "method": "assignmentsUseTheModelOfTheActiveBuilder"
     }
   ],
   "Maryk.Storage.RetiredReferencePaths": [
@@ -914,9 +2726,86 @@
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
       "class": "TransactionTest",
       "method": "savepointRestoresWritesAndCanBeUsedAgain"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContract"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedTransactionContract"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContractThroughRemote"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "transactionContractOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "transactionContractOverHttp"
     }
   ],
   "Maryk.Indexes.ScanBounds": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/processors/datastore/scanRange/IndexableScanRangesTest.kt",
+      "class": "IndexableScanRangesTest",
+      "method": "regexLeavesFollowingCompoundPartsResidual"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/InMemoryDataStoreTest.kt",
+      "class": "InMemoryDataStoreTest",
+      "method": "testDataStore"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreTest.kt",
+      "class": "RocksDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBDataStoreTest.kt",
+      "class": "FoundationDBDataStoreTest",
+      "method": "testDataStoreWithKeepAllVersions"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/IndexedDbDataStoreTest.kt",
+      "class": "IndexedDbDataStoreTest",
+      "method": "reusesSharedAdvancedIndexTests"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "indexedConjunctionsUsePrimarySemantics"
+    },
     {
       "project": "core",
       "task": "jvmTest",
@@ -939,9 +2828,23 @@
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/model/FoundationDBMigrationLeaseTest.kt",
       "class": "FoundationDBMigrationLeaseTest",
       "method": "heartbeatRetryCannotRenewAnExpiredLeaseOrAReplacement"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/model/FoundationDBMigrationLeaseTest.kt",
+      "class": "FoundationDBMigrationLeaseTest",
+      "method": "fencedProgressRenewsBeforeExpiryEvenWithoutHeartbeat"
     }
   ],
   "Maryk.Storage.SchemaReservations": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/processors/datastore/ReadStorageToValuesKtTest.kt",
+      "class": "ReadStorageToValuesKtTest",
+      "method": "activeStorageRowsDoNotTraverseReservedIndices"
+    },
     {
       "project": "store/rocksdb",
       "task": "jvmTest",
@@ -989,7 +2892,328 @@
       "method": "historicalScanTracksTheSetMemberDeletionInterval"
     }
   ],
+  "Maryk.Replay.ReferencedView": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "referencedRefreshRetainsOpeningIndexBoundary"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "referencedRefreshRetainsOpeningIndexBoundary"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "referencedRefreshRetainsOpeningIndexBoundary"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/MultiEntryIndexFlowTest.kt",
+      "class": "MultiEntryIndexFlowTest",
+      "method": "referencedRefreshRetainsOpeningIndexBoundary"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "changingAReferencedRecordChangesTheLiveView"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "changingAReferencedRecordChangesTheLiveView"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ClusterSnapshotBoundaryTest.kt",
+      "class": "ClusterSnapshotBoundaryTest",
+      "method": "peerChangesToAReferencedModelReachTheOwnerView"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "peerChangesToAReferencedModelReachTheOwnerView"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "changingAReferencedRecordChangesTheRemoteView"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "changingAReferencedRecordRefillsTheRemoteProjectedWindow"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "decodedWildcardTracksReferencedModelChanges"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "decodedWildcardTracksReferencedModelChanges"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "decodedWildcardTracksReferencedModelChanges"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StructuralFilterTest.kt",
+      "class": "StructuralFilterTest",
+      "method": "decodedWildcardTracksReferencedModelChanges"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "class": "RemoteDataStoreTest",
+      "method": "decodedWildcardTracksReferencedModelChangesOverHttp"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ReferencedViewTest.kt",
+      "class": "ReferencedViewTest",
+      "method": "laterLifetimeDeletionDoesNotHideAnUnprovenPriorDeparture"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "closingAReferencedListenerCancelsItsPendingMailboxFence"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "referencedOwnerBatchDeletionsKeepTheirReasonsAndRevisions"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "referencedOwnerBatchDeletionsKeepTheirReasonsAndRevisions"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/ReferencedViewRemovalTest.kt",
+      "class": "ReferencedViewRemovalTest",
+      "method": "referencedOwnerBatchDeletionsKeepTheirReasonsAndRevisions"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/LiveFilterMembershipTest.kt",
+      "class": "LiveFilterMembershipTest",
+      "method": "referencedOwnerBatchDeletionsKeepTheirReasonsAndRevisions"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
+      "class": "HistoryBoundsRegressionTest",
+      "method": "referencedOwnerBatchDeletionsKeepTheirReasonsAndRevisions"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ReferencedRefreshBoundaryTest.kt",
+      "class": "ReferencedRefreshBoundaryTest",
+      "method": "laterDeletionCannotRelabelEarlierSnapshot"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ReferencedRefreshBoundaryTest.kt",
+      "class": "ReferencedRefreshBoundaryTest",
+      "method": "coveredTargetCommitContributesToRefreshCheckpoint"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ReferencedRefreshBoundaryTest.kt",
+      "class": "ReferencedRefreshBoundaryTest",
+      "method": "oneRefreshReportsMembershipExitAndRefillTogether"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "queuedNeutralCommitsShareOneReferencedRead"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ReferencedRefreshPeerTest.kt",
+      "class": "ReferencedRefreshPeerTest",
+      "method": "snapshotCheckpointIncludesTargetCommitWhileItsNoticeIsDelayed"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "referencedScalarDiscriminatorUsesTheSelectedRevision"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "referencedScalarDiscriminatorUsesTheSelectedRevision"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/RetainedTypedBranchTest.kt",
+      "class": "RetainedTypedBranchTest",
+      "method": "referencedScalarDiscriminatorUsesTheSelectedRevision"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StructuralFilterTest.kt",
+      "class": "StructuralFilterTest",
+      "method": "referencedScalarDiscriminatorUsesTheSelectedRevision"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteDataStoreTest.kt",
+      "class": "RemoteDataStoreTest",
+      "method": "referencedScalarDiscriminatorUsesTheSelectedRevisionOverHttp"
+    }
+  ],
+  "Maryk.Replay.RemoteAnchoredOpening": [
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "interruptedOpeningReportsGapWhenItsIndexAnchorMoves"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "interruptedOpeningReportsGapWhenItsIndexAnchorIsDeleted"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "primaryKeyStartSurvivesASecondInterruptedOpening"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "indexStartRetryUsesTheServerModelWhenTheClientOmitsItsIndex"
+    }
+  ],
+  "Maryk.Replay.ReceiptRecoverySchedule": [
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ClusterSnapshotBoundaryTest.kt",
+      "class": "ClusterSnapshotBoundaryTest",
+      "method": "committedReceiptAndViewSurviveRetryAroundPruneAndReopen"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "committedAtomicResponseLostByProxyReplaysWithoutSecondAppend"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteTransportFaultTest.kt",
+      "class": "RemoteTransportFaultTest",
+      "method": "truncatedOrderedFlowRebuildsWhileCommitsContinue"
+    }
+  ],
   "Maryk.Replay.SnapshotHandoff": [
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ClusterSnapshotBoundaryTest.kt",
+      "class": "ClusterSnapshotBoundaryTest",
+      "method": "oneRetentionGapRecoversAllPrunedShardsBeforeResubscription"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "class": "JournalReadOptimizationTest",
+      "method": "journalPollingContinuesAfterItsWriteLeaseIsTakenOver"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/ClusterUpdateLogObservabilityTest.kt",
+      "class": "ClusterUpdateLogObservabilityTest",
+      "method": "closedCollectorCannotDisableClusterUpdatesForItsReplacement"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "pendingListenerOverflowIsReportedWhenActivationIsAttempted"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "blockedListenerOverflowsWithoutBlockingHealthyListener"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "backendGapCancelsInFlightListenerWorkBeforeAcknowledging"
+    },
     {
       "project": "store/foundationdb",
       "task": "jvmTest",
@@ -1003,6 +3227,48 @@
       "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/ClusterSnapshotBoundaryTest.kt",
       "class": "ClusterSnapshotBoundaryTest",
       "method": "pruningUnreadCommitReportsGapOverHttp"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "class": "JournalReadOptimizationTest",
+      "method": "snapshotAndJournalDrainAgreeWhenPeerCommitsDuringOpen"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/JournalReadOptimizationTest.kt",
+      "class": "JournalReadOptimizationTest",
+      "method": "pointUpdateSnapshotAndJournalDrainAgreeWhenPeerCommitsDuringOpen"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "backendGapCancelsInFlightListenerWorkBeforeAcknowledging"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "historyPagingRetryCannotReplaceAProofForAnIssuedCursorAfterRestore"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "historyPagingRestartsAfterReplay"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
+      "class": "UpdateHistoryMalformedEntryTest",
+      "method": "historyPageContinuesAfterTheOpeningBatchContainsOnlySoftDeletes"
     }
   ],
   "Maryk.Sql.SqlBagOperations": [
@@ -1045,6 +3311,27 @@
     {
       "project": "sql",
       "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlDomainTest.kt",
+      "class": "SqlDomainTest",
+      "method": "unnestedEnumsKeepTheirDomainForTypedParametersAndLiterals"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlDomainTest.kt",
+      "class": "SqlDomainTest",
+      "method": "forwardUnknownEnumsRetainTheirIndexesAcrossReadsAndWrites"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlRelationalTest.kt",
+      "class": "SqlRelationalTest",
+      "method": "sparseCompoundIndexCannotOverrideCompleteScalarOrder"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
       "source": "sql/src/commonTest/kotlin/maryk/sql/SqlExecutionRegressionTest.kt",
       "class": "SqlExecutionRegressionTest",
       "method": "nativeFiltersDoNotHideErrorsAfterUnknownConjuncts"
@@ -1071,13 +3358,71 @@
       "method": "rowExpressionsRunOnlyWhenTheQueryReachesThem"
     }
   ],
+  "Maryk.Sql.SqlSubmission": [
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlSubmissionOwnershipTest.kt",
+      "class": "SqlSubmissionOwnershipTest",
+      "method": "autocommitOwnsParametersBeforeOpeningTransaction"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlSubmissionOwnershipTest.kt",
+      "class": "SqlSubmissionOwnershipTest",
+      "method": "queuedTransactionCallsOwnTheirParametersBeforeWaitingForTheLock"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlSubmissionOwnershipTest.kt",
+      "class": "SqlSubmissionOwnershipTest",
+      "method": "queuedSessionCallsOwnTheirParametersBeforeWaitingForTheLock"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlSubmissionOwnershipTest.kt",
+      "class": "SqlSubmissionOwnershipTest",
+      "method": "batchOwnsStatementAndParameterListsBeforeTheFirstPlanningRead"
+    }
+  ],
   "Maryk.Sql.SqlUpsert": [
     {
       "project": "sql",
       "task": "jvmTest",
       "source": "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
       "class": "SqlMaturityTest",
+      "method": "upsertBindsConflictAssignmentsBeforeAnyWrite"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "class": "SqlMaturityTest",
+      "method": "upsertOnlyEvaluatesConflictAssignmentsWhenAConflictOccurs"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "class": "SqlMaturityTest",
       "method": "upsertFindsSoftDeletedPrimaryKeysWithoutRestoringThem"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "class": "SqlMaturityTest",
+      "method": "preparedUpsertUsesTheSameTargetAndExcludedFieldsAsDirectExecution"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlMaturityTest.kt",
+      "class": "SqlMaturityTest",
+      "method": "upsertDistinguishesTheExcludedQualifierFromAStoredFieldNamedExcluded"
     }
   ],
   "Maryk.Sql.SqlWindowFrames": [
@@ -1103,6 +3448,27 @@
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteStateBackupTest.kt",
       "class": "RemoteStateBackupTest",
       "method": "incompleteStreamsNeverPublishAndInvalidAcknowledgementsFail"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/PortableStateBackupTest.kt",
+      "class": "PortableStateBackupTest",
+      "method": "interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/PortableStateBackupTest.kt",
+      "class": "PortableStateBackupTest",
+      "method": "interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/PortableStateBackupTest.kt",
+      "class": "PortableStateBackupTest",
+      "method": "interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix"
     }
   ],
   "Maryk.Storage.StorageUpgrade": [
@@ -1112,6 +3478,153 @@
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SourceSchemaStorageFormatUpgradeTest.kt",
       "class": "SourceSchemaStorageFormatUpgradeTest",
       "method": "rewritesRetainedSourceAndDependentDefaultsAndResumesWithTheirCurrentMarker"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SourceSchemaStorageFormatUpgradeTest.kt",
+      "class": "SourceSchemaStorageFormatUpgradeTest",
+      "method": "resumesAfterRewritingTheSourceSchemasChangesTheirLoadOrder"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "upgradesValuesAndIndexesWithAValidFourKilobyteSourceKey"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "resumesFromAnExpansionKeyLargerThanAnInlineCheckpoint"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "restoresPersistedNamespaceOrdinalsAfterSourceDefinitionsReorder"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "resumesWithAnInventoryLargerThanTheInlineMigrationIdentifier"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "fullStageBatchFitsNativeLimitsAndAllChunksAreRemoved"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "refusesToCollapseDistinctQualifiersInsideARetainedSnapshot"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "resumesWhenSchemaPublicationChangesTheDiscoveredNamespaceOrder"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SourceSchemaStorageFormatUpgradeTest.kt",
+      "class": "SourceSchemaStorageFormatUpgradeTest",
+      "method": "cannotStampAStoreWithRetainedRowsAndAMissingUnconfiguredSourceSchema"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SourceSchemaStorageFormatUpgradeTest.kt",
+      "class": "SourceSchemaStorageFormatUpgradeTest",
+      "method": "cannotStampRetainedRowsWithAnUncataloguedModelIdentity"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/ConflictingFormatCheckpointTest.kt",
+      "class": "ConflictingFormatCheckpointTest",
+      "method": "cannotStampAStoreWithRetainedRowsAndAMissingSourceSchema"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ConflictingFormatCheckpointTest.kt",
+      "class": "ConflictingFormatCheckpointTest",
+      "method": "unmarkedRetainedRowsRequireTheirSourceSchemaEvenWhenTheirModelIsNotConfigured"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/StoredHistoryPayloadIntegrityTest.kt",
+      "class": "StoredHistoryPayloadIntegrityTest",
+      "method": "historicReadsRejectUnaccountedSnapshotBytes"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/migration/StorageFormatUpgradeTest.kt",
+      "class": "StorageFormatUpgradeTest",
+      "method": "missingStagedTailIsRejectedAfterEveryPhaseTransition"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/FoundationDBClientCrashRecoveryTest.kt",
+      "class": "FoundationDBClientCrashRecoveryTest",
+      "method": "killedClientDuringStorageConversionResumesDataAndIndexes"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/ReleasedEngineCompatibilityTest.kt",
+      "class": "ReleasedEngineCompatibilityTest",
+      "method": "killedAfterConversionRemovesSourceRowsResumesToTheSameView"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FoundationDBDataStoreMigrationTest.kt",
+      "class": "FoundationDBDataStoreMigrationTest",
+      "method": "reopenRejectsOneStoredModelNameMappedToTwoIds"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreMigrationTest.kt",
+      "class": "RocksDBDataStoreMigrationTest",
+      "method": "interruptedInitialSeedCannotRebindTheModelUnderAnotherId"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/RocksDBDataStoreMigrationTest.kt",
+      "class": "RocksDBDataStoreMigrationTest",
+      "method": "publishedSchemaProtectsItsIdWhenTheSidecarLags"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/ConflictingFormatCheckpointTest.kt",
+      "class": "ConflictingFormatCheckpointTest",
+      "method": "retainedPhysicalModelMustParticipateInLegacyIndexRebuild"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/ConflictingFormatCheckpointTest.kt",
+      "class": "ConflictingFormatCheckpointTest",
+      "method": "duplicateSourceBindingsCannotPublishTheStorageFormat"
     }
   ],
   "Maryk.Storage.StoredCollectionCount": [
@@ -1170,7 +3683,56 @@
       "task": "jvmTest",
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
       "class": "TransactionTest",
+      "method": "nestedStoreCommitLeavesOuterStoreWriteSubjectToRollback"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "nestedStoreScopePreservesOuterReadOnlyAndSameStoreNestingChecks"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
       "method": "duplicateAfterEarlierWriteAbortsTheCompleteTransaction"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContract"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedTransactionContract"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContractThroughRemote"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "transactionContractOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "transactionContractOverHttp"
     }
   ],
   "Maryk.Transactions.TransactionGuardRebinding": [
@@ -1189,6 +3751,104 @@
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
       "class": "TransactionTest",
       "method": "concurrentInsertionConflictsWithAnEmptyScan"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/SqlConformanceTest.kt",
+      "class": "SqlConformanceTest",
+      "method": "sqlReadContract"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/SqlConformanceTest.kt",
+      "class": "SqlConformanceTest",
+      "method": "sqlReadContract"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlTransactionTest.kt",
+      "class": "SqlTransactionTest",
+      "method": "committedPagesKeepOpeningRevisionWhenAWriterCommitsBetweenPages"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlTransactionTest.kt",
+      "class": "SqlTransactionTest",
+      "method": "stagedAndCommittedReadsShareLimitsAndSavepoints"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContract"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedTransactionContract"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/AtomicRequestTest.kt",
+      "class": "AtomicRequestTest",
+      "method": "sharedAtomicContractThroughRemote"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/SqlConformanceTest.kt",
+      "class": "SqlConformanceTest",
+      "method": "sqlReadContract"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/SqlConformanceTest.kt",
+      "class": "SqlConformanceTest",
+      "method": "sqlReadContract"
+    },
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/SqlConformanceTest.kt",
+      "class": "SqlConformanceTest",
+      "method": "sqlReadContractOverHttp"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "transactionContractOverHttp"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/RemoteRocksDBConformanceTest.kt",
+      "class": "RemoteRocksDBConformanceTest",
+      "method": "sqlContractOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "transactionContractOverHttp"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "sqlContractOverHttp"
     }
   ],
   "Maryk.Transactions.TransactionReceipts": [
@@ -1198,6 +3858,13 @@
       "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/ProcessCrashRecoveryTest.kt",
       "class": "ProcessCrashRecoveryTest",
       "method": "killedAfterCommitReplaysReceiptWithoutRepeatingAllocations"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/FoundationDBClientCrashRecoveryTest.kt",
+      "class": "FoundationDBClientCrashRecoveryTest",
+      "method": "killedClientAfterCommitLeavesOriginalReceipt"
     }
   ],
   "Maryk.Indexes.UniqueClaimRollback": [
@@ -1225,11 +3892,60 @@
   ],
   "Maryk.Indexes.UniqueIndex": [
     {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricIndexTimeTravelTest.kt",
+      "class": "HistoricIndexTimeTravelTest",
+      "method": "historicUniqueErasureAndPortableRepairPreserveOwnershipIntervals"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoricalOwnershipConformanceTest.kt",
+      "class": "HistoricalOwnershipConformanceTest",
+      "method": "erasingReplacementClosesSameRevisionTransferAndPortableRestoreRepairsOlderStore"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/HistoricalOwnershipConformanceTest.kt",
+      "class": "HistoricalOwnershipConformanceTest",
+      "method": "softDeleteReleasesHistoricalClaimButRetainsDeletedPrimaryValue"
+    },
+    {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "sameRevisionUniqueTransferPreservesSurvivingOwnersAfterErasure"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/DeepDataIntegritySequenceTest.kt",
+      "class": "DeepDataIntegritySequenceTest",
+      "method": "preservesCurrentHistoryOwnershipAndPortableReplay"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/commonTest/kotlin/maryk/datastore/rocksdb/DeepDataIntegritySequenceTest.kt",
+      "class": "DeepDataIntegritySequenceTest",
+      "method": "preservesCurrentHistoryOwnershipAndPortableReplay"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/DeepDataIntegritySequenceTest.kt",
+      "class": "DeepDataIntegritySequenceTest",
+      "method": "preservesCurrentHistoryOwnershipAndPortableReplay"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/DeepDataIntegritySequenceTest.kt",
+      "class": "DeepDataIntegritySequenceTest",
+      "method": "preservesCurrentHistoryOwnershipAndPortableReplay"
     }
   ],
   "Maryk.Indexes.UniqueReplay": [
@@ -1253,6 +3969,52 @@
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/HistoryBoundsRegressionTest.kt",
       "class": "HistoryBoundsRegressionTest",
       "method": "sameRevisionInitialReplayReleasesChainedUniqueClaims"
+    }
+  ],
+  "Maryk.Values.WildcardFilterTraversal": [
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/ValuesTraversalMetamorphicTest.kt",
+      "class": "ValuesTraversalMetamorphicTest",
+      "method": "wildcardNamedListPresenceMatchesConcreteChildren"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/ValuesTraversalMetamorphicTest.kt",
+      "class": "ValuesTraversalMetamorphicTest",
+      "method": "wildcardNamedListComparisonUsesOneCompleteChild"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/values/ValuesTraversalMetamorphicTest.kt",
+      "class": "ValuesTraversalMetamorphicTest",
+      "method": "wildcardExplicitMembersAndNamedSetAndMapKeepTheirContracts"
+    }
+  ],
+  "Maryk.Sql.SqlSnapshotBoundary": [
+    {
+      "project": "store/remote",
+      "task": "jvmTest",
+      "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/SqlSnapshotCapabilityTest.kt",
+      "class": "SqlSnapshotCapabilityTest",
+      "method": "historicalSupportReflectsTheRemoteBackend"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/RemoteFoundationDBConformanceTest.kt",
+      "class": "RemoteFoundationDBConformanceTest",
+      "method": "sqlContractOverHttp"
+    },
+    {
+      "project": "sql",
+      "task": "jvmTest",
+      "source": "sql/src/commonTest/kotlin/maryk/sql/SqlTransactionTest.kt",
+      "class": "SqlTransactionTest",
+      "method": "snapshotReadExcludesWritesAtTheCapturedBoundary"
     }
   ]
 }

@@ -38,6 +38,32 @@ theorem cell_monotone (depth : Nat) (lower upper a b : Int) (ordered : a ≤ b) 
 def insideLongitude (west east point : Int) : Prop :=
   if west ≤ east then west ≤ point ∧ point ≤ east else west ≤ point ∨ point ≤ east
 
+/-- The two persisted representations of the antimeridian must both be in
+    the candidate range whenever an endpoint is on that meridian. -/
+def polygonCandidateWest (west : Int) : Int := if west = -180 then 180 else west
+def polygonCandidateEast (east : Int) : Int := if east = 180 then -180 else east
+
+/-- A point tested in the continuous longitude interval of a polygon has
+    a matching signed candidate range. Broader intervals use all longitudes. -/
+theorem lifted_polygon_longitude_is_in_candidate_range (west east point turns copy : Int)
+    (westSigned : -180 ≤ west ∧ west ≤ 180) (eastSigned : -180 ≤ east ∧ east ≤ 180)
+    (pointSigned : -180 ≤ point ∧ point ≤ 180)
+    (span : east + 360 * turns - west < 360)
+    (within : west ≤ point + 360 * copy ∧ point + 360 * copy ≤ east + 360 * turns) :
+    insideLongitude (polygonCandidateWest west) (polygonCandidateEast east) point := by
+  unfold polygonCandidateWest polygonCandidateEast insideLongitude
+  by_cases w : west = -180 <;> by_cases e : east = 180 <;> simp only [w, e, ite_true, ite_false] <;> split <;> omega
+
+-- A vertex-only largest gap can remove part of a wide ring's continuous edge.
+example : ¬ insideLongitude 135 (-5) 70 ∧ insideLongitude (-135) 135 70 := by simp [insideLongitude]
+
+/-- Great-circle distance uses the longitude difference modulo one turn. -/
+theorem spherical_longitude_ignores_full_turns (point center turns : Int) :
+    (point + 360 * turns - center) % 360 = (point - center) % 360 := by omega
+
+example : ((180 : Int) - (-180)) % 360 = 0 ∧ insideLongitude 180 (-180) 180 ∧
+    insideLongitude 180 (-180) (-180) := by simp [insideLongitude]
+
 /-- Crossing the antimeridian produces two longitude index intervals. -/
 theorem longitude_candidates_cover (depth : Nat) (lower upper west east point : Int)
     (inside : insideLongitude west east point) :
@@ -136,5 +162,14 @@ theorem residual_after_cover {Row : Type} (rows : List Row)
   cases keep : matchesRadius row
   · simp
   · simp [within row keep]
+
+theorem geographic_cover_preserves_conjunction {Row : Type} (rows : List Row)
+    (cover geographic residual : Row → Bool)
+    (within : ∀ row, geographic row = true → cover row = true) :
+    (rows.filter cover).filter (fun row => geographic row && residual row) =
+      rows.filter (fun row => geographic row && residual row) := by
+  apply residual_after_cover
+  intro row accepted
+  exact within row ((Bool.and_eq_true_iff.mp accepted).1)
 
 end Maryk.GeoCoverage

@@ -75,6 +75,38 @@ theorem scoped_publication_count (walk : List Change) (initial : Nat) :
           Nat.lt_of_lt_of_le (Nat.lt_succ_self initial) (publication_count_monotone rest (initial + 1))⟩
       · exact ih initial
 
+inductive ModelVisit where
+  | inspect | revisit | incompatible
+  deriving DecidableEq
+
+def modelVisit (seen : List Nat) (stored target : Nat) : ModelVisit :=
+  if stored ≠ target then .incompatible
+  else if target ∈ seen then .revisit else .inspect
+
+theorem cycle_shortcut_requires_matching_identity (seen : List Nat) (stored target : Nat) :
+    modelVisit seen stored target = .revisit ↔ stored = target ∧ target ∈ seen := by
+  by_cases same : stored = target <;> by_cases tracked : target ∈ seen <;>
+    simp [modelVisit, same, tracked]
+
+/-- A bundle contains finitely many named models. Each successful recursive descent
+    decreases the number of further descents available in the bundle. -/
+theorem new_schema_visit_decreases_remaining_work (bundle seen : List Nat) (stored target : Nat)
+    (tracked : seen.Nodup) (within : seen ⊆ bundle) (declared : target ∈ bundle)
+    (visit : modelVisit seen stored target = .inspect) :
+    bundle.length - (target :: seen).length < bundle.length - seen.length := by
+  have fresh : target ∉ seen := by
+    intro present
+    by_cases same : stored = target <;> simp [modelVisit, same, present] at visit
+  have processed : (target :: seen).Nodup := List.nodup_cons.mpr ⟨fresh, tracked⟩
+  have covered : target :: seen ⊆ bundle := by
+    intro name member
+    rcases List.mem_cons.mp member with rfl | earlier
+    · exact declared
+    · exact within earlier
+  have capacity := processed.length_le_of_subset covered
+  simp only [List.length_cons] at capacity ⊢
+  omega
+
 example : bundleStatus [.unchanged, .unchanged, .publish] = .publish := by decide
 example : bundleStatus [.unchanged, .publish, .incompatible] = .incompatible := by decide
 

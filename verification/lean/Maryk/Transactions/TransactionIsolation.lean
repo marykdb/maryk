@@ -72,6 +72,96 @@ theorem accepted_commit_replays_the_preview
         rfl
   · simp [commit, preview, matchesRevision] at accepted
 
+inductive Operation (State Result : Type) where
+  | mutate (change : State → State)
+  | readStaged (query : State → Result)
+  | readCommitted (query : State → Result)
+
+/-- The opening state supplies the retained view for committed queries. -/
+def runOperations (opened staged : State) : List (Operation State Result) → State × List Result
+  | [] => (staged, [])
+  | .mutate change :: rest => runOperations opened (change staged) rest
+  | .readStaged query :: rest =>
+      let (next, values) := runOperations opened staged rest
+      (next, query staged :: values)
+  | .readCommitted query :: rest =>
+      let (next, values) := runOperations opened staged rest
+      (next, query opened :: values)
+
+def mutationOrder : List (Operation State Result) → List (State → State)
+  | [] => []
+  | .mutate change :: rest => change :: mutationOrder rest
+  | _ :: rest => mutationOrder rest
+
+def omitCommittedReads : List (Operation State Result) → List (Operation State Result)
+  | [] => []
+  | .readCommitted _ :: rest => omitCommittedReads rest
+  | operation :: rest => operation :: omitCommittedReads rest
+
+theorem operation_state_follows_mutation_order (opened staged : State)
+    (operations : List (Operation State Result)) :
+    (runOperations opened staged operations).1 =
+      (mutationOrder operations).foldl (fun state change => change state) staged := by
+  induction operations generalizing staged with
+  | nil => rfl
+  | cons operation rest ih =>
+      cases operation <;> simp [runOperations, mutationOrder, ih]
+
+theorem committed_reads_preserve_mutation_order (operations : List (Operation State Result)) :
+    mutationOrder (omitCommittedReads operations) = mutationOrder operations := by
+  induction operations with
+  | nil => rfl
+  | cons operation rest ih =>
+      cases operation <;> simp [omitCommittedReads, mutationOrder, ih]
+
+theorem committed_reads_preserve_final_state (opened staged : State)
+    (operations : List (Operation State Result)) :
+    (runOperations opened staged (omitCommittedReads operations)).1 =
+      (runOperations opened staged operations).1 := by
+  simp [operation_state_follows_mutation_order, committed_reads_preserve_mutation_order]
+
+private theorem run_operations_append (opened staged : State)
+    (prior suffix : List (Operation State Result)) :
+    runOperations opened staged (prior ++ suffix) =
+      let (middle, earlier) := runOperations opened staged prior
+      let (last, later) := runOperations opened middle suffix
+      (last, earlier ++ later) := by
+  induction prior generalizing staged with
+  | nil => simp [runOperations]
+  | cons operation rest ih =>
+      cases operation <;> simp [runOperations, ih]
+
+theorem interleaved_reads_use_their_selected_view (opened : State)
+    (prior suffix : List (Operation State Result)) (query : State → Result) :
+    let (middle, earlier) := runOperations opened opened prior
+    let (_, later) := runOperations opened middle suffix
+    (runOperations opened opened (prior ++ .readStaged query :: suffix)).2 =
+      earlier ++ query ((mutationOrder prior).foldl (fun state change => change state) opened) :: later ∧
+    (runOperations opened opened (prior ++ .readCommitted query :: suffix)).2 =
+      earlier ++ query opened :: later := by
+  simp [run_operations_append, runOperations, operation_state_follows_mutation_order]
+
+def previewOperations (revision : Nat) (current : Snapshot State)
+    (operations : List (Operation State Result)) : Option (State × List Result) :=
+  preview revision current (fun opened => some (runOperations opened opened operations))
+
+theorem matching_fence_runs_operations_from_opening_state {opened current : Snapshot State}
+    (trace : CommittedSince opened current) (revision : current.revision = opened.revision)
+    (operations : List (Operation State Result)) :
+    previewOperations opened.revision current operations =
+      some (runOperations opened.state opened.state operations) :=
+  preview_uses_opening_state trace revision _
+
+theorem stale_fence_prevents_operation_observations (opened current : Snapshot State)
+    (stale : opened.revision < current.revision) (operations : List (Operation State Result)) :
+    previewOperations opened.revision current operations = none :=
+  stale_preview_cannot_run opened current stale _
+
+-- A staged erase hides the row from Current but leaves it in the committed view.
+theorem staged_erase_distinguishes_read_views :
+    (runOperations true true [.mutate (fun _ => false), .readStaged id, .readCommitted id]).2 =
+      [false, true] := by decide
+
 private def initial : Snapshot (Bool × Bool) := ⟨10, (true, true)⟩
 private def removeLeft : Bool × Bool → Option ((Bool × Bool) × Unit)
   | (_, right) => some ((false, right), ())

@@ -97,4 +97,32 @@ example :
     unread 127 [lastSeen] = unread 127 [] ∧
       evidence 127 [lastSeen] [[lookahead]] ≠ evidence 127 [] [[replacement]] := by decide
 
+def resumeAfterReplay (openingGeneration currentGeneration : Nat) (events : List Entry) :
+    Option (List Entry) :=
+  if openingGeneration = currentGeneration then some events else none
+
+theorem replay_generation_requires_restart (generation : Nat) (events : List Entry) :
+    resumeAfterReplay generation (generation + 1) events = none := by
+  simp [resumeAfterReplay]
+
+theorem repairing_an_already_paged_entry_requires_restarting
+    (boundary : Nat) (pages current : List Entry) (repaired : Entry)
+    (missing : repaired ∉ pages) (passed : repaired.rank ≤ boundary)
+    (restored : repaired ∈ current) (matching : repaired.eligible = true) :
+    pages ++ unread boundary current ≠ current.filter (·.eligible) := by
+  intro equal
+  have available : repaired ∈ current.filter (·.eligible) := List.mem_filter.mpr ⟨restored, matching⟩
+  rw [← equal, List.mem_append] at available
+  cases available with
+  | inl inPages => exact missing inPages
+  | inr inSuffix =>
+    have later : boundary < repaired.rank := by
+      simpa [unread, matching] using (List.mem_filter.mp inSuffix).2
+    exact Nat.not_lt_of_ge passed later
+
+-- In descending revision order a new revision 40 is already behind the cursor
+-- at 30. Reading the unread suffix alone cannot distinguish this replay.
+example : ([50, 30, 10] : List Nat).filter (· < 30) =
+    [50, 40, 30, 10].filter (· < 30) := by decide
+
 end Maryk.HistoryRangeEvidence

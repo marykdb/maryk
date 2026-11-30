@@ -62,4 +62,34 @@ example : metadata [original] = metadata [replacement] ∧
     original.revisions.getLast? = replacement.revisions.getLast? ∧
     verify [original] [replacement] = none := by decide
 
+inductive SetDelta
+  | add (path : List Nat) (member : Nat)
+  | remove (path : List Nat) (member : Nat)
+
+def changesMember (path : List Nat) (member : Nat) (present : Bool) : SetDelta → Bool
+  | .add target value => if target = path ∧ value = member then true else present
+  | .remove target value => if target = path ∧ value = member then false else present
+
+def RetainsSetDeltas (encode : SetDelta → Option SetDelta) : Prop :=
+  ∀ delta, encode delta = some delta
+
+/-- Given the same decoded set deltas, history export preserves membership at every prefix,
+    including for set values reached through map entries and embedded values. -/
+theorem exported_set_history_preserves_membership (encode : SetDelta → Option SetDelta)
+    (retains : RetainsSetDeltas encode) (path : List Nat) (member : Nat) (present : Bool)
+    (deltas : List SetDelta) (count : Nat) :
+    ((deltas.take count).filterMap encode).foldl (changesMember path member) present =
+      (deltas.take count).foldl (changesMember path member) present := by
+  have preserved : ∀ events : List SetDelta, events.filterMap encode = events := by
+    intro events
+    induction events with
+    | nil => rfl
+    | cons delta rest ih => simp [List.filterMap, retains delta, ih]
+  rw [preserved]
+
+-- Filtering additions for a nested path made a same-size replacement disappear on replay.
+example :
+    ([SetDelta.remove [1, 2] 3, .add [1, 2] 4].foldl (changesMember [1, 2] 4) false) = true ∧
+    ([SetDelta.remove [1, 2] 3].foldl (changesMember [1, 2] 4) false) = false := by decide
+
 end Maryk.HistoricalExportEvidence

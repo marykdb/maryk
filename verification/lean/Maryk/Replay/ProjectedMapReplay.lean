@@ -174,4 +174,16 @@ theorem hidden_entry_preserves_visible_siblings {Key Qualifier Value : Type}
       projectMapPresence encode select (some prior) := by
   simp [projectMapPresence, projectKeys, hidden]
 
+/-- After a whole-map or ancestor reset, dropping a hidden recreation would
+    leave the projected map absent. Replaying the exact post-write image keeps
+    the map present with no selected entries, regardless of its old content. -/
+theorem reset_then_hidden_recreation_preserves_presence {Key Qualifier Value : Type}
+    (encode : Key → Qualifier) (select : Qualifier → Bool) (prior : List (Key × Value))
+    (key : Key) (value : Value) (hidden : select (encode key) = false) :
+    let before := projectMapPresence encode select (some prior)
+    let final := projectMapPresence encode select (some [(key, value)])
+    ([none, final].foldl (fun _ image => image) before = some []) ∧
+      ([none].foldl (fun _ image => image) before ≠ final) := by
+  simp [projectMapPresence, projectKeys, hidden]
+
 end Maryk.ProjectedMapReplay

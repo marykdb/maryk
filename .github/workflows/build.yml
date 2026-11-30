@@ -46,6 +46,9 @@ jobs:
           use-github-cache: 'false'
           use-mathlib-cache: 'false'
 
+      - name: Check Lean proof foundations
+        working-directory: verification/lean
+        run: lake env lean CheckProofAxioms.lean
       - name: Check Lean-to-Kotlin conformance evidence
         run: python3 verification/lean/scripts/check-conformance.py
       - name: Verify checked-in Kotlin vectors against Lean
@@ -56,8 +59,22 @@ jobs:
             diff -u ../../store/shared/src/jvmTest/resources/lean/transaction-version-range.tsv -
           lake env lean --run OrderedReconnectVectors.lean |
             diff -u ../../store/test/src/commonMain/kotlin/maryk/datastore/test/LeanOrderedReconnectVectors.kt -
+          lake env lean --run OrderedOpeningKernelVectors.lean |
+            diff -u ../../store/shared/src/jvmTest/resources/lean/ordered-opening-kernel.tsv -
+          lake env lean --run OrderedReconnectKernelVectors.lean |
+            diff -u ../../store/shared/src/jvmTest/resources/lean/ordered-reconnect-kernel.tsv -
+          lake env lean --run AnchoredPaginationVectors.lean |
+            diff -u ../../store/test/src/commonMain/kotlin/maryk/datastore/test/LeanAnchoredPaginationVectors.kt -
           lake env lean --run HistoricMarkerVectors.lean |
             diff -u ../../store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LeanHistoricMarkerVectors.kt -
+
+      - name: Setup JDK 21 for replay oracle
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: zulu
+          java-version: 21
+      - name: Check generated replay traces against Lean
+        run: ./gradlew :store:shared:verifyOrderedReplayOracle --dependency-verification=strict
 
   build:
     strategy:
@@ -295,14 +312,15 @@ jobs:
       - name: Run Gradle browser tasks
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
+          MARYK_INDEXEDDB_WEBKIT: '1'
           MARYK_KARMA_DIAGNOSTICS_DIR: ${{ github.workspace }}/build/karma-diagnostics
           MOZ_CRASHREPORTER: '1'
           MOZ_CRASHREPORTER_DATA_DIRECTORY: ${{ runner.temp }}/firefox-crash-reports
         shell: bash
         run: ./gradlew wasmJsTest jsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution --dependency-verification=strict --stacktrace --build-cache --no-parallel
 
-      - name: Require Lean-linked IndexedDB browser test results
-        run: python3 verification/lean/scripts/check-conformance.py --reports jsBrowserTest
+      - name: Require Lean-linked browser test results
+        run: python3 verification/lean/scripts/check-conformance.py --reports jsBrowserTest --reports wasmJsBrowserTest --require-webkit
 
       - name: Run native WebKit Maryk IndexedDB smoke
         working-directory: store/indexeddb/browser-smoke

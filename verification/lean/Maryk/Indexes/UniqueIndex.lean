@@ -84,6 +84,31 @@ theorem soft_delete_release_agrees_with_primary (owner : Owner) (value : UniqueV
   rw [release_agrees_with_primary owner value primary valid, uniqueOwner, uniqueOwner,
     hidden_claims_equal_erased_claims]
 
+def stageVisibility (committed : Bool) (pending : Option Bool) (requested : Bool) : Option Bool :=
+  if pending.getD committed = requested then pending else some requested
+
+theorem visibility_fold_uses_the_working_marker (committed : Bool) (pending : Option Bool)
+    (markers : List Bool) :
+    (markers.foldl (stageVisibility committed) pending).getD committed =
+      markers.foldl (fun _ marker => marker) (pending.getD committed) := by
+  induction markers generalizing pending with
+  | nil => rfl
+  | cons marker rest ih =>
+    simp only [List.foldl_cons]
+    rw [ih]
+    unfold stageVisibility
+    split
+    · rename_i same
+      rw [same]
+    · rfl
+
+-- The row starts hidden. A transient unhide must not acquire an occupied claim.
+-- Testing both writes against the original marker skips the final hide.
+example :
+    ([true, false].foldl (stageVisibility false) none).getD false = false ∧
+      ([true, false].foldl (fun pending marker =>
+        if false = marker then pending else some marker) none).getD false = true := by decide
+
 theorem delayed_release_keeps_other_owner (retired replacement : Owner)
     (different : replacement ≠ retired) : releaseClaim retired (some replacement) = some replacement := by
   simp [releaseClaim, different]

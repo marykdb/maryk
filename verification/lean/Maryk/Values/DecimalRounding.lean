@@ -43,6 +43,13 @@ theorem rounding_error_at_most_half (numerator denominator : Nat) (positive : 0 
 theorem sign_symmetric (numerator denominator : Nat) :
     signedQuotient true numerator denominator = -signedQuotient false numerator denominator := rfl
 
+/-- A negative mean between minus one and minus one half in output units
+rounds to minus one even though its truncated integer quotient is zero. -/
+theorem negative_subunit_above_half (magnitude count : Nat)
+    (subunit : magnitude < count) (aboveHalf : count < 2 * magnitude) :
+    signedQuotient true magnitude count = -1 := by
+  simp [signedQuotient, nearestEven, Nat.div_eq_of_lt subunit, Nat.mod_eq_of_lt subunit, aboveHalf]
+
 example :
     signedQuotient false 5 2 = 2 ∧ signedQuotient true 7 2 = -4 := by decide
 

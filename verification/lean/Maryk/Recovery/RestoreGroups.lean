@@ -87,6 +87,35 @@ theorem late_over_budget_group_blocks_all_replay (fits : List (Event Payload) �
     admittedRestore fits committed (before ++ large :: after) = committed := by
   simp [admittedRestore, tooLarge]
 
+/-- The fast bound is sufficient only when it fits alongside the allocation bytes. -/
+def replayGroupFits (budget allocations estimate exactSize : Nat) : Bool :=
+  if allocations + estimate ≤ budget then true else decide (allocations + exactSize ≤ budget)
+
+theorem replay_group_admission_matches_exact_size (budget allocations estimate exactSize : Nat)
+    (upperBound : exactSize ≤ estimate) :
+    replayGroupFits budget allocations estimate exactSize = decide (allocations + exactSize ≤ budget) := by
+  unfold replayGroupFits
+  split
+  · rename_i fits
+    simp [show allocations + exactSize ≤ budget by omega]
+  · rfl
+
+theorem increasing_replay_budget_preserves_admission (budget larger allocations estimate exactSize : Nat)
+    (upperBound : exactSize ≤ estimate) (increases : budget ≤ larger)
+    (fits : replayGroupFits budget allocations estimate exactSize = true) :
+    replayGroupFits larger allocations estimate exactSize = true := by
+  rw [replay_group_admission_matches_exact_size _ _ _ _ upperBound] at fits ⊢
+  simp only [decide_eq_true_eq] at fits ⊢
+  omega
+
+-- A larger budget used to bypass exact sizing before the allocation charge was added.
+private def oldReplayGroupFits (budget allocations estimate exactSize : Nat) : Bool :=
+  let charged := if estimate ≤ budget then estimate else exactSize
+  decide (allocations + charged ≤ budget)
+
+example : oldReplayGroupFits 100 50 101 50 = true ∧
+    oldReplayGroupFits 102 50 101 50 = false ∧ replayGroupFits 102 50 101 50 = true := by decide
+
 -- A visible per-record prefix of one group could publish a row from one
 -- model while omitting a row at the same logical revision in another model.
 example :

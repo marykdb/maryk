@@ -275,6 +275,22 @@ def firstStableRead {Token : Type} [DecidableEq Token] (token : CommitPosition �
     (budget : Nat) (attempts : List ReadAttempt) : Option ReadAttempt :=
   (attempts.take budget).find? fun a => decide (token a.before = token a.after)
 
+private theorem accepted_read_matches_opening {Token : Type} [DecidableEq Token]
+    (token : CommitPosition → Token)
+    (noReuse : ∀ first last, token first = token last → first = last)
+    (budget : Nat) (attempts : List ReadAttempt) (accepted : ReadAttempt)
+    (ordered : accepted.ordered)
+    (success : firstStableRead token budget attempts = some accepted) :
+    accepted.before = accepted.drainedThrough ∧ accepted.before = accepted.primary := by
+  have acceptedToken : decide (token accepted.before = token accepted.after) = true :=
+    List.find?_some (p := fun (attempt : ReadAttempt) => decide (token attempt.before = token attempt.after)) success
+  have equalTokens := of_decide_eq_true acceptedToken
+  have bounds := congrArg CommitPosition.position (noReuse _ _ equalTokens)
+  obtain ⟨h₁, h₂, h₃⟩ := ordered
+  have drainAtOpen : accepted.before.position = accepted.drainedThrough.position := by omega
+  have primaryAtOpen : accepted.before.position = accepted.primary.position := by omega
+  exact ⟨congrArg CommitPosition.mk drainAtOpen, congrArg CommitPosition.mk primaryAtOpen⟩
+
 /-- If revision tokens never repeat after a commit, a successful retry accepts
     a journal drain and primary snapshot at the same storage position. -/
 theorem accepted_read_agrees {Token : Type} [DecidableEq Token]
@@ -284,13 +300,23 @@ theorem accepted_read_agrees {Token : Type} [DecidableEq Token]
     (ordered : accepted.ordered)
     (success : firstStableRead token budget attempts = some accepted) :
     accepted.drainedThrough = accepted.primary := by
-  have acceptedToken : decide (token accepted.before = token accepted.after) = true :=
-    List.find?_some (p := fun (attempt : ReadAttempt) => decide (token attempt.before = token attempt.after)) success
-  have equalTokens := of_decide_eq_true acceptedToken
-  have bounds := congrArg CommitPosition.position (noReuse _ _ equalTokens)
-  obtain ⟨h₁, h₂, h₃⟩ := ordered
-  have same : accepted.drainedThrough.position = accepted.primary.position := by omega
-  exact congrArg CommitPosition.mk same
+  obtain ⟨drainAtOpen, primaryAtOpen⟩ :=
+    accepted_read_matches_opening token noReuse budget attempts accepted ordered success
+  exact drainAtOpen.symm.trans primaryAtOpen
+
+/-- Erasure and replay markers sampled with the accepted opening token describe
+    the primary snapshot, when every marker change advances that token atomically. -/
+theorem accepted_history_markers_match_primary {Token Markers : Type} [DecidableEq Token]
+    (token : CommitPosition → Token) (markers : CommitPosition → Markers)
+    (noReuse : ∀ first last, token first = token last → first = last)
+    (budget : Nat) (attempts : List ReadAttempt) (accepted : ReadAttempt)
+    (ordered : accepted.ordered)
+    (success : firstStableRead token budget attempts = some accepted) :
+    (firstStableRead token budget attempts).map (fun attempt => markers attempt.before) =
+      some (markers accepted.primary) := by
+  have primaryAtOpen :=
+    (accepted_read_matches_opening token noReuse budget attempts accepted ordered success).2
+  simp [success, primaryAtOpen]
 
 private def racedRead : ReadAttempt := ⟨⟨20⟩, ⟨20⟩, ⟨21⟩, ⟨21⟩⟩
 private def stableRetry : ReadAttempt := ⟨⟨21⟩, ⟨21⟩, ⟨21⟩, ⟨21⟩⟩
@@ -369,6 +395,39 @@ theorem retained_delivered_or_gap {Delta : Type} (cursor floor : JournalPosition
     · simp [drainRetained, gap]
     · simp [remains, subsequent]
 
+/-- Walk the active shards after a retention gap. A shard outside the traversal keeps its old position. -/
+def reconciledShardPosition {Shard : Type} [DecidableEq Shard]
+    (cursor floor : Shard → JournalPosition) (shard : Shard) : List Shard → Nat
+  | [] => (cursor shard).position
+  | visited :: rest => if shard = visited then max (cursor shard).position (floor shard).position
+      else reconciledShardPosition cursor floor shard rest
+
+theorem recovery_visits_each_active_shard {Shard : Type} [DecidableEq Shard]
+    (cursor floor : Shard → JournalPosition) {shard : Shard} {active : List Shard}
+    (participates : shard ∈ active) :
+    reconciledShardPosition cursor floor shard active = max (cursor shard).position (floor shard).position := by
+  induction active with
+  | nil => simp at participates
+  | cons head tail ih =>
+    by_cases here : shard = head
+    · simp [reconciledShardPosition, here]
+    · have later := (List.mem_cons.mp participates).resolve_left here
+      simpa [reconciledShardPosition, here] using ih later
+
+/-- After every active shard has been visited, one new opening can consume the
+    exact remaining suffix of each shard, provided its floor does not move again. -/
+theorem reconciled_shards_deliver_each_retained_suffix {Shard Delta : Type} [DecidableEq Shard]
+    (cursor floor : Shard → JournalPosition) (retained : Shard → List (JournalEntry Delta))
+    (active : List Shard) (shard : Shard) (participates : shard ∈ active) :
+    let resumed : JournalPosition := ⟨reconciledShardPosition cursor floor shard active⟩
+    drainRetained resumed (floor shard) (retained shard) =
+      some ((retained shard).filter fun e =>
+        (cursor shard).position < e.key.position && (floor shard).position < e.key.position) := by
+  dsimp
+  rw [recovery_visits_each_active_shard cursor floor participates]
+  have covered := Nat.le_max_right (cursor shard).position (floor shard).position
+  simp [drainRetained, Nat.not_lt.mpr covered, Nat.max_lt]
+
 /-- The persisted per-region watermark is the maximum of its previous value
     and all keys cleared by this GC batch, even when those keys are sparse. -/
 def prunedThrough (previous : Nat) (removed : List Nat) : Nat :=
@@ -410,6 +469,51 @@ theorem resnapshot_covers_skipped_prefix {Delta : Type} (floor event : JournalEn
   · exact laterKey
   · have covered := Nat.le_trans (ordered (Nat.le_of_not_gt laterKey)) fresh
     omega
+
+/-- A recovered consumer can resume behind the restored snapshot. An overtaken
+    cursor requires a gap. Otherwise the exact suffix is applied to the primary
+    image, including when the retained backlog still contains covered appends. -/
+theorem recovered_cursor_appends_exact_suffix_or_gap {Item : Type}
+    (cursor : JournalEntry Item) (floor : JournalPosition) (snapshot : CommitPosition)
+    (opening : List Item) (covered subsequent : List (JournalEntry Item))
+    (cursorCovered : cursor.notice.storageCommit.position ≤ snapshot.position)
+    (ordered : ∀ entry ∈ subsequent, entry.key.position ≤ cursor.key.position →
+      entry.notice.storageCommit.position ≤ cursor.notice.storageCommit.position)
+    (before : ∀ entry ∈ covered, entry.notice.storageCommit.position ≤ snapshot.position)
+    (after : ∀ entry ∈ subsequent, snapshot.position < entry.notice.storageCommit.position) :
+    (drainRetained cursor.key floor (covered ++ subsequent)).map
+      (fun rows => opening ++ (eligible snapshot (rows.map JournalEntry.notice)).map (·.delta)) =
+      if cursor.key.position < floor.position then none
+      else some (opening ++ subsequent.map (fun entry => entry.notice.delta)) := by
+  by_cases gap : cursor.key.position < floor.position
+  · simp [drainRetained, gap]
+  have unread : (subsequent.filter (fun entry => decide (cursor.key.position < entry.key.position))) = subsequent := by
+    apply List.filter_eq_self.mpr
+    intro entry found
+    exact decide_eq_true (resnapshot_covers_skipped_prefix cursor entry snapshot
+      (ordered entry found) cursorCovered (after entry found))
+  have skipCovered : eligible snapshot
+      ((covered.filter fun entry => decide (cursor.key.position < entry.key.position)).map JournalEntry.notice) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro notice found
+    obtain ⟨entry, member, rfl⟩ := List.mem_map.mp found
+    simp [afterSnapshot, Nat.not_lt_of_ge (before entry (List.mem_filter.mp member).1)]
+  have keepSubsequent : eligible snapshot (subsequent.map JournalEntry.notice) = subsequent.map JournalEntry.notice := by
+    apply List.filter_eq_self.mpr
+    intro notice found
+    obtain ⟨entry, member, rfl⟩ := List.mem_map.mp found
+    simp [afterSnapshot, after entry member]
+  simp only [drainRetained, gap, ite_false, Option.map_some, List.filter_append, unread, List.map_append]
+  unfold eligible at skipCovered keepSubsequent ⊢
+  simp [List.filter_append, skipCovered, keepSubsequent, List.map_map, Function.comp_def]
+
+example :
+    let covered : JournalEntry Nat := ⟨⟨4⟩, ⟨⟨12⟩, 90, 2⟩⟩
+    let next : JournalEntry Nat := ⟨⟨5⟩, ⟨⟨14⟩, 80, 3⟩⟩
+    let drain := drainRetained ⟨3⟩ ⟨3⟩ [covered, next]
+    drain.map (fun rows => [1, 2] ++ (eligible ⟨13⟩ (rows.map JournalEntry.notice)).map (·.delta)) = some [1, 2, 3] ∧
+      drain.map (fun rows => [1, 2] ++ rows.map (fun entry => entry.notice.delta)) = some [1, 2, 2, 3] := by
+  decide
 
 inductive RemoteFrame
   | update (size : Nat)
@@ -535,5 +639,27 @@ theorem incomplete_openings_exhaust_retry_budget (limit used interruptions : Nat
       simp [within, noneNext]
 
 example : repeatedlyInterrupted 1 0 2 = none := by decide
+
+structure ActiveRegistration where
+  id : Nat
+  models : List Nat
+
+def retireRegistration (active : List ActiveRegistration) (id : Nat) : List ActiveRegistration :=
+  active.filter fun registration => decide (registration.id ≠ id)
+
+def tailEnabled (active : List ActiveRegistration) (model : Nat) : Bool :=
+  active.any fun registration => decide (model ∈ registration.models)
+
+/-- Delayed cleanup of a registration already removed by the actor cannot
+    change any of the counts used to decide which native journals to read. -/
+theorem late_cleanup_preserves_active_registrations (active : List ActiveRegistration) (closed : Nat)
+    (retired : ∀ registration ∈ active, registration.id ≠ closed) :
+    retireRegistration active closed = active :=
+  List.filter_eq_self.mpr fun registration member => decide_eq_true (retired registration member)
+
+theorem close_all_then_activate_stays_eligible (closed : Nat) (successor : ActiveRegistration) (model : Nat)
+    (distinct : successor.id ≠ closed) (listens : model ∈ successor.models) :
+    tailEnabled (retireRegistration [successor] closed) model = true := by
+  simp [retireRegistration, tailEnabled, distinct, listens]
 
 end Maryk.SnapshotHandoff

@@ -186,4 +186,132 @@ example : (resume ⟨10, 1⟩ [(fun n : Nat => n + 1)]).image = 10 ∧
     (resume ⟨11, 0⟩ [(fun n : Nat => n + 1)]).image = 12 ∧
     (run ⟨10, 0⟩ [(fun n : Nat => n + 1)]).image = 11 := by decide
 
+/-- The expansion count is sealed before deleting any source rows. -/
+def stagingInventoryMatches (expected rows owners : Nat) : Prop :=
+  rows = expected ∧ owners = rows
+
+theorem paired_tail_loss_fails_validation (expected surviving : Nat) (lost : surviving < expected) :
+    ¬ stagingInventoryMatches expected surviving surviving := by
+  intro accepted
+  exact Nat.ne_of_lt lost accepted.1
+
+example : 0 = (0 : Nat) ∧ ¬ stagingInventoryMatches 1 0 0 := by simp [stagingInventoryMatches]
+
+structure ExpansionPosition where
+  tableId : Nat
+  sequence : Nat
+  key : List UInt8
+  deriving DecidableEq
+
+/-- The header and the full key are bound together when a cursor exceeds the inline limit. -/
+def readExternalPosition (checksum : ExpansionPosition → Nat) (tableId sequence expected : Nat)
+    (key : Option (List UInt8)) : Option ExpansionPosition := do
+  let physicalKey ← key
+  let position := ⟨tableId, sequence, physicalKey⟩
+  if checksum position = expected then some position else none
+
+theorem external_position_recovers_the_complete_cursor (checksum : ExpansionPosition → Nat)
+    (position : ExpansionPosition) :
+    readExternalPosition checksum position.tableId position.sequence (checksum position)
+      (some position.key) = some position := by
+  cases position
+  simp [readExternalPosition]
+
+theorem mismatched_external_position_cannot_advance (checksum : ExpansionPosition → Nat)
+    (position : ExpansionPosition) (other : List UInt8)
+    (different : checksum { position with key := other } ≠ checksum position) :
+    readExternalPosition checksum position.tableId position.sequence (checksum position)
+      (some other) = none := by
+  simp [readExternalPosition, different]
+
+def restoreNamespaceOrder (checkpoint discovered : List Nat) : Option (List Nat) :=
+  if checkpoint.Nodup ∧ discovered.Nodup ∧ checkpoint.length = discovered.length ∧
+      checkpoint.all (fun name => discovered.contains name) = true then some checkpoint else none
+
+/-- A recovered ordinal keeps naming the same physical table after schema discovery reorders. -/
+theorem recovered_ordinal_names_the_same_namespace (checkpoint discovered restored : List Nat)
+    (accepted : restoreNamespaceOrder checkpoint discovered = some restored) (ordinal : Nat) :
+    restored[ordinal]? = checkpoint[ordinal]? := by
+  unfold restoreNamespaceOrder at accepted
+  split at accepted <;> simp_all
+
+example : restoreNamespaceOrder [2, 1, 3] [1, 2, 3] = some [2, 1, 3] ∧
+    restoreNamespaceOrder [2, 1, 1] [1, 2, 3] = none := by decide
+
+/-- Packed cells are validated as individual qualifiers before the outer row can be staged. -/
+def convertPackedRows [DecidableEq Key] (convert : Key → Key)
+    (rows : List (Key × Value)) : Option (List (Key × Value)) :=
+  let converted := rows.map fun row => (convert row.1, row.2)
+  if (converted.map Prod.fst).Nodup then some converted else none
+
+theorem accepted_packed_rows_keep_all_values_at_distinct_qualifiers [DecidableEq Key]
+    (convert : Key → Key) (rows result : List (Key × Value))
+    (accepted : convertPackedRows convert rows = some result) :
+    (result.map Prod.fst).Nodup ∧ result.map Prod.snd = rows.map Prod.snd := by
+  dsimp only [convertPackedRows] at accepted
+  split at accepted
+  · simp only [Option.some.injEq] at accepted
+    subst result
+    exact ⟨by assumption, by simp [List.map_map, Function.comp_def]⟩
+  · simp at accepted
+
+-- Each converted cell was previously emitted, collapsing both original identities at lookup.
+example : convertPackedRows (fun _ : Nat => 7) [(1, 12), (2, 34)] = none := by decide
+
+def sourceSchemasCover (occupied schemas : List Nat) : Bool :=
+  occupied.all (fun id => schemas.contains id)
+
+/-- An omitted schema cannot be treated as an empty namespace in a published conversion. -/
+theorem admitted_conversion_has_every_occupied_source_schema (occupied schemas : List Nat)
+    (covered : sourceSchemasCover occupied schemas = true) (id : Nat) (hasRows : id ∈ occupied) :
+    id ∈ schemas := by
+  simpa [sourceSchemasCover, List.all_eq_true] using
+    (List.all_eq_true.mp covered id hasRows)
+
+example : sourceSchemasCover [1] [2] = false ∧ sourceSchemasCover [] [2] = true := by decide
+
+/-- A model catalog includes both published definitions and durable initialization reservations. -/
+abbrev ModelBinding := Nat × Nat
+
+def consistentModelBindings (bindings : List ModelBinding) : Prop :=
+  ∀ left ∈ bindings, ∀ right ∈ bindings, left.1 = right.1 ↔ left.2 = right.2
+
+def reserveModelBinding (bindings : List ModelBinding) (binding : ModelBinding) :
+    Option (List ModelBinding) :=
+  if bindings.all (fun previous => decide (binding.1 = previous.1 ↔ binding.2 = previous.2))
+  then some (binding :: bindings)
+  else none
+
+/-- Publishing or reserving a name keeps every existing source model under its existing ID. -/
+theorem admitted_model_reservation_preserves_existing_bindings (bindings result : List ModelBinding)
+    (binding : ModelBinding) (consistent : consistentModelBindings bindings)
+    (accepted : reserveModelBinding bindings binding = some result) :
+    consistentModelBindings result ∧ ∀ previous ∈ bindings, previous ∈ result := by
+  unfold reserveModelBinding at accepted
+  split at accepted
+  next compatible =>
+    simp only [Option.some.injEq] at accepted
+    subst result
+    have agrees (previous : ModelBinding) (member : previous ∈ bindings) :
+        binding.1 = previous.1 ↔ binding.2 = previous.2 :=
+      of_decide_eq_true (List.all_eq_true.mp compatible previous member)
+    refine ⟨?_, fun previous member => List.mem_cons_of_mem binding member⟩
+    intro left leftMember right rightMember
+    rcases List.mem_cons.mp leftMember with leftHead | leftTail
+    · subst left
+      rcases List.mem_cons.mp rightMember with rightHead | rightTail
+      · subst right
+        simp
+      · exact agrees right rightTail
+    · rcases List.mem_cons.mp rightMember with rightHead | rightTail
+      · subst right
+        exact ⟨fun eq => ((agrees left leftTail).mp eq.symm).symm,
+          fun eq => ((agrees left leftTail).mpr eq.symm).symm⟩
+      · exact consistent left leftTail right rightTail
+  · simp at accepted
+
+-- A published-only catalogue permits the rebound. The durable reservation rules it out.
+example : (reserveModelBinding [(1, 7)] (3, 8)).isSome = true ∧
+    reserveModelBinding [(1, 7), (2, 8)] (3, 8) = none := by decide
+
 end Maryk.StorageUpgrade

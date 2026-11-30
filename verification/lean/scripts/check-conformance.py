@@ -13,9 +13,13 @@ repo = package.parents[1]
 contracts = json.loads((package / "conformance.json").read_text())
 runtime = json.loads((package / "runtime-evidence.json").read_text())
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--reports", choices=("jvmTest", "jsBrowserTest"), action="append", default=[])
+parser.add_argument("--reports", choices=("jvmTest", "jsBrowserTest", "wasmJsBrowserTest"), action="append", default=[])
 parser.add_argument("--gradle-args", action="store_true", help="Print the registered test selection as JSON.")
+parser.add_argument("--require-webkit", action="store_true", help="Require WebKit for IndexedDB browser selections.")
 options = parser.parse_args()
+browser_targets = {"jsBrowserTest": "js", "wasmJsBrowserTest": "wasmJs"}
+if options.require_webkit and not any(task in browser_targets for task in options.reports):
+    parser.error("--require-webkit needs a JS or Wasm browser report")
 
 sources = {
     ".".join(path.relative_to(package).with_suffix("").parts): path
@@ -63,8 +67,8 @@ def cases(project, task):
                  for case in ElementTree.parse(report).iter("testcase"))
 
 
-def verify_execution(test, class_name):
-    project, task, method = (test[key] for key in ("project", "task", "method"))
+def verify_execution(test, class_name, task):
+    project, method = (test[key] for key in ("project", "method"))
     matches = [
         case for case in cases(project, task)
         if case.get("classname", "").removeprefix(task + ".") == class_name
@@ -76,9 +80,18 @@ def verify_execution(test, class_name):
     for case in matches:
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             fail(f"Required Kotlin test did not pass: {label} ({case.get('name')})")
-    if task == "jsBrowserTest":
-        for browser in ("Chrome", "Firefox"):
-            if not any(browser in case.get("name", "") for case in matches):
+    if task in browser_targets:
+        environment = re.compile(rf"\[{browser_targets[task]}, browser, ([^,\]]+)")
+        browsers = {
+            match[1]
+            for case in matches
+            if (match := environment.search(case.get("name", "")))
+        }
+        required = {"Chrome": ("Chrome",), "Firefox": ("Firefox",)}
+        if options.require_webkit and project == "store/indexeddb":
+            required["WebKit"] = ("Safari", "WebKit", "PlaywrightWebKit")
+        for browser, prefixes in required.items():
+            if not any(name.startswith(prefixes) for name in browsers):
                 fail(f"Required Kotlin test did not run in {browser}: {label}")
 
 
@@ -98,11 +111,15 @@ for module, tests in runtime.items():
             fail(f"Missing test class identity in {test['source']}")
         class_name = f"{package_name[1]}.{test['class']}"
         selector = f"{class_name}.{test['method']}"
-        selection.setdefault((project, task), set()).add(selector)
-        signature = project, task, selector
-        if task in options.reports and signature not in checked:
-            verify_execution(test, class_name)
-            checked.add(signature)
+        report_tasks = [task]
+        if task == "jsBrowserTest":
+            report_tasks.append("wasmJsBrowserTest")
+        for report_task in report_tasks:
+            selection.setdefault((project, report_task), set()).add(selector)
+            signature = project, report_task, selector
+            if report_task in options.reports and signature not in checked:
+                verify_execution(test, class_name, report_task)
+                checked.add(signature)
 
 if options.gradle_args:
     args = []

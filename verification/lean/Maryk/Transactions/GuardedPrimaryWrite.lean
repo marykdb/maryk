@@ -31,4 +31,43 @@ theorem successful_write_publishes_row_and_history_together (state : State) (ver
     next.row = row ∧ next.history = state.history ++ [(next.revision, row)] := by
   simp [write, newer]
 
+inductive AddAdmission where
+  | existing
+  | orphaned
+  | absent
+  deriving DecidableEq
+
+def admitAdd (directory primary : Bool) : AddAdmission :=
+  if directory then .existing else if primary then .orphaned else .absent
+
+def probeWithPending (committed : Bool) (key : Nat) : List (Nat × Bool) → Bool
+  | [] => committed
+  | (updated, present) :: tail =>
+    if updated = key then present else probeWithPending committed key tail
+
+private theorem untouched_key_has_committed_presence (committed : Bool) (key : Nat)
+    (pending : List (Nat × Bool)) (untouched : ∀ entry ∈ pending, entry.1 ≠ key) :
+    probeWithPending committed key pending = committed := by
+  induction pending with
+  | nil => rfl
+  | cons entry tail ih =>
+    obtain ⟨updated, present⟩ := entry
+    rw [probeWithPending, ite_eq_right (untouched (updated, present) (by simp))]
+    exact ih (fun entry found => untouched entry (List.mem_cons_of_mem _ found))
+
+/-- A fresh committed probe produces the same admission decision when the key
+    has no staged modifications. Ordinary batch commits satisfy this at the
+    start of each member. Atomic requests still inspect pending writes. -/
+theorem committed_probe_matches_transaction_for_untouched_key (directory primary : Bool) (key : Nat)
+    (pendingDirectory pendingPrimary : List (Nat × Bool))
+    (directoryUntouched : ∀ entry ∈ pendingDirectory, entry.1 ≠ key)
+    (primaryUntouched : ∀ entry ∈ pendingPrimary, entry.1 ≠ key) :
+    admitAdd directory primary =
+      admitAdd (probeWithPending directory key pendingDirectory) (probeWithPending primary key pendingPrimary) := by
+  rw [untouched_key_has_committed_presence _ _ _ directoryUntouched,
+    untouched_key_has_committed_presence _ _ _ primaryUntouched]
+
+example : admitAdd false true = .orphaned ∧
+    admitAdd (probeWithPending false 3 [(3, true)]) false = .existing := by decide
+
 end Maryk.GuardedPrimaryWrite

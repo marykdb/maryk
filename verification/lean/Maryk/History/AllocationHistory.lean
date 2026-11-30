@@ -15,6 +15,19 @@ def allocate (limit : Nat) (state : Lifetime) : Option Lifetime :=
 
 def clearEntries (state : Lifetime) : Lifetime := { state with live := [] }
 
+def assignExplicit (state : Lifetime) (key : Nat) : Lifetime :=
+  { state with issued := max state.issued key, live := key :: state.live }
+
+theorem allocation_after_temporary_assignment_exceeds_explicit_key
+    (limit key : Nat) (before after : Lifetime)
+    (allocated : allocate limit (clearEntries (assignExplicit before key)) = some after) :
+    key < after.issued := by
+  unfold allocate at allocated
+  split at allocated
+  · cases allocated
+    exact Nat.lt_succ_of_le (Nat.le_max_right before.issued key)
+  · simp at allocated
+
 def mergeEvidence (state : Lifetime) (owner maximum : Nat) : Lifetime :=
   if state.creation = owner then { state with issued := max state.issued maximum } else state
 

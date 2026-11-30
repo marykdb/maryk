@@ -2,6 +2,31 @@ import Std
 
 namespace Maryk.ScanBounds
 
+/-- A range scan accepts any matching exact candidate. When there are no
+    relevant exact candidates, the surrounding range checks decide. -/
+def acceptsExactCandidates {Range : Type} (relevant accepts : Range → Bool) :
+    List Range → Bool → Bool
+  | [], seen => !seen
+  | range :: rest, seen =>
+    if relevant range then
+      if accepts range then true else acceptsExactCandidates relevant accepts rest true
+    else acceptsExactCandidates relevant accepts rest seen
+
+theorem exact_candidates_single_pass {Range : Type} (relevant accepts : Range → Bool)
+    (ranges : List Range) (seen : Bool) :
+    acceptsExactCandidates relevant accepts ranges seen =
+      ((!seen && (ranges.filter relevant).isEmpty) || (ranges.filter relevant).any accepts) := by
+  induction ranges generalizing seen with
+  | nil => simp [acceptsExactCandidates]
+  | cons first rest ih =>
+    cases found : relevant first <;> cases matched : accepts first <;>
+      simp [acceptsExactCandidates, found, matched, ih]
+
+theorem full_width_exact_bound_needs_no_prefix_test (startLength valueLength : Nat)
+    (anchored : Bool) (fits : valueLength ≤ startLength) :
+    (if anchored then min startLength valueLength else valueLength) = valueLength := by
+  cases anchored <;> simp [Nat.min_eq_right fits]
+
 def byteRank : List UInt8 → Nat
   | [] => 0
   | digit :: rest => digit.toNat * 256 ^ rest.length + byteRank rest
@@ -96,6 +121,38 @@ theorem fixed_width_byte_order (a b : List UInt8) (sameWidth : a.length = b.leng
           · have h := Nat.mul_le_mul_right (256 ^ xs.length) (show y.toNat + 1 ≤ x.toNat by omega)
             rw [Nat.add_mul, Nat.one_mul] at h
             omega
+
+/-- A residual predicate has no seek bound. It cannot fill a component in the
+    contiguous prefix, even when it precedes an exact constraint on the same component. -/
+def compoundExactPrefix : Nat → List (Nat × Option Nat) → List Nat
+  | _, [] => []
+  | next, (_, none) :: rest => compoundExactPrefix next rest
+  | next, (component, some value) :: rest =>
+    if component = next then value :: compoundExactPrefix (next + 1) rest else []
+
+theorem compound_prefix_keeps_admitted_keys (key : List Nat) (next : Nat)
+    (parts : List (Nat × Option Nat))
+    (admitted : ∀ component value, (component, some value) ∈ parts → key[component]? = some value) :
+    ∃ suffix, key.drop next = compoundExactPrefix next parts ++ suffix := by
+  induction parts generalizing next with
+  | nil => exact ⟨key.drop next, rfl⟩
+  | cons part rest ih =>
+    obtain ⟨component, bound⟩ := part
+    have remaining : ∀ offset value, (offset, some value) ∈ rest → key[offset]? = some value :=
+      fun offset value found => admitted offset value (List.mem_cons_of_mem _ found)
+    cases bound with
+    | none => exact ih next remaining
+    | some value =>
+      by_cases same : component = next
+      · subst component
+        have actual := admitted next value (by simp)
+        obtain ⟨within, equal⟩ := List.getElem?_eq_some_iff.mp actual
+        obtain ⟨suffix, tail⟩ := ih (next + 1) remaining
+        exact ⟨suffix, by simp [compoundExactPrefix, List.drop_eq_getElem_cons within, equal, tail]⟩
+      · exact ⟨key.drop next, by simp [compoundExactPrefix, same]⟩
+
+example : compoundExactPrefix 0 [(0, none), (1, some 65)] = [] ∧
+    compoundExactPrefix 0 [(0, none), (0, some 90), (1, some 65)] = [90, 65] := by decide
 
 /-- Fixed-width predecessor arithmetic has an extra proof obligation on variable-length keys. -/
 theorem variable_length_predecessor_gap :

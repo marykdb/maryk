@@ -101,4 +101,86 @@ example :
     [0].filterMap (fun row => observed row (lazyAnd (.ok .unknown) (.error "division by zero"))) =
       [Except.error "division by zero"] := by constructor <;> rfl
 
+/-- Compare delegated selection with a direct filter over primary rows. The
+    resolved index must cover every qualifying row. Ordering and limiting are
+    a shared operation after selection. -/
+theorem delegated_ordered_scan_preserves_primary_selection {Row : Type}
+    (primary : List Row) (qualifies resolvedCoverage : Row → Bool)
+    (orderAndLimit : List Row → List Row)
+    (covers : ∀ row ∈ primary, qualifies row = true → resolvedCoverage row = true) :
+    orderAndLimit ((primary.filter resolvedCoverage).filter qualifies) =
+      orderAndLimit (primary.filter qualifies) := by
+  have complete : (primary.filter qualifies).filter resolvedCoverage = primary.filter qualifies :=
+    List.filter_eq_self.mpr fun row selected =>
+      covers row (List.mem_filter.mp selected).1 (List.mem_filter.mp selected).2
+  rw [List.filter_filter] at complete ⊢
+  simpa only [Bool.and_comm] using congrArg orderAndLimit complete
+
+private structure RankRow where
+  rank : Option Nat
+  secondary : Option Nat
+
+/-- Both qualifying rows have a rank, but the first matching compound index
+    drops the row whose second component is absent. The two ranks are already
+    in ascending order. -/
+theorem sparse_compound_order_omits_qualified_primary_row :
+    let complete : RankRow := ⟨some 1, some 10⟩
+    let sparse : RankRow := ⟨some 2, none⟩
+    let primary := [complete, sparse]
+    let qualifies : RankRow → Bool := fun _ => true
+    let singletonCoverage : RankRow → Bool := fun row => row.rank.isSome
+    let compoundCoverage : RankRow → Bool := fun row => row.rank.isSome && row.secondary.isSome
+    (primary.filter singletonCoverage).filter qualifies = primary.filter qualifies ∧
+    (primary.filter compoundCoverage).filter qualifies = [complete] ∧
+    primary.filter qualifies = [complete, sparse] := by
+  exact ⟨rfl, rfl, rfl⟩
+
+structure EnumOperand where
+  domain : Nat
+  index : Nat
+  name : String
+
+def projectEnum (domain : Nat) (nameOf : Nat → Option String) (index : Nat) : EnumOperand :=
+  ⟨domain, index, (nameOf index).getD "%Unknown"⟩
+
+/-- The adapter validates the name and domain, then resolves by the retained index. -/
+def bindEnumIndex (domain : Nat) (resolves : Nat → Bool) (value : EnumOperand) : Option Nat :=
+  if value.domain == domain && resolves value.index then some value.index else none
+
+theorem projected_enum_rebind_selects_exact_primary_rows {Row : Type} (primary : List Row)
+    (indexOf : Row → Nat) (domain index : Nat) (nameOf : Nat → Option String)
+    (resolves : Nat → Bool) (available : resolves index = true) :
+    (bindEnumIndex domain resolves (projectEnum domain nameOf index)).map
+      (fun native => primary.filter (fun row => indexOf row == native)) =
+    some (primary.filter (fun row => indexOf row == index)) := by
+  simp [bindEnumIndex, projectEnum, available]
+
+/-- An expanded enum column needs its definition to bind comparison operands. -/
+def bindExpandedEnumIndex (domain : Nat) (definition : Option (Nat → Bool))
+    (value : EnumOperand) : Option Nat :=
+  definition.bind (fun resolves => bindEnumIndex domain resolves value)
+
+/-- Positions belong to the expanded collection, so repeated enum members
+    keep every matching position after rebinding their projected index. -/
+theorem expanded_enum_rebind_preserves_positions (entries : List (Nat × Nat))
+    (domain index : Nat) (nameOf : Nat → Option String)
+    (resolves : Nat → Bool) (available : resolves index = true) :
+    (bindExpandedEnumIndex domain (some resolves) (projectEnum domain nameOf index)).map
+      (fun native => entries.filter (fun entry => entry.2 == native)) =
+    some (entries.filter (fun entry => entry.2 == index)) := by
+  exact projected_enum_rebind_selects_exact_primary_rows entries Prod.snd
+    domain index nameOf resolves available
+
+example : let value := projectEnum 1 (fun _ => none) 513
+    let entries := [(1, 513), (2, 1), (3, 513), (4, 617)]
+    bindExpandedEnumIndex 1 none value = none ∧
+    (bindExpandedEnumIndex 1 (some (fun _ => true)) value).map
+      (fun index => entries.filter (fun entry => entry.2 == index)) =
+      some [(1, 513), (3, 513)] := by decide
+
+-- Two undeclared cases share a display label, but their stored identities differ.
+example : (projectEnum 1 (fun _ => none) 513).name = (projectEnum 1 (fun _ => none) 617).name ∧
+    bindEnumIndex 1 (fun _ => true) (projectEnum 1 (fun _ => none) 513) ≠
+      bindEnumIndex 1 (fun _ => true) (projectEnum 1 (fun _ => none) 617) := by decide
+
 end Maryk.SqlPushdown

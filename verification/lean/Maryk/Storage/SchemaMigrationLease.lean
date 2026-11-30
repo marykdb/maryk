@@ -109,4 +109,22 @@ private def sample : Lease := ⟨1, 1, 110, 1⟩
 example : (renew sample sample 50 150).expires = 150 := by decide
 example : (renew sample sample 110 210).expires = 110 := by decide
 
+/-- A guarded native write can renew its still-live lease as part of the same transaction. -/
+def guardedProgress (expected actual : Lease) (now heartbeat duration : Nat) : Lease :=
+  if actual.expires ≤ now + heartbeat then renew expected actual now (now + duration)
+  else actual
+
+theorem guarded_progress_extends_live_lease (lease : Lease) (now heartbeat duration : Nat)
+    (live : now < lease.expires) (near : lease.expires ≤ now + heartbeat) :
+    (guardedProgress lease lease now heartbeat duration).expires = now + duration := by
+  simp [guardedProgress, renew, live, near]
+
+theorem guarded_progress_cannot_revive_expired_lease (expected actual : Lease)
+    (now heartbeat duration : Nat) (expired : actual.expires ≤ now) :
+    guardedProgress expected actual now heartbeat duration = actual := by
+  unfold guardedProgress
+  split
+  · exact retried_heartbeat_cannot_revive_expired_lease expected actual now (now + duration) expired
+  · rfl
+
 end Maryk.SchemaMigrationLease

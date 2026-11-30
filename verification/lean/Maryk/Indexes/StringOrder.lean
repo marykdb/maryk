@@ -1,5 +1,4 @@
 import Maryk.Indexes.PrefixBounds
-import Std.Tactic.BVDecide
 
 namespace Maryk.StringOrder
 
@@ -89,7 +88,17 @@ theorem forward_frame_order {a b : List UInt8} (different : a ≠ b) (left right
           simp_all [frame, byteLexLt]
 
 private theorem inverted_byte_lt (a b : UInt8) :
-    decide (a ^^^ 255 < b ^^^ 255) = decide (b < a) := by bv_decide
+    decide (a ^^^ 255 < b ^^^ 255) = decide (b < a) := by
+  have invert (byte : UInt8) : byte ^^^ 255 = ~~~byte := by
+    apply UInt8.toBitVec_inj.mp
+    rw [UInt8.toBitVec_xor, UInt8.toBitVec_not]
+    change byte.toBitVec ^^^ BitVec.allOnes 8 = ~~~byte.toBitVec
+    exact BitVec.xor_allOnes
+  simp only [invert, UInt8.lt_iff_toNat_lt, UInt8.toNat_not, UInt8.size]
+  have ha := a.toNat_lt
+  have hb := b.toNat_lt
+  rw [decide_eq_decide]
+  omega
 
 private theorem inverted_byte_ne {a b : UInt8} (different : a ≠ b) :
     a ^^^ 255 ≠ b ^^^ 255 := by

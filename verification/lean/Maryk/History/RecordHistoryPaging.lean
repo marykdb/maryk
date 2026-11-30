@@ -46,6 +46,21 @@ theorem changed_overlap_rejected [DecidableEq α] (newer older : List α) (expec
 theorem missing_overlap_rejected [DecidableEq α] (newer : List α) (boundary : α) :
     joinPage newer boundary [] = none := rfl
 
+/-- An authoritative index supplies the keys even when auxiliary history was
+    compacted. Fetching payloads only for the selected keys preserves the
+    same sequence if all reads belong to the same accepted revision. -/
+theorem selected_key_lookups_preserve_index_payloads
+    {Key Payload : Type} (accept : Key → Bool) (lookup : Key → Payload)
+    (rows : List (Key × Payload)) (sameRevision : ∀ row ∈ rows, lookup row.1 = row.2) :
+    ((rows.map Prod.fst).filter accept).map lookup =
+      (rows.filter fun row => accept row.1).map Prod.snd := by
+  induction rows with
+  | nil => rfl
+  | cons row remaining ih =>
+    have head := sameRevision row (by simp)
+    have tail := ih (fun member present => sameRevision member (by simp [present]))
+    by_cases accepted : accept row.1 <;> simp [accepted, head, tail]
+
 /-- One slot is always reserved for the creation image, even if it was
     outside the newest changes in the native field pages. -/
 theorem limit_reserves_creation (accepted count limit : Nat) (notFull : count < limit - accepted) :

@@ -47,11 +47,11 @@ private theorem minimum_uses_membership (left right : List Nat)
     exact ⟨(sameMembers minimum).mp best.1, fun candidate found =>
       best.2 candidate ((sameMembers candidate).mpr found)⟩
 
-theorem canonical_posting_matches_primary {Payload : Type} (qualifies : Nat → Bool)
+private theorem candidate_rank_membership {Payload : Type} (qualifies : Nat → Bool)
     (rank : Nat → Nat → Nat) (postings : List Posting) (row : PrimaryRow Payload)
     (coverage : ∀ member, (row.key, member) ∈ postings ↔ member ∈ row.members) :
-    (indexRanks qualifies rank postings row.key).min? = (primaryRanks qualifies rank row).min? := by
-  apply minimum_uses_membership
+    ∀ candidate, candidate ∈ indexRanks qualifies rank postings row.key ↔
+      candidate ∈ primaryRanks qualifies rank row := by
   intro candidate
   simp only [indexRanks, candidateRank, primaryRanks, List.mem_filterMap, List.mem_map, List.mem_filter]
   constructor
@@ -64,6 +64,31 @@ theorem canonical_posting_matches_primary {Payload : Type} (qualifies : Nat → 
     · simp [allowed] at selected
   · rintro ⟨member, ⟨present, qualifiesMember⟩, rfl⟩
     exact ⟨(row.key, member), (coverage member).mpr present, by simp [qualifiesMember]⟩
+
+theorem canonical_posting_matches_primary {Payload : Type} (qualifies : Nat → Bool)
+    (rank : Nat → Nat → Nat) (postings : List Posting) (row : PrimaryRow Payload)
+    (coverage : ∀ member, (row.key, member) ∈ postings ↔ member ∈ row.members) :
+    (indexRanks qualifies rank postings row.key).min? = (primaryRanks qualifies rank row).min? :=
+  minimum_uses_membership _ _ (candidate_rank_membership qualifies rank postings row coverage)
+
+/-- An exact primary key or authoritative unique owner restricts the candidate
+    to one physical posting. The residual still tests the requested cursor
+    boundary and projection-independent predicate. -/
+theorem ordered_singleton_restriction_preserves_page (postings : List Posting)
+    (lookup : Option Posting) (accept : Posting → Bool) (limit : Nat)
+    (covers : ∀ row ∈ postings, accept row = true → lookup = some row) :
+    ((postings.filter fun row => decide (lookup = some row)).filter accept).take limit =
+      (postings.filter accept).take limit := by
+  apply congrArg (List.take limit)
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro row member
+  cases h : accept row
+  · simp
+  · simp [covers row member h]
+
+-- Resolving a primary row is insufficient when there is no live posting.
+example : ([(20, 7)] : List Posting).filter (fun row => decide (some (10, 7) = some row)) = [] := by decide
 
 private theorem sorted_head_is_minimum (candidates : List Nat)
     (ordered : candidates.Pairwise (· ≤ ·)) : candidates.head? = candidates.min? := by
@@ -93,6 +118,29 @@ theorem first_matching_posting_is_canonical (qualifies : Nat → Bool) (rank : N
       simpa [candidateRank, owner, inRange] using choice
     · simp [candidateRank, allowed] at choice
   rwa [selectedRank left leftRank leftSelected, selectedRank right rightRank rightSelected] at order
+
+/-- Each conjunct may have a different member witnessing it. The index may
+    narrow by any one conjunct and evaluate the complete filter on the row. -/
+def matchesMemberConjunction {Payload : Type} (conditions : List (Nat → Bool))
+    (row : PrimaryRow Payload) : Bool := conditions.all (fun condition => row.members.any condition)
+
+theorem member_candidate_preserves_every_matching_row {Payload : Type}
+    (primary : List (PrimaryRow Payload)) (conditions : List (Nat → Bool))
+    (candidate : Nat → Bool) (selected : candidate ∈ conditions) :
+    (primary.filter fun row => row.members.any candidate).filter (matchesMemberConjunction conditions) =
+      primary.filter (matchesMemberConjunction conditions) := by
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro row _
+  cases accepted : matchesMemberConjunction conditions row
+  · simp
+  · have candidateMatches : row.members.any candidate = true :=
+      List.all_eq_true.mp accepted candidate selected
+    simp [candidateMatches]
+
+-- Requiring a common posting would discard a row that has both members.
+example : matchesMemberConjunction [(· == 1), (· == 2)] (⟨0, [1, 2], ()⟩ : PrimaryRow Unit) = true ∧
+    ([1, 2] : List Nat).any (fun member => (member == 1) && (member == 2)) = false := by decide
 
 def query {Payload Projected : Type} (primary : List (PrimaryRow Payload))
     (residual : PrimaryRow Payload → Bool) (project : Payload → Projected)
@@ -152,6 +200,61 @@ theorem indexed_page_after_prefix_matches_primary {Payload Projected : Type}
   rw [indexed_matches_reference primary postings qualifies rank residual project coverage,
     Pagination.resume_after_take Result.rank _ consumed ordered]
 
+def anchoredReference {Payload Projected : Type} (primary : List (PrimaryRow Payload))
+    (qualifies window : Nat → Bool) (rank : Nat → Nat → Nat)
+    (residual : PrimaryRow Payload → Bool) (project : Payload → Projected) : List (Result Projected) :=
+  query primary residual project fun row => (primaryRanks qualifies rank row).filter window
+
+def anchoredIndexed {Payload Projected : Type} (primary : List (PrimaryRow Payload))
+    (postings : List Posting) (qualifies window : Nat → Bool) (rank : Nat → Nat → Nat)
+    (residual : PrimaryRow Payload → Bool) (project : Payload → Projected) : List (Result Projected) :=
+  query primary residual project fun row => (indexRanks qualifies rank postings row.key).filter window
+
+theorem anchored_index_matches_primary {Payload Projected : Type}
+    (primary : List (PrimaryRow Payload)) (postings : List Posting) (qualifies window : Nat → Bool)
+    (rank : Nat → Nat → Nat) (residual : PrimaryRow Payload → Bool) (project : Payload → Projected)
+    (coverage : ∀ row ∈ primary, ∀ member, (row.key, member) ∈ postings ↔ member ∈ row.members) :
+    anchoredIndexed primary postings qualifies window rank residual project =
+      anchoredReference primary qualifies window rank residual project := by
+  unfold anchoredIndexed anchoredReference query
+  congr 1
+  induction primary with
+  | nil => rfl
+  | cons row rest ih =>
+    have best := minimum_uses_membership ((indexRanks qualifies rank postings row.key).filter window)
+      ((primaryRanks qualifies rank row).filter window) (fun candidate => by
+        simp only [List.mem_filter, candidate_rank_membership qualifies rank postings row (coverage row (by simp))])
+    have restEqual := ih (fun other found => coverage other (List.mem_cons_of_mem _ found))
+    simp only [List.filterMap_cons]
+    rw [best, restEqual]
+
+/-- Each continuation applies the last emitted rank to the fixed original
+    window, so every page is the next slice of the independently derived view. -/
+theorem anchored_page_matches_primary {Payload Projected : Type}
+    (primary : List (PrimaryRow Payload)) (postings : List Posting) (qualifies window : Nat → Bool)
+    (rank : Nat → Nat → Nat) (residual : PrimaryRow Payload → Bool) (project : Payload → Projected)
+    (coverage : ∀ row ∈ primary, ∀ member, (row.key, member) ∈ postings ↔ member ∈ row.members)
+    (ordered : (anchoredReference primary qualifies window rank residual project).Pairwise (fun a b => a.rank < b.rank))
+    (consumed limit : Nat) :
+    let expected := anchoredReference primary qualifies window rank residual project
+    let cursor := (expected.take consumed).getLast?
+    (Pagination.after Result.rank cursor (anchoredIndexed primary postings qualifies window rank residual project)).take limit =
+      (expected.drop consumed).take limit := by
+  dsimp only
+  rw [anchored_index_matches_primary primary postings qualifies window rank residual project coverage,
+    Pagination.resume_after_take Result.rank _ consumed ordered]
+
+theorem anchored_pages_reconstruct_primary {Payload Projected : Type}
+    (primary : List (PrimaryRow Payload)) (postings : List Posting) (qualifies window : Nat → Bool)
+    (rank : Nat → Nat → Nat) (residual : PrimaryRow Payload → Bool) (project : Payload → Projected)
+    (coverage : ∀ row ∈ primary, ∀ member, (row.key, member) ∈ postings ↔ member ∈ row.members)
+    (ordered : (anchoredReference primary qualifies window rank residual project).Pairwise (fun a b => a.rank < b.rank))
+    (sizes : List Nat) (enough : (anchoredReference primary qualifies window rank residual project).length ≤ sizes.sum) :
+    Pagination.collectPages Result.rank sizes (anchoredIndexed primary postings qualifies window rank residual project) =
+      anchoredReference primary qualifies window rank residual project := by
+  rw [anchored_index_matches_primary primary postings qualifies window rank residual project coverage,
+    Pagination.pages_equal_reference_prefix Result.rank sizes _ ordered, List.take_of_length_le enough]
+
 private def fixture : List (PrimaryRow Bool) :=
   [⟨1, [1], false⟩, ⟨2, [2, 4], true⟩, ⟨3, [3], true⟩, ⟨4, [], true⟩]
 
@@ -165,5 +268,20 @@ example : Pagination.collectPages Result.rank [1, 2]
 -- Limiting physical candidates first can return an empty page despite later matches.
 example : (fixturePostings.take 1).filter (fun posting => posting.1 != 1) = [] ∧
     (reference fixture (fun _ => true) fixtureRank (·.payload) id).length = 2 := by cbv
+
+/-- An explicit start restricts the entries eligible for a record. Filtering
+    only the record's globally first entry can hide a later eligible entry. -/
+theorem exclusive_start_precedes_posting_selection :
+    (indexRanks (fun member => decide (2 < member)) fixtureRank fixturePostings 2).min? = some 42 ∧
+      ((indexRanks (fun _ => true) fixtureRank fixturePostings 2).min?).filter
+        (fun rank => decide (22 < rank)) = none := by decide
+
+theorem forgetting_original_window_loses_later_record :
+    let cursor := some (⟨3, 33, true⟩ : Result Bool)
+    Pagination.after Result.rank cursor
+      (anchoredIndexed fixture fixturePostings (fun _ => true) (fun rank => decide (22 < rank))
+        fixtureRank (·.payload) id) = [⟨2, 42, true⟩] ∧
+    Pagination.after Result.rank cursor
+      (indexed fixture fixturePostings (fun _ => true) fixtureRank (·.payload) id) = [] := by cbv
 
 end Maryk.IndexPlanEquivalence

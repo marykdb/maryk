@@ -49,6 +49,24 @@ theorem resume_after_take (rank : Row → Nat) (rows : List Row) (size : Nat)
       _ = rows.drop size :=
         after_last_emitted rank prefixRows boundary (rows.drop size) matchingOrder
 
+/-- Continue from the last physical row even if the opening batch emitted no result. -/
+def filteredPage (rank : Row → Nat) (accept : Row → Bool) (size firstSize : Nat)
+    (rows : List Row) : List Row :=
+  let firstBatch := rows.take firstSize
+  let accepted := firstBatch.filter accept
+  accepted.take size ++ ((after rank firstBatch.getLast? rows).filter accept).take (size - accepted.length)
+
+theorem filtered_page_does_not_depend_on_opening_batch_size
+    (rank : Row → Nat) (accept : Row → Bool) (size firstSize : Nat) (rows : List Row)
+    (ordered : List.Pairwise (fun a b => rank a < rank b) rows) :
+    filteredPage rank accept size firstSize rows = (rows.filter accept).take size := by
+  dsimp only [filteredPage]
+  rw [resume_after_take rank rows firstSize ordered]
+  have split := congrArg (List.filter accept) (List.take_append_drop firstSize rows).symm
+  rw [split, List.filter_append, List.take_append]
+
+example : filteredPage id (fun row => 3 ≤ row) 2 2 [1, 2, 3, 4, 5] = [3, 4] := by decide
+
 def collectPages (rank : Row → Nat) : List Nat → List Row → List Row
   | [], _ => []
   | size :: sizes, rows =>
@@ -65,6 +83,75 @@ theorem pages_equal_reference_prefix (rank : Row → Nat) (sizes : List Nat) (ro
   | cons size sizes ih =>
     rw [collectPages, resume_after_take rank rows size ordered, List.sum_cons, List.take_add]
     rw [ih (rows.drop size) (ordered.drop)]
+
+variable {Key : Type} [DecidableEq Key]
+
+/-- Establish the original posting window before reducing a fan-out index to one occurrence per key. -/
+def anchoredWindow (keyOf : Row → Key) (anchor : Key) (includeStart : Bool)
+    (postings : List Row) : List Row :=
+  let window := postings.dropWhile (fun row => decide (keyOf row ≠ anchor))
+  if includeStart then window else window.drop 1
+
+def firstPostings (keyOf : Row → Key) (seen : List Key) : List Row → List Row
+  | [] => []
+  | row :: rows =>
+    if keyOf row ∈ seen then firstPostings keyOf seen rows
+    else row :: firstPostings keyOf (keyOf row :: seen) rows
+
+theorem first_postings_are_ordered_sublist (keyOf : Row → Key) (seen : List Key)
+    (postings : List Row) : (firstPostings keyOf seen postings).Sublist postings := by
+  induction postings generalizing seen with
+  | nil => exact List.Sublist.slnil
+  | cons row rows ih =>
+    by_cases known : keyOf row ∈ seen
+    · simpa [firstPostings, known] using List.Sublist.cons row (ih seen)
+    · simpa [firstPostings, known] using List.Sublist.cons_cons row (ih (keyOf row :: seen))
+
+theorem first_postings_have_all_unseen_keys (keyOf : Row → Key) (seen : List Key)
+    (postings : List Row) (key : Key) :
+    key ∈ (firstPostings keyOf seen postings).map keyOf ↔ key ∉ seen ∧ key ∈ postings.map keyOf := by
+  induction postings generalizing seen with
+  | nil => simp [firstPostings]
+  | cons row rows ih =>
+    by_cases known : keyOf row ∈ seen <;> by_cases same : key = keyOf row <;>
+      simp [firstPostings, known, ih, same, List.mem_cons] <;> grind
+
+theorem first_postings_have_distinct_keys (keyOf : Row → Key) (seen : List Key)
+    (postings : List Row) : ((firstPostings keyOf seen postings).map keyOf).Nodup := by
+  induction postings generalizing seen with
+  | nil => simp [firstPostings]
+  | cons row rows ih =>
+    by_cases known : keyOf row ∈ seen
+    · simp [firstPostings, known, ih seen]
+    · simp [firstPostings, known, ih (keyOf row :: seen), first_postings_have_all_unseen_keys]
+
+/-- The representative has the original window's first eligible rank for its key. -/
+theorem representative_is_first_eligible_posting (keyOf : Row → Key) (seen : List Key)
+    (postings : List Row) (key : Key) (fresh : key ∉ seen) :
+    (firstPostings keyOf seen postings).find? (fun row => decide (keyOf row = key)) =
+      postings.find? (fun row => decide (keyOf row = key)) := by
+  induction postings generalizing seen with
+  | nil => rfl
+  | cons row rows ih =>
+    by_cases same : keyOf row = key
+    · simp [firstPostings, same, fresh]
+    · by_cases known : keyOf row ∈ seen
+      · simp [firstPostings, same, known, ih seen fresh]
+      · have stillFresh : key ∉ keyOf row :: seen := by simp [Ne.symm same, fresh]
+        simp [firstPostings, same, known, ih _ stillFresh]
+
+theorem anchored_pages_equal_canonical_prefix (rank : Row → Nat) (keyOf : Row → Key)
+    (anchor : Key) (includeStart : Bool) (sizes : List Nat) (postings : List Row)
+    (ordered : List.Pairwise (fun a b => rank a < rank b) postings) :
+    let expected := firstPostings keyOf [] (anchoredWindow keyOf anchor includeStart postings)
+    collectPages rank sizes expected = expected.take sizes.sum := by
+  apply pages_equal_reference_prefix
+  have window : (anchoredWindow keyOf anchor includeStart postings).Sublist postings := by
+    unfold anchoredWindow
+    split
+    · exact List.dropWhile_sublist _
+    · exact (List.drop_sublist _ _).trans (List.dropWhile_sublist _)
+  exact ordered.sublist ((first_postings_are_ordered_sublist _ _ _).trans window)
 
 /-- A fixed-width primary key rank orders equal secondary groups without
     overlap with the next group. -/

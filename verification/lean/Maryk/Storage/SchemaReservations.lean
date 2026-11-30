@@ -51,6 +51,20 @@ def decodeField (schema : Schema Id) (id : Id) (value : Value) : Except Id (Opti
   else if schema.active id then .ok (some value)
   else .error id
 
+/-- Check the active definition first. Only inactive identifiers need a reservation lookup. -/
+def decodeActiveFieldFirst (schema : Schema Id) (id : Id) (value : Value) : Except Id (Option Value) :=
+  if schema.active id then .ok (some value)
+  else if schema.reserved id then .ok none
+  else .error id
+
+/-- Disjoint active and reserved identifiers are required by registered schemas. -/
+theorem active_first_matches_reserved_first (schema : Schema Id)
+    (disjoint : ∀ id, schema.reserved id = true → schema.active id = false)
+    (id : Id) (value : Value) : decodeActiveFieldFirst schema id value = decodeField schema id value := by
+  cases reserved : schema.reserved id with
+  | false => cases active : schema.active id <;> simp [decodeActiveFieldFirst, decodeField, reserved, active]
+  | true => simp [decodeActiveFieldFirst, decodeField, reserved, disjoint id reserved]
+
 theorem retained_qualifier_is_skipped {source target : Schema Id}
     (chain : Evolution source target) (id : Id) (reserved : source.reserved id = true)
     (value : Value) : decodeField target id value = .ok none := by

@@ -6,6 +6,10 @@ that exercise the running implementation. Kotlin tests check the correspondence
 to those models and exercise the storage and transport behavior the proofs
 assume.
 
+Ordered opening vectors check the producer's cache resets and snapshot rows.
+Reconnect vectors run decoded frames through the shared Kotlin reducer and
+compare the emitted events and completion state after each frame.
+
 ## Find a proof
 
 | Folder | Scope |
@@ -29,20 +33,56 @@ From `verification/lean`, use the toolchain pinned in `lean-toolchain`:
 
 ```sh
 lake build --wfail
+lake env lean CheckProofAxioms.lean
 python3 scripts/check-conformance.py
 ```
 
-The checker can print the relevant Gradle test selectors:
+The proof foundation check follows every imported Maryk theorem's dependencies
+transitively and allows only `propext`, `Quot.sound`, and `Classical.choice`.
+
+The checker can print the relevant Gradle test selectors for JVM, JS and Wasm:
 
 ```sh
 python3 scripts/check-conformance.py --gradle-args
 ```
 
-After running the Kotlin tests, verify their Gradle XML reports:
+After running the Kotlin tests, verify their Gradle XML reports, including the
+same registered IndexedDB selections in both JS and Wasm browsers:
 
 ```sh
-python3 scripts/check-conformance.py --reports jvmTest --reports jsBrowserTest
+python3 scripts/check-conformance.py --reports jvmTest --reports jsBrowserTest --reports wasmJsBrowserTest
 ```
+
+Pass `--require-webkit` when the IndexedDB suites ran with
+`MARYK_INDEXEDDB_WEBKIT=1`. This checks the WebKit results for each linked
+case alongside the Chrome and Firefox results.
+
+## Executable ordered replay oracle
+
+Build the Lean modules with `lake build --wfail` in `verification/lean`. Then
+run the comparison from the repository root with the pinned `lake` on your
+`PATH`.
+
+```sh
+./gradlew :store:shared:verifyOrderedReplayOracle --dependency-verification=strict
+```
+
+Kotlin generates input traces and sends them as TSV to
+`OrderedReplayOracle.lean`. Lean computes the expected steps at test time.
+For reconnect traces the comparison checks rejection, emitted frames and
+completion after every input frame. For point and scan openings it checks
+the emitted events and the client view after every event, including row
+positions, lifetimes, revisions and payloads.
+
+To rerun a seed, pass `-PorderedReplayOracleSeed=17`. On a mismatch the task
+prints the failing step and its exact TSV input. Save that line with its tabs
+intact and pass `-PorderedReplayOracleInput=/absolute/path/to/trace.tsv` to
+replay it. The Lean program also reads these files directly from standard
+input with `lake env lean --run OrderedReplayOracle.lean`.
+
+The Lean CI job runs this task alongside the fixed vectors. The datastore
+conformance tests exercise the snapshot, storage and transport behavior that
+supplies inputs to the shared logic.
 
 ## Regenerate Kotlin fixtures
 
@@ -52,5 +92,8 @@ generated outputs byte-for-byte with the checked-in fixtures.
 ```sh
 lake env lean --run VersionRangeVectors.lean > ../../store/shared/src/jvmTest/resources/lean/transaction-version-range.tsv
 lake env lean --run OrderedReconnectVectors.lean > ../../store/test/src/commonMain/kotlin/maryk/datastore/test/LeanOrderedReconnectVectors.kt
+lake env lean --run OrderedOpeningKernelVectors.lean > ../../store/shared/src/jvmTest/resources/lean/ordered-opening-kernel.tsv
+lake env lean --run OrderedReconnectKernelVectors.lean > ../../store/shared/src/jvmTest/resources/lean/ordered-reconnect-kernel.tsv
+lake env lean --run AnchoredPaginationVectors.lean > ../../store/test/src/commonMain/kotlin/maryk/datastore/test/LeanAnchoredPaginationVectors.kt
 lake env lean --run HistoricMarkerVectors.lean > ../../store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LeanHistoricMarkerVectors.kt
 ```

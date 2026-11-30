@@ -141,4 +141,40 @@ example :
     (submit true 20 ⟨100, retained⟩ ⟨row, none⟩).1.data = ⟨2, [(1, 10), (2, 12)], [20, 22], 22⟩ := by
   decide
 
+structure AmbientScope where
+  owner : Nat
+  transaction : Nat
+  readOnly : Bool
+  deriving DecidableEq
+
+inductive WriteDestination where
+  | durable
+  | denied
+  | staged (transaction : Nat)
+  deriving DecidableEq
+
+def ambientWrite (owner : Nat) (scopes : List AmbientScope) : WriteDestination :=
+  match scopes.find? (fun scope => decide (scope.owner = owner)) with
+  | none => .durable
+  | some scope => if scope.readOnly then .denied else .staged scope.transaction
+
+/-- Other stores' inner scopes cannot shadow the owner's nearest transaction. -/
+theorem other_store_scopes_preserve_write_destination
+    (outer : AmbientScope) (outerAncestors inner : List AmbientScope)
+    (distinct : ∀ scope ∈ inner, scope.owner ≠ outer.owner) :
+    ambientWrite outer.owner (inner ++ outer :: outerAncestors) =
+      (if outer.readOnly then .denied else .staged outer.transaction) := by
+  induction inner with
+  | nil => simp [ambientWrite]
+  | cons scope rest ih =>
+    have head := distinct scope (by simp)
+    have tail : ∀ enclosed ∈ rest, enclosed.owner ≠ outer.owner :=
+      fun enclosed member => distinct enclosed (List.mem_cons_of_mem _ member)
+    simpa [ambientWrite, head] using ih tail
+
+-- Retaining only the innermost scope routes the outer store's write durably.
+example :
+    ambientWrite 1 [⟨2, 20, false⟩] = .durable ∧
+      ambientWrite 1 [⟨2, 20, false⟩, ⟨1, 10, true⟩] = .denied := by decide
+
 end Maryk.TransactionComposition

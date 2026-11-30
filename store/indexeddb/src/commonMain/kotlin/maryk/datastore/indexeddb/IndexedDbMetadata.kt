@@ -38,6 +38,7 @@ import maryk.datastore.shared.migration.migrationTargetIdentity
 import maryk.datastore.shared.migration.requireMigrationTargetIdentity
 
 private const val IndexedDbStoreSchemaVersion = 3
+private const val StartupMetadataBatchSize = 32
 internal val OptionsMetadataKey = byteArrayOf(1)
 private val ModelsMetadataKey = byteArrayOf(2)
 private val ModelDefinitionMetadataPrefix = byteArrayOf(3)
@@ -265,38 +266,44 @@ private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
         .orEmpty()
         .let { legacySignatures ->
             val conversionContext = StoredModelDefinitionsContext()
-            val sourceIds = scan("meta", startKey = ModelDefinitionMetadataPrefix,
-                endKey = ModelDependentsMetadataPrefix, includeEnd = false).map { (key, _) -> key.readModelMetadataId() }
-            val storedModels = loadStoredModelDefinitions((sourceIds + dataModelsById.keys).toSet()) { modelId ->
-                readStoredModelDefinition(modelId, conversionContext)
-            }
+            // The native key-range API includes its upper bound.
+            val sourceIds = getAllKeys("meta", startKey = ModelDefinitionMetadataPrefix, endKey = ModelDependentsMetadataPrefix)
+                .filterNot { it.contentEquals(ModelDependentsMetadataPrefix) }
+                .map { it.readModelMetadataId() }
+            val storedModels = readStartupModelDefinitions((sourceIds + dataModelsById.keys).toSet(), conversionContext)
             val initializations = validateModelInventory(storedModels, dataModelsById)
             // Check every pending target before any callback can write through the startup bypass.
-            for ((modelId, dataModel) in dataModelsById) {
-                initializations[modelId]?.let { pending ->
-                    if (!pending.contentEquals(initializationIdentity(dataModel))) {
-                        throw MigrationException("Pending initialization schema changed for ${dataModel.Meta.name}")
+            for (batch in dataModelsById.entries.chunked(StartupMetadataBatchSize)) {
+                val metadata = getBatch("meta", batch.flatMap { (id, _) ->
+                    listOf(indexRebuildMetadataKey(id), migrationStateMetadataKey(id), migrationTargetMetadataKey(id))
+                })
+                for ((index, entry) in batch.withIndex()) {
+                    val (modelId, dataModel) = entry
+                    initializations[modelId]?.let { pending ->
+                        if (!pending.contentEquals(initializationIdentity(dataModel))) {
+                            throw MigrationException("Pending initialization schema changed for ${dataModel.Meta.name}")
+                        }
+                        if (versionUpdateHandler == null) {
+                            throw MigrationException("Resume initialization of ${dataModel.Meta.name} with its original version update handler")
+                        }
                     }
-                    if (versionUpdateHandler == null) {
-                        throw MigrationException("Resume initialization of ${dataModel.Meta.name} with its original version update handler")
+                    metadata[index * 3]?.let { requireMigrationTargetIdentity(it, dataModel) }
+                    val state = metadata[index * 3 + 1]?.let { MigrationState.requireFromPersistedBytes(it) } ?: continue
+                    val storedModel = storedModels[modelId]
+                    if (storedModel == null ||
+                        storedModel.Meta.name != dataModel.Meta.name ||
+                        state.fromVersion != storedModel.Meta.version.toString() ||
+                        state.toVersion != dataModel.Meta.version.toString() ||
+                        state.migrationId != "${dataModel.Meta.name}:${storedModel.Meta.version}->${dataModel.Meta.version}" ||
+                        dataModel.isMigrationNeeded(storedModel) !is MigrationStatus.NeedsMigration
+                    ) {
+                        throw RequestException(
+                            "IndexedDB model ${dataModel.Meta.name} has pending migration ${state.migrationId}; " +
+                                "reopen with its target schema to resume before writing"
+                        )
                     }
+                    requireMigrationTargetIdentity(metadata[index * 3 + 2], dataModel)
                 }
-                get("meta", indexRebuildMetadataKey(modelId))?.let { requireMigrationTargetIdentity(it, dataModel) }
-                val state = readMigrationState(modelId) ?: continue
-                val storedModel = storedModels[modelId]
-                if (storedModel == null ||
-                    storedModel.Meta.name != dataModel.Meta.name ||
-                    state.fromVersion != storedModel.Meta.version.toString() ||
-                    state.toVersion != dataModel.Meta.version.toString() ||
-                    state.migrationId != "${dataModel.Meta.name}:${storedModel.Meta.version}->${dataModel.Meta.version}" ||
-                    dataModel.isMigrationNeeded(storedModel) !is MigrationStatus.NeedsMigration
-                ) {
-                    throw RequestException(
-                        "IndexedDB model ${dataModel.Meta.name} has pending migration ${state.migrationId}; " +
-                            "reopen with its target schema to resume before writing"
-                    )
-                }
-                requireMigrationTargetIdentity(get("meta", migrationTargetMetadataKey(modelId)), dataModel)
             }
             val deferredKeys = dataModelsById.keys.map(::deferredLegacyPublicationKey)
             val deferred = getBatch("meta", deferredKeys)
@@ -309,7 +316,10 @@ private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
                 resumeLegacyPublication(deferredSources)
                 writeBatch(deferredSources.keys.map { IndexedDbWriteOperation.Delete("meta", deferredLegacyPublicationKey(it)) })
             }
-            for ((modelId, dataModel) in dataModelsById) {
+            val configuredModels = dataModelsById.entries.toList()
+            var coverage = emptyMap<UInt, ByteArray?>()
+            for ((index, entry) in configuredModels.withIndex()) {
+                val (modelId, dataModel) = entry
                 val storedModel = storedModels[modelId]
                 if (storedModel == null) {
                     val legacySignature = legacySignatures[modelId]
@@ -319,11 +329,17 @@ private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
                         )
                     }
                     initializeModelDefinition(dataStore, modelId, dataModel, initializations[modelId], versionUpdateHandler)
+                    coverage = emptyMap()
                     continue
                 }
 
                 val indexes = dataModel.Meta.indexes.orEmpty()
-                val needsIndexRepair = get("meta", secondaryIndexCoverageKey(modelId))?.singleOrNull() != 1.toByte()
+                if (modelId !in coverage) {
+                    val ids = configuredModels.subList(index, minOf(index + StartupMetadataBatchSize, configuredModels.size))
+                        .map { it.key }.filter(storedModels::containsKey)
+                    coverage = ids.zip(getBatch("meta", ids.map(::secondaryIndexCoverageKey))).toMap()
+                }
+                val needsIndexRepair = coverage[modelId]?.singleOrNull() != 1.toByte()
                 suspend fun rebuildIndexes(
                     added: List<IsIndexable> = emptyList(),
                     retired: List<IsIndexable> = emptyList(),
@@ -335,7 +351,11 @@ private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
                     return true
                 }
 
-                when (val status = dataModel.isMigrationNeeded(storedModel)) {
+                val status = dataModel.isMigrationNeeded(storedModel)
+                if (!needsIndexRepair && (status == MigrationStatus.AlreadyProcessed || status == MigrationStatus.UpToDate)) continue
+                // Migration, initialization and repair can publish metadata before the next model is processed.
+                coverage = emptyMap()
+                when (status) {
                     MigrationStatus.NewModel -> {
                         initializeModelDefinition(dataStore, modelId, dataModel, initializations[modelId], versionUpdateHandler)
                     }
@@ -581,10 +601,33 @@ internal suspend fun IndexedDbByteStore.readStoredModelDefinition(
     conversionContext: DefinitionsConversionContext,
     storeFormat: Int = StorageFormat.CURRENT,
 ): RootDataModel<*>? {
-    val dependentBytes = get("meta", modelDependentsMetadataKey(modelId))
-    val modelBytes = get("meta", modelDefinitionMetadataKey(modelId)) ?: return null
-    val schemaStamp = get("meta", sourceSchemaFormatMetadataKey(modelId))
+    val (modelBytes, dependentBytes, schemaStamp) = getBatch("meta", modelDefinitionKeys(modelId))
+    modelBytes ?: return null
     return StoredModelDefinitionBytes(modelBytes, dependentBytes).decode(conversionContext, schemaStamp, storeFormat)
+}
+
+private fun modelDefinitionKeys(modelId: UInt) =
+    listOf(modelDefinitionMetadataKey(modelId), modelDependentsMetadataKey(modelId), sourceSchemaFormatMetadataKey(modelId))
+
+private suspend fun IndexedDbByteStore.readStartupModelDefinitions(
+    modelIds: Set<UInt>,
+    context: StoredModelDefinitionsContext,
+): Map<UInt, RootDataModel<*>> {
+    val batches = modelIds.chunked(StartupMetadataBatchSize).iterator()
+    val readIds = mutableSetOf<UInt>()
+    var prefetched = emptyMap<UInt, List<ByteArray?>>()
+    return loadStoredModelDefinitions(modelIds) { id ->
+        if (!readIds.add(id)) {
+            readStoredModelDefinition(id, context)
+        } else {
+            if (id !in prefetched) {
+                val batch = batches.next()
+                prefetched = batch.zip(getBatch("meta", batch.flatMap(::modelDefinitionKeys)).chunked(3)).toMap()
+            }
+            val (model, dependents, stamp) = prefetched.getValue(id)
+            model?.let { StoredModelDefinitionBytes(it, dependents).decode(context, stamp, StorageFormat.CURRENT) }
+        }
+    }
 }
 
 internal suspend fun IndexedDbByteStore.storeModelDefinition(

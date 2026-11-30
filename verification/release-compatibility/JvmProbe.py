@@ -100,11 +100,7 @@ def run_matrix(work, cases):
                     cli, "-C", cluster, "--exec", "configure new single ssd logs=1 commit_proxies=1 grv_proxies=1",
                     "--timeout", "25",
                 ], "FoundationDB cluster initialization", timeout=30)
-                checked(command("released", "foundationdb", "seed", data), "FoundationDB release seed")
-                checked(
-                    command("candidate", "foundationdb", "require-store-clock-layout", data),
-                    "FoundationDB candidate rejects the released clock layout",
-                )
+                upgrade("foundationdb", data)
             finally:
                 stop(process)
 

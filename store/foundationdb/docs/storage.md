@@ -221,9 +221,15 @@ atomically advances one bucket whether or not the cluster update log is
 enabled. Opening reads the bucket maximum to seed the local clock, including
 versions written by models omitted from the current configuration.
 
-This clock layout requires a fresh FoundationDB store. Opening rejects an
-existing store whose clock layout marker is absent or unsupported. All writers
-to the store must use the same clock layout.
+To upgrade an existing Maryk 0.14.0 store, stop all old Maryk processes before
+opening it with the new runtime. Opening takes the maximum of the legacy
+journal buckets and the per-model watermarks, including models omitted from
+the current configuration. It saves that maximum with the new layout marker
+and then removes legacy watermark metadata. Reopening resumes any unfinished
+cleanup. The clock upgrade leaves records and indexes in place. Finish any
+incomplete legacy clock recovery or storage-format upgrade with the original
+runtime before switching. After the clock upgrade, run only writers that use
+the new layout.
 
 FoundationDB cluster logs distinguish released and current transport payloads
 in an existing type bit, including packed floating value objects and NANOS

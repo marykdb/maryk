@@ -8,7 +8,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import maryk.core.exceptions.StorageException
 import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
@@ -186,10 +185,6 @@ private suspend fun storage(engine: String, phase: String, work: File) {
                 failure.message.orEmpty().contains("Unique set member storage identity changed"),
                 failure.message,
             )
-        }
-        "require-store-clock-layout" -> {
-            val failure = assertFailsWith<StorageException> { open(Original).close() }
-            assertTrue(failure.message.orEmpty().contains("FoundationDB clock layout is unsupported"), failure.message)
         }
         "seed" -> {
             val store = open(Original)

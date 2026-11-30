@@ -56,6 +56,7 @@ import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueOwnershipTest
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Range
@@ -188,6 +189,75 @@ class FoundationDBDataStoreTest {
         assertIs<AddSuccess<ClockTargetModel>>(
             store.execute(ClockTargetModel.add(ClockTargetModel.create { value with "after clock sync" })).statuses.single(),
         ).version
+
+    @Test
+    fun migratesLegacyClockOfOmittedModelsAndClearsLegacyWatermarks() = runTest(timeout = 3.minutes) {
+        for (clusterClockIsHigher in listOf(false, true)) {
+            val path = listOf("maryk", "test", "legacy-clock-layout", Uuid.random().toString())
+            val models = mapOf(1u to SimpleMarykModel, 2u to ClockTargetModel)
+            val local = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u).timestamp
+            val cluster = if (clusterClockIsHigher) local + 1uL else local - 1uL
+            val expected = maxOf(local, cluster)
+            val oldClockPrefix = byteArrayOf(12)
+            val clockPath = listOf("__updates__", "v1", "hlc_max")
+            val seed = FoundationDBDataStore.open(directoryPath = path, dataModelsById = models)
+            val sourcePrefix = seed.getTableDirs(1u).modelPrefix
+            val seededKey = try {
+                val key = writeFutureClockVersion(seed, local)
+                seed.runTransaction { transaction ->
+                    val clock = seed.rootDirectory.open(transaction, clockPath).awaitResult().pack()
+                    transaction.clear(seed.clockWatermarks.layoutKey)
+                    transaction.clear(Range.startsWith(clock))
+                    for (bucket in 0..256) {
+                        transaction.set(clock + Tuple.from(bucket).pack(), HLC.toStorageBytes(HLC(
+                            if (bucket == 256) cluster else local - 2uL,
+                        )))
+                    }
+                    for (id in models.keys) {
+                        val prefix = seed.getTableDirs(id).modelPrefix
+                        transaction.set(packKey(prefix, StorageMaintenanceMetadataKey), byteArrayOf(2, 3))
+                    }
+                    transaction.set(packKey(sourcePrefix, oldClockPrefix + byteArrayOf(0)), HLC.toStorageBytes(HLC(local)))
+                }
+                key
+            } finally {
+                seed.close()
+            }
+
+            val migrated = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(2u to ClockTargetModel))
+            val next = try {
+                migrated.runTransaction { transaction ->
+                    assertEquals(expected, migrated.clockWatermarks.readMaximum(transaction))
+                    assertTrue(transaction.getRange(Range.startsWith(packKey(sourcePrefix, oldClockPrefix)))
+                        .asList().awaitResult().isEmpty())
+                    assertContentEquals(byteArrayOf(2, 2), transaction.get(packKey(sourcePrefix, StorageMaintenanceMetadataKey)).awaitResult())
+                }
+                val version = addClockTarget(migrated)
+                assertTrue(version > expected)
+                if (clusterClockIsHigher) migrated.runTransaction { transaction ->
+                    // Recreate the durable state after publication but before legacy cleanup.
+                    val metadata = migrated.rootDirectory.open(transaction, StorageFormatDirectoryPath).awaitResult().pack()
+                    transaction.set(packKey(metadata, "maryk.clock/legacy-cleanup".encodeToByteArray()), byteArrayOf(1))
+                    transaction.set(packKey(sourcePrefix, oldClockPrefix + byteArrayOf(0)), HLC.toStorageBytes(HLC(local)))
+                }
+                version
+            } finally {
+                migrated.close()
+            }
+            val reopened = FoundationDBDataStore.open(directoryPath = path, dataModelsById = models)
+            try {
+                assertEquals(local, reopened.execute(SimpleMarykModel.get(seededKey)).values.single().lastVersion)
+                reopened.runTransaction { transaction ->
+                    assertEquals(next, reopened.clockWatermarks.readMaximum(transaction))
+                    assertTrue(transaction.getRange(Range.startsWith(packKey(sourcePrefix, oldClockPrefix)))
+                        .asList().awaitResult().isEmpty())
+                }
+                assertTrue(addClockTarget(reopened) > next)
+            } finally {
+                reopened.close()
+            }
+        }
+    }
 
     @Test
     fun existingStoreWithMissingClockLayoutFailsClosed() = runTest(timeout = 3.minutes) {

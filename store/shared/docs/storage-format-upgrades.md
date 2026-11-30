@@ -2,8 +2,8 @@
 
 The current release opens **storage format 2** directly. RocksDB and IndexedDB
 can upgrade the released unversioned layout from **Maryk 0.13.0** during
-startup. FoundationDB requires a store created with the current
-[clock layout](../../foundationdb/docs/storage.md#opening-storage-format-2).
+startup. FoundationDB opens format 2 stores from Maryk 0.14.0 after migrating
+their [clock layout](../../foundationdb/docs/storage.md#opening-storage-format-2).
 Memory has no persisted layout, and Remote inherits its backend's behavior.
 
 For RocksDB and IndexedDB, Maryk **0.14.0** can be used as an intermediate

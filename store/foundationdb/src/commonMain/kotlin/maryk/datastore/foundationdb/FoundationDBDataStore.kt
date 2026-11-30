@@ -834,10 +834,8 @@ class FoundationDBDataStore private constructor(
             rootDirectory.createOrOpen(transaction, listOf("__updates__", "v1", "hlc_max")).awaitResult().pack()
         }
         clockWatermarks = FoundationDBClockWatermarks(storageFormatPrefix, clockPrefix)
-        val storedNames = runTransaction { transaction ->
-            transaction.readStoredModelNames(metadataPrefix).also { names ->
-                clockWatermarks.requireLayout(transaction, hasStoredModels = names.isNotEmpty())
-            }
+        val storedNames = clockWatermarks.openLayout(tc, metadataPrefix) { transaction, name ->
+            rootDirectory.open(transaction, listOf(name, "meta")).awaitResult().pack()
         }
         val missingNames = missingModelNameMappings(storedNames, configuredNames)
         openStartupTableDirectories(configuredNames, storedNames)

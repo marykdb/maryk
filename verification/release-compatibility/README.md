@@ -19,6 +19,6 @@ node verification/release-compatibility/BrowserProbe.mjs "$work"
 
 The Remote probes check sorted unary and streaming openings, a duplicate-key ordered request, historical reads and a live insertion. The RocksDB and IndexedDB probes seed each engine with the exact released code, then kill the candidate process during a same-format schema upgrade after index rebuild work and before schema publication. A fresh candidate process resumes the upgrade. Another fresh process then verifies the live records and soft-delete metadata, exact retained revision sequence, historical values, order from both old and new indexes at current and historical revisions, and the persisted next allocation after the highest map entry was removed.
 
-The RocksDB probe also checks that version-only opening reports a required migration for a released store with a unique floating-point set, even when the application schema version is unchanged. The FoundationDB probe checks that opening a real 0.14.0 store fails with the unsupported clock layout error.
+The RocksDB and FoundationDB probes also check that version-only opening reports a required migration for a released store with a unique floating-point set, even when the application schema version is unchanged. The FoundationDB probe migrates the clock of the released store during opening and checks that data remains readable after reopening.
 
 The runners keep data and diagnostic files under the supplied temporary directory. The interruption case uses Unix process signals. It covers a single schema upgrade and interruption point.

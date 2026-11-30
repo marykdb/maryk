@@ -1,10 +1,13 @@
 package maryk.sql
 
 import maryk.core.properties.IsPropertyContext
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.IsUsableInMapValue
 import maryk.core.properties.definitions.MapDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.types.Decimal
+import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.requests.add
 import maryk.test.models.TestMarykModel
 import maryk.datastore.shared.IsDataStore
@@ -22,6 +25,11 @@ import kotlin.test.assertTrue
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import maryk.core.query.responses.AtomicStatus
+
+private object UpsertFieldModel : RootDataModel<UpsertFieldModel>(keyDefinition = { UpsertFieldModel.id.ref() }) {
+    val id by number(1u, UInt64, final = true)
+    val excluded by number(2u, UInt64)
+}
 
 class SqlMaturityTest {
     @Test
@@ -73,6 +81,103 @@ class SqlMaturityTest {
             assertEquals(1, sql.query("SELECT encoding FROM information_schema.indexes WHERE is_primary").rows.size)
             assertFailsWith<SqlException> { sql.execute("INSERT INTO SqlTestModel (id) VALUES (9) ON CONFLICT (category) DO NOTHING") }
             assertEquals(2, sql.query("SELECT id FROM SqlTestModel").rows.size)
+        } finally { store.close() }
+    }
+
+    @Test
+    fun preparedUpsertUsesTheSameTargetAndExcludedFieldsAsDirectExecution() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
+            sql.execute("INSERT INTO SqlTestModel (id, amount, category) VALUES (1, 3, 'stored'), (2, 3, 'stored')")
+            val statement = """
+                INSERT INTO SqlTestModel (id, amount, category) VALUES (?, 7, 'incoming')
+                ON CONFLICT (id) DO UPDATE SET amount = amount + excluded.amount,
+                    category = SqlTestModel.category, note = ?
+                RETURNING amount, category, note
+            """.trimIndent()
+            val note = SqlValue.Text("updated")
+            val direct = sql.execute(statement, listOf(SqlValue.UInt64(1u), note))
+            val prepared = sql.prepareMutation(statement)
+            assertEquals(listOf(SqlType.UINT64, SqlType.TEXT), prepared.parameters.map { it.type })
+            val result = prepared.execute(listOf(SqlValue.UInt64(2u), note))
+            val expected = listOf(SqlValue.Exact(Decimal.parse("10.00")), SqlValue.Text("stored"), note)
+            assertEquals(expected, direct.returning.single().rows.single().values)
+            assertEquals(expected, result.returning.single().rows.single().values)
+            assertEquals(listOf(expected, expected),
+                sql.query("SELECT amount, category, note FROM SqlTestModel ORDER BY id").rows.map { it.values })
+            assertEquals(SqlErrorCode.BINDING, assertFailsWith<SqlException> {
+                sql.prepare("SELECT amount FROM SqlTestModel a CROSS JOIN SqlTestModel b")
+            }.code)
+        } finally { store.close() }
+    }
+
+    @Test
+    fun upsertDistinguishesTheExcludedQualifierFromAStoredFieldNamedExcluded() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to UpsertFieldModel))
+        try {
+            val sql = MarykSql.create(store)
+            sql.execute("INSERT INTO UpsertFieldModel (id, excluded) VALUES (1, 3), (2, 3)")
+            val statement = """
+                INSERT INTO UpsertFieldModel (id, excluded) VALUES (?, 7)
+                ON CONFLICT (id) DO UPDATE SET excluded = excluded + excluded.excluded RETURNING excluded
+            """.trimIndent()
+            val direct = sql.execute(statement, listOf(SqlValue.UInt64(1u)))
+            val prepared = sql.prepareMutation(statement).execute(listOf(SqlValue.UInt64(2u)))
+            assertEquals(SqlValue.UInt64(10u), direct.returning.single().rows.single()[0])
+            assertEquals(SqlValue.UInt64(10u), prepared.returning.single().rows.single()[0])
+        } finally { store.close() }
+    }
+
+    @Test
+    fun upsertBindsConflictAssignmentsBeforeAnyWrite() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            sql.execute("INSERT INTO SqlTestModel (id, amount) VALUES (1, 3)")
+            val invalidAssignments = listOf(
+                "unknownColumn = 7" to SqlErrorCode.BINDING,
+                "amount = unknownColumn" to SqlErrorCode.BINDING,
+                "amount = excluded.unknownColumn" to SqlErrorCode.BINDING,
+                "amount = TRUE + excluded.amount" to SqlErrorCode.BINDING,
+                "amount = TRUE" to SqlErrorCode.TYPE,
+            )
+            for (id in listOf(1, 2)) {
+                for ((assignment, code) in invalidAssignments) {
+                    val statement = "INSERT INTO SqlTestModel (id, amount) VALUES ($id, 7) ON CONFLICT (id) DO UPDATE SET $assignment"
+                    assertEquals(code, assertFailsWith<SqlException> { sql.prepareMutation(statement) }.code)
+                    assertEquals(code, assertFailsWith<SqlException> { sql.execute(statement) }.code)
+                    val scoped = sql.transaction { tx ->
+                        assertEquals(code, assertFailsWith<SqlException> { tx.execute(statement) }.code)
+                    }
+                    assertEquals(TransactionStatus.Committed, scoped.commit.status)
+                }
+            }
+            val parameterized = "INSERT INTO SqlTestModel (id, amount) VALUES (2, 7) ON CONFLICT (id) DO UPDATE SET amount = ?"
+            val wrongType = listOf(SqlValue.Text("not numeric"))
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> { sql.execute(parameterized, wrongType) }.code)
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> { sql.prepareMutation(parameterized).execute(wrongType) }.code)
+            assertEquals(SqlValue.Exact(Decimal.parse("3.00")), sql.query("SELECT amount FROM SqlTestModel WHERE id = 1").rows.single()[0])
+            assertTrue(sql.query("SELECT id FROM SqlTestModel WHERE id = 2").rows.isEmpty())
+        } finally { store.close() }
+    }
+
+    @Test
+    fun upsertOnlyEvaluatesConflictAssignmentsWhenAConflictOccurs() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val statement = "INSERT INTO SqlTestModel (id, amount) VALUES (?, 7) ON CONFLICT (id) DO UPDATE SET amount = excluded.amount / 0"
+            val prepared = sql.prepareMutation(statement)
+            val directParameters = listOf(SqlValue.UInt64(1u))
+            val preparedParameters = listOf(SqlValue.UInt64(2u))
+            assertEquals(1, sql.execute(statement, directParameters).affectedRows)
+            assertEquals(1, prepared.execute(preparedParameters).affectedRows)
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> { sql.execute(statement, directParameters) }.code)
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> { prepared.execute(preparedParameters) }.code)
+            for (parameters in listOf(directParameters, preparedParameters)) {
+                assertEquals(SqlValue.Exact(Decimal.parse("7.00")), sql.query("SELECT amount FROM SqlTestModel WHERE id = ?", parameters).rows.single()[0])
+            }
         } finally { store.close() }
     }
 

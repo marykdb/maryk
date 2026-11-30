@@ -17,6 +17,8 @@ internal data class SqlToken(
 ) {
     fun isKeyword(keyword: String): Boolean =
         kind == SqlTokenKind.IDENTIFIER && text.equalsAsciiIgnoreCase(keyword)
+
+    fun isSymbol(symbol: String): Boolean = kind == SqlTokenKind.SYMBOL && text == symbol
 }
 
 internal const val DEFAULT_MAX_SQL_TOKENS = 16_384

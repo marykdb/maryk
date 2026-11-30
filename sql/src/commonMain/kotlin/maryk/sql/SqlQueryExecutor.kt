@@ -5,7 +5,9 @@ import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
 import maryk.core.properties.types.Key
+import maryk.core.query.orders.IsOrder
 import maryk.core.query.orders.Order
+import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.descending
 import maryk.core.properties.definitions.NumberDefinition
@@ -13,10 +15,15 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.types.Bytes
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.captureSnapshotVersion
+import maryk.datastore.shared.currentTransaction
+import maryk.datastore.shared.orderToScanType
 import maryk.sql.syntax.LiteralKind
 import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlJoinType
@@ -77,6 +84,15 @@ internal class SqlRuntime(
         expressions.forEach(::visit)
         plan.sources.mapNotNull { it.unnest }.forEach(::visit)
         return needed.toList()
+    }
+
+    private suspend fun <DM : IsRootDataModel, RP : ValuesResponse<DM>> fetch(request: IsFetchRequest<DM, RP>): RP {
+        val store = sql.dataStore
+        if (readOptions.consistency != SqlConsistency.Current) {
+            if (store is SqlTransactionStore) return store.executeCommittedRead(request)
+            currentTransaction(store)?.let { return it.executeCommittedRead(request) }
+        }
+        return store.execute(request)
     }
 
     private suspend fun snapshot() {
@@ -365,7 +381,7 @@ internal class SqlRuntime(
                     budget.checkpoint()
                     snapshot()
                     budget.request()
-                    val page = sql.dataStore.execute(table.model.get(*batch.toTypedArray(), select = select, where = where, toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted))
+                    val page = fetch(table.model.get(*batch.toTypedArray(), select = select, where = where, toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted))
                     budget.fetched(page.values.size)
                     budget.accessed("${table.schema}.${table.name}", SqlAccessPath.GET, null, page.values.size)
                     for (record in page.values) {
@@ -377,14 +393,16 @@ internal class SqlRuntime(
             } finally { memory.close() }
         }
         val order = nativeSqlOrder(plan, readOptions.filterSoftDeleted)
-        if (!sql.options.allowTableScan && where == null && order?.propertyReference == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This query requires a table scan; enable SqlOptions.allowTableScan with appropriate budgets")
+        if (!sql.options.allowTableScan && where == null && (order == null || order is Order && order.propertyReference == null)) {
+            throw SqlException(SqlErrorCode.UNSUPPORTED, "This query requires a table scan; enable SqlOptions.allowTableScan with appropriate budgets")
+        }
         var cursor: ScanCursor? = null
         do {
             budget.checkpoint()
             snapshot()
             budget.request()
             val page = try {
-                sql.dataStore.execute(table.model.scan(select = select, where = where, order = order, limit = sql.options.pageSize.toUInt(), cursor = cursor,
+                fetch(table.model.scan(select = select, where = where, order = order, limit = sql.options.pageSize.toUInt(), cursor = cursor,
                     toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted, allowTableScan = sql.options.allowTableScan))
             } catch (error: StorageException) {
                 if (!sql.options.allowTableScan && error.message?.contains("minimum key scan bytes") == true) throw SqlException(SqlErrorCode.UNSUPPORTED, "No fitting indexed/key access path; table scans are disabled", cause = error)
@@ -669,11 +687,13 @@ internal fun compareOrderValues(left: List<SqlValue>, right: List<SqlValue>, ord
 
 
 /** Only byte-compatible, complete access paths can replace SQL ordering. */
-internal fun nativeSqlOrder(plan: BoundQuery, filterSoftDeleted: Boolean = true): Order? {
+internal fun nativeSqlOrder(plan: BoundQuery, filterSoftDeleted: Boolean = true): IsOrder? {
     if (plan.query.select.any { containsWindow(it.expression) } || plan.aggregate || plan.query.distinct || plan.joins.isNotEmpty() || plan.sources.size != 1 || plan.sources.single().table == null) return null
     val order = plan.query.orderBy.singleOrNull() ?: return null
     val column = (order.expression as? SqlExpr.Column)?.let { plan.references[it] } ?: return null
-    if (nativeAccess(plan, plan.sources.single()).keyExpressions != null) return null
+    val source = plan.sources.single()
+    val access = nativeAccess(plan, source)
+    if (access.keyExpressions != null) return null
     if (plan.query.select.any { !isSafeToReorder(it.expression) } || plan.query.where?.let { !isSafeToReorder(it) } == true) return null
     if (column.isKey) return if (order.ascending) Order.ascending else Order.descending
     if (!filterSoftDeleted) return null
@@ -689,6 +709,19 @@ internal fun nativeSqlOrder(plan: BoundQuery, filterSoftDeleted: Boolean = true)
     if (plan.query.where?.let(::excludesNull) != true) return null
     val reference = column.reference ?: return null
     val indexable = reference as? IsIndexable ?: return null
-    if (plan.sources.single().table!!.model.Meta.indexes.orEmpty().none { it.referenceStorageByteArray == indexable.referenceStorageByteArray }) return null
-    return if (order.ascending) reference.ascending() else reference.descending()
+    val model = source.table!!.model
+    val scalarIndex = indexable.referenceStorageByteArray
+    if (model.Meta.indexes.orEmpty().none { it.referenceStorageByteArray == scalarIndex }) return null
+    val nativeOrder = if (order.ascending) reference.ascending() else reference.descending()
+    fun resolvesScalarIndex(candidate: IsOrder): Boolean {
+        val resolved = model.orderToScanType(candidate, emptyList()) as? IndexScan ?: return false
+        return resolved.index.referenceStorageByteArray == scalarIndex && resolved.direction == nativeOrder.direction
+    }
+    if (resolvesScalarIndex(nativeOrder)) return nativeOrder
+
+    // A key tie-break skips compound indexes whose remaining components are unbound.
+    // Pushed equality can bind those components depending on runtime parameter values.
+    if (access.filters.any { it.operator == "=" }) return null
+    val keyOrder = if (order.ascending) Order.ascending else Order.descending
+    return Orders(nativeOrder, keyOrder).takeIf(::resolvesScalarIndex)
 }

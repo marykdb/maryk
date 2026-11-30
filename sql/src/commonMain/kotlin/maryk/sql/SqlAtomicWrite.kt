@@ -127,7 +127,18 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
     private val members = mutableListOf<IsStoreRequest<*, *>>()
     private val returningRows = mutableListOf<AtomicReturningRow>()
 
-    suspend fun prepare(changeSetId: String, statements: List<SqlWriteStatement>, transactional: Boolean = false, syntax: List<SqlMutation>? = null): PreparedSqlAtomicWrite {
+    suspend fun prepareAtomic(changeSetId: String, statements: List<SqlWriteStatement>): PreparedSqlAtomicWrite =
+        prepare(changeSetId, statements, transactional = false)
+
+    suspend fun prepareTransaction(changeSetId: String, statement: String, ownedParameters: List<SqlValue>, syntax: SqlMutation?): PreparedSqlAtomicWrite =
+        prepare(changeSetId, listOf(SqlWriteStatement(statement, ownedParameters)), transactional = true, syntax = syntax)
+
+    private suspend fun prepare(
+        changeSetId: String,
+        statements: List<SqlWriteStatement>,
+        transactional: Boolean,
+        syntax: SqlMutation? = null,
+    ): PreparedSqlAtomicWrite {
         if ((sql.dataStore as? SqlTransactionStore)?.readOnly == true || currentTransaction(sql.dataStore)?.readOnly == true) {
             throw SqlException(SqlErrorCode.EXECUTION_STATE, "Read-only transactions cannot execute SQL mutations")
         }
@@ -135,9 +146,11 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         if (changeSetId.isBlank() || changeSetId.length > 128) throw SqlException(SqlErrorCode.PARAMETER, "changeSetId must contain 1 to 128 characters")
         if (statements.isEmpty()) throw SqlException(SqlErrorCode.PARAMETER, "Atomic SQL requires at least one statement")
         if (statements.size > MAX_ATOMIC_OPERATIONS.toInt()) budget.exceeded("statements", MAX_ATOMIC_OPERATIONS.toLong(), statements.size.toLong())
+        // Transactional callers already own the single statement's parameters.
+        val submitted = if (transactional) statements else statements.map { it.copy(parameters = snapshotSqlParameters(it.parameters)) }
         return withTimeoutOrNull(sql.options.maxExecutionMillis) {
-            val parsed = statements.mapIndexed { index, statement ->
-                val mutation = syntax?.get(index) ?: try { SqlParser(statement.statement).parseMutation() }
+            val parsed = submitted.map { statement ->
+                val mutation = syntax ?: try { SqlParser(statement.statement).parseMutation() }
                 catch (error: SqlParseException) { throw error.toSqlException() }
                 writer.validateExpressions(mutation)
                 if (!transactional && mutation.conflict != null) throw SqlException(SqlErrorCode.UNSUPPORTED, "ON CONFLICT requires serializable SQL execution")
@@ -149,8 +162,13 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                 budget.checkpoint()
                 val table = writer.table(mutation.table)
                 val projection = bindReturning(table, mutation)
-                if (mutation.kind == SqlMutationKind.INSERT) insert(index, table, mutation, statements[index].parameters, projection)
-                else mutate(index, table, mutation, statements[index].parameters, projection)
+                val parameters = submitted[index].parameters
+                if (mutation.kind == SqlMutationKind.INSERT) {
+                    // Prepared mutations have already checked both branches and their parameters.
+                    val conflict = if (syntax == null) writer.bindConflictAssignments(table, mutation) else null
+                    val bound = conflict?.let { PreparedSqlQuery(sql, it).bindParameters(parameters) } ?: parameters
+                    insert(index, table, mutation, bound, projection)
+                } else mutate(index, table, mutation, parameters, projection)
                 projection
             }
             budget.checkpoint()
@@ -216,14 +234,12 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                     if (match.size > 1) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
                     if (match.isNotEmpty()) {
                         if (conflict.assignments.isEmpty()) continue
-                        val excludedColumns = table.bindings.filter { it.column.type != SqlType.ANY }
+                        val excludedColumns = table.excludedColumns
                         val excludedValues = excludedColumns.map { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
                         val boundValues = parameters + excludedValues + match.single().single()
                         val assignments = conflict.assignments.map { (name, expression) -> name to expression.mapColumns { column ->
-                            if (column.path.first().normalized != "excluded") column else {
-                                val path = column.path.drop(1).joinToString(".") { it.text }
-                                val input = excludedColumns.indexOfFirst { it.column.name == path || asciiLower(it.column.name) == asciiLower(path) && column.path.drop(1).none { it.quoted } }
-                                if (input < 0) throw SqlException(SqlErrorCode.BINDING, "Unknown excluded column '$path'", column.position)
+                            if (!column.isExcludedField) column else {
+                                val input = column.excludedColumnIndex(excludedColumns)
                                 SqlExpr.Parameter(parameters.size + input, column.position)
                             }
                         } }

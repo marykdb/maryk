@@ -615,7 +615,7 @@ internal class SqlParser(
         val depth = maxOf(arguments.maxOfOrNull { it.depth } ?: 0, filter?.depth ?: 0) + 1
         val call = SqlExpr.Call(name, arguments.map { it.expression }, distinct, filter?.expression, position)
         if (!matchKeyword("OVER")) node(call, depth) else {
-            if (current.text != "(") {
+            if (!current.isSymbol("(")) {
                 node(SqlExpr.Window(call, emptyList(), emptyList(), position = position, windowName = parseName("window name")), depth + 1)
             } else {
                 val spec = parseWindowSpec()
@@ -767,7 +767,7 @@ internal class SqlParser(
     }
 
     private inline fun <T> parseCommaSeparated(description: String, parseItem: () -> T): List<T> {
-        if (current.kind == SqlTokenKind.EOF || current.text == ";") {
+        if (current.kind == SqlTokenKind.EOF || current.isSymbol(";")) {
             fail("Expected $description", current.position)
         }
         val values = mutableListOf(parseItem())
@@ -783,7 +783,7 @@ internal class SqlParser(
 
     private fun isQueryStart(): Boolean {
         var offset = 0
-        while (peek(offset).kind == SqlTokenKind.SYMBOL && peek(offset).text == "(") offset++
+        while (peek(offset).isSymbol("(")) offset++
         if (!peek(offset).let { it.isKeyword("SELECT") || it.isKeyword("VALUES") || it.isKeyword("WITH") }) return false
         if (offset == 0) return true
         // A scalar expression can itself start with a parenthesized subquery, for example
@@ -796,7 +796,7 @@ internal class SqlParser(
             if (token.kind == SqlTokenKind.SYMBOL) when (token.text) { "(" -> depth++; ")" -> depth-- }
         } while (depth > 0)
         val next = peek(index)
-        return next.kind == SqlTokenKind.EOF || next.text in setOf(")", ";") ||
+        return next.kind == SqlTokenKind.EOF || next.isSymbol(")") || next.isSymbol(";") ||
             listOf("UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH").any(next::isKeyword)
     }
 
@@ -805,7 +805,7 @@ internal class SqlParser(
     }
 
     private fun matchSymbol(symbol: String): Boolean {
-        if (current.kind != SqlTokenKind.SYMBOL || current.text != symbol) return false
+        if (!current.isSymbol(symbol)) return false
         advance()
         return true
     }

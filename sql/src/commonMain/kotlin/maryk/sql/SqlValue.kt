@@ -5,6 +5,7 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Decimal
+import maryk.sql.syntax.DEFAULT_MAX_SQL_PARAMETERS
 
 /** Portable result/parameter types. Exact integers never pass through Double. */
 enum class SqlType { NULL, BOOLEAN, INT64, UINT64, DECIMAL, FLOAT64, TEXT, BINARY, DATE, TIME, TIMESTAMP, KEY, ENUM, ANY, COLLECTION }
@@ -110,3 +111,11 @@ class SqlRow internal constructor(val columns: List<SqlColumn>, values: List<Sql
 
 enum class SqlCollectionKind { LIST, SET, MAP }
 data class SqlCollectionEntry(val key: SqlValue = SqlValue.Null, val value: SqlValue, val fields: Map<String, SqlValue> = emptyMap())
+
+internal fun snapshotSqlParameters(parameters: List<SqlValue>): List<SqlValue> {
+    val size = parameters.size
+    if (size > DEFAULT_MAX_SQL_PARAMETERS) {
+        throw SqlException(SqlErrorCode.PARAMETER, "Expected at most $DEFAULT_MAX_SQL_PARAMETERS parameters, received $size")
+    }
+    return parameters.toList()
+}

@@ -25,8 +25,46 @@ import maryk.sql.syntax.SqlMutation
 import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlName
 import maryk.sql.syntax.SqlQuery
+import maryk.sql.syntax.SqlSelect
+import maryk.sql.syntax.mapColumns
 
 internal data class SqlConflictTarget(val columns: List<CatalogColumn>, val primaryKey: Boolean)
+
+internal val SqlExpr.Column.isExcludedField: Boolean
+    get() = path.size > 1 && path.first().normalized == "excluded"
+
+internal val SqlTable.excludedColumns: List<CatalogColumn>
+    get() = bindings.filter { it.column.type != SqlType.ANY }
+
+internal fun SqlExpr.Column.excludedColumnIndex(columns: List<CatalogColumn>): Int {
+    val field = path.drop(1)
+    val index = columns.indexOfFirst { binding ->
+        if (field.size == 1) matches(field.single(), binding.column.name)
+        else binding.column.name.split('.').let { parts ->
+            parts.size == field.size && field.zip(parts).all { (name, part) -> matches(name, part) }
+        }
+    }
+    if (index < 0) throw SqlException(SqlErrorCode.BINDING, "Unknown excluded column '${field.joinToString(".") { it.text }}'", position)
+    return index
+}
+
+internal fun BindingState.bindWriteParameters(values: List<Pair<CatalogColumn, SqlExpr>>) {
+    for ((column, expression) in values) if (expression is SqlExpr.Parameter) {
+        val previous = parameterTypes.put(expression.index, column.column.type)
+        if (previous != null && previous != column.column.type) throw SqlException(SqlErrorCode.PARAMETER, "Parameter has conflicting write types", expression.position)
+        if (column.domain != null) parameterDomains[expression.index] = column
+    }
+}
+
+private fun CatalogColumn.requireWriteType(source: SqlType, position: Int? = null) {
+    val target = column.type
+    if (source == target) return
+    val exactNumbers = target.isNumeric && source.isNumeric && target != SqlType.FLOAT64 && source != SqlType.FLOAT64
+    val domainText = source == SqlType.TEXT && (target == SqlType.KEY || target == SqlType.ENUM)
+    if (!exactNumbers && !domainText) {
+        throw SqlException(SqlErrorCode.TYPE, "Column '${column.name}' expects $target, found $source; use CAST explicitly", position)
+    }
+}
 
 /** Bounded mutations share the query parser, evaluator, and one budget across reads and writes. */
 internal class SqlWriter(private val sql: MarykSql) {
@@ -76,6 +114,35 @@ internal class SqlWriter(private val sql: MarykSql) {
         return SqlConflictTarget(if (keyTarget) listOf(table.bindings.single { it.isKey }) else bindings, keyTarget)
     }
 
+    internal fun bindConflictAssignments(table: SqlTable, mutation: SqlMutation, state: BindingState? = null): BoundQuery? {
+        val assignments = mutation.conflict?.assignments?.takeIf { it.isNotEmpty() } ?: return null
+        val assignmentColumns = columns(table, assignments.map { it.first })
+        val bindingState = state ?: BindingState()
+        bindingState.bindWriteParameters(assignmentColumns.zip(assignments.map { it.second }))
+        val source = mutationSource(table, mutation)
+        val qualifier = source.alias ?: source.name.last()
+        val excludedColumns = table.excludedColumns
+        // The two row images share a schema during binding. The update path supplies their distinct values.
+        val selections = assignments.map { (_, expression) ->
+            SqlSelect(expression.mapColumns { column ->
+                if (column.isExcludedField) {
+                    val binding = excludedColumns[column.excludedColumnIndex(excludedColumns)]
+                    column.copy(path = listOf(qualifier, SqlName(binding.column.name, true)))
+                } else column
+            }, null)
+        }
+        val query = SqlQuery(selections, source, null, emptyList(), null, emptyList(), null, null, false, mutation.parameterCount)
+        val plan = SqlBinder(sql.catalog, sql.options, bindingState).bind(query)
+        if (plan.columns.size != assignmentColumns.size) throw SqlException(SqlErrorCode.UNSUPPORTED, "Mutation assignments require scalar expressions")
+        for ((index, column) in assignmentColumns.withIndex()) {
+            val sourceType = plan.columns[index].type
+            if (sourceType != SqlType.ANY && sourceType != SqlType.NULL) {
+                column.requireWriteType(sourceType, assignments[index].second.position)
+            }
+        }
+        return plan
+    }
+
     internal fun mutationSource(table: SqlTable, mutation: SqlMutation, joined: Boolean = true): SqlTableSource {
         val other = mutation.joinedSource.takeIf { joined }
         return SqlTableSource(listOf(if (mutation.table.size == 2) mutation.table.first() else SqlName(table.schema, true), mutation.table.last()), mutation.alias,
@@ -83,8 +150,8 @@ internal class SqlWriter(private val sql: MarykSql) {
     }
 
     internal fun validateExpressions(mutation: SqlMutation) {
-        fun excludedVersion(expression: SqlExpr): Boolean = expression is SqlExpr.Column && expression.path.size == 2 &&
-            expression.path.first().normalized == "excluded" && expression.path.last().normalized == "__version" || children(expression).any(::excludedVersion)
+        fun excludedVersion(expression: SqlExpr): Boolean = expression is SqlExpr.Column && expression.isExcludedField &&
+            expression.path.size == 2 && expression.path.last().normalized == "__version" || children(expression).any(::excludedVersion)
         if (mutation.conflict?.assignments?.any { excludedVersion(it.second) } == true) {
             throw SqlException(SqlErrorCode.UNSUPPORTED, "excluded.__version is unavailable because the incoming row has no committed version")
         }
@@ -99,14 +166,12 @@ internal class SqlWriter(private val sql: MarykSql) {
             if (column.wrapper?.definition?.required == true) throw SqlException(SqlErrorCode.TYPE, "Column '${column.column.name}' is required")
             return null
         }
-        if (column.column.type == SqlType.KEY) return Key<IsRootDataModel>((domainValue(value, column, SqlErrorCode.TYPE) as SqlValue.Key).value.bytes)
-        if (column.column.type == SqlType.ENUM) return (domainValue(value, column, SqlErrorCode.TYPE) as SqlValue.Enum).let { enum ->
-            (column.wrapper!!.definition as EnumDefinition<*>).enum.resolve(enum.name)
-                ?: throw SqlException(SqlErrorCode.TYPE, "Unknown enum value '${enum.name}'")
-        }
+        column.requireWriteType(value.type)
         val type = column.column.type
-        if (value.type != type && !(type.isNumeric && value.type.isNumeric && type != SqlType.FLOAT64 && value.type != SqlType.FLOAT64)) {
-            throw SqlException(SqlErrorCode.TYPE, "Column '${column.column.name}' expects $type, found ${value.type}; use CAST explicitly")
+        if (type == SqlType.KEY) return Key<IsRootDataModel>((domainValue(value, column, SqlErrorCode.TYPE) as SqlValue.Key).value.bytes)
+        if (type == SqlType.ENUM) return (domainValue(value, column, SqlErrorCode.TYPE) as SqlValue.Enum).let { enum ->
+            (column.wrapper!!.definition as EnumDefinition<*>).enum.resolve(enum.index)
+                ?: throw SqlException(SqlErrorCode.TYPE, "Unknown enum value '${enum.name}'")
         }
         @Suppress("UNCHECKED_CAST")
         val definition = column.wrapper!!.definition as IsValueDefinition<Any, IsPropertyContext>

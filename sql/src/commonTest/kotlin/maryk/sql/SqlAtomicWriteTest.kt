@@ -5,6 +5,7 @@ import maryk.core.models.DataModel
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
 import kotlin.test.Test
@@ -125,6 +126,29 @@ class SqlAtomicWriteTest {
             assertEquals(first.response, again.response)
             assertEquals(rows.map { it.values }, again.returning.single().rows.map { it.values })
             assertEquals(SqlValue.Int64(2), sql.query("SELECT COUNT(*) FROM generated").rows.single()[0])
+        }
+    }
+
+    @Test
+    fun committedHistoryReadsPreserveGeneratedKeysAndDurableReceipts() = sqlTest {
+        val model = AtomicSqlGeneratedKeyModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        try {
+            val sql = MarykSql.create(store, SqlCatalog(listOf(SqlTable("generated", model))), SqlOptions(allowTableScan = true))
+            val tx = sql.beginTransaction()
+            val first = tx.execute("INSERT INTO generated (value) VALUES ('first') RETURNING __key").returning.single().rows.single()[0]
+            val snapshot = tx.query("SELECT COUNT(*) FROM generated", readOptions = SqlReadOptions(SqlConsistency.Snapshot))
+            assertEquals(SqlValue.Int64(0), snapshot.rows.single()[0])
+            val second = tx.execute("INSERT INTO generated (value) VALUES ('second') RETURNING __key").returning.single().rows.single()[0]
+            val ordered = "SELECT __key FROM generated ORDER BY value"
+            assertEquals(listOf(first, second), tx.query(ordered).rows.map { it[0] })
+            val receipt = tx.commit()
+            assertEquals(TransactionStatus.Committed, receipt.status)
+            assertEquals(2, receipt.responses.size)
+            assertEquals(receipt, tx.commit())
+            assertEquals(listOf(first, second), sql.query(ordered).rows.map { it[0] })
+        } finally {
+            store.close()
         }
     }
 

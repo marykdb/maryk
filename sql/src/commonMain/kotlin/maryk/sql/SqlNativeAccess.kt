@@ -37,14 +37,13 @@ internal fun domainValue(value: SqlValue, column: CatalogColumn, code: SqlErrorC
                 key
             }
             SqlType.ENUM -> {
-                val definition = column.wrapper?.definition as? EnumDefinition<*> ?: throw SqlException(code, "Enum definition is unavailable")
+                val definition = column.enumDefinition ?: throw SqlException(code, "Enum definition is unavailable")
                 when (value) {
                     is SqlValue.Text -> definition.enum.resolve(value.value)?.let { SqlValue.Enum(column.domain!!, it.index, it.name) }
                         ?: throw SqlException(code, "Unknown enum value '${value.value}'")
                     is SqlValue.Enum -> {
                         if (value.domain != column.domain) throw SqlException(code, "Enum belongs to a different definition")
-                        val canonical = definition.enum.resolve(value.name)
-                        if (canonical == null || canonical.index != value.index) throw SqlException(code, "Enum name and index do not match its definition")
+                        if (!definition.matchesSqlEnum(value)) throw SqlException(code, "Enum name and index do not match its definition")
                         value
                     }
                     else -> throw SqlException(code, "Expected a typed enum or enum text")
@@ -58,6 +57,16 @@ internal fun domainValue(value: SqlValue, column: CatalogColumn, code: SqlErrorC
     } catch (error: ParseException) {
         throw SqlException(code, "Invalid ${column.column.type} comparison value", cause = error)
     }
+}
+
+private fun EnumDefinition<*>.matchesSqlEnum(value: SqlValue.Enum): Boolean {
+    val canonical = enum.resolve(value.index) ?: return false
+    if (canonical.name == value.name || enum.resolve(value.name)?.index == value.index) return true
+
+    // Forward-compatible text may carry the original name of a case absent from
+    // this schema. Match that name using its explicit transport index.
+    return enum.cases().none { it.index == value.index } &&
+        enum.resolve("${value.name}(${value.index})")?.index == value.index
 }
 
 internal data class NativeAccess(val keyExpressions: List<SqlExpr>?, val filters: List<NativePredicate>)
@@ -162,7 +171,7 @@ internal suspend fun NativeAccess.filter(table: SqlTable, evaluator: SqlEvaluato
         val native = try {
             when (value) {
                 is SqlValue.Key -> Key<IsRootDataModel>(value.value.bytes)
-                is SqlValue.Enum -> (predicate.column.wrapper.definition as EnumDefinition<*>).enum.resolve(value.name)
+                is SqlValue.Enum -> (predicate.column.wrapper.definition as EnumDefinition<*>).enum.resolve(value.index)
                 else -> definition.fromString(value.display())
             }
         } catch (_: IllegalArgumentException) { null } catch (_: ParseException) { null } ?: continue

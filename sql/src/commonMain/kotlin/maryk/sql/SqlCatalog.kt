@@ -83,6 +83,7 @@ internal data class CatalogColumn(
     val isKey: Boolean = false,
     val isVersion: Boolean = false,
     val collectionElementColumns: List<CatalogColumn>? = null,
+    val enumDefinition: EnumDefinition<*>? = wrapper?.definition as? EnumDefinition<*>,
 ) {
     val isSystem: Boolean get() = isKey || isVersion
 

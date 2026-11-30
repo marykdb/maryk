@@ -38,7 +38,6 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.shared.IsDataStore
-import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.shared.executeTransaction
@@ -57,6 +56,7 @@ import maryk.sql.SqlTable
 import maryk.sql.SqlValue
 import maryk.sql.SqlWriteStatement
 import maryk.sql.beginTransaction
+import maryk.sql.transaction
 import maryk.sql.session
 import maryk.sql.prepareMutation
 import maryk.sql.supportsAtomicWrites
@@ -185,12 +185,17 @@ suspend fun assertSqlConformance(store: IsDataStore) {
     assertTrue(zero.rows.toList().isEmpty())
     assertEquals(0, zero.awaitCompletion().storeRequests)
 
-    if (store is SnapshotVersionProvider) {
+    if (store.supportsSnapshotVersion) {
         val snapshot = sql.prepare("SELECT COUNT(*) FROM items").execute(options = SqlReadOptions(SqlConsistency.Snapshot))
         assertEquals(SqlValue.Int64(7), snapshot.rows.toList().single()[0])
         assertTrue(snapshot.awaitCompletion().snapshotVersion != null)
         val atFirst = sql.query("SELECT id FROM items ORDER BY id", readOptions = SqlReadOptions(SqlConsistency.AtVersion(added.first().version)))
         assertEquals(listOf(1uL), atFirst.rows.map { (it[0] as SqlValue.UInt64).value })
+    } else {
+        val failure = assertFailsWith<SqlException> {
+            sql.query("SELECT id FROM items", readOptions = SqlReadOptions(SqlConsistency.Snapshot))
+        }
+        assertEquals(SqlErrorCode.CONSISTENCY, failure.code)
     }
 
     val emptyProjection = SqlConformanceItem.graph { emptyList() }
@@ -315,6 +320,7 @@ private suspend fun assertSqlTransactionConformance(store: IsDataStore, sql: Mar
     }
     assertEquals(SqlValue.Text("staged-history"), historical.query("SELECT category FROM items WHERE id = 301").rows.single()[0])
     historical.rollback()
+    if (store.supportsSnapshotVersion) assertSqlCommittedReads(store, sql, committedVersion)
 
     val session = sql.session()
     session.execute("/* transactional */ BEGIN")
@@ -459,4 +465,47 @@ private suspend fun assertSqlMaturityConformance(store: IsDataStore) {
     assertEquals(listOf(SqlValue.UInt64(1uL)), sql.query("SELECT id FROM SqlConformanceStructured").rows.map { it[0] })
 
     readonly.rollback()
+}
+
+/** Retained reads observe committed rows even after a staged hard delete removes their private history. */
+private suspend fun assertSqlCommittedReads(store: IsDataStore, sql: MarykSql, committedVersion: ULong) {
+    val paged = MarykSql.create(store, sql.catalog, sql.options.copy(pageSize = 1))
+    val historical = SqlReadOptions(SqlConsistency.AtVersion(committedVersion))
+    val snapshot = SqlReadOptions(SqlConsistency.Snapshot)
+    val pointCount = "SELECT COUNT(*) FROM items WHERE __key = ?"
+    val key = listOf(SqlValue.Key(SqlConformanceItem.Meta.name, SqlConformanceItem.key(SqlConformanceItem.create { id with 301uL })))
+    val predicateCount = "SELECT COUNT(*) FROM items WHERE id >= 301 AND category = 'second'"
+    val ordered = "SELECT id FROM items WHERE id >= 301 AND category = 'second' ORDER BY id DESC LIMIT 1"
+    val tx = paged.beginTransaction()
+    val point = tx.savepoint()
+    try {
+        assertEquals(1, tx.execute("DELETE HARD FROM items WHERE id = 301").affectedRows)
+        assertEquals(SqlValue.Int64(0), tx.query(pointCount, key).rows.single()[0])
+        assertEquals(SqlValue.Int64(1), paged.query(pointCount, key, readOptions = historical).rows.single()[0])
+        assertEquals(SqlValue.Int64(1), tx.query(pointCount, key, readOptions = historical).rows.single()[0])
+        assertEquals(SqlValue.Int64(1), tx.query(pointCount, key, readOptions = snapshot).rows.single()[0])
+        assertEquals(SqlValue.Int64(2), tx.query(predicateCount, readOptions = snapshot).rows.single()[0])
+
+        tx.rollbackTo(point)
+        assertEquals(SqlValue.Int64(1), tx.query(pointCount, key).rows.single()[0])
+        assertEquals(SqlValue.Int64(1), tx.query(pointCount, key, readOptions = historical).rows.single()[0])
+
+        tx.execute("UPDATE items SET category = 'staged' WHERE id = 301")
+        tx.execute("INSERT INTO items (id, category) VALUES (305, 'second'), (306, 'second')")
+        assertEquals(SqlValue.Int64(3), tx.query(predicateCount).rows.single()[0])
+        assertEquals(SqlValue.Int64(2), tx.query(predicateCount, readOptions = snapshot).rows.single()[0])
+        assertEquals(SqlValue.UInt64(306u), tx.query(ordered).rows.single()[0])
+        assertEquals(SqlValue.UInt64(302u), tx.query(ordered, readOptions = snapshot).rows.single()[0])
+    } finally {
+        tx.rollback()
+    }
+
+    val scoped = paged.transaction { ambient ->
+        val savepoint = ambient.savepoint()
+        ambient.execute("DELETE HARD FROM items WHERE id = 301")
+        assertEquals(SqlValue.Int64(0), paged.query(pointCount, key).rows.single()[0])
+        assertEquals(SqlValue.Int64(1), paged.query(pointCount, key, readOptions = historical).rows.single()[0])
+        ambient.rollbackTo(savepoint)
+    }
+    assertEquals(TransactionStatus.Committed, scoped.commit.status)
 }

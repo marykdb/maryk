@@ -1,14 +1,31 @@
 package maryk.sql
 
 import kotlinx.coroutines.flow.toList
+import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.number
 import maryk.core.properties.types.Decimal
+import maryk.core.properties.types.numeric.SInt32
 import maryk.core.query.requests.add
 import maryk.datastore.memory.InMemoryDataStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+
+private object SqlOrderingModel : RootDataModel<SqlOrderingModel>(
+    indexes = {
+        listOf(
+            Multiple(SqlOrderingModel.rank.ref(), SqlOrderingModel.detail.ref()),
+            SqlOrderingModel.rank.ref(),
+            SqlOrderingModel.detail.ref(),
+        )
+    },
+) {
+    val rank by number(index = 1u, type = SInt32)
+    val detail by number(index = 2u, type = SInt32, required = false)
+}
 
 class SqlRelationalTest {
     private suspend fun withSql(options: SqlOptions = SqlOptions(allowTableScan = true, pageSize = 1), block: suspend (MarykSql) -> Unit) {
@@ -230,6 +247,37 @@ class SqlRelationalTest {
             }
         }
     } }
+
+    @Test fun sparseCompoundIndexCannotOverrideCompleteScalarOrder() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlOrderingModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = false, pageSize = 1))
+            sql.execute("INSERT INTO SqlOrderingModel (rank, detail) VALUES (2, 20)")
+            sql.execute("INSERT INTO SqlOrderingModel (rank) VALUES (1)")
+
+            for (ascending in listOf(true, false)) {
+                val direction = if (ascending) "ASC" else "DESC"
+                val expected = if (ascending) listOf(SqlValue.Int64(1), SqlValue.Int64(2)) else listOf(SqlValue.Int64(2), SqlValue.Int64(1))
+                val ranks = sql.prepare("SELECT rank FROM SqlOrderingModel WHERE rank IS NOT NULL ORDER BY rank $direction").execute()
+                assertEquals(expected, ranks.rows.toList().map { it[0] })
+                val access = ranks.awaitCompletion().accesses.single()
+                assertEquals(SqlAccessPath.INDEX_SCAN, access.path)
+                assertEquals(SqlOrderingModel.rank.ref().referenceStorageByteArray.toString(), access.index)
+            }
+
+            val details = sql.prepare("SELECT detail FROM SqlOrderingModel WHERE detail IS NOT NULL ORDER BY detail").execute()
+            assertEquals(listOf(SqlValue.Int64(20)), details.rows.toList().map { it[0] })
+            assertEquals(SqlAccessPath.INDEX_SCAN, details.awaitCompletion().accesses.single().path)
+
+            val pinned = sql.prepare("SELECT rank FROM SqlOrderingModel WHERE rank IS NOT NULL AND detail = ? ORDER BY rank")
+            assertTrue(pinned.explainPlan().operators.any { it.operation == "SORT" })
+            val filtered = pinned.execute(listOf(SqlValue.Int64(20)))
+            assertEquals(listOf(SqlValue.Int64(2)), filtered.rows.toList().map { it[0] })
+            assertEquals(SqlOrderingModel.detail.ref().referenceStorageByteArray.toString(), filtered.awaitCompletion().accesses.single().index)
+        } finally {
+            store.close()
+        }
+    }
 
     @Test fun ctesAreMaterializedOnceAndUnusedRelationsDoNotRead() = sqlTest { withSql { sql ->
         val execution = sql.prepare("WITH x AS (SELECT id FROM items), unused AS (SELECT id FROM items) SELECT COUNT(*) FROM x a CROSS JOIN x b").execute()

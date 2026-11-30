@@ -16,7 +16,8 @@ private fun elementColumn(name: String, definition: Any?, depth: Int): CatalogCo
     }
     return CatalogColumn(SqlColumn(name, if (collectionDefinition(definition)) SqlType.COLLECTION else scalarSqlType(definition)), emptyList(), null, domain,
         keyModel = (definition as? IsReferenceDefinition<*, *>)?.dataModel,
-        collectionElementColumns = if (collectionDefinition(definition)) collectionColumns(definition, depth + 1) else null)
+        collectionElementColumns = if (collectionDefinition(definition)) collectionColumns(definition, depth + 1) else null,
+        enumDefinition = definition as? EnumDefinition<*>)
 }
 
 private fun collectionDefinition(definition: Any?) = definition is IsListDefinition<*, *> || definition is IsSetDefinition<*, *> || definition is IsMapDefinition<*, *, *>

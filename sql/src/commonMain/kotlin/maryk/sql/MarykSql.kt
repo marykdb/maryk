@@ -109,17 +109,17 @@ class MarykSql private constructor(
     }
 
     /** Execute a bounded single-table INSERT, UPDATE, DELETE, UNDELETE, or DELETE HARD statement. */
-    suspend fun execute(statement: String, parameters: List<SqlValue> = emptyList()): SqlAtomicWriteResult = executePrepared(statement, parameters, null)
+    suspend fun execute(statement: String, parameters: List<SqlValue> = emptyList()): SqlAtomicWriteResult =
+        executeWithOwnedParameters(statement, snapshotSqlParameters(parameters))
 
-    internal suspend fun executePrepared(statement: String, parameters: List<SqlValue>, parsed: SqlMutation?): SqlAtomicWriteResult {
-        val syntax = parsed?.let(::listOf)
+    internal suspend fun executeWithOwnedParameters(statement: String, parameters: List<SqlValue>, parsed: SqlMutation? = null): SqlAtomicWriteResult {
         if (dataStore.transactionCapabilities == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This datastore does not support transactional SQL writes")
         val ambient = currentTransaction(dataStore)
         if (ambient != null) return SqlAtomicWriter(MarykSql.create(SqlTransactionStore(dataStore, ambient), catalog, options))
-            .prepare(ambient.id, listOf(SqlWriteStatement(statement, parameters)), transactional = true, syntax = syntax).execute()
-        if (dataStore is SqlTransactionStore) return SqlAtomicWriter(this).prepare("sql", listOf(SqlWriteStatement(statement, parameters)), transactional = true, syntax = syntax).execute()
+            .prepareTransaction(ambient.id, statement, parameters, parsed).execute()
+        if (dataStore is SqlTransactionStore) return SqlAtomicWriter(this).prepareTransaction("sql", statement, parameters, parsed).execute()
         val outcome = transaction { tx ->
-            val prepared = tx.prepare(statement, parameters, parsed)
+            val prepared = tx.prepareOwnedMutation(statement, parameters, parsed)
             prepared.execute()
             prepared
         }
@@ -129,7 +129,7 @@ class MarykSql private constructor(
 
     /** Prepare one bounded change set. Retain it for retries; planning may read current records. */
     suspend fun prepareAtomic(changeSetId: String, statements: List<SqlWriteStatement>): PreparedSqlAtomicWrite =
-        SqlAtomicWriter(this).prepare(changeSetId, statements)
+        SqlAtomicWriter(this).prepareAtomic(changeSetId, statements)
 
     suspend fun prepareAtomic(changeSetId: String, statement: String, parameters: List<SqlValue> = emptyList()): PreparedSqlAtomicWrite =
         prepareAtomic(changeSetId, listOf(SqlWriteStatement(statement, parameters)))
@@ -206,7 +206,7 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
                 throw SqlException(SqlErrorCode.PARAMETER, "Parameter ${metadata.index + 1} expects ${metadata.type}, found ${value.type}")
             }
         }
-        return converted.toList()
+        return converted
     }
 
     private fun execution(boundParameters: List<SqlValue>, options: SqlReadOptions): SqlExecution {

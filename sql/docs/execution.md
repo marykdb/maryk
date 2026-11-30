@@ -46,6 +46,8 @@ val execution = prepared.execute(
 
 Snapshot reads require `keepAllVersions` and a store that implements `SnapshotVersionProvider`. The execution captures one exclusive version boundary for all its reads. `AtVersion(version)` requires the same support and rejects versions at or above that boundary. Both modes select committed data from retained history.
 
+Inside a SQL transaction, `Current` sees staged writes. `Snapshot` and `AtVersion` read committed history under the transaction's opening revision. Historical reads count toward cumulative operation, read-key, and returned-row limits. Each submitted request and response has its own payload limit. Rolling back to a savepoint restores the cumulative allowance. Commit checks the opening revision again and reports durable mutation results.
+
 | Store | SQL execution platforms | Automatic snapshot provider |
 | --- | --- | --- |
 | Memory | All Memory targets | Yes, with retained versions |

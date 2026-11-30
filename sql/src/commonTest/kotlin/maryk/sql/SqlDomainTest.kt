@@ -1,10 +1,15 @@
 package maryk.sql
 
+import kotlinx.coroutines.flow.toList
 import kotlinx.datetime.LocalTime
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.properties.definitions.EnumDefinition
+import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.fixedBytes
+import maryk.core.properties.definitions.list
+import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.time
@@ -12,6 +17,7 @@ import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.properties.types.Bytes
 import maryk.core.query.requests.add
+import maryk.core.query.requests.get
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.test.models.Option
 import kotlin.test.Test
@@ -28,6 +34,8 @@ private object SqlDomainModel : RootDataModel<SqlDomainModel>(
     val target by reference(4u, dataModel = { SqlTestModel })
     val approximate by number(5u, Float32)
     val payload by fixedBytes(6u, byteSize = 2)
+    val kinds by list(7u, valueDefinition = EnumDefinition(enum = Option), required = false)
+    val labels by map(8u, keyDefinition = EnumDefinition(enum = Option), valueDefinition = StringDefinition(), required = false)
 }
 
 class SqlDomainTest {
@@ -101,4 +109,85 @@ class SqlDomainTest {
             assertEquals(1, sql.query("SELECT id FROM SqlDomainModel WHERE payload > CAST('AA' AS BINARY)").rows.size)
         } finally { store.close() }
     }
+
+    @Test fun forwardUnknownEnumsRetainTheirIndexesAcrossReadsAndWrites() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true, pageSize = 1))
+            val reference = SqlTestModel.key(SqlTestModel.create { id with 1uL })
+            store.execute(SqlDomainModel.add(SqlDomainModel.create {
+                id with 1uL
+                at with LocalTime(12, 0)
+                kind with Option.resolve(513u)!!
+                target with reference
+                approximate with 2.5f
+                payload with Bytes(byteArrayOf(1, 2))
+            }))
+            val projected = sql.query("SELECT kind FROM SqlDomainModel WHERE id = 1").rows.single()[0]
+            assertEquals(SqlValue.Enum("Option", 513u, "%Unknown"), projected)
+            val lookup = "SELECT id FROM SqlDomainModel WHERE kind = ? ORDER BY __key DESC"
+            assertEquals(SqlValue.UInt64(1u), sql.query(lookup, listOf(projected)).rows.single()[0])
+
+            val insert = "INSERT INTO SqlDomainModel (id, at, kind, target, approximate, payload) VALUES "
+            val targetParameter = SqlValue.Key("SqlTestModel", reference)
+            assertEquals(1, sql.execute(
+                insert + "(2, TIME '12:00:00', 'Future(513)', ?, 2.5e0, CAST('AQI' AS BINARY))",
+                listOf(targetParameter),
+            ).affectedRows)
+            assertEquals(1, sql.execute(
+                insert + "(3, TIME '12:00:00', ?, ?, 2.5e0, CAST('AQI' AS BINARY))",
+                listOf(SqlValue.Text("Future(513)"), targetParameter),
+            ).affectedRows)
+            val rows = sql.query(lookup, listOf(projected)).rows
+            assertEquals(listOf(3uL, 2uL, 1uL), rows.map { (it[0] as SqlValue.UInt64).value })
+
+            assertEquals(1, sql.execute(
+                "UPDATE SqlDomainModel SET kind = ? WHERE id = 3",
+                listOf(SqlValue.Enum("Option", 617u, "Future")),
+            ).affectedRows)
+            val key = SqlDomainModel.key(SqlDomainModel.create { id with 3uL })
+            val stored = store.execute(SqlDomainModel.get(key)).values.single().values { kind }
+            assertEquals(617u, stored?.index)
+            assertEquals(SqlValue.Enum("Option", 617u, "%Unknown"),
+                sql.query("SELECT kind FROM SqlDomainModel WHERE id = 3").rows.single()[0])
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> {
+                sql.prepare(lookup).execute(listOf(SqlValue.Enum("Option", 1u, "Future")))
+            }.code)
+        } finally { store.close() }
+    }
+
+    @Test fun unnestedEnumsKeepTheirDomainForTypedParametersAndLiterals() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true, pageSize = 1))
+            val forward = checkNotNull(Option.resolve(513u))
+            val reference = SqlTestModel.key(SqlTestModel.create { id with 1uL })
+            store.execute(SqlDomainModel.add(SqlDomainModel.create {
+                id with 1uL
+                at with LocalTime(12, 0)
+                kind with Option.V1
+                target with reference
+                approximate with 2.5f
+                payload with Bytes(byteArrayOf(1, 2))
+                kinds with listOf(forward, Option.V1, forward)
+                labels with mapOf(forward to "forward", Option.V1 to "known")
+            }))
+
+            val list = sql.prepare("""
+                SELECT e.ordinality FROM SqlDomainModel d CROSS JOIN UNNEST(d.kinds) WITH ORDINALITY e
+                WHERE e.value = ? ORDER BY e.ordinality
+            """.trimIndent())
+            val found = list.execute(listOf(SqlValue.Enum("Option", 513u, "%Unknown"))).rows.toList()
+            assertEquals(listOf(SqlValue.Int64(1), SqlValue.Int64(3)), found.map { it[0] })
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> {
+                list.execute(listOf(SqlValue.Enum("Other", 513u, "%Unknown")))
+            }.code)
+            val map = sql.query("""
+                SELECT e.value FROM SqlDomainModel d CROSS JOIN UNNEST(d.labels) e
+                WHERE e.entry_key = 'Future(513)'
+            """.trimIndent())
+            assertEquals(SqlValue.Text("forward"), map.rows.single()[0])
+        } finally { store.close() }
+    }
+
 }

@@ -110,10 +110,11 @@ actual object File {
     actual fun delete(path: String): Boolean = File(path).delete()
 }
 
-internal actual fun writeBytesExclusively(path: String, contents: ByteArray) {
+internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     val target = Path.of(path)
     target.parent?.let(Files::createDirectories)
     Files.newByteChannel(target, CREATE_NEW, WRITE).use { channel ->
+        onClaimed()
         writeFully(channel, contents)
     }
 }

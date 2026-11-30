@@ -23,24 +23,32 @@ internal fun File.writeTextViaTemporaryFile(path: String, contents: String, sync
     writeAtomically(path, contents.encodeToByteArray(), syncTemporaryFile)
 }
 
+internal fun File.writeTextViaTemporaryFile(path: String, contents: String, beforeReplace: () -> Unit) {
+    writeAtomically(path, contents.encodeToByteArray(), beforeReplace = beforeReplace)
+}
+
 /** See [writeTextViaTemporaryFile]. */
 fun File.writeBytesViaTemporaryFile(path: String, contents: ByteArray) {
     writeAtomically(path, contents)
 }
 
-private fun File.writeAtomically(
+internal fun File.writeAtomically(
     path: String,
     contents: ByteArray,
     syncTemporaryFile: (String) -> Boolean = ::syncFile,
+    beforeReplace: () -> Unit = {},
+    temporaryPath: String = temporarySiblingPath(path),
 ) {
-    val temporaryPath = temporarySiblingPath(path)
+    var ownsTemporaryFile = false
     try {
-        writeBytesExclusively(temporaryPath, contents)
+        writeBytesExclusively(temporaryPath, contents) { ownsTemporaryFile = true }
         check(syncTemporaryFile(temporaryPath)) { "Could not sync temporary file: $temporaryPath" }
+        beforeReplace()
         moveReplace(temporaryPath, path)
+        ownsTemporaryFile = false
         syncParentDirectory(path)
     } finally {
-        delete(temporaryPath)
+        if (ownsTemporaryFile) delete(temporaryPath)
     }
 }
 

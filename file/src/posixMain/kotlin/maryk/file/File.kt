@@ -61,11 +61,12 @@ private fun createParentDirectories(path: String): Boolean {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun writeBytesExclusively(path: String, contents: ByteArray) {
+internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
     val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x1A4)
     if (fd < 0) throw IllegalStateException("Could not create temporary file: $path")
     try {
+        onClaimed()
         writeAll(fd, contents)
     } finally {
         close(fd)

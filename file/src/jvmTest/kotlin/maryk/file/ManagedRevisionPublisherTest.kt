@@ -3,6 +3,7 @@ package maryk.file
 import java.nio.file.Files
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.startCoroutine
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -252,20 +253,40 @@ class ManagedRevisionPublisherTest {
     }
 
     @Test
-    fun removesMovedRevisionWhenPublishingCurrentPointerFails() {
-        val output = Files.createTempDirectory("managed-export-")
-        val root = output.resolve(".maryk-export").toString()
-        val staging = ManagedExportStaging("$root/revisions/.staging-failed")
-        staging.writeText("data.json", "[]")
-
-        assertFailsWith<IllegalStateException> {
-            publishStagedRevision(root, "$root/revisions/failed", "failed", staging) { _, _ ->
-                throw IllegalStateException("pointer failed")
+    fun cancellationBeforePointerReplacementKeepsThePreviousRevisionReadable() {
+        val output = Files.createTempDirectory("managed-export-canceled-")
+        val root = output.resolve(".maryk-export")
+        val current = root.resolve("current")
+        val revisions = root.resolve("revisions")
+        try {
+            val previous = publishManagedRevision(output.toString(), revisionId = "previous") {
+                writeText("data.json", "[]")
             }
+            val previousManifest = Files.readString(revisions.resolve("previous/manifest.sha256"))
+            assertFailsWith<CancellationException> {
+                runSuspend {
+                    publishManagedRevisionStreaming(output.toString(), revisionId = "canceled", beforePublish = {
+                        val temporaryPointer = Files.list(root).use { entries ->
+                            entries.toList().single { it.fileName.toString().endsWith(".tmp") }
+                        }
+                        assertEquals("canceled\n", Files.readString(temporaryPointer))
+                        assertEquals("previous\n", Files.readString(current))
+                        assertEquals("[1]", Files.readString(revisions.resolve("canceled/data.json")))
+                        throw CancellationException("canceled before pointer replacement")
+                    }) {
+                        writeText("data.json", "[1]")
+                    }
+                }
+            }
+            val selected = Files.readString(current).trim()
+            assertEquals(previous.id, selected)
+            assertEquals("[]", Files.readString(revisions.resolve("$selected/data.json")))
+            assertEquals(previousManifest, Files.readString(revisions.resolve("$selected/manifest.sha256")))
+            assertEquals(listOf(revisions.resolve(selected)), Files.list(revisions).use { it.toList() })
+            assertEquals(setOf(current, revisions), Files.list(root).use { it.toList().toSet() })
+        } finally {
+            output.toFile().deleteRecursively()
         }
-
-        assertNull(File.readText("$root/revisions/failed/data.json"))
-        assertNull(File.readText("$root/revisions/failed/manifest.sha256"))
     }
 
     private fun <T> runSuspend(block: suspend () -> T): T {

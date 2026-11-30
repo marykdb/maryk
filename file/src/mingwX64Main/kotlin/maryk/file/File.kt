@@ -32,6 +32,7 @@ import platform.windows.MoveFileExW
 import platform.windows.OPEN_ALWAYS
 import platform.windows.OPEN_EXISTING
 import platform.windows.ReadFile
+import platform.windows.RemoveDirectoryW
 import platform.windows.SetFilePointerEx
 import platform.windows.WriteFile
 
@@ -44,13 +45,14 @@ private fun isDirectory(path: String): Boolean {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun writeBytesExclusively(path: String, contents: ByteArray) {
+internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
     val handle = CreateFileW(path, GENERIC_WRITE.toUInt(), 0u, null, CREATE_NEW.toUInt(), FILE_ATTRIBUTE_NORMAL.toUInt(), null)
     if (handle == null || handle == INVALID_HANDLE_VALUE) {
         throw IllegalStateException("Could not create temporary file: $path (${GetLastError()})")
     }
     try {
+        onClaimed()
         writeAll(handle, contents)
     } finally {
         CloseHandle(handle)
@@ -283,7 +285,7 @@ actual object File {
     actual fun syncParentDirectory(path: String): Boolean = false
 
     actual fun delete(path: String): Boolean {
-        return DeleteFileW(path) != 0
+        return DeleteFileW(path) != 0 || RemoveDirectoryW(path) != 0
     }
 }
 

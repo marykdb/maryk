@@ -7,8 +7,28 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 
 class FileTest {
+    @Test
+    fun failedTemporaryClaimLeavesTheOtherWritersFileIntact() {
+        val base = "fileStoreCompetingTemporary-${Random.nextLong()}"
+        val destination = "$base.txt"
+        val temporary = "$base.tmp"
+        try {
+            File.writeText(destination, "published")
+            File.writeText(temporary, "another writer")
+            assertFailsWith<Exception> {
+                File.writeAtomically(destination, "new".encodeToByteArray(), temporaryPath = temporary)
+            }
+            assertEquals("another writer", File.readText(temporary))
+            assertEquals("published", File.readText(destination))
+        } finally {
+            File.delete(temporary)
+            File.delete(destination)
+        }
+    }
+
     @Test
     fun temporaryFilesRemainBesideRootAndNestedDestinations() {
         listOf("/file" to "/", "file" to "", "/folder/file" to "/folder/", "C:\\file" to "C:\\", "C:\\folder/file" to "C:\\folder/").forEach { (destination, parent) ->
@@ -59,6 +79,34 @@ class FileTest {
         assertEquals("hello", File.readText(path))
 
         File.delete(path)
+    }
+
+    @Test
+    fun failedPublicationReleasesRevisionIdForRetry() {
+        val output = "build/managed-export-retry-${Random.nextLong()}"
+        val root = "$output/.maryk-export"
+        val revision = "$root/revisions/retry"
+        val staging = ManagedExportStaging("$root/revisions/.staging-failed")
+        try {
+            staging.writeText("models/data.json", "old")
+            val failure = IllegalStateException("pointer failed")
+            assertSame(failure, assertFailsWith<IllegalStateException> {
+                publishStagedRevision(root, revision, "retry", staging) { _, _ -> throw failure }
+            })
+            assertFalse(pathExists("$root/current"))
+            assertFalse(pathExists(revision))
+
+            publishManagedRevision(output, revisionId = "retry") { writeText("models/data.json", "new") }
+            assertEquals("retry\n", File.readText("$root/current"))
+            assertEquals("new", File.readText("$revision/models/data.json"))
+        } finally {
+            staging.cleanup()
+            staging.cleanup(revision)
+            File.delete("$root/current")
+            File.delete("$root/revisions")
+            File.delete(root)
+            File.delete(output)
+        }
     }
 
     @Test

@@ -68,6 +68,18 @@ suspend fun publishManagedRevisionStreaming(
     outputDirectory: String,
     revisionId: String = Random.nextLong().toString(16),
     write: suspend ManagedExportStaging.() -> Unit,
+): ManagedExportRevision = publishManagedRevisionStreaming(outputDirectory, revisionId, beforePublish = {}, write = write)
+
+/**
+ * Stages a streaming export and runs [beforePublish] after syncing the temporary current pointer,
+ * immediately before replacing the old pointer. Keep the callback nonblocking. If it throws,
+ * the previous revision remains selected.
+ */
+suspend fun publishManagedRevisionStreaming(
+    outputDirectory: String,
+    revisionId: String = Random.nextLong().toString(16),
+    beforePublish: () -> Unit,
+    write: suspend ManagedExportStaging.() -> Unit,
 ): ManagedExportRevision {
     require(revisionId.isSafeRevisionId()) { "Invalid export revision id: $revisionId" }
     val root = outputDirectory.managedExportRoot()
@@ -76,7 +88,9 @@ suspend fun publishManagedRevisionStreaming(
     val staging = ManagedExportStaging("$root/revisions/.staging-${Random.nextLong().toString(16)}")
     try {
         staging.write()
-        return publishStagedRevision(root, revisionDirectory, revisionId, staging)
+        return publishStagedRevision(root, revisionDirectory, revisionId, staging) { pointerRoot, id ->
+            File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n", beforeReplace = beforePublish)
+        }
     } catch (exception: Throwable) {
         staging.cleanup()
         throw exception
@@ -242,10 +256,11 @@ private fun validateExportPaths(paths: List<String>) {
 private fun sha256Hex(path: String): String {
     val digest = Sha256()
     check(File.readChunks(path) { chunk -> digest.update(chunk) }) { "Managed export output was not written: $path" }
-    return digest.finish().joinToString("") { byte ->
-    "0123456789abcdef"[(byte.toInt() ushr 4) and 15].toString() + "0123456789abcdef"[byte.toInt() and 15]
+    return digest.finish().toHexString()
 }
-}
+
+/** Stable content digest used for portable artifact names and revision manifests. */
+fun sha256Hex(contents: ByteArray): String = Sha256().also { it.update(contents) }.finish().toHexString()
 
 private class Sha256 {
     private val state = intArrayOf(0x6a09e667, 0xbb67ae85.toInt(), 0x3c6ef372, 0xa54ff53a.toInt(), 0x510e527f, 0x9b05688c.toInt(), 0x1f83d9ab, 0x5be0cd19)

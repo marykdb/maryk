@@ -62,12 +62,15 @@ data class NumberDefinition<T : Comparable<T>>(
 
     override fun add(value1: T, value2: T) = type.sum(value1, value2)
 
+    @Suppress("UNCHECKED_CAST")
     override fun average(sum: T, count: Long): T {
         require(count > 0L) { "Average count must be positive" }
         // JS shares the runtime number type: a whole Float/Double must still use
         // floating-point division. All supported 32-bit integers fit exactly in Double.
         return when (type) {
             SInt8, SInt16, SInt32, UInt8, UInt16, UInt32 -> type.ofLong(type.toDouble(sum).toLong() / count)
+            Float32 -> Float32.divideByCount(sum as Float, count) as T
+            Float64 -> Float64.divideByCount(sum as Double, count) as T
             else -> type.divide(sum, type.ofLong(count))
         }
     }

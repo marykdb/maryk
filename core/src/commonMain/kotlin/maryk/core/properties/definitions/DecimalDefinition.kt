@@ -63,8 +63,10 @@ class DecimalDefinition(
         }
     }
 
-    private fun Decimal.normalize(): Decimal = try {
-        rescaleExact(this@DecimalDefinition.scale).also(::requireFits)
+    private fun Decimal.normalize() = requireFits(atDefinitionScale())
+
+    private fun Decimal.atDefinitionScale(): Decimal = try {
+        rescaleExact(this@DecimalDefinition.scale)
     } catch (error: ArithmeticException) {
         throw IllegalArgumentException("Decimal value cannot be represented at scale $scale", error)
     }
@@ -89,12 +91,7 @@ class DecimalDefinition(
 
     override fun average(sum: Decimal, count: Long): Decimal {
         require(count > 0L) { "Average count must be positive" }
-        val (quotient, remainder) = sum.normalize().divideAndRemainder(count)
-        if (remainder == Decimal.fromUnscaled(0, scale)) return requireFits(quotient)
-        val comparison = remainder.absoluteTwiceCompareTo(count)
-        return requireFits(
-            if (comparison > 0 || (comparison == 0 && quotient.isOdd())) quotient.roundedAwayFromZero() else quotient
-        )
+        return requireFits(sum.atDefinitionScale().divideRounded(Decimal.fromUnscaled(count, 0u), scale))
     }
 
     override fun readStorageBytes(length: Int, reader: () -> Byte): Decimal {

@@ -1,6 +1,7 @@
 package maryk.core.properties.definitions
 
 import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone.Companion.UTC
 import kotlinx.datetime.atTime
 import kotlinx.datetime.toInstant
@@ -21,10 +22,12 @@ import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.exceptions.OutOfRangeException
 import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
 import maryk.core.properties.types.localDateTimeFromEpochSeconds
+import maryk.core.properties.types.quantizedNanosecond
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.writeBytes
 import maryk.core.protobuf.BoundedProtoBufReader
@@ -65,6 +68,13 @@ data class DateTimeDefinition(
     init {
         require(minValue == minValue?.atPrecision(precision)) { "DateTime minimum must be representable at $precision precision" }
         require(maxValue == maxValue?.atPrecision(precision)) { "DateTime maximum must be representable at $precision precision" }
+        if (precision == TimePrecision.MILLIS) {
+            require(minValue?.isInEpochMillisecondRange() != false) { "DateTime minimum exceeds the signed 64-bit epoch-millisecond range" }
+            require(maxValue?.isInEpochMillisecondRange() != false) { "DateTime maximum exceeds the signed 64-bit epoch-millisecond range" }
+            require(default?.atPrecision(precision)?.isInEpochMillisecondRange() != false) {
+                "DateTime default exceeds the signed 64-bit epoch-millisecond range"
+            }
+        }
     }
 
     override fun validateWithRef(
@@ -72,7 +82,15 @@ data class DateTimeDefinition(
         newValue: LocalDateTime?,
         refGetter: () -> IsPropertyReference<LocalDateTime, IsPropertyDefinition<LocalDateTime>, *>?,
     ) {
-        super<IsTimeDefinition>.validateWithRef(previousValue?.atPrecision(precision), newValue?.atPrecision(precision), refGetter)
+        val value = newValue?.atPrecision(precision)
+        super<IsTimeDefinition>.validateWithRef(previousValue?.atPrecision(precision), value, refGetter)
+        if (precision == TimePrecision.MILLIS && value != null && !value.isInEpochMillisecondRange()) {
+            throw OutOfRangeException(
+                refGetter(), value.toString(),
+                Instant.fromEpochMilliseconds(Long.MIN_VALUE).toLocalDateTime(UTC).toString(),
+                Instant.fromEpochMilliseconds(Long.MAX_VALUE).toLocalDateTime(UTC).toString(),
+            )
+        }
     }
 
     override fun readStorageBytes(length: Int, reader: () -> Byte): LocalDateTime {
@@ -274,16 +292,25 @@ private fun readNanosMessage(length: Int, reader: () -> Byte, rejectUnknownField
 /** The MILLIS wire value is signed 64-bit. toEpochMilliseconds saturates beyond that range. */
 private fun Instant.toTransportMilliseconds(): Long {
     val millis = toEpochMilliseconds()
-    if ((millis == Long.MIN_VALUE || millis == Long.MAX_VALUE) && Instant.fromEpochMilliseconds(millis) != this) {
+    if (!isExactEpochMillisecond(millis)) {
         throw ParseException("DateTime exceeds the signed 64-bit epoch-millisecond range")
     }
     return millis
 }
 
-private fun LocalDateTime.atPrecision(precision: TimePrecision) = when (precision) {
-    TimePrecision.SECONDS -> LocalDateTime(year, month, day, hour, minute, second)
-    TimePrecision.MILLIS -> LocalDateTime(year, month, day, hour, minute, second, nanosecond / 1_000_000 * 1_000_000)
-    TimePrecision.NANOS -> this
+private fun Instant.isExactEpochMillisecond(millis: Long): Boolean =
+    (millis != Long.MIN_VALUE && millis != Long.MAX_VALUE) || Instant.fromEpochMilliseconds(millis) == this
+
+private fun LocalDateTime.isInEpochMillisecondRange(): Boolean = when (year) {
+    // The UTC years containing the signed 64-bit epoch-millisecond endpoints.
+    -292_275_055, 292_278_994 -> toInstant(UTC).let { it.isExactEpochMillisecond(it.toEpochMilliseconds()) }
+    in -292_275_054..292_278_993 -> true
+    else -> false
+}
+
+internal fun LocalDateTime.atPrecision(precision: TimePrecision): LocalDateTime {
+    val nanos = precision.quantizedNanosecond(nanosecond)
+    return if (nanos == nanosecond) this else LocalDateTime(date, LocalTime(hour, minute, second, nanos))
 }
 
 class DateTimeDefinitionContext : TimePrecisionContext() {

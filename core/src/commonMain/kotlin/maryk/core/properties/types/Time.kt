@@ -23,6 +23,12 @@ enum class TimePrecision(
     )
 }
 
+internal fun TimePrecision.quantizedNanosecond(nanosecond: Int): Int = when (this) {
+    TimePrecision.SECONDS -> 0
+    TimePrecision.MILLIS -> nanosecond / 1_000_000 * 1_000_000
+    TimePrecision.NANOS -> nanosecond
+}
+
 internal fun LocalTime.writeBytes(precision: TimePrecision, writer: (byte: Byte) -> Unit) {
     when (precision) {
         TimePrecision.NANOS -> this.toNanosecondOfDay().toULong().writeBytes(writer, 6)

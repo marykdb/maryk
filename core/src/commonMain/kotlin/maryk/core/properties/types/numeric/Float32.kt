@@ -16,6 +16,18 @@ object Float32 : NumberDescriptor<Float>(
 ) {
     override fun sum(value1: Float, value2: Float) = (value1.atFloat32Precision() + value2.atFloat32Precision()).atFloat32Precision()
     override fun divide(value1: Float, value2: Float) = (value1.atFloat32Precision() / value2.atFloat32Precision()).atFloat32Precision()
+
+    /** Divide by a positive count, keeping the divisor exact through the final Float32 rounding. */
+    internal fun divideByCount(value: Float, count: Long): Float {
+        if (count <= (1L shl 24)) return divide(value, count.toFloat())
+
+        val bits = value.toRawBits()
+        val magnitude = bits and Int.MAX_VALUE
+        if (magnitude == 0 || magnitude >= 0x7f800000) return Float.fromBits(bits)
+        val resultMagnitude = divideBinaryMagnitudeByCount(magnitude.toLong(), count, 23).toInt()
+        return Float.fromBits((bits and Int.MIN_VALUE) or resultMagnitude)
+    }
+
     override fun fromStorageByteReader(length: Int, reader: () -> Byte): Float {
         checkStorageByteLength(length)
         return initFloat(reader)

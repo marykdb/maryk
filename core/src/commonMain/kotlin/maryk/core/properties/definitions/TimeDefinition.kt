@@ -24,6 +24,7 @@ import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
 import maryk.core.properties.types.timeFromUnitsOfDay
 import maryk.core.properties.types.writeBytes
+import maryk.core.properties.types.quantizedNanosecond
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.query.ContainsDefinitionsContext
@@ -200,10 +201,9 @@ data class TimeDefinition(
     }
 }
 
-private fun LocalTime.atPrecision(precision: TimePrecision) = when (precision) {
-    TimePrecision.SECONDS -> LocalTime(hour, minute, second)
-    TimePrecision.MILLIS -> LocalTime(hour, minute, second, nanosecond / 1_000_000 * 1_000_000)
-    TimePrecision.NANOS -> this
+internal fun LocalTime.atPrecision(precision: TimePrecision): LocalTime {
+    val nanos = precision.quantizedNanosecond(nanosecond)
+    return if (nanos == nanosecond) this else LocalTime(hour, minute, second, nanos)
 }
 
 class TimeDefinitionContext : TimePrecisionContext() {

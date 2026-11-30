@@ -146,6 +146,9 @@ Bucket operators group values by time, enum option or multi-type case. Each buck
 ### DateHistogram
 
 Groups values by time unit and applies nested aggregations to each bucket.
+If a bucket starts before the earliest representable value, its key is clipped
+to the start of the supported calendar or transport range. This can affect
+the first `Date` and `DateTime` buckets.
 
 **Use case:** Analyze the total amount and average order value received per day.
 

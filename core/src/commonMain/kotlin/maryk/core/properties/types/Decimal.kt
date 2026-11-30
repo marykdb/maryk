@@ -132,12 +132,6 @@ class Decimal private constructor(
         return Decimal(quotient, scale) to Decimal(remainder, scale)
     }
 
-    internal fun isOdd() = integer.magnitude.isOdd()
-
-    internal fun absoluteTwiceCompareTo(value: Long): Int = integer.magnitude.timesTwo().compareTo(UnsignedInteger.fromLong(value))
-
-    internal fun roundedAwayFromZero(): Decimal = Decimal(integer.addOneInSignDirection(), scale)
-
     companion object {
         const val MAX_SCALE = 18u
 
@@ -386,8 +380,6 @@ private class SignedInteger(val negative: Boolean, val magnitude: UnsignedIntege
     }
 
     fun isNotZero() = !magnitude.isZero
-    fun addOneInSignDirection() = of(negative, magnitude + UnsignedInteger.ONE)
-
     fun toLongExact(): Long {
         val value = magnitude.toDecimalString()
         if (!negative) return value.toLong()

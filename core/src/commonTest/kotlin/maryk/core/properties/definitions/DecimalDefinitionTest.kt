@@ -166,6 +166,23 @@ class DecimalDefinitionTest {
     }
 
     @Test
+    fun averageRoundsNegativeFractionsAndAcceptsWideSums() {
+        val arithmetic = DecimalDefinition(scale = 2u, byteSize = 1)
+        for ((sum, count, expected) in listOf(
+            Triple("-0.02", 3L, "-0.01"),
+            Triple("-0.01", 2L, "0.00"),
+            Triple("0.02", 3L, "0.01"),
+            Triple("-2.56", 2L, "-1.28"),
+            Triple("2.54", 2L, "1.27"),
+        )) {
+            assertEquals(Decimal.parse(expected), arithmetic.average(Decimal.parse(sum), count))
+        }
+        assertFailsWith<IllegalArgumentException> { arithmetic.average(Decimal.parse("2.56"), 2L) }
+        assertFailsWith<IllegalArgumentException> { arithmetic.average(Decimal.parse("0.001"), 1L) }
+        assertFailsWith<IllegalArgumentException> { arithmetic.average(Decimal.parse("0.00"), 0L) }
+    }
+
+    @Test
     fun definitionRoundTripsAndStorageShapeIsCompatibilityBoundary() {
         checkProtoBufConversion(definition, DecimalDefinition.Model)
         checkJsonConversion(definition, DecimalDefinition.Model)

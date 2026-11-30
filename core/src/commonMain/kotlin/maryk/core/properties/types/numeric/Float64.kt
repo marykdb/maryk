@@ -16,6 +16,19 @@ object Float64 : NumberDescriptor<Double>(
 ) {
     override fun sum(value1: Double, value2: Double) = value1 + value2
     override fun divide(value1: Double, value2: Double) = value1 / value2
+
+    internal fun divideByCount(value: Double, count: Long): Double {
+        val divisor = count.toDouble()
+        // The converted value alone cannot distinguish 2^53 from 2^53 + 1.
+        if (divisor < 9_007_199_254_740_992.0 || count == (1L shl 53)) return divide(value, divisor)
+
+        val bits = value.toRawBits()
+        val magnitude = bits and Long.MAX_VALUE
+        if (magnitude == 0L || magnitude >= 0x7ff0000000000000L) return Double.fromBits(bits)
+        val resultMagnitude = divideBinaryMagnitudeByCount(magnitude, count, 52)
+        return Double.fromBits((bits and Long.MIN_VALUE) or resultMagnitude)
+    }
+
     override fun fromStorageByteReader(length: Int, reader: () -> Byte): Double {
         checkStorageByteLength(length)
         return initDouble(reader)

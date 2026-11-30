@@ -81,10 +81,23 @@ fun LocalDate.roundToDateUnit(dateUnit: DateUnit) = when (dateUnit) {
         LocalDate(year, newMonth, 1)
     }
     Years -> LocalDate(year, 1, 1)
-    Decades -> LocalDate(year - year.mod(10), 1, 1)
-    Centuries -> LocalDate(year - year.mod(100), 1, 1)
-    Millennia -> LocalDate(year - year.mod(1000), 1, 1)
+    Decades -> roundToYearBucket(10)
+    Centuries -> roundToYearBucket(100)
+    Millennia -> roundToYearBucket(1000)
     else -> this // Else unit is lower and does not need rounding
+}
+
+private fun LocalDate.roundToYearBucket(width: Int): LocalDate {
+    val start = year - year.mod(width)
+    LocalDate.orNull(start, 1, 1)?.let { return it }
+    // Clip the first partial bucket to the platform calendar's minimum year.
+    var lower = start + 1
+    var upper = year
+    while (lower < upper) {
+        val middle = lower + (upper - lower) / 2
+        if (LocalDate.orNull(middle, 1, 1) == null) lower = middle + 1 else upper = middle
+    }
+    return LocalDate(lower, 1, 1)
 }
 
 /** Round DateTime to the [dateUnit] */

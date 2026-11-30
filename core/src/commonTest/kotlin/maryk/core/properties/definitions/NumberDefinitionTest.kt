@@ -5,6 +5,7 @@ import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.properties.WriteCacheFailer
 import maryk.core.properties.types.numeric.Float32
+import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.SInt8
 import maryk.core.properties.types.numeric.SInt16
 import maryk.core.properties.types.numeric.UInt8
@@ -77,6 +78,45 @@ internal class NumberDefinitionTest {
         expect(1u) { NumberDefinition(type = UInt32).average(UInt.MAX_VALUE, Int.MAX_VALUE.toLong() + 1L) }
         expect(1L) { NumberDefinition(type = SInt64).average(Long.MAX_VALUE, Long.MAX_VALUE) }
         expect(2uL) { NumberDefinition(type = UInt64).average(ULong.MAX_VALUE, Long.MAX_VALUE) }
+    }
+
+    @Test
+    fun float32AveragesRoundOnceWithTheExactCount() {
+        fun check(sum: Float, count: Long, expectedBits: Int) =
+            expect(expectedBits) { defFloat32.average(sum, count).toRawBits() }
+
+        check(16_777_216f, 16_777_216L, 0x3f800000)
+        check(16_777_216f, 16_777_217L, 0x3f7fffff)
+        check(1f, 9_007_198_717_870_111L, 0x25000001)
+        check(1f, 9_223_371_487_098_994_687L, 0x20000001)
+        check(1f, 9_223_371_487_098_994_688L, 0x20000000)
+        check(1f, Long.MAX_VALUE, 0x20000000)
+        check(1f, (1L shl 60) + 1L, 0x21800000)
+
+        check(Float.fromBits(0x0c800000), 16_777_217L, 0x00800000)
+        check(Float.fromBits(0x0c800000), 16_777_218L, 0x007fffff)
+        check(Float.fromBits(0x01000000), 1L shl 25, 0)
+        check(Float.fromBits(0x01c00000), 1L shl 25, 2)
+        check(-Float.MIN_VALUE, Long.MAX_VALUE, Int.MIN_VALUE)
+        check(-0.0f, Long.MAX_VALUE, Int.MIN_VALUE)
+        check(Float.NEGATIVE_INFINITY, Long.MAX_VALUE, Float.NEGATIVE_INFINITY.toRawBits())
+        assertTrue(defFloat32.average(Float.NaN, Long.MAX_VALUE).isNaN())
+    }
+
+    @Test
+    fun float64AveragesRoundOnceWithTheExactCount() {
+        val definition = NumberDefinition(type = Float64)
+        val exactCount = 1L shl 53
+        fun check(sum: Double, count: Long, expectedBits: Long) =
+            expect(expectedBits) { definition.average(sum, count).toRawBits() }
+
+        check(exactCount.toDouble(), exactCount, 0x3ff0000000000000L)
+        check(exactCount.toDouble(), exactCount + 1, 0x3fefffffffffffffL)
+        check(Double.MAX_VALUE, exactCount + 1, 0x7c9ffffffffffffeL)
+        check(-0.0, exactCount + 1, Long.MIN_VALUE)
+        check(-Double.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE)
+        check(Double.fromBits(0x0020000000000000), 1L shl 54, 0L)
+        check(Double.fromBits(0x0038000000000000), 1L shl 54, 2L)
     }
 
     @Test

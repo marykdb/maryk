@@ -7,7 +7,11 @@ import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.properties.definitions.SetDefinition
+import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
+import maryk.core.properties.references.MapValueReference
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
@@ -15,6 +19,7 @@ import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
+import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.GetRequest
@@ -50,6 +55,49 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DataExportVersionHistoryTest {
+    @Test
+    fun preservesNestedSetReplacementsAcrossAllHistoryFormats() = runBlocking {
+        val model = NestedSetExportHistoryModel
+        val models = mapOf(1u to model)
+        val folder = Files.createTempDirectory("maryk-export-nested-set-history-")
+        val source = RocksDBDataStore.open(relativePath = folder.resolve("source").toString(), keepAllVersions = true, dataModelsById = models)
+        try {
+            val initial = model.create { id with 1u; members with mapOf("slot" to setOf("old")) }
+            val key = model.key(initial)
+            val added = source.execute(model.add(initial)).statuses.single() as AddSuccess
+            val replacement = mapOf("slot" to setOf("new"))
+            val changed = source.execute(model.change(key.change(Change(model.members.ref() with replacement))))
+                .statuses.single() as ChangeSuccess
+            val history = loadCompleteChangesForKey(source, model, key)!!
+            val nestedAddition = history.changes.last().changes.filterIsInstance<SetChange>().single().setValueChanges.single()
+            assertTrue(nestedAddition.reference is MapValueReference<*, *, *>)
+            assertEquals(setOf("new"), nestedAddition.addValues)
+            val revisions = listOf(added.version, changed.version)
+            val expected = revisions.map { source.execute(model.get(key, toVersion = it)).values.single() }
+            assertEquals(listOf(mapOf("slot" to setOf("old")), replacement), expected.map { it.values { members } })
+
+            for (format in DataExportFormat.entries) {
+                val destination = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+                try {
+                    exportModelDataToFolder(source, model, format, folder.toString(), includeVersionHistory = true)
+                    val path = folder.resolve(dataExportFileName(model, format, includeVersionHistory = true)).toString()
+                    val context = buildRequestContext(model)
+                    val scope = detectImportScopeFromPath(path, format, context)
+                    assertTrue(detectVersionedImport(path, format, context), format.label)
+                    assertEquals(ImportResult(1, 0), importVersionedDataFromFile(destination, model, format, scope, path), format.label)
+                    val restored = revisions.map { destination.execute(model.get(key, toVersion = it)).values.single() }
+                    assertEquals(expected, restored, format.label)
+                    assertEquals(expected.last(), destination.execute(model.get(key)).values.single(), format.label)
+                } finally {
+                    destination.close()
+                }
+            }
+        } finally {
+            source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun pagedHistoryExportRejectsARecordThatLandsBehindTheCursor() = runBlocking {
         checkPagedExportDuringReplication(history = true)
@@ -873,4 +921,15 @@ private object ExportHistoryModel : RootDataModel<ExportHistoryModel>(
     val id by number(index = 1u, type = UInt32, final = true)
     val number by number(index = 2u, type = UInt32)
     val sparse by number(index = 3u, type = UInt32, required = false)
+}
+
+private object NestedSetExportHistoryModel : RootDataModel<NestedSetExportHistoryModel>(
+    keyDefinition = { NestedSetExportHistoryModel.id.ref() },
+) {
+    val id by number(index = 1u, type = UInt32, final = true)
+    val members by map(
+        index = 2u,
+        keyDefinition = StringDefinition(),
+        valueDefinition = SetDefinition(valueDefinition = StringDefinition()),
+    )
 }

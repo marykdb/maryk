@@ -1,27 +1,38 @@
 package io.maryk.app.data
 
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import io.maryk.app.state.ModelEntry
+import io.maryk.app.state.resolveModelIdFromImportPath
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.properties.definitions.fixedBytes
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.pairs.with
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.changes.change
 import maryk.core.query.requests.GetChangesRequest
+import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
@@ -30,12 +41,142 @@ import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.SnapshotVersionProvider
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ManagedDataExportTest {
+    @Test
+    fun schemaExportCannotReplaceAnotherModelsRecordOrDataFile() = runBlocking {
+        val models = mapOf(1u to PortableRowExportModel, 2u to DataNamedSchema, 3u to RowNamedSchema)
+        val store = InMemoryDataStore.open(dataModelsById = models)
+        val modelsByName = models.values.associateBy { it.Meta.name }
+        val folder = Files.createTempDirectory("maryk-artifact-collision-")
+        try {
+            val model = PortableRowExportModel
+            val key = assertIs<AddSuccess<PortableRowExportModel>>(
+                store.execute(model.add(model.create { id with Bytes("aaaa") })).statuses.single(),
+            ).key
+            exportModelDataToFolder(store, model, DataExportFormat.JSON, folder.toString())
+            exportRowDataToFolder(store, model, key, key.toString(), DataExportFormat.JSON, folder.toString())
+            val originals = Files.list(folder).use { paths -> paths.toList().associateWith(Files::readAllBytes) }
+            assertEquals(2, originals.size)
+            for (schema in listOf(DataNamedSchema, RowNamedSchema)) {
+                exportModelToFolder(schema, ModelExportFormat.JSON, folder.toString(), modelsByName)
+            }
+            for ((path, bytes) in originals) assertContentEquals(bytes, Files.readAllBytes(path))
+            assertEquals(4L, Files.list(folder).use { it.count() })
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun separatelyExportedModelsWithCaseDistinctNamesKeepTheirOwnFiles() = runBlocking {
+        val models = mapOf(1u to UpperCaseExportModel, 2u to LowerCaseExportModel)
+        val modelsByName = models.values.associateBy { it.Meta.name }
+        val entries = models.map { (id, model) -> ModelEntry(model.Meta.name, id) }
+        val store = InMemoryDataStore.open(dataModelsById = models)
+        val folder = Files.createTempDirectory("maryk-case-distinct-models-")
+        try {
+            val upper = assertIs<AddSuccess<UpperCaseExportModel>>(
+                store.execute(UpperCaseExportModel.add(UpperCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
+            )
+            val lower = assertIs<AddSuccess<LowerCaseExportModel>>(
+                store.execute(LowerCaseExportModel.add(LowerCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
+            )
+            exportRowDataToFolder(store, UpperCaseExportModel, upper.key, upper.key.toString(), DataExportFormat.JSON, folder.toString())
+            exportRowDataToFolder(store, LowerCaseExportModel, lower.key, lower.key.toString(), DataExportFormat.JSON, folder.toString())
+            for (model in models.values) {
+                exportModelToFolder(model, ModelExportFormat.JSON, folder.toString(), modelsByName)
+                exportModelDataToFolder(store, model, DataExportFormat.JSON, folder.toString())
+            }
+            val names = Files.list(folder).use { paths -> paths.toList().map { it.fileName.toString() } }
+            assertEquals(6, names.map { it.lowercase() }.toSet().size)
+            assertEquals(listOf(1u, 1u, 1u, 2u, 2u, 2u), names.mapNotNull { resolveModelIdFromImportPath(it, entries) }.sorted())
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun individualRowExportsPreserveTheModelExportAndCaseDistinctKeys() = runBlocking {
+        val model = PortableRowExportModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val folder = Files.createTempDirectory("maryk-portable-row-export-")
+        try {
+            val keys = listOf("data", "DATA", "aaaa", "AAAA").map { text ->
+                val added = assertIs<AddSuccess<PortableRowExportModel>>(
+                    store.execute(model.add(model.create { id with Bytes(text) })).statuses.single(),
+                )
+                assertEquals(text, added.key.toString())
+                added.key
+            }
+            for (history in listOf(false, true)) {
+                exportModelDataToFolder(store, model, DataExportFormat.JSON, folder.toString(), history)
+                val path = folder.resolve(dataExportFileName(model, DataExportFormat.JSON, history))
+                val original = Files.readAllBytes(path)
+                for (key in keys) {
+                    exportRowDataToFolder(store, model, key, key.toString(), DataExportFormat.JSON, folder.toString(), history)
+                }
+                assertContentEquals(original, Files.readAllBytes(path))
+            }
+            val names = Files.list(folder).use { paths -> paths.toList().map { it.fileName.toString().lowercase() } }
+            assertEquals(10, names.toSet().size)
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun canceledRowExportKeepsThePreviousFileImportable() = runBlocking {
+        val model = ManagedExportOne
+        val models = mapOf(1u to model)
+        val source = InMemoryDataStore.open(dataModelsById = models)
+        val target = InMemoryDataStore.open(dataModelsById = models)
+        val folder = Files.createTempDirectory("maryk-canceled-row-export-")
+        try {
+            val original = model.create { id with 1u; label with "original" }
+            val key = assertIs<AddSuccess<ManagedExportOne>>(source.execute(model.add(original)).statuses.single()).key
+            suspend fun export(store: IsDataStore) = exportRowDataToFolder(
+                store, model, key, key.toString(), DataExportFormat.JSON, folder.toString(),
+            )
+            export(source)
+            val file = Files.list(folder).use { it.toList().single() }
+            val previous = Files.readAllBytes(file)
+            assertIs<ChangeSuccess<ManagedExportOne>>(
+                source.execute(model.change(key.change(Change(model.ref { label } with "replacement")))).statuses.single(),
+            )
+            val interrupted = object : IsDataStore by source {
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    val response = source.execute(request)
+                    if (request is GetRequest<*>) currentCoroutineContext().cancel()
+                    return response
+                }
+            }
+            val attempt = launch { export(interrupted) }
+            attempt.join()
+
+            assertTrue(attempt.isCancelled)
+            assertEquals(listOf(file), Files.list(folder).use { it.toList() })
+            assertContentEquals(previous, Files.readAllBytes(file))
+            assertEquals(
+                ImportResult(imported = 1, failed = 0),
+                importDataFromFile(target, model, DataExportFormat.JSON, DataImportScope.SINGLE, file.toString()),
+            )
+            assertEquals(original, target.execute(model.get(key)).values.single().values)
+        } finally {
+            source.close()
+            target.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun historicalRowExportKeepsThePreviousFileWhenAnIntermediateRevisionChanges() = runBlocking {
         val model = ManagedExportOne
@@ -199,3 +340,27 @@ private object ManagedExportTwo : RootDataModel<ManagedExportTwo>(
 ) {
     val id by number(index = 1u, type = UInt32, final = true)
 }
+
+private object PortableRowExportModel : RootDataModel<PortableRowExportModel>(
+    keyDefinition = { PortableRowExportModel.id.ref() },
+) {
+    val id by fixedBytes(1u, byteSize = 3, final = true)
+}
+
+private object UpperCaseExportModel : RootDataModel<UpperCaseExportModel>(
+    name = "Portable.Model",
+    keyDefinition = { UpperCaseExportModel.keyBytes.ref() },
+) {
+    val keyBytes by fixedBytes(1u, byteSize = 3, final = true)
+}
+
+private object LowerCaseExportModel : RootDataModel<LowerCaseExportModel>(
+    name = "portable.model",
+    keyDefinition = { LowerCaseExportModel.keyBytes.ref() },
+) {
+    val keyBytes by fixedBytes(1u, byteSize = 3, final = true)
+}
+
+private object DataNamedSchema : RootDataModel<DataNamedSchema>(name = "PortableRowExportModel.data")
+
+private object RowNamedSchema : RootDataModel<RowNamedSchema>(name = "PortableRowExportModel.aaaa")

@@ -54,6 +54,17 @@ class DataExportPathTest {
     }
 
     @Test
+    fun disambiguationKeepsAnExistingModelNameWithTheSameSuffix() {
+        val reservedName = "Person-${"Person".fileNameHash()}"
+        val models = listOf("Person", "person", reservedName)
+        val names = modelExportFileNames(models, ModelExportFormat.JSON)
+
+        assertEquals("$reservedName.json", names[reservedName])
+        assertEquals(3, names.values.map { it.lowercase() }.toSet().size)
+        assertEquals(names, modelExportFileNames(models.reversed(), ModelExportFormat.JSON))
+    }
+
+    @Test
     fun givesCaseDistinctModelsPortableDataExportNames() {
         val names = dataExportFileNames(listOf("Person", "person"), DataExportFormat.JSON)
 

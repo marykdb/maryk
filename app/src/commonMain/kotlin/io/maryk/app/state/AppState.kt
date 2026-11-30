@@ -22,6 +22,7 @@ import io.maryk.app.data.ScanQueryParser
 import io.maryk.app.data.applyChanges
 import io.maryk.app.data.buildAggregations
 import io.maryk.app.data.buildSummary
+import io.maryk.app.data.dataExportFileNames
 import io.maryk.app.data.detectImportFormat
 import io.maryk.app.data.detectImportScope
 import io.maryk.app.data.detectVersionedImport
@@ -41,6 +42,7 @@ import io.maryk.app.data.parseValuesFromYaml
 import io.maryk.app.data.pickDirectory
 import io.maryk.app.data.pickFile
 import io.maryk.app.data.resolveDisplayFields
+import io.maryk.app.data.rowExportModelFileParts
 import io.maryk.app.data.serializeRecordToYaml
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +51,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.number
 import kotlinx.datetime.toInstant
@@ -637,16 +640,18 @@ class BrowserState(
         val dateParts = dateText.trim().split("-")
         val normalizedTime = normalizeTimeTravelTime(timeText)
         val timeParts = normalizedTime.trim().split(":")
-        if (dateParts.size != 3 || timeParts.size < 2) return null
+        if (dateParts.size != 3 || timeParts.size !in 2..3 || timeText.none { it in '0'..'9' } ||
+            timeParts.any { part -> part.length != 2 || part.any { it !in '0'..'9' } }
+        ) return null
         val year = dateParts[0].toIntOrNull() ?: return null
         val month = dateParts[1].toIntOrNull() ?: return null
         val day = dateParts[2].toIntOrNull() ?: return null
-        val hour = timeParts[0].toIntOrNull() ?: return null
-        val minute = timeParts[1].toIntOrNull() ?: return null
-        val second = timeParts.getOrNull(2)?.toIntOrNull() ?: 59
+        val hour = timeParts[0].toInt()
+        val minute = timeParts[1].toInt()
+        val second = timeParts.getOrNull(2)?.toInt() ?: 59
         if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
         return runCatchingNonFatal {
-            val dateTime = kotlinx.datetime.LocalDateTime(year, month, day, hour, minute, second, 999_999_999)
+            val dateTime = LocalDateTime(year, month, day, hour, minute, second, 999_999_999)
             val instant = dateTime.toInstant(TimeZone.currentSystemDefault())
             HLC(instant.toEpochMilliseconds().toULong(), 0xFFFFFu).timestamp
         }.getOrNull()
@@ -1757,6 +1762,24 @@ internal fun resolveModelIdFromImportPath(path: String, models: List<ModelEntry>
     val fileName = path.substringAfterLast('/').substringAfterLast('\\')
     val baseName = fileName.substringBeforeLast('.')
     if (baseName.isBlank()) return null
+    val extension = fileName.substringAfterLast('.', "").lowercase()
+    val names = models.map { it.name }
+    if (baseName.endsWith('~')) {
+        val schemaFormat = ModelExportFormat.entries.firstOrNull { it.extension == extension } ?: return null
+        val exportedNames = modelExportFileNames(names, schemaFormat)
+        return models.firstOrNull { exportedNames[it.name] == "$baseName.$extension" }?.id
+    }
+    val format = DataExportFormat.entries.firstOrNull { extension in it.extensionsForImport() }
+    if (format != null) {
+        val canonicalName = "$baseName.${format.extension}"
+        for (history in listOf(false, true)) {
+            val exportedNames = dataExportFileNames(names, format, history)
+            models.firstOrNull { exportedNames[it.name] == canonicalName }?.let { return it.id }
+        }
+        val rowModelPart = baseName.removeSuffix(".versions").substringBeforeLast('.', "")
+        val rowModelParts = rowExportModelFileParts(names)
+        models.firstOrNull { rowModelParts[it.name] == rowModelPart }?.let { return it.id }
+    }
     val candidates = buildList {
         add(baseName)
         var current = baseName

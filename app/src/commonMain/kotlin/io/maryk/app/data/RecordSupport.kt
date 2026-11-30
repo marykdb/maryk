@@ -18,8 +18,11 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 import maryk.core.yaml.MarykYamlReader
+import maryk.core.yaml.marykYamlDocumentBody
+import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.datastore.shared.IsDataStore
 import maryk.json.JsonWriter
+import maryk.json.JsonToken
 import maryk.yaml.YamlWriter
 import maryk.core.properties.types.Key
 
@@ -80,7 +83,13 @@ internal fun parseValuesFromYaml(
         IsRootDataModel,
         IsPropertyContext
     >
-    return serializer.readJson(MarykYamlReader(yaml), null)
+    val document = splitMarykYamlDocuments(yaml).singleOrNull()
+        ?: throw IllegalArgumentException("Expected one YAML record document.")
+    val reader = MarykYamlReader(marykYamlDocumentBody(document))
+    val context = dataModel.createRequestContext().also { it.requireKnownJsonFields = true }
+    val values = serializer.readJson(reader, context)
+    require(reader.nextToken() is JsonToken.EndDocument) { "Unexpected YAML content after the record." }
+    return values
 }
 
 internal fun applyChanges(

@@ -99,6 +99,25 @@ class AppStateScanConfigTest {
     }
 
     @Test
+    fun timeTravelRejectsMalformedSecondsAndExcessTimeComponents() {
+        val state = BrowserState(StoreConnector(), CoroutineScope(SupervisorJob()))
+        state.updateTimeTravelEnabled(true)
+        state.updateTimeTravelDate("2026-06-01")
+
+        for (invalid in listOf("12:00:xx", "12:00:12:34", "12:00:005", "::")) {
+            state.updateTimeTravelTime(invalid)
+            assertEquals("Time travel error: enter a valid date and time.", state.timeTravelInputError, invalid)
+            assertFailsWith<IllegalStateException>(invalid) { state.currentTimeTravelVersion() }
+        }
+
+        state.updateTimeTravelTime("1200")
+        val minuteEnd = state.currentTimeTravelVersion()
+        assertTrue(minuteEnd != null)
+        state.updateTimeTravelTime("12:00:59")
+        assertEquals(minuteEnd, state.currentTimeTravelVersion())
+    }
+
+    @Test
     fun deleteStatusReportsPerRecordFailure() {
         val result = formatDeleteStatus(
             label = "Example abc",

@@ -3,44 +3,15 @@ package io.maryk.app.data
 import maryk.core.exceptions.RequestException
 import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.IsValuesDataModel
-import maryk.core.models.emptyValues
-import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.definitions.IsEmbeddedDefinition
-import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
-import maryk.core.properties.definitions.IsListDefinition
-import maryk.core.properties.definitions.IsMapDefinition
-import maryk.core.properties.definitions.IsMultiTypeDefinition
-import maryk.core.properties.definitions.IsSetDefinition
-import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
-import maryk.core.properties.enum.TypeEnum
-import maryk.core.properties.references.AnyPropertyReference
-import maryk.core.properties.references.IsPropertyReference
-import maryk.core.properties.references.IsPropertyReferenceForValues
-import maryk.core.properties.references.ListItemReference
-import maryk.core.properties.references.MapValueReference
-import maryk.core.properties.references.SetItemReference
-import maryk.core.properties.references.TypedValueReference
-import maryk.core.properties.references.toListIndex
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.MutableTypedValue
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
-import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
-import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.ObjectCreate
-import maryk.core.query.changes.ObjectSoftDeleteChange
-import maryk.core.query.changes.SetChange
-import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.requests.add
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ServerFail
-import maryk.core.query.pairs.IsReferenceValueOrNullPair
-import maryk.core.query.pairs.ReferenceNullPair
-import maryk.core.query.pairs.with
 import maryk.core.values.ObjectValues
-import maryk.core.values.MutableValueItems
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.DataStoreBackupChunk
@@ -51,16 +22,37 @@ import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.restore
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.requireMatchingAddAcknowledgements
 import maryk.file.File
 import maryk.json.JsonReader
 import maryk.json.JsonToken
 import maryk.json.IsJsonLikeReader
 import maryk.core.yaml.MarykYamlReader
+import maryk.core.yaml.marykYamlDocumentBody
+import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.lib.bytes.decodeUtf8Strict
 
 enum class DataImportScope {
     SINGLE,
     MULTIPLE,
+}
+
+// A zero first byte is neither a valid raw Protobuf tag nor a positive frame length.
+private val emptyCurrentProtoCorpus = "\u0000Maryk-data\u0001".encodeToByteArray()
+private val emptyHistoryProtoCorpus = "\u0000Maryk-data\u0002".encodeToByteArray()
+
+internal fun emptyProtoModelCorpusMarker(includeVersionHistory: Boolean): ByteArray =
+    (if (includeVersionHistory) emptyHistoryProtoCorpus else emptyCurrentProtoCorpus).copyOf()
+
+private fun ByteArray.isEmptyProtoModelCorpus(scope: DataImportScope, includeVersionHistory: Boolean): Boolean {
+    require(isNotEmpty()) { "Empty Protobuf input is missing a record or an empty model marker." }
+    if (this[0] != 0.toByte()) return false
+
+    val expected = if (includeVersionHistory) emptyHistoryProtoCorpus else emptyCurrentProtoCorpus
+    require(scope == DataImportScope.MULTIPLE && contentEquals(expected)) {
+        "Invalid empty Protobuf model marker for the selected import scope and history mode."
+    }
+    return true
 }
 
 internal data class ImportResult(
@@ -142,8 +134,9 @@ internal suspend fun importDataFromSnapshot(
     suspend fun importBatch(batch: List<Pair<Key<IsRootDataModel>, Values<IsRootDataModel>>>) {
         beforeWrite()
         writeUnconfirmed = true
-        val response = dataStore.execute(model.add(*batch.toTypedArray()))
-        check(response.statuses.size == batch.size) { "Import received an incomplete batch response" }
+        val request = model.add(*batch.toTypedArray())
+        val response = dataStore.execute(request)
+        response.requireMatchingAddAcknowledgements(model.Meta.name, request.objects.size, request.keysForObjects)
         for (status in response.statuses) {
             when (status) {
                 is AddSuccess -> imported++
@@ -261,7 +254,9 @@ internal suspend fun importVersionedDataFromSnapshot(
         override suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit) {
             val batch = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
             readRecords { values ->
-                batch += normalizeVersionedRecord(model, DataObjectVersionedChange(values), requestContext)
+                val record = DataObjectVersionedChange(values)
+                // Shared restore applies the original creation changes in order.
+                batch += record.copy(changes = record.changes.sortedBy { it.version })
                 if (batch.size == IMPORT_BATCH_SIZE) {
                     consumer(DataStoreBackupChunk(modelName, batch))
                     batch.clear()
@@ -351,8 +346,9 @@ internal fun detectImportScope(
         }
         DataExportFormat.YAML -> {
             val content = snapshot.text()
-            val docs = splitYamlDocuments(content)
-            if (docs.drop(1).any()) DataImportScope.MULTIPLE else DataImportScope.SINGLE
+            if (content.isEmptyYamlModelCorpus() || splitMarykYamlDocuments(content).drop(1).any()) {
+                DataImportScope.MULTIPLE
+            } else DataImportScope.SINGLE
         }
         DataExportFormat.PROTO -> {
             val bytes = snapshot.bytes()
@@ -410,29 +406,15 @@ private suspend fun readYamlRecords(
     }
 }
 
-private val yamlDocumentStartMarker = Regex("(?m)^---[ \\t]*(?:\\r?\\n|$)")
+private fun String.isEmptyYamlModelCorpus(): Boolean = trim() == "[]"
 
 internal fun splitYamlDocuments(content: String): Sequence<String> =
-    if (content.trim() == "[]") emptySequence() else yamlDocumentStartMarker.splitToSequence(content).filterNot(String::isBlank)
+    if (content.isEmptyYamlModelCorpus()) emptySequence() else splitMarykYamlDocuments(content)
 
 private suspend fun forEachYamlDocument(content: String, scope: DataImportScope, onDocument: suspend (IsJsonLikeReader) -> Unit) {
     for ((index, document) in splitYamlDocuments(content).withIndex()) {
         require(scope == DataImportScope.MULTIPLE || index == 0) { "Expected a single YAML record" }
-        ensureYamlDocumentTerminatedAtEnd(document)
-        onDocument(MarykYamlReader(document))
-    }
-}
-
-private val yamlDocumentEndMarker = Regex("(?m)^\\.\\.\\.[ \\t]*(?:#.*)?$")
-
-private fun ensureYamlDocumentTerminatedAtEnd(document: String) {
-    val endMarker = yamlDocumentEndMarker.find(document) ?: return
-    val trailingContent = document.substring(endMarker.range.last + 1)
-        .lineSequence()
-        .map(String::trim)
-        .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
-    if (trailingContent != null) {
-        throw IllegalArgumentException("Unexpected YAML content after document end marker.")
+        onDocument(MarykYamlReader(marykYamlDocumentBody(document)))
     }
 }
 
@@ -445,6 +427,7 @@ private suspend fun readProtoRecords(
     onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
 ) {
     val bytes = snapshot.bytes()
+    if (bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = false)) return
     when (scope) {
         DataImportScope.SINGLE -> {
             val values = readSingleProtoPayloadOrFrame(
@@ -531,6 +514,7 @@ private suspend fun readVersionedProtoRecords(
     onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
 ) {
     val bytes = snapshot.bytes()
+    if (bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = true)) return
     when (scope) {
         DataImportScope.SINGLE -> {
             val values = readSingleProtoPayloadOrFrame(
@@ -589,16 +573,10 @@ private fun detectVersionedJson(snapshot: ImportSnapshot, requestContext: Reques
         when (reader.nextToken()) {
             is JsonToken.StartArray -> when (reader.nextToken()) {
                 is JsonToken.EndArray -> false
-                is JsonToken.StartObject -> {
-                    DataObjectVersionedChange.Serializer.readJson(reader, requestContext)
-                    true
-                }
+                is JsonToken.StartObject -> hasExplicitVersionedChanges(reader, requestContext)
                 else -> false
             }
-            is JsonToken.StartObject -> {
-                DataObjectVersionedChange.Serializer.readJson(reader, requestContext)
-                true
-            }
+            is JsonToken.StartObject -> hasExplicitVersionedChanges(reader, requestContext)
             else -> false
         }
     }.onFailure {
@@ -610,15 +588,21 @@ private fun detectVersionedYaml(snapshot: ImportSnapshot, requestContext: Reques
     val content = snapshot.text()
     val doc = splitYamlDocuments(content).firstOrNull() ?: return false
     return runCatching {
-        DataObjectVersionedChange.Serializer.readJson(MarykYamlReader(doc), requestContext)
-        true
+        hasExplicitVersionedChanges(MarykYamlReader(marykYamlDocumentBody(doc)), requestContext)
     }.onFailure {
         it.rethrowIfFatal()
     }.getOrDefault(false)
 }
 
+private fun hasExplicitVersionedChanges(reader: IsJsonLikeReader, requestContext: RequestContext): Boolean {
+    val values = DataObjectVersionedChange.Serializer.readJson(reader, requestContext)
+    // Both export types have a key, and an omitted changes field defaults to an empty list.
+    return values.original(DataObjectVersionedChange.changes.index) is List<*>
+}
+
 private fun detectVersionedProto(snapshot: ImportSnapshot, requestContext: RequestContext): Boolean {
     val bytes = snapshot.bytes()
+    if (bytes.firstOrNull() == 0.toByte()) return bytes.contentEquals(emptyHistoryProtoCorpus)
     if (isValidVersionedProtoPayload(bytes, 0, bytes.size, requestContext)) {
         return true
     }
@@ -719,280 +703,6 @@ private fun validateVersionedProtoRecord(
     DataObjectVersionedChange(values)
 }
 
-private fun normalizeVersionedRecord(
-    model: IsRootDataModel,
-    record: DataObjectVersionedChange<IsRootDataModel>,
-    requestContext: RequestContext,
-): DataObjectVersionedChange<IsRootDataModel> {
-    if (record.changes.isEmpty()) return record
-    val sorted = record.changes.sortedBy { it.version }
-    val first = sorted.first()
-    val snapshotItems = buildSnapshotItems(first.changes)
-    val materialized = materializeItemsForModel(snapshotItems, requestContext)
-    val firstChange = valuesToTopLevelChange(model, materialized)
-    val normalizedChanges = buildList {
-        add(
-            VersionedChanges(
-                first.version,
-                buildList {
-                    add(ObjectCreate)
-                    firstChange?.let { add(it) }
-                    first.changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.let { add(it) }
-                }
-            )
-        )
-        addAll(sorted.drop(1))
-    }
-    return record.copy(changes = normalizedChanges)
-}
-
-private fun buildSnapshotItems(
-    changes: List<IsChange>,
-): MutableValueItems {
-    val items = MutableValueItems()
-    changes.forEach { change ->
-        when (change) {
-            is Change -> change.referenceValuePairs.forEach { pair ->
-                applyReferenceValue(items, pair.reference, pair.value, pair is ReferenceNullPair)
-            }
-            is SetChange -> change.setValueChanges.forEach { setChange ->
-                val setValues = setChange.addValues?.toMutableSet() ?: mutableSetOf()
-                applyReferenceValue(items, setChange.reference, setValues, false)
-            }
-            else -> Unit
-        }
-    }
-    return items
-}
-
-private fun applyReferenceValue(
-    items: MutableValueItems,
-    reference: AnyPropertyReference,
-    value: Any?,
-    delete: Boolean,
-) {
-    val refs = reference.unwrap(mutableListOf())
-    var current: Any = items
-    refs.forEachIndexed { index, ref ->
-        val isLast = index == refs.lastIndex
-        val nextRef = refs.getOrNull(index + 1)
-        when (ref) {
-            is IsPropertyReferenceForValues<*, *, *, *> -> {
-                val target = currentItems(current) ?: return
-                if (isLast) {
-                    if (delete) {
-                        target.remove(ref.index)
-                    } else if (value != null) {
-                        target[ref.index] = value
-                    }
-                    return
-                }
-                val existing = target[ref.index]
-                if (existing == null) {
-                    val created = createContainerForDefinition(ref.propertyDefinition.definition, nextRef) ?: return
-                    target[ref.index] = created
-                    current = created
-                } else {
-                    current = existing
-                }
-            }
-            is ListItemReference<*, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                val list = current as? MutableList<Any?> ?: return
-                val listIndex = ref.index.toListIndex()
-                if (isLast) {
-                    if (delete) {
-                        if (listIndex >= list.size) return
-                        list.removeAt(listIndex)
-                    } else {
-                        ensureListSize(list, listIndex, ref.listDefinition.maxSize)
-                        list[listIndex] = value
-                    }
-                    return
-                }
-                ensureListSize(list, listIndex, ref.listDefinition.maxSize)
-                val existing = list[listIndex]
-                if (existing == null) {
-                    val created = createContainerForDefinition(ref.listDefinition.valueDefinition, nextRef) ?: return
-                    list[listIndex] = created
-                    current = created
-                } else {
-                    current = existing
-                }
-            }
-            is MapValueReference<*, *, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                val map = current as? MutableMap<Any?, Any?> ?: return
-                val key = ref.key
-                if (isLast) {
-                    if (delete) {
-                        map.remove(key)
-                    } else {
-                        map[key] = value
-                    }
-                    return
-                }
-                val existing = map[key]
-                if (existing == null) {
-                    val created = createContainerForDefinition(ref.mapDefinition.valueDefinition, nextRef) ?: return
-                    map[key] = created
-                    current = created
-                } else {
-                    current = existing
-                }
-            }
-            is SetItemReference<*, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                val set = current as? MutableSet<Any?> ?: return
-                if (delete) {
-                    set.remove(ref.value)
-                } else {
-                    set.add(ref.value)
-                }
-                return
-            }
-            is TypedValueReference<*, *, *> -> {
-                @Suppress("UNCHECKED_CAST")
-                val typed = current as? MutableTypedValue<TypeEnum<Any>, Any> ?: return
-                if (isLast) {
-                    if (value != null) {
-                        typed.value = value
-                    }
-                    return
-                }
-                val existing = typed.value
-                if (existing == Unit) {
-                    val created = createContainerForDefinition(ref.propertyDefinition, nextRef) ?: return
-                    typed.value = created
-                    current = created
-                } else {
-                    current = existing
-                }
-            }
-            else -> return
-        }
-        current = when (current) {
-            is EmbeddedBuffer -> current.items
-            else -> current
-        }
-    }
-}
-
-private fun createContainerForDefinition(
-    definition: Any,
-    nextRef: IsPropertyReference<*, *, *>?,
-): Any? {
-    return when (definition) {
-        is IsEmbeddedValuesDefinition<*, *> -> EmbeddedBuffer(definition.dataModel, MutableValueItems())
-        is IsEmbeddedDefinition<*> -> when (val dataModel = definition.dataModel) {
-            is IsValuesDataModel -> EmbeddedBuffer(dataModel, MutableValueItems())
-            else -> null
-        }
-        is IsListDefinition<*, *> -> mutableListOf<Any?>()
-        is IsSetDefinition<*, *> -> mutableSetOf<Any?>()
-        is IsMapDefinition<*, *, *> -> mutableMapOf<Any?, Any?>()
-        is IsMultiTypeDefinition<*, *, *> -> {
-            val typedRef = nextRef as? TypedValueReference<*, *, *>
-            if (typedRef != null) {
-                val type = typedRef.type
-                val nested = createContainerForDefinition(typedRef.propertyDefinition, null)
-                MutableTypedValue(type, nested ?: Unit)
-            } else {
-                null
-            }
-        }
-        else -> null
-    }
-}
-
-private const val MAX_MATERIALIZED_IMPORT_LIST_ITEMS = 100_000
-
-private fun ensureListSize(list: MutableList<Any?>, index: Int, maxSize: UInt?) {
-    if (index < 0) {
-        throw IllegalArgumentException("Invalid list index in imported data.")
-    }
-    val limit = maxSize?.let {
-        minOf(it.toLong(), MAX_MATERIALIZED_IMPORT_LIST_ITEMS.toLong())
-    } ?: MAX_MATERIALIZED_IMPORT_LIST_ITEMS.toLong()
-    if (index.toLong() >= limit) {
-        throw IllegalArgumentException("List index $index exceeds import materialization limit $limit.")
-    }
-    while (list.size <= index) {
-        list.add(null)
-    }
-}
-
-private fun currentItems(value: Any): MutableValueItems? =
-    when (value) {
-        is MutableValueItems -> value
-        is EmbeddedBuffer -> value.items
-        else -> null
-    }
-
-private fun materializeItemsForModel(
-    items: MutableValueItems,
-    requestContext: RequestContext,
-): MutableValueItems {
-    val materialized = MutableValueItems()
-    items.forEach { item ->
-        val value = materializeValue(item.value, requestContext)
-        if (value != Unit && value != null) {
-            materialized[item.index] = value
-        }
-    }
-    return materialized
-}
-
-private fun materializeValue(
-    value: Any?,
-    requestContext: RequestContext,
-): Any? {
-    return when (value) {
-        is EmbeddedBuffer -> {
-            val materialized = materializeItemsForModel(value.items, requestContext)
-            value.dataModel.emptyValues().copy(values = materialized)
-        }
-        is MutableList<*> -> value.map { item -> materializeValue(item, requestContext) }.toMutableList()
-        is MutableSet<*> -> value.mapNotNull { item -> materializeValue(item, requestContext) }.toMutableSet()
-        is MutableMap<*, *> -> {
-            @Suppress("UNCHECKED_CAST")
-            val map = value as MutableMap<Any?, Any?>
-            map.entries.associate { (k, v) ->
-                k to materializeValue(v, requestContext)
-            }.toMutableMap()
-        }
-        is MutableTypedValue<*, *> -> {
-            @Suppress("UNCHECKED_CAST")
-            val typed = value as MutableTypedValue<TypeEnum<Any>, Any>
-            val materialized = materializeValue(value.value, requestContext)
-            typed.value = materialized ?: Unit
-            typed
-        }
-        else -> value
-    }
-}
-
-private fun valuesToTopLevelChange(
-    model: IsRootDataModel,
-    values: MutableValueItems,
-): Change? {
-    val pairs = mutableListOf<IsReferenceValueOrNullPair<Any>>()
-    values.forEach { item ->
-        val value = item.value
-        if (value == Unit) return@forEach
-        val def = model[item.index] ?: return@forEach
-        @Suppress("UNCHECKED_CAST")
-        val ref = def.ref(null) as IsPropertyReference<Any, IsValueDefinitionWrapper<Any, *, IsPropertyContext, *>, *>
-        pairs += ref with value
-    }
-    return if (pairs.isEmpty()) null else Change(*pairs.toTypedArray())
-}
-
-private data class EmbeddedBuffer(
-    val dataModel: IsValuesDataModel,
-    val items: MutableValueItems,
-)
-
 private data class VarIntRead(
     val value: Int,
     val bytesRead: Int,
@@ -1071,6 +781,11 @@ internal inline fun <T> readProtoPayload(
 private fun String.firstNonWhitespaceChar(): Char? = firstOrNull { !it.isWhitespace() }
 
 private fun detectProtoScope(bytes: ByteArray, requestContext: RequestContext?): DataImportScope {
+    if (bytes.firstOrNull() == 0.toByte() &&
+        (bytes.contentEquals(emptyCurrentProtoCorpus) || bytes.contentEquals(emptyHistoryProtoCorpus))
+    ) {
+        return DataImportScope.MULTIPLE
+    }
     val frameCount = countLengthPrefixedFrames(bytes) ?: return DataImportScope.SINGLE
     if (frameCount <= 1 || requestContext == null) return DataImportScope.SINGLE
     return if (

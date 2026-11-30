@@ -1,5 +1,7 @@
 package io.maryk.app.data
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import maryk.core.extensions.bytes.toVarBytes
 import maryk.core.exceptions.RequestException
 import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
@@ -12,7 +14,6 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IsChange
-import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.requests.get
 import maryk.core.protobuf.WriteCache
@@ -27,7 +28,6 @@ import maryk.datastore.shared.readVerifiedExportRecord
 import maryk.file.File
 import maryk.file.publishManagedRevisionStreaming
 import maryk.json.JsonWriter
-import maryk.core.properties.references.SetReference
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.yaml.YamlWriter
 import kotlin.uuid.Uuid
@@ -69,6 +69,7 @@ internal suspend fun exportRowDataToFolder(
     includeVersionHistory: Boolean = false,
     toVersion: ULong? = null,
 ) {
+    val modelFilePart = rowExportModelFileParts(dataStore.exportModelNames(model)).getValue(model.Meta.name)
     if (includeVersionHistory) {
         requirePortableHistoryForAllocations(model)
         val snapshotVersion = toVersion ?: dataStore.captureExportReadVersion()
@@ -82,7 +83,7 @@ internal suspend fun exportRowDataToFolder(
                 DataExportFormat.PROTO -> serializeVersionedToProto(change, requestContext)
             }
         }
-        val fileName = buildRowFileName(model.Meta.name, keyText, format, "versions")
+        val fileName = buildRowFileName(modelFilePart, keyText, format, "versions")
         val path = joinExportPath(folder, fileName)
         exportToTemporaryPath(path) { temporaryPath ->
             File.writeBytes(temporaryPath, bytes)
@@ -96,7 +97,7 @@ internal suspend fun exportRowDataToFolder(
         if (response.dataModel != model || record.key != key) {
             throw RequestException("Export response did not match the requested ${model.Meta.name} record")
         }
-        val fileName = buildRowFileName(model.Meta.name, keyText, format)
+        val fileName = buildRowFileName(modelFilePart, keyText, format)
         val path = joinExportPath(folder, fileName)
         val requestContext = buildRequestContext(model)
         exportToTemporaryPath(path) { temporaryPath ->
@@ -118,7 +119,7 @@ internal suspend fun exportModelDataToFolder(
     snapshotVersion: ULong? = null,
 ) {
     val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions }?.captureExportReadVersion()
-    val fileName = dataExportFileName(model, format, includeVersionHistory)
+    val fileName = dataExportFileName(model, format, includeVersionHistory, dataStore.exportModelNames(model))
     exportToTemporaryPath(joinExportPath(folder, fileName)) { temporaryPath ->
         dataStore.withVerifiedRecordInventory {
             writeModelData(dataStore, model, format, temporaryPath, includeVersionHistory, readVersion)
@@ -138,7 +139,8 @@ internal suspend fun exportAllDataToManagedRevision(
     val fileNames = dataExportFileNames(exportModels.map { it.Meta.name }, format, includeVersionHistory)
     val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions && exportModels.isNotEmpty() }
         ?.captureExportReadVersion()
-    publishManagedRevisionStreaming(folder) {
+    val publicationContext = currentCoroutineContext()
+    publishManagedRevisionStreaming(folder, beforePublish = { publicationContext.ensureActive() }) {
         val staging = this
         dataStore.withVerifiedRecordInventory {
             for (model in exportModels) {
@@ -188,16 +190,29 @@ private fun serializeRecordToProto(
 }
 
 private fun buildRowFileName(
-    modelName: String,
+    safeModel: String,
     keyText: String,
     format: DataExportFormat,
     suffix: String? = null,
 ): String {
-    val safeModel = sanitizeFilePart(modelName)
-    val safeKey = sanitizeFilePart(keyText)
     val extra = suffix?.let { ".$it" }.orEmpty()
+    // Reserve model and history markers. Base64 keys are case-sensitive, unlike some filesystems.
+    val keySuffix = when {
+        keyText == "data" || keyText == "versions" -> "~row"
+        keyText.any { it in 'A'..'Z' } -> "~${keyText.fileNameHash()}"
+        else -> ""
+    }
+    val keyLengthLimit = minOf(MAX_FILE_PART_LENGTH, 255 - safeModel.length - extra.length - format.extension.length - 2)
+    val safeKey = sanitizeFilePart(keyText, keyLengthLimit - keySuffix.length) + keySuffix
     return "$safeModel.$safeKey$extra.${format.extension}"
 }
+
+private fun IsDataStore.exportModelNames(model: IsRootDataModel): List<String> =
+    dataModelsById.values.map { it.Meta.name } + model.Meta.name
+
+internal fun rowExportModelFileParts(modelNames: Iterable<String>): Map<String, String> =
+    portableFileNames(modelNames) { modelName -> "${sanitizeFilePart(modelName)}.row" }
+        .mapValues { (_, fileName) -> fileName.removeSuffix(".row") }
 
 private fun buildModelFileName(
     modelName: String,
@@ -213,7 +228,8 @@ internal fun dataExportFileName(
     model: IsRootDataModel,
     format: DataExportFormat,
     includeVersionHistory: Boolean,
-): String = buildModelFileName(model.Meta.name, format, if (includeVersionHistory) "versions" else null)
+    modelNames: Iterable<String> = listOf(model.Meta.name),
+): String = dataExportFileNames(modelNames, format, includeVersionHistory).getValue(model.Meta.name)
 
 internal fun dataExportFileNames(
     modelNames: Iterable<String>,
@@ -284,7 +300,7 @@ private suspend fun RecordInventoryCapture.writeModelData(
         when (format) {
             DataExportFormat.JSON -> append("\n]\n".encodeToByteArray())
             DataExportFormat.YAML -> append((if (hasAny) "\n" else "[]\n").encodeToByteArray())
-            DataExportFormat.PROTO -> Unit
+            DataExportFormat.PROTO -> if (!hasAny) append(emptyProtoModelCorpusMarker(includeVersionHistory))
         }
     }
 }
@@ -296,6 +312,7 @@ private suspend fun exportToTemporaryPath(
     val temporaryPath = "$path.${Uuid.random()}.tmp"
     try {
         write(temporaryPath)
+        currentCoroutineContext().ensureActive()
         File.moveReplace(temporaryPath, path)
     } finally {
         File.delete(temporaryPath)
@@ -338,10 +355,6 @@ private fun sanitizeChange(change: IsChange): IsChange? {
                 pair is ReferenceValuePair<*> && pair.value == Unit
             }
             if (filtered.isEmpty()) null else Change(*filtered.toTypedArray())
-        }
-        is SetChange -> {
-            val filtered = change.setValueChanges.filter { it.reference is SetReference<*, *> }
-            if (filtered.isEmpty()) null else SetChange(*filtered.toTypedArray())
         }
         else -> change
     }
@@ -412,7 +425,7 @@ private val windowsReservedFileNames = setOf(
     "LPT9",
 )
 
-internal fun sanitizeFilePart(value: String): String {
+internal fun sanitizeFilePart(value: String, maxLength: Int = MAX_FILE_PART_LENGTH): String {
     val encoded = buildString {
         value.trim().forEach { char ->
             append(if (char.isAsciiFileNameCharacter()) char.toString() else "_${char.code.toString(16)}_")
@@ -435,11 +448,11 @@ internal fun sanitizeFilePart(value: String): String {
     }
 
     return disambiguated
-        .take(MAX_FILE_PART_LENGTH - if (disambiguated.length > MAX_FILE_PART_LENGTH) 17 else 0)
+        .take(maxLength - if (disambiguated.length > maxLength) 17 else 0)
         .trimEnd('.')
         .ifBlank { "data" }
         .let { shortened ->
-            if (disambiguated.length > MAX_FILE_PART_LENGTH) "$shortened-${value.fileNameHash()}" else shortened
+            if (disambiguated.length > maxLength) "$shortened-${value.fileNameHash()}" else shortened
         }
 }
 
@@ -458,17 +471,24 @@ internal fun portableFileNames(
     names: Iterable<String>,
     fileNameFor: (String) -> String,
 ): Map<String, String> {
-    val namesList = names.toList()
-    val baseNames = namesList.associateWith(fileNameFor)
+    val baseNames = names.associateWith(fileNameFor)
     val collisions = baseNames.values.groupingBy { it.lowercase() }.eachCount()
-    return baseNames.mapValues { (name, fileName) ->
-        if (collisions.getValue(fileName.lowercase()) == 1) {
-            fileName
-        } else {
-            val extensionIndex = fileName.lastIndexOf('.')
-            "${fileName.substring(0, extensionIndex)}-${name.fileNameHash()}${fileName.substring(extensionIndex)}"
-        }
+    if (collisions.size == baseNames.size) return baseNames
+
+    val occupied = collisions.keys.toMutableSet()
+    val disambiguated = mutableMapOf<String, String>()
+    for (name in baseNames.keys.sorted()) {
+        val fileName = baseNames.getValue(name)
+        if (collisions.getValue(fileName.lowercase()) == 1) continue
+        val extensionIndex = fileName.lastIndexOf('.')
+        val extension = fileName.substring(extensionIndex)
+        val stem = "${fileName.substring(0, extensionIndex)}-${name.fileNameHash()}"
+        var candidate = "$stem$extension"
+        var attempt = 1
+        while (!occupied.add(candidate.lowercase())) candidate = "$stem-${attempt++}$extension"
+        disambiguated[name] = candidate
     }
+    return baseNames + disambiguated
 }
 
 internal fun joinExportPath(folder: String, name: String): String {

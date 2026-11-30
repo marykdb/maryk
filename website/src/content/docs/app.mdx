@@ -179,7 +179,10 @@ The form editor provides:
     revision changes during capture. For a fixed historical cutoff, or when no
     transaction revision is available, the export rechecks the record identities
     and exported contents before publishing. A failed verification leaves the
-    previous export available.
+    previous export available. Cancellation observed before the final file or
+    managed revision pointer is replaced also preserves the previous export.
+  - An empty Protobuf model export contains a marker for its current-state or
+    history mode. A zero-byte Protobuf file cannot be imported.
 - Data import:
   - Auto-detect format/scope.
   - Expects Maryk export structures (metadata + versioned changes where applicable).

@@ -3,8 +3,12 @@ package maryk.datastore.test
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
@@ -15,15 +19,21 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.FetchByUniqueKey
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.datastore.shared.DataStoreBackupChunk
 import maryk.datastore.shared.DataStoreBackupManifest
 import maryk.datastore.shared.DataStoreBackupReader
 import maryk.datastore.shared.DataStoreBackupWriter
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RestoreVersionRequest
 import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.shared.backup
 import maryk.datastore.shared.beginTransaction
@@ -47,6 +57,90 @@ class AtomicRestoreBackup : DataStoreBackupReader, DataStoreBackupWriter {
     override suspend fun write(chunk: DataStoreBackupChunk) { chunks += chunk }
     override suspend fun complete() = Unit
     override suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit) { chunks.forEach { consumer(it) } }
+}
+
+val historyMergeUniqueBoundaries = listOf(10uL to 30uL, 22uL to 30uL, 10uL to 20uL)
+
+suspend fun checkHistoryMergeUniqueOwnership(
+    source: IsDataStore,
+    target: IsDataStore,
+    targetStart: ULong,
+    targetEnd: ULong,
+) {
+    val model = UniqueModel
+    val sourceKey = model.key(ByteArray(16).also { it[15] = 1 })
+    val targetKey = model.key(ByteArray(16).also { it[15] = 2 })
+    val original = model.create { email with "retained@test.com" }
+    val sourceStart = 20uL
+
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(targetKey, targetStart, targetStart, 0, false, original)))
+    target.processUpdate(UpdateResponse(model, ChangeUpdate(
+        targetKey, targetEnd, 0, listOf(Change(model.email.ref() with "released@test.com")),
+    )))
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(sourceKey, sourceStart, sourceStart, 0, false, original)))
+    val unrelated = SimpleMarykModel.key(ByteArray(16).also { it[15] = 3 })
+    source.processUpdate(UpdateResponse(SimpleMarykModel, AdditionUpdate(
+        unrelated, 8uL, 8uL, 0, false, SimpleMarykModel.create { value with "ha unrelated archive row" },
+    )))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = sourceStart + 1uL, batchSize = 1u)
+
+    val before = target.execute(model.get(targetKey, toVersion = 25uL)).values
+    if (targetEnd > sourceStart) {
+        val error = assertFailsWith<RequestException> { target.restore(archive, requireEmpty = false) }
+        assertContains(error.message.orEmpty(), "overlap unique ownership")
+        assertTrue(target.execute(SimpleMarykModel.get(unrelated)).values.isEmpty())
+        assertEquals(before, target.execute(model.get(sourceKey, targetKey, toVersion = 25uL)).values)
+        assertTrue(target.execute(model.get(sourceKey)).values.isEmpty())
+    } else {
+        assertEquals(2uL, target.restore(archive, requireEmpty = false).records)
+        val where = Equals(model.email.ref() with "retained@test.com")
+        assertEquals(listOf(targetKey), target.execute(model.scan(where = where, toVersion = 19uL)).values.map { it.key })
+        assertEquals(listOf(sourceKey), target.execute(model.scan(where = where, toVersion = 20uL)).values.map { it.key })
+    }
+}
+
+suspend fun checkHistoryMergeContinuesExistingUniqueOwner(source: IsDataStore, target: IsDataStore) {
+    val model = UniqueModel
+    val oldKey = model.key(ByteArray(16).also { it[15] = 1 })
+    val newKey = model.key(ByteArray(16).also { it[15] = 2 })
+    val original = model.create { email with "transfer@test.com" }
+    val creation = UpdateResponse(model, AdditionUpdate(oldKey, 10uL, 10uL, 0, false, original))
+    source.processUpdate(creation)
+    target.processUpdate(creation)
+    source.processUpdate(UpdateResponse(model, ChangeUpdate(
+        oldKey, 20uL, 0, listOf(Change(model.email.ref() with "released@test.com")),
+    )))
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(newKey, 20uL, 20uL, 0, false, original)))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = 21uL, batchSize = 1u)
+    assertEquals(2uL, target.restore(archive, requireEmpty = false).records)
+    val where = Equals(model.email.ref() with "transfer@test.com")
+    assertEquals(listOf(oldKey), target.execute(model.scan(where = where, toVersion = 19uL)).values.map { it.key })
+    assertEquals(listOf(newKey), target.execute(model.scan(where = where, toVersion = 20uL)).values.map { it.key })
+}
+
+suspend fun checkHistoryMergeRejectsTemporaryUniqueDuplicate(source: IsDataStore, target: IsDataStore) {
+    val model = UniqueModel
+    val sourceKey = model.key(ByteArray(16).also { it[15] = 1 })
+    val targetKey = model.key(ByteArray(16).also { it[15] = 2 })
+    val unrelated = SimpleMarykModel.key(ByteArray(16).also { it[15] = 3 })
+    val original = model.create { email with "retained@test.com" }
+    source.processUpdate(UpdateResponse(SimpleMarykModel, AdditionUpdate(
+        unrelated, 8uL, 8uL, 0, false, SimpleMarykModel.create { value with "ha earlier archive row" },
+    )))
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(sourceKey, 10uL, 10uL, 0, false, original)))
+    source.processUpdate(UpdateResponse(model, ChangeUpdate(
+        sourceKey, 20uL, 0, listOf(Change(model.email.ref() with "released@test.com")),
+    )))
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(targetKey, 30uL, 30uL, 0, false, original)))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = 21uL, batchSize = 1u)
+
+    val failure = assertFailsWith<RequestException> { target.restore(archive, requireEmpty = false) }
+    assertContains(failure.message.orEmpty(), "temporarily duplicate a current unique owner")
+    assertTrue(target.execute(SimpleMarykModel.get(unrelated)).values.isEmpty())
+    assertEquals(listOf(targetKey), target.execute(model.get(sourceKey, targetKey)).values.map { it.key })
 }
 
 /** Runs against each backend; receiver/owner key order and chunk size cannot change replay semantics. */
@@ -90,6 +184,53 @@ suspend fun checkAtomicRestoreSwap(source: IsDataStore, target: IsDataStore) {
     assertEquals("b@test.com", target.execute(UniqueModel.get(first)).values.single().values { email })
     assertEquals("a@test.com", target.execute(UniqueModel.get(second)).values.single().values { email })
     for (key in listOf(first, second)) assertEquals(source.execute(UniqueModel.getChanges(key)).changes, target.execute(UniqueModel.getChanges(key)).changes)
+}
+
+/** A single source revision swaps both unique owners without changing either lifetime. */
+suspend fun checkGroupedUniqueSwapHistory(target: IsDataStore, reverseInputOrder: Boolean) {
+    val restore = assertIs<VersionedRestoreDataStore>(target)
+    val model = UniqueModel
+    val keys = (1..2).map { id -> model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = id.toByte() }) }
+    val emails = listOf("a@test.com", "b@test.com")
+    val emailRef = model.ref { email }
+    val created = 100uL
+    val swapped = 200uL
+
+    fun group(revision: ULong, values: List<String>, creates: Boolean = false): RestoreVersionRequest {
+        val records = keys.zip(values).map { (key, value) ->
+            DataObjectVersionedChange(key, changes = listOf(VersionedChanges(revision, buildList {
+                if (creates) add(ObjectCreate)
+                add(Change(emailRef with value))
+            })))
+        }
+        val ordered = if (!creates && reverseInputOrder) records.reversed() else records
+        return RestoreVersionRequest(listOf(UpdateResponse<IsRootDataModel>(
+            model, InitialChangesUpdate(revision + 1uL, ordered),
+        )))
+    }
+
+    restore.restoreVersion(group(created, emails, creates = true))
+    val swap = group(swapped, emails.reversed())
+    repeat(2) { delivery ->
+        restore.restoreVersion(swap)
+        for (cutoff in listOf(created, swapped - 1uL, swapped, swapped + 1uL, null)) {
+            val beforeSwap = cutoff != null && cutoff < swapped
+            val visibleEmails = if (beforeSwap) emails else emails.reversed()
+            val revision = if (beforeSwap) created else swapped
+            val expected = keys.zip(visibleEmails).map { (key, value) ->
+                ValuesWithMetaData(key, model.create { email with value }, created, revision, isDeleted = false)
+            }
+            val context = "delivery=$delivery reversed=$reverseInputOrder cutoff=$cutoff"
+            assertEquals(expected, target.execute(model.get(*keys.toTypedArray(), toVersion = cutoff)).values, context)
+            for ((index, value) in visibleEmails.withIndex()) {
+                val indexed = target.execute(model.scan(
+                    where = Equals(emailRef with value), toVersion = cutoff, allowTableScan = false,
+                ))
+                assertIs<FetchByUniqueKey>(indexed.dataFetchType, context)
+                assertEquals(listOf(expected[index]), indexed.values, "$context email=$value")
+            }
+        }
+    }
 }
 
 /** A malformed group's first record must not be published when a later record conflicts. */

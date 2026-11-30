@@ -44,6 +44,7 @@ import maryk.datastore.shared.diffIndexValues
 import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.updates.Update
+import kotlin.uuid.Uuid
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequest(
     version: HLC,
@@ -177,6 +178,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                         } else null
                         if (keepUpdateHistoryIndex && changePayload != null) {
                             operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, keyBytes), changePayload)
+                            if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                         }
                         val update = Update.Change(request.dataModel, objectChange.key, version.timestamp, emptyList())
                         val journalPayload = encodeChangeJournalPayload(
@@ -313,6 +315,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                 )
                 if (keepUpdateHistoryIndex && changePayload != null) {
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, keyBytes), changePayload)
+                    if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                 }
 
                 val update = Update.Change(

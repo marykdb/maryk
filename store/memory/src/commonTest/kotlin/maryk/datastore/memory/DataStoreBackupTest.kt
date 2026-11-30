@@ -6,6 +6,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
@@ -14,9 +15,11 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
 import maryk.core.properties.definitions.string
+import maryk.core.properties.definitions.number
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Bytes
+import maryk.core.properties.types.numeric.SInt32
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsStoreRequest
@@ -51,6 +54,7 @@ import maryk.datastore.shared.restore
 import maryk.datastore.test.assertStatusIs
 import maryk.datastore.test.DataStoreBackupRoundTripTest
 import maryk.datastore.test.NumericTableRecord
+import maryk.datastore.test.AllocationDescriptorRecord
 import maryk.datastore.test.StateAllocationRecord
 import maryk.datastore.test.UniqueModel
 import maryk.test.models.SimpleMarykModel
@@ -66,6 +70,42 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class DataStoreBackupTest {
+    @Test
+    fun directHistoryBackupRestoresAcrossCompatibleOptionalFieldAddition() = runTest {
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to SignedArchiveRecord))
+        val target = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to CatalogEditionArchive))
+        try {
+            val created = assertIs<AddSuccess<SignedArchiveRecord>>(
+                source.execute(SignedArchiveRecord.add(SignedArchiveRecord.create { value with -4 })).statuses.single(),
+            )
+            val key = Key<CatalogEditionArchive>(created.key.bytes)
+            val edited = assertIs<ChangeSuccess<SignedArchiveRecord>>(
+                source.execute(
+                    SignedArchiveRecord.change(created.key.change(
+                        Change(SignedArchiveRecord.ref { value } with -9),
+                    )),
+                ).statuses.single(),
+            )
+
+            val archive = CollectingBackup()
+            source.backup(archive, snapshotVersion = edited.version + 1uL)
+
+            assertEquals(1uL, target.restore(archive).records)
+            val atCreation = target.execute(CatalogEditionArchive.get(key, toVersion = created.version)).values.single()
+            assertEquals(created.version, atCreation.lastVersion)
+            assertEquals(-4, atCreation.values { value })
+            assertEquals(null, atCreation.values { shelf })
+
+            val atEdit = target.execute(CatalogEditionArchive.get(key, toVersion = edited.version)).values.single()
+            assertEquals(edited.version, atEdit.lastVersion)
+            assertEquals(-9, atEdit.values { value })
+            assertEquals(null, atEdit.values { shelf })
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
     @Test
     fun directHistoryBackupDoesNotReinterpretAFieldWithTheSameWireType() = runTest {
         val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to SignedArchiveRecord))
@@ -521,6 +561,44 @@ class DataStoreBackupTest {
         } finally {
             source.close()
             target.close()
+        }
+    }
+
+    @Test
+    fun allocationOnlyRevisionsFitLargerReplayByteBudgets() = runTest {
+        val model = AllocationDescriptorRecord
+        val key = model.key(validUuidV4Bytes(8))
+        val reference = model.ref { unsigned32 }
+        val maximum = Bytes(reference.propertyDefinition.definition.keyDefinition.toStorageBytes(41u))
+        val revisions = listOf(
+            VersionedChanges(1uL, listOf(ObjectCreate, Change(model.ref { marker } with "original"))),
+            VersionedChanges(2uL, emptyList()),
+        )
+        val archive = CollectingBackup()
+        archive.begin(DataStoreBackupManifest(
+            snapshotVersion = 3uL,
+            modelNames = listOf(model.Meta.name),
+            modelMajorVersions = mapOf(model.Meta.name to model.Meta.version.major),
+        ))
+        archive.write(DataStoreBackupChunk(
+            model.Meta.name,
+            listOf(DataObjectVersionedChange(key, changes = revisions)),
+            mapOf(key to mapOf(2uL to mapOf(Bytes(reference.toStorageByteArray()) to maximum))),
+        ))
+        archive.complete()
+
+        // The allocation-only update and its watermark fit all of these budgets.
+        for (budget in listOf(160, 192)) {
+            val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+            try {
+                assertEquals(1uL, target.restore(archive, true, DataStoreRestoreOptions(maxReplayBytes = budget)).records)
+                assertIs<ChangeSuccess<AllocationDescriptorRecord>>(target.execute(model.change(key.change(
+                    IncMapChange(reference.change(addValues = listOf("next"))),
+                ))).statuses.single())
+                assertEquals(mapOf(42u to "next"), target.execute(model.get(key)).values.single().values { unsigned32 })
+            } finally {
+                target.close()
+            }
         }
     }
 
@@ -1057,6 +1135,14 @@ class DataStoreBackupTest {
             target.close()
         }
     }
+}
+
+private object CatalogEditionArchive : RootDataModel<CatalogEditionArchive>(
+    name = SignedArchiveRecord.Meta.name,
+    version = Version(1),
+) {
+    val value by number(1u, type = SInt32)
+    val shelf by string(2u, required = false)
 }
 
 private object IncompatibleSimpleMarykModel : RootDataModel<IncompatibleSimpleMarykModel>(

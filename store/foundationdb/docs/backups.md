@@ -111,8 +111,12 @@ The drill creates two disposable loopback clusters and its own agents. It does
 not use the application cluster, `FDB_CLUSTER_FILE` or managed test port 4500.
 It requires matching tool versions, compares the restored user keyspace before
 reopening Maryk, and checks reads, history, indexes, soft deletes, uniqueness and
-new writes with history enabled and disabled. It stops its subprocesses and
-retains a temporary artifact directory for inspection.
+new writes with history enabled and disabled. It retries a backed-up transaction
+and checks its original receipt, generated key and revision. It also reconnects
+a consumer at its restored cursor, checks that the opening snapshot covers the
+backlog, and verifies that subsequent appends arrive once through a second
+connection. It stops its subprocesses and retains a temporary artifact directory
+for inspection.
 
 Ordinary `jvmTest` does not run this drill. It is a small local recovery check,
 not evidence for production-scale timing, continuous recovery points, remote

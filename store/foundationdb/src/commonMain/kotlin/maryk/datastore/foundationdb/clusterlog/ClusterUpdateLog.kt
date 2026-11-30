@@ -17,6 +17,7 @@ import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.foundationdb.shardForModelKey
 import maryk.foundationdb.FdbFuture
 import maryk.foundationdb.KeyValue
 import maryk.foundationdb.async.CloseableAsyncIterator
@@ -55,7 +56,6 @@ internal class ClusterUpdateLog(
     private val consumerPrefix: ByteArray,
     private val headPrefix: ByteArray?,
     private val headGroupCount: Int,
-    private val hlcMaxPrefix: ByteArray?,
     private val shardCount: Int,
     originId: String,
     private val dataModelsById: Map<UInt, IsRootDataModel>,
@@ -114,10 +114,6 @@ internal class ClusterUpdateLog(
         }
         tr.mutate(MutationType.SET_VERSIONSTAMPED_KEY, retentionKey, byteArrayOf())
 
-        hlcMaxPrefix?.also {
-            tr.mutate(MutationType.BYTE_MAX, hlcMaxShardKey(shard), hlcBytes)
-        }
-
         // Wake up tailers without polling (optional).
         if (headPrefix != null && headGroupCount > 0) {
             val group = shard % headGroupCount
@@ -138,19 +134,8 @@ internal class ClusterUpdateLog(
         val shardModelRange = Range.startsWith(shardModelPrefix)
         val v2RangeStart = v2RangeStart(shard, modelId)
         var cursor = decodeCursor(cursorKey, shard, modelId)
-        val position = if (cursor.v2Active) cursor.v2Key else cursor.legacyKey
-        val prunedThrough = tr.get(prunedThroughKey(shard, modelId, cursor.v2Active)).awaitResult()?.also {
-            try {
-                validateRegionCursor(it, shard, modelId, expectsV2 = cursor.v2Active)
-            } catch (error: IllegalArgumentException) {
-                throw ClusterLogIntegrityException("invalid retention marker", error)
-            }
-        }
-        if (prunedThrough != null && (position == null || position < prunedThrough)) {
-            val resume = if (cursor.v2Active) cursor.copy(v2Key = prunedThrough)
-                else cursor.copy(legacyKey = prunedThrough)
-            throw ClusterLogRetentionGapException(encodeCursor(resume))
-        }
+        val resume = cursorAfterPrunedRegion(tr, shard, modelId, cursor, cursor.v2Active)
+        if (resume != null) throw ClusterLogRetentionGapException(encodeCursor(resume))
         val updates = ArrayList<DecodedUpdate>(limit)
         val range = if (cursor.v2Active) {
             val begin = cursor.v2Key?.let { combineToByteArray(it, nextKeySuffix) } ?: v2RangeStart
@@ -185,6 +170,32 @@ internal class ClusterUpdateLog(
             lastKey = if (processed > 0 || activatedV2) encodeCursor(cursor) else null,
             decoded = updates
         )
+    }
+
+    /** The commit-ordered region follows all legacy entries, including during a released cursor's cutover. */
+    fun resumeAfterPruning(tr: Transaction, shard: Int, modelId: UInt, cursorKey: ByteArray?): ByteArray? {
+        val cursor = decodeCursor(cursorKey, shard, modelId)
+        val resume = cursorAfterPrunedRegion(tr, shard, modelId, cursor, v2 = true)
+            ?: if (cursor.v2Active) null else cursorAfterPrunedRegion(tr, shard, modelId, cursor, v2 = false)
+        return resume?.let(::encodeCursor)
+    }
+
+    private fun cursorAfterPrunedRegion(
+        tr: Transaction,
+        shard: Int,
+        modelId: UInt,
+        cursor: ClusterLogCursor,
+        v2: Boolean,
+    ): ClusterLogCursor? {
+        val floor = tr.get(prunedThroughKey(shard, modelId, v2)).awaitResult() ?: return null
+        try {
+            validateRegionCursor(floor, shard, modelId, expectsV2 = v2)
+        } catch (error: IllegalArgumentException) {
+            throw ClusterLogIntegrityException("invalid retention marker", error)
+        }
+        val position = if (v2) cursor.v2Key else cursor.legacyKey
+        if (position != null && position >= floor) return null
+        return if (v2) cursor.copy(v2Key = floor, v2Active = true) else cursor.copy(legacyKey = floor)
     }
 
     fun readCursorKey(tr: Transaction, shard: Int, modelId: UInt): ByteArray? =
@@ -294,16 +305,6 @@ internal class ClusterUpdateLog(
     fun headKey(group: Int): ByteArray {
         require(headPrefix != null) { "headPrefix missing" }
         return combineToByteArray(headPrefix, Tuple.from(group).pack())
-    }
-
-    fun hlcMaxShardKey(shard: Int): ByteArray {
-        require(hlcMaxPrefix != null) { "hlcMaxPrefix missing" }
-        return combineToByteArray(hlcMaxPrefix, Tuple.from(shard).pack())
-    }
-
-    fun hlcMaxRange(): Range {
-        require(hlcMaxPrefix != null) { "hlcMaxPrefix missing" }
-        return Range.startsWith(hlcMaxPrefix)
     }
 
     data class TailResult(
@@ -824,19 +825,7 @@ internal class ClusterUpdateLog(
         }
     }
 
-    private fun shardFor(modelId: UInt, keyBytes: ByteArray): Int {
-        var h = 0x811C9DC5u
-        fun mix(b: Int) {
-            h = (h xor (b.toUInt() and 0xFFu)) * 0x01000193u
-        }
-        val mid = modelId.toInt()
-        mix(mid ushr 24)
-        mix(mid ushr 16)
-        mix(mid ushr 8)
-        mix(mid)
-        for (b in keyBytes) mix(b.toInt())
-        return (h % shardCount.toUInt()).toInt()
-    }
+    private fun shardFor(modelId: UInt, keyBytes: ByteArray): Int = shardForModelKey(modelId, keyBytes, shardCount)
 
     private fun encodeValuesBytes(dataModel: IsRootDataModel, values: maryk.core.values.Values<*>): ByteArray {
         val ctx = RequestContext(definitionsContext, dataModel = dataModel)

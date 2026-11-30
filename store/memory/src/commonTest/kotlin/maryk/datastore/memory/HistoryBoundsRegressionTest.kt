@@ -5,14 +5,33 @@ import maryk.core.exceptions.RequestException
 import maryk.core.query.requests.scanUpdates
 import maryk.datastore.test.HistoryBoundsModel
 import maryk.datastore.test.HistoryBoundsRegressionCases
+import maryk.datastore.test.assertHistoryPagingRestartsAfterReplay
+import maryk.test.models.Log
 import maryk.datastore.test.historyBoundsModels
 import maryk.datastore.test.GeoLocation
+import maryk.datastore.test.OrderedSingletonRecord
+import maryk.datastore.test.ReversedSearchDocument
+import maryk.datastore.test.NestedSearchDocument
+import maryk.datastore.test.assertGeoPolygonCandidateCoverage
+import maryk.datastore.test.assertOrderedSingletonScan
+import maryk.datastore.test.assertReversedNamedSearch
+import maryk.datastore.test.assertNestedNamedSearch
 import maryk.datastore.test.assertGeoRadiusCandidateCoverage
 import kotlin.test.Test
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.minutes
 
 class HistoryBoundsRegressionTest {
+    @Test
+    fun historyPagingRestartsAfterReplay() = runTest(timeout = 3.minutes) {
+        val store = InMemoryDataStore.open(keepAllVersions = true, keepUpdateHistoryIndex = true, dataModelsById = mapOf(1u to Log))
+        try {
+            assertHistoryPagingRestartsAfterReplay(store, store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun membershipRemovalUsesTheSameCheckpointAsOtherWindowChanges() = runTest(timeout = 3.minutes) {
         cases.membershipRemovalUsesTheSameCheckpointAsOtherWindowChanges()
@@ -184,6 +203,46 @@ class HistoryBoundsRegressionTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to GeoLocation))
         try {
             assertGeoRadiusCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows() = runTest(timeout = 3.minutes) {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to GeoLocation))
+        try {
+            assertGeoPolygonCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun orderedSingletonScanPreservesPhysicalMembershipAndCursor() = runTest(timeout = 3.minutes) {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to OrderedSingletonRecord))
+        try {
+            assertOrderedSingletonScan(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun nestedNamedSearchPreservesMembershipAcrossPagesAndChanges() = runTest(timeout = 3.minutes) {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to NestedSearchDocument), keepAllVersions = true)
+        try {
+            assertNestedNamedSearch(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun reversedNamedSearchMatchesPrimaryValues() = runTest(timeout = 3.minutes) {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ReversedSearchDocument), keepAllVersions = true)
+        try {
+            assertReversedNamedSearch(store)
         } finally {
             store.close()
         }

@@ -51,9 +51,9 @@ suspend fun assertIndexCursorFlowMembership(store: IsDataStore, descending: Bool
         val barrier = keys.getValue(if (descending) "a" else "d")
         val reference = AnyValueMapIndexModel.ref { mapValues.anyKey() }
         val order = if (descending) reference.descending() else reference.ascending()
-        val cursor = assertNotNull(store.execute(AnyValueMapIndexModel.scan(
-            startKey = boundary, order = order, limit = 1u,
-        )).nextCursor)
+        val firstPage = store.execute(AnyValueMapIndexModel.scan(order = order, limit = 3u))
+        assertEquals(boundary, firstPage.values.last().key)
+        val cursor = assertNotNull(firstPage.nextCursor)
         val request = AnyValueMapIndexModel.scan(cursor = cursor, order = order, limit = 10u)
         val events = Channel<IsUpdateResponse<AnyValueMapIndexModel>>(Channel.UNLIMITED)
         val collector = launch { store.executeFlow(request).collect { events.send(it) } }
@@ -121,8 +121,7 @@ suspend fun assertFrozenIndexFlowBoundary(
         includeStart = origin == IndexFlowBoundaryOrigin.IncludedStartKey,
     )
     val expectedNames = if (descending) listOf("d", "c", "b", "a") else listOf("b", "c", "d", "e")
-    val candidates = expectedNames.drop(if (origin == IndexFlowBoundaryOrigin.IncludedStartKey) 0 else 1) +
-        if (cursor == null) listOf("straddle") else emptyList()
+    val candidates = expectedNames.drop(if (origin == IndexFlowBoundaryOrigin.IncludedStartKey) 0 else 1) + "straddle"
     val events = Channel<IsUpdateResponse<AnyValueMapIndexModel>>(Channel.UNLIMITED)
     val collector = launch { store.executeFlow(request).collect { events.send(it) } }
     try {

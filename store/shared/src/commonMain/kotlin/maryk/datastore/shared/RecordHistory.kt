@@ -4,6 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.DataObjectVersionedChange
@@ -22,6 +23,16 @@ suspend fun IsDataStore.readCompleteRecordHistory(
     toVersion: ULong? = null,
     maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
     allowSingleVersionFallback: Boolean = false,
+): DataObjectVersionedChange<IsRootDataModel>? =
+    readCompleteRecordHistory(model, key, toVersion, maxHistoryVersions, allowSingleVersionFallback, select = null)
+
+internal suspend fun IsDataStore.readCompleteRecordHistory(
+    model: IsRootDataModel,
+    key: Key<IsRootDataModel>,
+    toVersion: ULong?,
+    maxHistoryVersions: UInt,
+    allowSingleVersionFallback: Boolean = false,
+    select: RootPropRefGraph<IsRootDataModel>?,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
     val newestFirst = mutableListOf<VersionedChanges>()
@@ -35,7 +46,7 @@ suspend fun IsDataStore.readCompleteRecordHistory(
     while (true) {
         currentCoroutineContext().ensureActive()
         val response = try {
-            execute(model.getChanges(key, toVersion = upperVersion, maxVersions = pageSize, filterSoftDeleted = false))
+            execute(model.getChanges(key, toVersion = upperVersion, maxVersions = pageSize, select = select, filterSoftDeleted = false))
         } catch (error: Throwable) {
             error.rethrowIfFatal()
             if (!allowSingleVersionFallback || newestFirst.isNotEmpty() || pageSize == 1u) throw error
@@ -108,7 +119,7 @@ suspend fun IsDataStore.readCompleteRecordHistory(
     if (newestFirst.lastOrNull()?.let { it.version <= firstVersion } == true) {
         throw RequestException("Record history contains a change at or before creation for $key")
     }
-    val response = execute(model.get(key, toVersion = firstVersion, filterSoftDeleted = false))
+    val response = execute(model.get(key, toVersion = firstVersion, select = select, filterSoftDeleted = false))
     val creation = response.values.singleOrNull()
     if (response.dataModel != model || creation == null || creation.key != key ||
         creation.firstVersion != firstVersion || creation.lastVersion != firstVersion

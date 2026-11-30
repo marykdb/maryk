@@ -3,10 +3,14 @@ package maryk.datastore.memory
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.test.LaggedSnapshotRecord
+import maryk.datastore.test.assertSharedRevisionLocalDeparture
 import maryk.datastore.test.assertLiveReplayWatermark
 import maryk.datastore.test.assertOrderedReconnectMatchesPrimary
+import maryk.datastore.test.assertOrderedReconnectSchedules
+import maryk.datastore.test.assertOrderedReplayStateMachine
 import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
-import maryk.datastore.test.assertGetUpdatesKeepsDistinctPositions
+import maryk.datastore.test.assertOrderedReconnectAfterOlderRestore
+import maryk.datastore.test.assertGetUpdatesKeepsRepeatedPositions
 import maryk.datastore.test.assertLaggedRefillPosition
 import maryk.datastore.test.assertSameKeyRefillPreservesChanges
 import maryk.datastore.test.assertRepeatedGetOccurrences
@@ -15,6 +19,7 @@ import maryk.datastore.test.assertLaggedUpdateHistorySnapshotOrder
 import maryk.datastore.test.assertUpdateHistoryRevisionTies
 import maryk.datastore.test.assertUpdateHistoryRefillUsesCurrentSnapshot
 import kotlin.test.Test
+import kotlin.time.Duration.Companion.minutes
 
 class LaggedSnapshotFlowTest {
     @Test
@@ -28,13 +33,32 @@ class LaggedSnapshotFlowTest {
     }
 
     @Test
-    fun getUpdatesKeepsDistinctPositionsAfterMissingKeyEnters() = runTest {
-        for (history in listOf(false, true)) withStore(history, ::assertGetUpdatesKeepsDistinctPositions)
+    fun reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup() = runTest {
+        withStore(false) { source ->
+            withStore(false) { recovered -> assertOrderedReconnectAfterOlderRestore(source, recovered) }
+        }
+    }
+
+    @Test
+    fun getUpdatesKeepsRepeatedPositionsAfterMissingKeyEnters() = runTest {
+        for (history in listOf(false, true)) withStore(history, ::assertGetUpdatesKeepsRepeatedPositions)
     }
 
     @Test
     fun orderedReconnectAppliesEachEventAndMatchesThePrimaryView() = runTest {
         for (history in listOf(false, true)) withStore(history, ::assertOrderedReconnectMatchesPrimary)
+    }
+
+    @Test
+    fun generatedEditOrdersResumeAfterAnInterruptedOpening() = runTest {
+        for (history in listOf(false, true)) withStore(history, ::assertOrderedReconnectSchedules)
+    }
+
+    @Test
+    fun seededOrderedReplayChecksEveryEvent() = runTest(timeout = 3.minutes) {
+        for (history in listOf(false, true)) {
+            assertOrderedReplayStateMachine { attempt -> withStore(history, attempt) }
+        }
     }
 
     @Test
@@ -52,6 +76,11 @@ class LaggedSnapshotFlowTest {
         } finally {
             store.close()
         }
+    }
+
+    @Test
+    fun ordinarySameKeyEditsAtOneRevisionKeepTheLiveViewConsistent() = runTest {
+        for (history in listOf(false, true)) withStore(history, ::assertSharedRevisionLocalDeparture)
     }
 
     @Test

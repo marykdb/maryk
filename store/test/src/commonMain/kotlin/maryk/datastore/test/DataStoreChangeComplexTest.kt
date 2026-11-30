@@ -7,6 +7,7 @@ import maryk.core.properties.types.Key
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.invoke
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.Check
 import maryk.core.query.changes.IncMapAddition
 import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.IncMapKeyAdditions
@@ -19,12 +20,15 @@ import maryk.core.query.requests.get
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.shared.IsDataStore
 import maryk.test.models.ComplexModel
 import maryk.test.models.EmbeddedMarykModel
 import maryk.test.models.MarykTypeEnum.T1
+import maryk.test.models.MarykTypeEnum.T2
 import maryk.test.models.MarykTypeEnum.T3
 import kotlin.test.assertNotNull
+import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.expect
 
@@ -43,7 +47,8 @@ class DataStoreChangeComplexTest(
         "executeChangeChangeValueRequest" to ::executeChangeChangeValueRequest,
         "executeChangeInsertValueRequest" to ::executeChangeInsertValueRequest,
         "executeChangeChangeReplaceComplexValueRequest" to ::executeChangeChangeReplaceComplexValueRequest,
-        "executeChangeIncMapRequest" to ::executeChangeIncMapRequest
+        "executeChangeIncMapRequest" to ::executeChangeIncMapRequest,
+        "checksUseActiveSimpleType" to { assertChecksUseActiveSimpleType(dataStore) },
     )
 
     override suspend fun initData() {
@@ -477,5 +482,49 @@ class DataStoreChangeComplexTest(
                 4u to EmbeddedMarykModel.create { value with "r" }
             )
         ) { getResponse.values.first().values { incMap } }
+    }
+}
+
+/** Typed checks use the active scalar payload in each row's staged state. */
+suspend fun assertChecksUseActiveSimpleType(store: IsDataStore) {
+    val number = ComplexModel.ref { multi simpleAtType T2 }
+    val added = store.execute(ComplexModel.add(
+        ComplexModel.create { multi with T2(6) },
+        ComplexModel.create { multi with T2(9) },
+        ComplexModel.create { multi with T1("sibling") },
+    )).statuses.map { assertStatusIs<AddSuccess<ComplexModel>>(it).key }
+    val (match, mismatch, inactive) = added
+    try {
+        val before = store.execute(ComplexModel.get(mismatch, inactive)).values
+        val checks = store.execute(ComplexModel.change(
+            match.change(Check(number with 6)),
+            mismatch.change(Check(number with 6)),
+            inactive.change(Check(number with 6)),
+        )).statuses
+        assertEquals(3, checks.size)
+        assertStatusIs<ChangeSuccess<ComplexModel>>(checks[0])
+        assertStatusIs<ValidationFail<ComplexModel>>(checks[1])
+        assertStatusIs<ValidationFail<ComplexModel>>(checks[2])
+        assertEquals(before, store.execute(ComplexModel.get(mismatch, inactive)).values)
+
+        val changed = store.execute(ComplexModel.change(
+            match.change(Change(ComplexModel.multi.ref() with T2(7)), Check(number with 7)),
+        )).statuses.single()
+        assertStatusIs<ChangeSuccess<ComplexModel>>(changed)
+        val committed = store.execute(ComplexModel.get(match)).values.single()
+        assertEquals(7, committed.values[number])
+
+        val rejected = store.execute(ComplexModel.change(
+            match.change(
+                Change(ComplexModel.multi.ref() with T3 { value with "nested" }),
+                Check(number with 7),
+            ),
+        )).statuses.single()
+        assertStatusIs<ValidationFail<ComplexModel>>(rejected)
+        assertEquals(committed, store.execute(ComplexModel.get(match)).values.single())
+    } finally {
+        store.execute(ComplexModel.delete(*added.toTypedArray(), hardDelete = true)).statuses.forEach {
+            assertStatusIs<DeleteSuccess<ComplexModel>>(it)
+        }
     }
 }

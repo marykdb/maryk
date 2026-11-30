@@ -3,6 +3,7 @@ package maryk.datastore.shared.updates
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.yield
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.graph
 import maryk.core.exceptions.StorageException
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.properties.graph.RootPropRefGraph
@@ -33,6 +34,7 @@ import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.query.responses.updates.toAdditionUpdate
 import maryk.core.values.Values
 import maryk.core.values.copyWithOwnedValues
+import maryk.datastore.shared.AbstractDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.resolveLiveMapChanges
 import maryk.datastore.shared.updates.Update.Addition
@@ -54,21 +56,23 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
     if (request is IsUpdatesRequest<*, *> || request !is IsChangesRequest<*, *> || request.fromVersion <= version) {
         when (this) {
             is Addition<DM> -> {
+                val isCached = updateListener.containsKey(key)
+                if (request.maintainsValueCache && isCached) {
+                    if (updateListener.cachesEarlierLifetime(key, firstVersion)) {
+                        throw UpdateStreamGapException("A new creation arrived before its cached lifetime was retired")
+                    }
+                    return
+                }
                 // Referenced and named predicates use datastore filter semantics.
                 // The read can also include newer commits, so publish and cover
                 // that complete snapshot instead of replaying its queued deltas.
                 val readAdditionSnapshot = request.where != null || updateListener.needsAdditionSnapshot(key)
                 val addition = if (readAdditionSnapshot) {
-                    dataStore.execute(dataModel.get(
-                        key,
-                        select = null,
-                        where = request.where,
-                        filterSoftDeleted = request.filterSoftDeleted,
-                    )).values.singleOrNull()
+                    updateListener.readCurrentViewCandidate(dataStore, key).match
                 } else if (!isDeleted || !request.filterSoftDeleted) {
                     ValuesWithMetaData(key, values, firstVersion, version, isDeleted)
                 } else null
-                if (updateListener.containsKey(key)) {
+                if (isCached) {
                     // The creation can arrive before a previous lifetime's deletion.
                     val creation = addition?.firstVersion ?: firstVersion
                     if (!updateListener.hasCreationAtOrAfter(key, creation)) {
@@ -119,26 +123,53 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                     } else {
                         var currentValues: Values<DM>? = null
                         val refreshProjection = request.maintainsValueCache && changes.projectedMapParents(request.select).any()
+                        val deferredChange = updateListener.hasDeferredChange(key)
                         if (
-                            refreshProjection || updateListener.filterContainsMutableValues ||
+                            refreshProjection || deferredChange || updateListener.filterContainsMutableValues ||
                             updateListener is UpdateListenerForGet<DM, *> && request.where != null ||
                             updateListener is UpdateListenerForScan<DM, *> && updateListener.usesIndexScan
                         ) {
-                            val response = dataStore.execute(
-                                dataModel.get(
-                                    key,
-                                    select = null,
-                                    where = request.where,
-                                    filterSoftDeleted = request.filterSoftDeleted
-                                )
-                            )
-
-                            if (response.values.isEmpty()) {
+                            val candidate = updateListener.readCurrentViewCandidate(dataStore, key)
+                            val current = candidate.match
+                            if (current == null) {
+                                if (request.maintainsValueCache) {
+                                    val observed = candidate.observedPrimary
+                                        ?: if ((request.where != null || request.filterSoftDeleted) &&
+                                            (updateListener as? UpdateListenerForScan<DM, *>)?.filtersPointReadByIndex != true
+                                        ) {
+                                            dataStore.execute(dataModel.get(
+                                                key, filterSoftDeleted = false, select = dataModel.graph { emptyList() },
+                                            )).values.singleOrNull()
+                                        } else null
+                                    // A later notice can share this revision with the edit that just missed.
+                                    // Wait for the real deletion notice when this lifetime is already soft-deleted.
+                                    val sameRevisionSoftDelete = observed != null && observed.lastVersion == version &&
+                                        request.filterSoftDeleted && observed.isDeleted &&
+                                        updateListener.cachesSameLifetime(key, observed.firstVersion)
+                                    if (observed == null || observed.lastVersion > version || sameRevisionSoftDelete) {
+                                        dataStore.requireOvertakingLiveNotice()
+                                        updateListener.deferChange(key)
+                                        return
+                                    }
+                                    if (request.where == null || observed.lastVersion != version ||
+                                        (request.filterSoftDeleted && observed.isDeleted) ||
+                                        updateListener.hasDifferentKnownCreation(key, observed.firstVersion)
+                                    ) {
+                                        throw UpdateStreamGapException("Cannot establish the source of a filtered departure")
+                                    }
+                                }
                                 handleDeletion(dataStore, this, NotInRange, updateListener, sharedFlow)
                                 return
                             }
-                            val current = response.values.single()
-                            if (refreshProjection || current.firstVersion > version ||
+                            if (request.maintainsValueCache && current.firstVersion > version) {
+                                dataStore.requireOvertakingLiveNotice()
+                                updateListener.deferChange(key)
+                                return
+                            }
+                            if (request.maintainsValueCache && updateListener.hasDifferentKnownCreation(key, current.firstVersion)) {
+                                throw UpdateStreamGapException("Cannot establish the source of a filtered departure")
+                            }
+                            if (refreshProjection || deferredChange || current.firstVersion > version ||
                                 (request.maintainsValueCache && current.lastVersion > version)
                             ) {
                                 // Use one complete image for projected structure, ordering, and payload.
@@ -176,15 +207,7 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                 ) {
                     // Gets and table scans have no index change to establish membership, so re-read mutable matches.
                     yield()
-                    val response = dataStore.execute(
-                        request.dataModel.get(
-                            key,
-                            select = null,
-                            where = request.where,
-                            filterSoftDeleted = request.filterSoftDeleted
-                        )
-                    )
-                    val addition = response.values.firstOrNull()
+                    val addition = updateListener.readCurrentViewCandidate(dataStore, key).match
                     if (addition != null) {
                         updateListener.addValues(addition.key, addition.values, addition.lastVersion)?.let { insertionIndex ->
                             updateListener.rememberCreation(addition.key, addition.firstVersion)
@@ -225,14 +248,7 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                     // Membership and ordering must describe the same snapshot.
                     // An older queued index delta can disagree with a newer read.
                     yield()
-                    val addition = dataStore.execute(
-                        request.dataModel.get(
-                            key,
-                            select = null,
-                            where = request.where,
-                            filterSoftDeleted = request.filterSoftDeleted,
-                        )
-                    ).values.firstOrNull()
+                    val addition = updateListener.readCurrentViewCandidate(dataStore, key).match
                     if (addition != null) {
                         updateListener.addValues(addition.key, addition.values, addition.lastVersion)?.let { newIndex ->
                             updateListener.rememberCreation(addition.key, addition.firstVersion)
@@ -269,8 +285,11 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
                     } else {
                         updateListener.rememberDeparture(key)
                     }
-                } else if (updateListener.containsKey(key)) {
-                    // Included soft deletions use the same snapshot checks as other row changes.
+                } else if (
+                    updateListener.containsKey(key) ||
+                    updateListener is UpdateListenerForScan<DM, *> && updateListener.usesUpdateHistoryIndex
+                ) {
+                    // A soft delete can advance an uncached row into a newest-first history window.
                     Change(
                         dataModel = dataModel,
                         key = key,
@@ -281,6 +300,36 @@ internal suspend fun <DM : IsRootDataModel, RQ: IsFlowRequest<DM, *>> Update<DM>
             }
         }
     }
+}
+
+private fun IsDataStore.requireOvertakingLiveNotice() {
+    if ((this as? AbstractDataStore)?.canAwaitLiveNotice() != true) {
+        throw UpdateStreamGapException("Cannot establish the source of a filtered departure")
+    }
+}
+
+private data class LiveCandidate<DM : IsRootDataModel>(
+    val match: ValuesWithMetaData<DM>?,
+    val observedPrimary: ValuesWithMetaData<DM>? = match,
+)
+
+private suspend fun <DM : IsRootDataModel> UpdateListener<DM, *>.readCurrentViewCandidate(
+    store: IsDataStore,
+    key: Key<DM>,
+): LiveCandidate<DM> {
+    val scan = this as? UpdateListenerForScan<DM, *>
+    if (scan?.filtersPointReadByIndex == true) {
+        // A point Get has no secondary-index context. Test the selected index's
+        // filter against the same row used for ordering and publication.
+        val row = store.execute(request.dataModel.get(key, filterSoftDeleted = false)).values.singleOrNull()
+        val match = row?.takeIf {
+            (!request.filterSoftDeleted || !it.isDeleted) && scan.matchesIndexFilter(it.values)
+        }
+        return LiveCandidate(match, observedPrimary = row)
+    }
+    return LiveCandidate(store.execute(request.dataModel.get(
+        key, where = request.where, filterSoftDeleted = request.filterSoftDeleted,
+    )).values.singleOrNull())
 }
 
 /** One addition per requested occurrence, including interleaved repeated get keys. */
@@ -455,7 +504,7 @@ private suspend fun <DM : IsRootDataModel> IsDataStore.requestNextIndexedValues(
     // against the original query, then retain its boundary for our full-value reads.
     val originalContinuation = (request as? ScanRequest<DM>)?.resolveCursor()
     var cursor = originalContinuation?.let {
-        fullScan.createCursor(Key(it.key.bytes), it.orderKey?.bytes)
+        fullScan.createCursor(Key(it.key.bytes), it.orderKey?.bytes, it.originalWindow)
     }
     val visibleKeys = currentKeys.toHashSet()
     var best: ValuesWithMetaData<DM>? = null

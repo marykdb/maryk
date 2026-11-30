@@ -26,6 +26,7 @@ internal suspend fun <DM : IsRootDataModel> processDeleteUpdate(
 ) {
     val dataModel = storeAction.request.dataModel
     val dataStore = dataStoreFetcher.invoke(dataModel)
+    val emitReplay = dataStore.onHistoryReplay(updateSharedFlow)
 
     val update = storeAction.request.update as RemovalUpdate<DM>
 
@@ -41,12 +42,12 @@ internal suspend fun <DM : IsRootDataModel> processDeleteUpdate(
                 update.key,
                 version,
                 update.reason == HardDelete,
-                updateSharedFlow
+                emitReplay
             )
             if (update.reason == HardDelete && result is DoesNotExist) {
                 dataStore.recordHardDelete(update.key.bytes, version)
                 dataStore.addToUpdateHistory(version, update.key.bytes, isHardDelete = true)
-                updateSharedFlow(Deletion(dataModel, update.key, update.version, true))
+                emitReplay(Deletion(dataModel, update.key, update.version, true))
                 DeleteSuccess(update.version)
             } else {
                 result

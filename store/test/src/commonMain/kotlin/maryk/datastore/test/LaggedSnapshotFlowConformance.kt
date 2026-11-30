@@ -4,9 +4,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -49,6 +51,8 @@ import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalReason.NotInRange
+import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.core.values.Values
@@ -56,13 +60,17 @@ import maryk.datastore.shared.AbstractDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.StateBackupDataStore
+import maryk.datastore.shared.backupState
+import maryk.datastore.shared.restoreState
 import maryk.datastore.shared.updates.FlowUpdate
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.UpdateListener
 import maryk.datastore.shared.updates.UpdateListenerForGet
 import maryk.datastore.shared.updates.UpdateListenerForScan
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.lib.extensions.compare.compareTo
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -284,6 +292,28 @@ suspend fun assertSameKeyRefillPreservesChanges(
     }
 }
 
+/** Read all snapshot rows, including point openings that carry retained deletions before the reset. */
+private suspend fun Flow<IsUpdateResponse<LaggedSnapshotRecord>>.takeMaterializedOpening(
+    requiresPointReset: Boolean,
+): List<IsUpdateResponse<LaggedSnapshotRecord>> = withTimeout(10.seconds) {
+    var expectedRows: Int? = null
+    var resetSeen = !requiresPointReset
+    var rows = 0
+    transformWhile { update ->
+        emit(update)
+        when (update) {
+            is OrderedKeysUpdate -> expectedRows = update.keys.size
+            is InitialValuesUpdate -> {
+                resetSeen = true
+                rows = update.values.size
+            }
+            is AdditionUpdate -> if (resetSeen) rows++
+            else -> Unit
+        }
+        !resetSeen || rows != expectedRows
+    }.toList()
+}
+
 /** Commit several real writes before delivering their notifications to the listener. */
 suspend fun assertLaggedSnapshotFlow(
     store: IsDataStore,
@@ -291,6 +321,15 @@ suspend fun assertLaggedSnapshotFlow(
     scenario: LaggedSnapshotScenario,
     projected: Boolean,
     updateOpening: Boolean = false,
+) = assertLaggedSnapshotFlow(store, query, scenario, projected, updateOpening, expectGapOnOrderedReplacement = false)
+
+suspend fun assertLaggedSnapshotFlow(
+    store: IsDataStore,
+    query: LaggedSnapshotQuery,
+    scenario: LaggedSnapshotScenario,
+    projected: Boolean,
+    updateOpening: Boolean = false,
+    expectGapOnOrderedReplacement: Boolean,
 ) = withContext(Dispatchers.Default.limitedParallelism(1)) {
     val model = LaggedSnapshotRecord
     fun key(id: Int) = model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = id.toByte() })
@@ -351,11 +390,12 @@ suspend fun assertLaggedSnapshotFlow(
         return ordered.take(resultLimit).map { it.copy(values = it.values.filterWithSelect(select)) }
     }
     val listener: UpdateListener<LaggedSnapshotRecord, *>
-    val openingCount = if (!updateOpening) 1 else if (query == LaggedSnapshotQuery.Get) 3 else 2
+    var openingCount = 1
     if (query == LaggedSnapshotQuery.Get) {
         listener = if (updateOpening) {
             val request = model.getUpdates(*pointKeys, where = where, select = select)
-            val opening = withTimeout(10.seconds) { store.executeFlow(request).take(openingCount).toList() }
+            val opening = store.executeFlow(request).takeMaterializedOpening(requiresPointReset = true)
+            openingCount = opening.size
             UpdateListenerForGet(request, UpdatesResponse(model, opening))
         } else {
             val request = model.get(*pointKeys, where = where, select = select)
@@ -366,7 +406,8 @@ suspend fun assertLaggedSnapshotFlow(
         val range = model.createScanRange(where, null)
         listener = if (updateOpening) {
             val request = model.scanUpdates(where = where, select = select, order = order, limit = 1u, orderedKeys = emptyList())
-            val opening = withTimeout(10.seconds) { store.executeFlow(request).take(openingCount).toList() }
+            val opening = store.executeFlow(request).takeMaterializedOpening(requiresPointReset = false)
+            openingCount = opening.size
             val fetchType = store.execute(request).dataFetchType
             UpdateListenerForScan(request, range, UpdatesResponse(model, opening, fetchType))
         } else {
@@ -382,6 +423,7 @@ suspend fun assertLaggedSnapshotFlow(
         repeat(openingCount) {
             image = processUpdateResponse(withTimeout(10.seconds) { events.receive() }, image)
         }
+        if (updateOpening) assertEquals(expected(), image, "$query/$scenario opening")
         val queued = mutableListOf<Update<LaggedSnapshotRecord>>()
         when (scenario) {
             LaggedSnapshotScenario.AddThenChange -> {
@@ -420,12 +462,51 @@ suspend fun assertLaggedSnapshotFlow(
             }
         }
         if (replacesVisible) {
-            val firstNotice = if (scenario == LaggedSnapshotScenario.ReplacementArrivesBeforeDelete) {
-                queued.removeAt(2)
-            } else queued.removeFirst()
-            listener.process(firstNotice, store)
+            if (scenario == LaggedSnapshotScenario.ReplacementArrivesBeforeDelete || expectGapOnOrderedReplacement) {
+                val unproven = queued[if (scenario == LaggedSnapshotScenario.ReplacementArrivesBeforeDelete) 2 else 0]
+                assertFailsWith<UpdateStreamGapException> { listener.process(unproven, store) }
+                assertTrue(events.tryReceive().isFailure)
+                listener.close()
+                val reopenedEvents = Channel<IsUpdateResponse<LaggedSnapshotRecord>>(Channel.UNLIMITED)
+                val reopened = launch(start = CoroutineStart.UNDISPATCHED) {
+                    val order = rankRef.ascending().takeIf { query == LaggedSnapshotQuery.Index }
+                    val flow = if (query == LaggedSnapshotQuery.Get) {
+                        store.executeFlow(model.get(*pointKeys, where = where, select = select))
+                    } else {
+                        store.executeFlow(model.scan(where = where, select = select, order = order, limit = 1u, allowTableScan = true))
+                    }
+                    flow.collect(reopenedEvents::send)
+                }
+                try {
+                    withTimeout(10.seconds) {
+                        image = processUpdateResponse(reopenedEvents.receive(), emptyList())
+                        assertEquals(expected(), image)
+                        val target = if (replacementLeavesWindow) anchor else subject
+                        repeat(2) {
+                            val later = change(target, append("after reopening $it"))
+                            repeat(resultLimit) { index ->
+                                val event = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(reopenedEvents.receive())
+                                assertEquals(later.version, event.version)
+                                assertEquals(index, event.index)
+                                image = processUpdateResponse(event, image)
+                            }
+                            assertEquals(expected(), image)
+                        }
+                    }
+                } finally {
+                    reopened.cancelAndJoin()
+                    reopenedEvents.close()
+                }
+                return@withContext
+            }
+            listener.process(queued.removeFirst(), store)
+            val deletion = assertIs<Update.Deletion<LaggedSnapshotRecord>>(queued.removeFirst())
+            listener.process(deletion, store)
+            listener.process(queued.removeFirst(), store)
             val removal = assertIs<RemovalUpdate<LaggedSnapshotRecord>>(withTimeout(10.seconds) { events.receive() })
             assertEquals(subject, removal.key)
+            assertEquals(deletion.version, removal.version)
+            assertEquals(HardDelete, removal.reason)
             image = processUpdateResponse(removal, image)
             repeat(resultLimit) { index ->
                 val addition = assertIs<AdditionUpdate<LaggedSnapshotRecord>>(withTimeout(10.seconds) { events.receive() })
@@ -450,6 +531,9 @@ suspend fun assertLaggedSnapshotFlow(
             var barrierCount = 0
             do {
                 val event = events.receive()
+                if (scenario == LaggedSnapshotScenario.OpenAfterReuse) {
+                    assertEquals(barrier.version, event.version, "$query replayed a retired lifetime")
+                }
                 image = processUpdateResponse(event, image)
                 if (event.version == barrier.version) barrierCount++
             } while (barrierCount < resultLimit)
@@ -481,7 +565,12 @@ suspend fun assertLaggedSnapshotFlow(
 }
 
 /** Exercise full and projected rows across every supported listener access path. */
-suspend fun assertLaggedSnapshotFlowMatrix(store: IsDataStore) {
+suspend fun assertLaggedSnapshotFlowMatrix(store: IsDataStore) =
+    assertLaggedSnapshotFlowMatrix(store, indexDeltaStore = store)
+
+/** The index-order cases can use a separate store that emits raw committed notices. */
+suspend fun assertLaggedSnapshotFlowMatrix(store: IsDataStore, indexDeltaStore: IsDataStore) {
+    for (departure in LocalDeparture.entries) assertLaggedLocalDeparture(store, departure)
     for (query in LaggedSnapshotQuery.entries) for (scenario in LaggedSnapshotScenario.entries) {
         if (query == LaggedSnapshotQuery.Get && scenario in listOf(
                 LaggedSnapshotScenario.RefillExisting, LaggedSnapshotScenario.RefillPendingAdd)) continue
@@ -491,7 +580,7 @@ suspend fun assertLaggedSnapshotFlowMatrix(store: IsDataStore) {
         }
     }
     for (projected in listOf(false, true)) for (leavesWindow in listOf(false, true)) {
-        assertLaggedIndexSnapshotOrder(store, projected, leavesWindow)
+        assertLaggedIndexSnapshotOrder(indexDeltaStore, projected, leavesWindow)
     }
     for (projected in listOf(false, true)) for (softDelete in listOf(false, true)) {
         assertVisibleIndexReadAheadUsesOneRevision(store, projected, softDelete)
@@ -1015,7 +1104,7 @@ suspend fun assertOrderedReconnectMatchesPrimary(store: IsDataStore) {
             store.executeFlow(model.scanUpdates(
                 order = Order.ascending, limit = 2u, fromVersion = beforeDelete.maxOf { it.lastVersion } + 1uL,
                 orderedKeys = beforeDelete.map { it.key },
-            )).take(1 + beforeDelete.size + afterDelete.size).collect { event ->
+            )).take(2 + beforeDelete.size + afterDelete.size).collect { event ->
                 when (eventIndex++) {
                     0 -> assertIs<OrderedKeysUpdate<LaggedSnapshotRecord>>(event).let {
                         assertEquals(afterDelete.map { it.key }, it.keys)
@@ -1058,6 +1147,50 @@ suspend fun assertOrderedReconnectMatchesPrimary(store: IsDataStore) {
     }
     val expectedRefill = store.execute(tableQuery).values.map { it.copy(values = it.values.filterWithSelect(select)) }
     assertEquals(expectedRefill, liveCache, "The chronological tombstone must leave the live refill slot available")
+}
+
+/** A store recovered from an older state backup can exclude a client's newer lifetime. */
+suspend fun assertOrderedReconnectAfterOlderRestore(source: IsDataStore, recovered: IsDataStore) {
+    val model = LaggedSnapshotRecord
+    fun row(label: String) = model.create { enabled with "yes"; rank with label; items with listOf(label) }
+    val key = assertIs<AddSuccess<LaggedSnapshotRecord>>(source.execute(model.add(row("old"))).statuses.single()).key
+    val survivor = assertIs<AddSuccess<LaggedSnapshotRecord>>(source.execute(model.add(row("survivor"))).statuses.single()).key
+    val deletion = assertIs<DeleteSuccess<LaggedSnapshotRecord>>(source.execute(model.delete(key)).statuses.single()).version
+    val archive = SerializedStateBackup(source)
+    source.backupState(archive)
+    assertIs<DeleteSuccess<LaggedSnapshotRecord>>(source.execute(model.delete(key, hardDelete = true)).statuses.single())
+    assertIs<AddSuccess<LaggedSnapshotRecord>>(source.execute(model.add(key to row("later"))).statuses.single())
+
+    val order = model.ref { rank }.ascending()
+    val scan = model.scan(order = order)
+    val cache = source.execute(scan).values
+    assertEquals(listOf(key, survivor), cache.map { it.key })
+    val stale = cache.first()
+    assertTrue(stale.firstVersion > deletion)
+
+    assertEquals(2uL, recovered.restoreState(archive).records)
+    val primary = recovered.execute(scan).values
+    assertEquals(listOf(survivor), primary.map { it.key })
+    val request = model.scanUpdates(order = order, fromVersion = 0uL, orderedKeys = cache.map { it.key })
+    assertEquals(primary, processUpdateResponse(recovered.execute(request), cache))
+
+    val events = mutableListOf<IsUpdateResponse<LaggedSnapshotRecord>>()
+    withContext(Dispatchers.Default) {
+        withTimeout(10.seconds) {
+            recovered.executeFlow(request).first { event ->
+                events += event
+                event is AdditionUpdate
+            }
+        }
+    }
+    assertEquals(primary.map { it.key }, assertIs<OrderedKeysUpdate<LaggedSnapshotRecord>>(events.first()).keys)
+    assertEquals(listOf<IsUpdateResponse<LaggedSnapshotRecord>>(
+        RemovalUpdate(key, deletion, SoftDelete),
+        RemovalUpdate(survivor, deletion, NotInRange),
+        RemovalUpdate(key, deletion, NotInRange),
+    ), events.subList(1, events.lastIndex))
+    assertEquals(listOf(cache, cache, listOf(stale), emptyList(), primary),
+        events.runningFold(cache) { current, event -> processUpdateResponse(event, current) }.drop(1))
 }
 
 /** A state import can install a different lifetime with the same source revisions. */
@@ -1107,8 +1240,8 @@ suspend fun assertOrderedReconnectAfterSameRevisionRestore(
     assertEquals(revision, header.version)
     assertEquals(primary, processUpdateResponse(finite, declared))
     val point = store.execute(model.getUpdates(key, key, fromVersion = revision + 1uL))
-    assertEquals(listOf(OrderedKeysUpdate(listOf(key), revision)), point.updates)
-    assertEquals(primary, processUpdateResponse(point, declared))
+    assertEquals(listOf(OrderedKeysUpdate(listOf(key, key), revision)), point.updates)
+    assertEquals(primary + primary, processUpdateResponse(point, declared))
     val empty = store.execute(model.scanUpdates(
         where = Equals(model.ref { enabled } with "absent"), order = model.ref { rank }.ascending(),
         orderedKeys = listOf(key), fromVersion = revision + 1uL,
@@ -1134,8 +1267,8 @@ suspend fun assertOrderedReconnectAfterSameRevisionRestore(
     assertEquals(store.execute(model.get(key)).values, cache)
 }
 
-/** The live GetUpdates contract has one result position per distinct requested key. */
-suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
+/** Each requested occurrence keeps its position as keys enter and leave the live result. */
+suspend fun assertGetUpdatesKeepsRepeatedPositions(store: IsDataStore) {
     val model = LaggedSnapshotRecord
     fun key(id: Byte) = model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = id })
     fun values(item: String) = model.create { enabled with "yes"; items with listOf(item); rank with item }
@@ -1150,7 +1283,7 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
                 cache = processUpdateResponse(event, cache)
                 when (event) {
                     is OrderedKeysUpdate -> {
-                        assertEquals(listOf(a), event.keys)
+                        assertEquals(listOf(a, a), event.keys)
                         assertIs<AddSuccess<LaggedSnapshotRecord>>(store.execute(model.add(b to values("b"))).statuses.single())
                     }
                     is AdditionUpdate -> if (event.key == b) {
@@ -1167,7 +1300,7 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
             }
         }
     }
-    assertEquals(store.execute(model.get(a, b)).values, cache)
+    assertEquals(store.execute(model.get(a, b, a)).values, cache)
 
     val older = key(3)
     val newer = key(4)
@@ -1184,10 +1317,10 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
         assertIs<ChangeSuccess<LaggedSnapshotRecord>>(store.execute(model.change(older.change(change))).statuses.single())
     }
     val requested = model.getUpdates(newer, older, newer)
-    val initial = store.execute(model.get(newer, older)).values
+    val initial = store.execute(model.get(newer, older, newer)).values
     if (store.keepAllVersions) {
         val projection = model.graph { listOf(items) }
-        val historic = store.execute(model.get(newer, older, select = projection, toVersion = newerVersion)).values
+        val historic = store.execute(model.get(newer, older, newer, select = projection, toVersion = newerVersion)).values
         val finite = store.execute(model.getUpdates(
             newer, key(5), older, newer, select = projection, toVersion = newerVersion,
         ))
@@ -1197,7 +1330,7 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
     withContext(Dispatchers.Default.limitedParallelism(1)) {
         withTimeout(10.seconds) {
             var index = 0
-            store.executeFlow(requested).take(4).collect { event ->
+            store.executeFlow(requested).take(5).collect { event ->
                 when (index++) {
                     0 -> assertEquals(initial.map { it.key }, assertIs<OrderedKeysUpdate<LaggedSnapshotRecord>>(event).keys)
                     1 -> assertEquals(emptyList(), assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(event).values)
@@ -1209,7 +1342,7 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
         }
     }
     assertEquals(initial, image)
-    assertEquals(listOf(newerVersion, olderVersion), image.map { it.firstVersion })
+    assertEquals(listOf(newerVersion, olderVersion, newerVersion), image.map { it.firstVersion })
 
     val select = model.graph { listOf(items) }
     val previous = store.execute(model.get(a, b, older, select = select)).values
@@ -1224,13 +1357,13 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
     )) {
         assertIs<ChangeSuccess<LaggedSnapshotRecord>>(store.execute(model.change(a.change(change))).statuses.single())
     }
-    val expected = store.execute(model.get(b, a, select = select)).values
+    val expected = store.execute(model.get(b, a, b, select = select)).values
     var liveVersion: ULong? = null
     withContext(Dispatchers.Default.limitedParallelism(1)) {
         withTimeout(10.seconds) {
             var index = 0
             store.executeFlow(model.getUpdates(b, a, b, older, fromVersion = from, select = select))
-                .take(6).collect { event ->
+                .take(7).collect { event ->
                     when (index) {
                         0 -> {
                             val header = assertIs<OrderedKeysUpdate<LaggedSnapshotRecord>>(event)
@@ -1242,14 +1375,14 @@ suspend fun assertGetUpdatesKeepsDistinctPositions(store: IsDataStore) {
                         }
                         1 -> assertEquals(RemovalUpdate(older, deletion.version, HardDelete), event)
                         2 -> assertEquals(emptyList(), assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(event).values)
-                        5 -> assertEquals(liveVersion, event.version)
+                        6 -> assertEquals(liveVersion, event.version)
                     }
                     partial = processUpdateResponse(event, partial)
-                    if (index++ == 4) assertEquals(expected, partial)
+                    if (index++ == 5) assertEquals(expected, partial)
                 }
         }
     }
-    assertEquals(store.execute(model.get(b, a, select = select)).values, partial)
+    assertEquals(store.execute(model.get(b, a, b, select = select)).values, partial)
 
     val emptyFrom = requireNotNull(liveVersion) + 1uL
     val emptyOpening = withContext(Dispatchers.Default.limitedParallelism(1)) {

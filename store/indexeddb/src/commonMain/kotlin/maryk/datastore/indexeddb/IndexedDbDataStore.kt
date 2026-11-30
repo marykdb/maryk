@@ -99,6 +99,7 @@ import maryk.core.query.requests.ScanChangesRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.GetUpdateHistoryRequest
 import maryk.core.query.requests.ScanUpdateHistoryRequest
+import maryk.core.query.requests.IsUpdateHistoryRequest
 import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.requests.add
 import maryk.core.query.responses.UpdateResponse
@@ -109,6 +110,7 @@ import maryk.datastore.indexeddb.processors.DeleteStoreAction
 import maryk.datastore.indexeddb.processors.GetChangesStoreAction
 import maryk.datastore.indexeddb.processors.GetStoreAction
 import maryk.datastore.indexeddb.processors.GetUpdatesStoreAction
+import maryk.datastore.indexeddb.processors.IndexedDbHistoryReadRevisions
 import maryk.datastore.indexeddb.processors.ProcessUpdateResponseStoreAction
 import maryk.datastore.indexeddb.processors.ScanChangesStoreAction
 import maryk.datastore.indexeddb.processors.ScanStoreAction
@@ -177,6 +179,7 @@ import maryk.datastore.shared.UpdateHistoryIndexMaintenance
 import maryk.datastore.shared.UpdateHistoryScanIntegrity
 import maryk.datastore.shared.VerifiedUpdateHistoryRequest
 import maryk.datastore.indexeddb.processors.updateHistoryErasureRevisionKey
+import maryk.datastore.indexeddb.processors.updateHistoryReplayRevisionKey
 import maryk.datastore.shared.UpdateHistoryVerificationScope
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.SnapshotVersionProvider
@@ -203,14 +206,26 @@ class IndexedDbDataStore private constructor(
     private val nativeByteStore = byteStore
     internal val supportsBatchedIndexReads: Boolean get() = nativeByteStore is IndexedDbBatchReadStore
     internal val byteStore: IndexedDbByteStore = AtomicAwareIndexedDbByteStore(byteStore, this)
+
+    internal suspend fun historyKeyReader(): IndexedDbKeyReadStore? =
+        (nativeByteStore as? IndexedDbKeyReadStore)?.takeIf { currentAtomicContext(this) == null }
     // Startup callbacks run under the startup fence before this successful-open baseline is captured.
     private var schemaSnapshot: IndexedDbSchemaSnapshot? = null
 
     private suspend fun isSchemaCurrent(): Boolean = schemaSnapshot?.matches(nativeByteStore) != false
 
-    private suspend fun <T> readAtStableRevision(startingSchemaRevision: ByteArray?, read: suspend () -> T): T {
+    private suspend fun <T> readAtStableRevision(
+        startingSchemaRevision: ByteArray?,
+        fenceFinalAttempt: Boolean = false,
+        historyModelId: UInt? = null,
+        read: suspend (underWriterFence: Boolean, historyRevisions: IndexedDbHistoryReadRevisions?) -> T,
+    ): T {
         val coReadSchema = nativeByteStore is IndexedDbSchemaReadStore
         val revisionKeys = listOf(SchemaRevisionMetadataKey, TransactionRevisionKey)
+        val openingKeys = if (historyModelId == null) revisionKeys else revisionKeys + listOf(
+            updateHistoryErasureRevisionKey(historyModelId),
+            updateHistoryReplayRevisionKey(historyModelId),
+        )
         var schemaRevision = startingSchemaRevision
         if (!coReadSchema) {
             if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
@@ -218,8 +233,8 @@ class IndexedDbDataStore private constructor(
         }
         // Browser reads can span several native transactions even in one Kotlin request.
         // Pin the schema across retries and retry data changes before materialization.
-        repeat(3) {
-            val initial = if (coReadSchema) nativeByteStore.getBatch("meta", revisionKeys) else null
+        suspend fun attempt(underWriterFence: Boolean): Result<T>? {
+            val initial = if (coReadSchema) nativeByteStore.getBatch("meta", openingKeys) else null
             if (initial != null) {
                 val observed = initial[0]
                 if (schemaRevision == null) {
@@ -228,8 +243,12 @@ class IndexedDbDataStore private constructor(
                 } else if (!schemaRevision.contentEquals(observed)) throw RequestException(StaleSchemaMessage)
             }
             val before = if (initial == null) nativeByteStore.get("meta", TransactionRevisionKey) else initial[1]
+            // Capture the cursor markers in the same native transaction as the opening revision.
+            val historyRevisions = if (initial != null && historyModelId != null) {
+                IndexedDbHistoryReadRevisions(initial[2], initial[3], before)
+            } else null
             val result = runCatching {
-                read().also {
+                read(underWriterFence, historyRevisions).also {
                     if (!coReadSchema && schemaSnapshot?.matchesReadRevision(nativeByteStore, schemaRevision) == false) {
                         throw RequestException(StaleSchemaMessage)
                     }
@@ -241,7 +260,16 @@ class IndexedDbDataStore private constructor(
                 throw RequestException(StaleSchemaMessage)
             }
             val after = if (final == null) nativeByteStore.get("meta", TransactionRevisionKey) else final[1]
-            if (before.contentEquals(after)) return result.getOrThrow()
+            return result.takeIf { before.contentEquals(after) }
+        }
+        repeat(3) { retry ->
+            val result = if (retry == 2 && fenceFinalAttempt && nativeByteStore is AtomicIndexedDbByteStore) {
+                // The atomic adapter's logical READWRITE scope fences peer writers.
+                withCommitJournalWriterFence { attempt(underWriterFence = true) }
+            } else {
+                attempt(underWriterFence = false)
+            }
+            if (result != null) return result.getOrThrow()
         }
         throw RequestException("IndexedDB changed during the read; retry the request")
     }
@@ -510,9 +538,23 @@ class IndexedDbDataStore private constructor(
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
                             val id = getDataModelId(claim.model)
-                            for (value in sensitiveFields.mapUniqueValueByteCandidates(id, claim.qualifier, claim.encodedValue)) {
-                                val key = createUniqueRowKey(claim.qualifier, value)
-                                if (byteStore.get("u:$id", key)?.contentEquals(claim.key.bytes) == true) byteStore.delete("u:$id", key)
+                            val candidates = sensitiveFields.mapUniqueValueByteCandidates(id, claim.qualifier, claim.encodedValue)
+                                .map { createUniqueRowKey(claim.qualifier, it) }
+                            val cleared = candidates.filter { key ->
+                                if (byteStore.get("u:$id", key)?.contentEquals(claim.key.bytes) != true) {
+                                    false
+                                } else {
+                                    byteStore.delete("u:$id", key)
+                                    true
+                                }
+                            }
+                            // The normal writers can no longer see these tokens. Close their
+                            // historical intervals before the final same-revision claims are installed.
+                            if (keepAllVersions && cleared.isNotEmpty()) {
+                                val operations = mutableListOf<IndexedDbWriteOperation>()
+                                val row = IndexedDbUniqueRow(candidates.first(), claim.key.bytes, claim.qualifier, candidates, cleared)
+                                operations.addHistoricUniqueRows("hu:$id", "huk:$id", listOf(row), request.version, active = false)
+                                byteStore.writeBatch(operations)
                             }
                         } },
                         apply = { update ->
@@ -644,6 +686,7 @@ class IndexedDbDataStore private constructor(
     }
     private val indexedDbModelsById = dataModelsById
     override val supportsFuzzyQualifierFiltering: Boolean = true
+    override val hasAuthoritativeLiveNotices: Boolean get() = nativeByteStore is AtomicIndexedDbByteStore
     override val supportsSubReferenceFiltering: Boolean = true
 
     override suspend fun captureSnapshotVersion(): ULong = reserveSnapshotVersion { localVersion ->
@@ -657,13 +700,14 @@ class IndexedDbDataStore private constructor(
     }
 
     private var activeUpdateListeners = 0
-    internal var beforeFlowSnapshotRead: (suspend () -> Unit)? = null
+    internal var beforeFlowSnapshotRead: (suspend (underWriterFence: Boolean) -> Unit)? = null
     internal var beforeJournalUpdateEmission: (suspend () -> Unit)? = null
     internal var afterSecondaryIndexRepairFence: (() -> Unit)? = null
     override val capturesFlowBoundaryDuringRead = true
 
-    override fun onUpdateListenerAdded(dataModelId: UInt) { activeUpdateListeners++ }
-    override fun onUpdateListenerRemoved(dataModelId: UInt) { activeUpdateListeners-- }
+    override fun onActiveUpdateListenerRegistrationChanged(modelIds: Set<UInt>, added: Boolean) {
+        if (added) activeUpdateListeners++ else activeUpdateListeners--
+    }
 
     override suspend fun onBeforeReadBoundary(isFlowSnapshot: Boolean) {
         if (isFlowSnapshot) {
@@ -696,10 +740,34 @@ class IndexedDbDataStore private constructor(
     private class MutationJournalScope(
         val caughtUp: Boolean,
         val journalWasEmpty: Boolean,
+        val singleRecord: Boolean,
         var prepared: Boolean = false,
         var soleConsumer: Boolean = false,
         var canPruneWithCommit: Boolean = false,
-    )
+    ) {
+        // The same writer fence protects this exact ordered window until the request ends.
+        var retainedJournalKeys: List<ByteArray>? = null
+
+        fun recordCommittedJournalKey(key: ByteArray) {
+            val keys = retainedJournalKeys ?: return
+            val previous = keys.lastOrNull()
+            retainedJournalKeys = if (previous != null && previous.compareTo(key) >= 0) {
+                // An overwrite or out-of-order key needs a fresh native read.
+                null
+            } else {
+                (keys as? ArrayDeque ?: ArrayDeque(keys)).also { it.addLast(key) }
+            }
+        }
+
+        fun retainJournalSuffix(keys: List<ByteArray>, deleted: Int) {
+            retainedJournalKeys = if (keys is ArrayDeque) {
+                repeat(deleted) { keys.removeFirst() }
+                keys
+            } else {
+                keys.subList(deleted, keys.size)
+            }
+        }
+    }
     private var lastDrainedJournalClock: JournalClockSnapshot? = null
     private var mutationJournalScope: MutationJournalScope? = null
 
@@ -767,10 +835,12 @@ class IndexedDbDataStore private constructor(
                 lastJournalKey = journalKey
                 observeCommittedVersion(persistedVersion)
                 emitJournalUpdate(update)
-                val journalEmpty = pruneWithCommit || collectCommittedJournalEntriesLocked()
+                if (!pruneWithCommit) preparation?.recordCommittedJournalKey(journalKey)
+                val journalEmpty = pruneWithCommit || collectCommittedJournalEntriesLocked(preparation)
                 lastDrainedJournalClock = JournalClockSnapshot(clockBytes, journalEmpty, acknowledgedAt)
                 byteStore.signalCommittedUpdate()
             } catch (error: Throwable) {
+                mutationJournalScope?.retainedJournalKeys = null
                 lastDrainedJournalClock = null
                 throw error
             }
@@ -789,10 +859,27 @@ class IndexedDbDataStore private constructor(
         lastDrainedJournalClock = JournalClockSnapshot(clockBefore, journalEmpty, acknowledgedAt)
     }
 
-    private suspend fun pollExternalCommits() = byteStore.transaction(
+    private suspend fun <T> withCommitJournalWriterFence(block: suspend () -> T): T = byteStore.transaction(
         setOf("meta", CommitJournalStoreName, CommitConsumerStoreName),
         IndexedDbTransactionMode.READWRITE,
-    ) { drainExternalCommits() }
+    ) { block() }
+
+    private suspend fun pollExternalCommits() = withCommitJournalWriterFence { drainExternalCommits() }
+
+    private suspend fun pollExternalCommitsInBackground(): Boolean = try {
+        pollExternalCommits()
+        true
+    } catch (_: StaleIndexedDbSchemaException) {
+        // Listeners were failed. The store must be reopened.
+        false
+    } catch (_: StorageException) {
+        // A fresh subscription can establish a new boundary after a journal gap.
+        true
+    } catch (_: IndexedDbWriteLeaseLostException) {
+        // The in-memory cursor already covers delivered events. A later poll
+        // can acknowledge that prefix or report a gap if retention overtakes it.
+        true
+    }
 
     private suspend fun drainExternalCommitsLocked() {
         if (!isSchemaCurrent()) {
@@ -873,7 +960,7 @@ class IndexedDbDataStore private constructor(
             )
         }
 
-    private suspend fun collectCommittedJournalEntriesLocked(): Boolean {
+    private suspend fun collectCommittedJournalEntriesLocked(scope: MutationJournalScope? = null): Boolean {
         val now = byteStore.currentEpochMillis()
         val consumers = byteStore.scan(CommitConsumerStoreName)
         val operations = mutableListOf<IndexedDbWriteOperation>()
@@ -887,26 +974,35 @@ class IndexedDbDataStore private constructor(
             }
         }
 
-        val journalKeys = byteStore.getAllKeys(CommitJournalStoreName)
-        var deleteThrough: ByteArray? = activeCursors.minWithOrNull { first, second -> first.compareTo(second) }
-        if (journalKeys.size > indexedDbMaxRetainedJournalEntries) {
-            val cappedFloor = journalKeys[journalKeys.size - indexedDbMaxRetainedJournalEntries - 1]
-            if (deleteThrough == null || cappedFloor.compareTo(deleteThrough) > 0) deleteThrough = cappedFloor
-        }
-        val floor = deleteThrough
-        var deletedJournalEntries = 0
-        if (floor != null) {
-            val deletions = journalKeys.takeWhile { key -> key.compareTo(floor) <= 0 }
-            deletedJournalEntries = deletions.size
-            for (key in deletions) operations += IndexedDbWriteOperation.Delete(CommitJournalStoreName, key)
-            if (deletions.isNotEmpty()) {
-                operations += IndexedDbWriteOperation.Put("meta", CommitJournalFloorMetadataKey, deletions.last())
+        val acknowledgedThrough = activeCursors.minWithOrNull { first, second -> first.compareTo(second) }
+        val native = (nativeByteStore as? IndexedDbJournalPruneReadStore)
+            ?.takeIf { scope?.singleRecord == true && !scope.soleConsumer }
+        val journalKeys = if (native == null) {
+            scope?.retainedJournalKeys ?: byteStore.getAllKeys(CommitJournalStoreName)
+        } else null
+        val prefix = if (native != null) {
+            native.readJournalPrunePrefix(acknowledgedThrough, indexedDbMaxRetainedJournalEntries)
+        } else {
+            val keys = checkNotNull(journalKeys)
+            var floor = acknowledgedThrough
+            if (keys.size > indexedDbMaxRetainedJournalEntries) {
+                val cappedFloor = keys[keys.size - indexedDbMaxRetainedJournalEntries - 1]
+                if (floor == null || cappedFloor.compareTo(floor) > 0) floor = cappedFloor
             }
+            val deletions = if (floor == null) emptyList() else keys.takeWhile { it.compareTo(floor) <= 0 }
+            JournalPrunePrefix(deletions, keys.size - deletions.size)
+        }
+        for (key in prefix.keys) operations += IndexedDbWriteOperation.Delete(CommitJournalStoreName, key)
+        if (prefix.keys.isNotEmpty()) {
+            operations += IndexedDbWriteOperation.Put("meta", CommitJournalFloorMetadataKey, prefix.keys.last())
         }
         if (operations.isNotEmpty()) byteStore.writeBatch(operations)
-        val journalEmpty = deletedJournalEntries == journalKeys.size
-        mutationJournalScope?.let { scope ->
+        val journalEmpty = prefix.remaining == 0
+        if (scope != null) {
             scope.canPruneWithCommit = scope.soleConsumer && journalEmpty
+            if (journalKeys != null && !scope.soleConsumer && nativeByteStore is AtomicIndexedDbByteStore) {
+                scope.retainJournalSuffix(journalKeys, prefix.keys.size)
+            }
         }
         return journalEmpty
     }
@@ -931,14 +1027,7 @@ class IndexedDbDataStore private constructor(
                             externalCommitDrainJob = launch {
                                 while (externalCommitPending) {
                                     externalCommitPending = false
-                                    try {
-                                        pollExternalCommits()
-                                    } catch (_: StaleIndexedDbSchemaException) {
-                                        // Listeners were failed; this instance must be reopened.
-                                        return@launch
-                                    } catch (_: StorageException) {
-                                        // A fresh subscription will establish a new snapshot boundary.
-                                    }
+                                    if (!pollExternalCommitsInBackground()) return@launch
                                 }
                             }
                         }
@@ -958,16 +1047,7 @@ class IndexedDbDataStore private constructor(
         journalPollingJob = launch {
             while (true) {
                 delay(JournalPollIntervalMillis)
-                if (!indexedDbJournalPollingPausedForTests) {
-                    try {
-                        pollExternalCommits()
-                    } catch (_: StaleIndexedDbSchemaException) {
-                        // Schema invalidation is terminal for this instance's listener stream.
-                        return@launch
-                    } catch (_: StorageException) {
-                        // Active listeners were failed explicitly; a new subscription starts from a fresh snapshot.
-                    }
-                }
+                if (!indexedDbJournalPollingPausedForTests && !pollExternalCommitsInBackground()) return@launch
             }
         }
     }
@@ -1121,6 +1201,7 @@ class IndexedDbDataStore private constructor(
                             action: StoreAction<*, *, *> = storeAction,
                             prefetchedSnapshots: List<ByteArray?>? = null,
                             preparedSnapshots: MutableMap<Int, DecodedIndexedDbSnapshot>? = null,
+                            historyRevisions: IndexedDbHistoryReadRevisions? = null,
                         ) {
                             @Suppress("UNCHECKED_CAST")
                             when (action.request) {
@@ -1207,7 +1288,7 @@ class IndexedDbDataStore private constructor(
                                 is ScanRequest<*> -> processScanRequest(action as ScanStoreAction<IsRootDataModel>)
                                 is ScanChangesRequest<*> -> processScanChangesRequest(action as ScanChangesStoreAction<IsRootDataModel>)
                                 is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*>, is VerifiedUpdateHistoryRequest<*> -> {
-                                    processScanUpdateHistoryRequest(action as ScanUpdateHistoryStoreAction<IsRootDataModel>) {
+                                    processScanUpdateHistoryRequest(action as ScanUpdateHistoryStoreAction<IsRootDataModel>, historyRevisions) {
                                         publishHistoryCursorProof = it
                                     }
                                 }
@@ -1235,6 +1316,12 @@ class IndexedDbDataStore private constructor(
                                 mutationJournalScope = MutationJournalScope(
                                     caughtUp = knownJournal != null,
                                     journalWasEmpty = knownJournal?.journalEmpty == true,
+                                    singleRecord = when (val request = storeAction.request) {
+                                        is AddRequest<*> -> request.objects.size == 1
+                                        is ChangeRequest<*> -> request.objects.size == 1
+                                        is DeleteRequest<*> -> request.keys.size == 1
+                                        else -> false
+                                    },
                                 )
                                 try {
                                     process()
@@ -1252,7 +1339,7 @@ class IndexedDbDataStore private constructor(
                             val prepareProjection = getRequest != null && getRequest.keys.size in 2..256 && isNarrowSnapshotSelection(getRequest.dataModel, projection)
                             var preparedRows: MutableMap<Int, DecodedIndexedDbSnapshot>? = null
                             val guardedHeads = if (nativeByteStore is IndexedDbSchemaReadStore && getRequest != null &&
-                                getRequest.toVersion == null && getRequest.keys.size in 1..256 && !storeAction.isFlowSnapshotRead
+                                getRequest.toVersion == null && getRequest.keys.size in 1..256 && storeAction.onFlowSnapshotBoundary == null
                             ) {
                                 val keys = getRequest.keys.map { it.bytes }
                                 if (prepareProjection) {
@@ -1281,16 +1368,17 @@ class IndexedDbDataStore private constructor(
                             suspend fun readAttempt(
                                 prefetched: List<ByteArray?>? = null,
                                 prepared: MutableMap<Int, DecodedIndexedDbSnapshot>? = null,
+                                historyRevisions: IndexedDbHistoryReadRevisions? = null,
                             ): IsResponse {
                                 publishHistoryCursorProof = null
                                 val response = CompletableDeferred<IsResponse>()
                                 @Suppress("UNCHECKED_CAST")
                                 val readAction = StoreAction(
                                     storeAction.request as IsStoreRequest<IsRootDataModel, IsResponse>, response,
-                                    storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary,
+                                    storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary.takeIf { storeAction.isFlowSnapshotRead },
                                     storeAction.executionContext,
                                 )
-                                process(readAction, prefetched, prepared)
+                                process(readAction, prefetched, prepared, historyRevisions)
                                 val result = response.await()
                                 // Complete heads and their schema came from one native snapshot.
                                 // Legacy table fallbacks and other multi-read paths still need a final schema guard.
@@ -1303,21 +1391,29 @@ class IndexedDbDataStore private constructor(
                                 val result = readAttempt(rows.subList(1, rows.size), preparedRows)
                                 result.takeUnless { needsFinalSchemaCheck }
                             }
-                            val result = if (storeAction.isFlowSnapshotRead) {
+                            val historyModelId = (storeAction.request as? IsUpdateHistoryRequest<*>)?.let {
+                                getDataModelId(it.dataModel)
+                            }
+                            val result = if (storeAction.onFlowSnapshotBoundary != null) {
                                 // The journal and response must describe the same accepted
                                 // revision; a peer can commit between their native reads.
-                                val (boundary, snapshot) = readAtStableRevision(startingSchemaRevision) {
-                                    pollExternalCommits()
+                                val (boundary, snapshot) = readAtStableRevision(
+                                    startingSchemaRevision, fenceFinalAttempt = !storeAction.isFlowSnapshotRead,
+                                    historyModelId = historyModelId,
+                                ) { underWriterFence, historyRevisions ->
+                                    if (underWriterFence) drainExternalCommits() else pollExternalCommits()
                                     val boundary = createFlowSnapshotBoundary()
-                                    beforeFlowSnapshotRead?.invoke()
-                                    boundary to readAttempt()
+                                    beforeFlowSnapshotRead?.invoke(underWriterFence)
+                                    boundary to readAttempt(historyRevisions = historyRevisions)
                                 }
                                 checkNotNull(storeAction.onFlowSnapshotBoundary)(boundary)
                                 snapshot
-                            } else fromNativeSnapshot ?: readAtStableRevision(startingSchemaRevision) {
+                            } else fromNativeSnapshot ?: readAtStableRevision(
+                                startingSchemaRevision, historyModelId = historyModelId,
+                            ) { _, historyRevisions ->
                                 // Acquire all records again when a legacy fallback or referenced
                                 // filter needed reads outside the co-read snapshot.
-                                readAttempt()
+                                readAttempt(historyRevisions = historyRevisions)
                             }
                             // A discarded read must not replace evidence for a previously issued cursor.
                             publishHistoryCursorProof?.invoke()
@@ -1451,6 +1547,7 @@ class IndexedDbDataStore private constructor(
         val versionRow = createUpdateHistoryRowKey(version, key)
         if (store.get("uh:$modelId", versionRow)?.isHardDeleteTombstone() != true) {
             add(IndexedDbWriteOperation.Put("uh:$modelId", versionRow, byteArrayOf(1)))
+            add(IndexedDbWriteOperation.Put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray()))
         }
         if (includeKeyIndex) {
             val keyRow = createHardDeleteHistoryRowKey(key, version)
@@ -1519,7 +1616,7 @@ class IndexedDbDataStore private constructor(
             suspend fun writeRepairs(operations: List<IndexedDbWriteOperation>) {
                 store.writeBatch(operations + listOf(
                     IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, Uuid.random().toByteArray()),
-                    IndexedDbWriteOperation.Put("meta", updateHistoryErasureRevisionKey(modelId), Uuid.random().toByteArray()),
+                    IndexedDbWriteOperation.Put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray()),
                 ))
             }
             data class ExpectedEvent(val key: ByteArray, val version: ULong, val fallbackPayload: ByteArray?, val snapshot: ByteArray? = null) {

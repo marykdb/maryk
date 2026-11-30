@@ -25,6 +25,8 @@ internal class FoundationDBReadContext(
     val retainImplicitSnapshot: Boolean = true,
     val expectedStateBackupRevision: Bytes? = null,
 ) : DeferredReadSnapshot {
+    var referencedModelIds: Set<UInt> = emptySet()
+
     var pinnedReadVersion: Long? = readVersion
         private set
 

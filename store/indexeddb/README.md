@@ -86,6 +86,10 @@ Browser checks when available:
 ./gradlew :store:indexeddb:wasmJsBrowserTest
 ```
 
+Set `MARYK_INDEXEDDB_WEBKIT=1` to run the same suites in WebKit alongside
+Chrome and Firefox. This uses the Playwright installation in `browser-smoke`
+and its matching WebKit binary. The browser CI job enables all three engines.
+
 The process recovery test starts a disposable Chromium profile, kills its
 browser while an IndexedDB atomic write is pending and again after an
 acknowledged commit, then reopens each profile to check the rows, indexes and

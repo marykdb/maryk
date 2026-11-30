@@ -33,6 +33,7 @@ internal fun storeModelDefinition(
         batch.put(modelColumnFamily, modelVersionKey, dataModel.Meta.version.toByteArray())
         batch.putStoredDefinition(modelColumnFamily, definition)
         batch.delete(modelColumnFamily, modelInitializationSchemaKey)
+        batch.delete(modelColumnFamily, modelInitializationNameKey)
         batch.delete(modelColumnFamily, modelIndexTransitionKey)
         secondaryIndexCoverage?.let { batch.put(modelColumnFamily, modelSecondaryIndexCoverageKey, it) }
         WriteOptions().use { writeOptions ->

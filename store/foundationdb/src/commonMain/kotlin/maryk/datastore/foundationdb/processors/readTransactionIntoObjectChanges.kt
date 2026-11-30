@@ -27,6 +27,7 @@ import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01OrNull
 import maryk.datastore.foundationdb.processors.helpers.FDBIterator
+import maryk.datastore.foundationdb.processors.helpers.HistoricProjectedQualifierReader
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.boundedRows
 import maryk.datastore.foundationdb.processors.helpers.prepareStructuralRecordRead
@@ -73,7 +74,9 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
     // history must see their tombstones even for an unbounded, one-version read.
     val changeReadVersion = tableDirs.changeReadVersion(fromVersion, toVersion)
     val ownedRead = if (preparedRead == null && maxVersions == 1u) {
-        prepareRecordRead(tr, tableDirs, key.bytes, prepareChangeSelection(select, changeReadVersion), changeReadVersion, readBudget)
+        prepareRecordRead(
+            tr, tableDirs, key.bytes, prepareChangeSelection(select, changeReadVersion, fromVersion), changeReadVersion, readBudget,
+        )
     } else null
     val effectiveRead = preparedRead ?: ownedRead
     try {
@@ -213,31 +216,52 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
 
             val prefixWithKeyRange = packKey(tableDirs.historicTablePrefix, key.bytes)
             val upperVersion = changeReadVersion ?: ULong.MAX_VALUE
-            val rows = effectiveRead?.awaitRows() ?: run {
-                val qualifiers = select?.let { prepareChangeSelection(it, upperVersion).qualifiers }
-                if (qualifiers == null) tr.boundedRows(FDBRange.startsWith(prefixWithKeyRange), recordBudget).awaitResult()
-                else tr.readHistoricChangeRows(prefixWithKeyRange, qualifiers, fromVersion, upperVersion, maxVersions, recordBudget)
+            val qualifiers = if (effectiveRead == null) {
+                select?.let { prepareChangeSelection(it, upperVersion, fromVersion).qualifiers }
+            } else null
+            val historyReader = if (effectiveRead != null) {
+                effectiveRead.historicQualifierReader(tr, prefixWithKeyRange, upperVersion, fromVersion, maxVersions)
+            } else if (qualifiers == null) {
+                HistoricProjectedQualifierReader(
+                    tr, prefixWithKeyRange, upperVersion, { recordBudget.consumeMemoizedBytes(it.toLong()) },
+                    fromVersion, maxVersions,
+                )
+            } else null
+            val rows = when {
+                effectiveRead != null -> effectiveRead.awaitRows()
+                qualifiers != null -> tr.readHistoricChangeRows(
+                    prefixWithKeyRange, qualifiers, fromVersion, upperVersion, maxVersions, recordBudget,
+                )
+                else -> tr.get(prefixWithKeyRange).awaitResult()?.let { value ->
+                    listOf(KeyValue(prefixWithKeyRange, value).also(recordBudget::consume))
+                }.orEmpty()
             }
             val iterator = FDBIterator(rows.iterator())
 
             checkExistence(iterator, prefixWithKeyRange)
 
             var currentVersion: ULong = creationVersion
-            // Will start by going to next key so will miss the creation timestamp
-            val getQualifier = iterator.historicQualifierRetriever(prefixWithKeyRange, upperVersion, maxVersions) { version ->
+            val recordVersion = { version: ULong ->
                 currentVersion = version
                 onRetainedVersion?.invoke(version)
+                Unit
+            }
+            val getQualifier = if (historyReader == null) {
+                iterator.historicQualifierRetriever(prefixWithKeyRange, upperVersion, maxVersions, recordVersion)
+            } else {
+                { emit: ((Int) -> Byte, Int) -> Unit ->
+                    historyReader.next(emit).also { if (it) recordVersion(historyReader.version) }
+                }
             }
 
-            var index: Int
             changes = this.readStorageToChanges(
                 getQualifier = getQualifier,
                 select = select,
-                creationVersion = if (creationVersion >= fromVersion) creationVersion else null,
+                creationVersion = creationVersion.takeIf { it in fromVersion..upperVersion },
                 readSelectedValuesAtVersion = readValuesAtVersion,
                 processValue = { storageType, reference, valueWithVersionReader ->
                     if (currentVersion >= fromVersion) {
-                        val storedKey = iterator.current.key
+                        val storedKey = historyReader?.key ?: iterator.current.key
                         val qualifierEnd = storedKey.size - VERSION_BYTE_SIZE - 1
                         val qualifier = decodeZeroFreeUsing01OrNull(
                             storedKey, prefixWithKeyRange.size, qualifierEnd - prefixWithKeyRange.size
@@ -247,19 +271,24 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                             return@readStorageToChanges
                         }
                         val value = cachedRead(reference, currentVersion) {
+                            fun readPayload(): ByteArray {
+                                val stored = historyReader?.value() ?: iterator.current.value
+                                return decryptValue?.invoke(tableDirs.modelId, stored, 0, stored.size, key.bytes, qualifier)
+                                    ?: stored
+                            }
                             when (storageType) {
                                 ObjectDelete -> {
-                                    if (iterator.current.key[prefixWithKeyRange.size] == 0.toByte()) {
-                                        val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
+                                    if (qualifier.singleOrNull() == SOFT_DELETE_INDICATOR) {
+                                        val v = readPayload()
                                         if (v.isNotEmpty()) decodeStoredSoftDeleteFlag(v[0]) else true
                                     } else null
                                 }
                                 Value -> {
-                                    val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
+                                    val v = readPayload()
                                     if (v.isHistoricDeleteMarker()) {
                                         return@cachedRead null
                                     }
-                                    index = 0
+                                    var index = 0
                                     val reader = { v[index++] }
 
                                     val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
@@ -268,22 +297,8 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                                         v.size - index
                                     }
                                 }
-                                ListSize -> {
-                                    val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
-                                    if (v.isHistoricDeleteMarker()) {
-                                        return@cachedRead null
-                                    }
-                                    readStoredCount(v)
-                                }
-                                SetSize -> {
-                                    val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
-                                    if (v.isHistoricDeleteMarker()) {
-                                        return@cachedRead null
-                                    }
-                                    readStoredCount(v)
-                                }
-                                MapSize -> {
-                                    val v = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
+                                ListSize, SetSize, MapSize -> {
+                                    val v = readPayload()
                                     if (v.isHistoricDeleteMarker()) {
                                         return@cachedRead null
                                     }

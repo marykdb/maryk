@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.io.readByteArray
 import kotlinx.coroutines.delay
@@ -30,21 +32,34 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 import kotlin.time.Duration.Companion.seconds
 import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.bucket.DateHistogram
+import maryk.core.aggregations.bucket.DateHistogramResponse
 import maryk.core.aggregations.metric.ValueCount
 import maryk.core.exceptions.RequestException
+import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.models.TypedObjectDataModel
 import maryk.core.models.key
 import maryk.core.models.migration.MigrationMetrics
 import maryk.core.models.migration.MigrationRuntimeState
 import maryk.core.models.migration.MigrationRuntimeStatus
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.definitions.date
+import maryk.core.properties.definitions.dateTime
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Bytes
+import maryk.core.properties.types.DateUnit.Millennia
+import maryk.core.properties.types.TimePrecision.MILLIS
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
 import maryk.core.query.changes.Change
@@ -66,19 +81,23 @@ import maryk.core.query.requests.RequestType
 import maryk.core.query.requests.Requests
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.IsDataResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.values.SimpleObjectValues
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.migration.MigrationAdmin
@@ -86,6 +105,109 @@ import maryk.test.models.CompleteMarykModel
 import maryk.test.models.SimpleMarykModel
 
 class RemoteStoreServerTest {
+    @Test
+    fun executePreservesTheFullOrderedViewForOlderClients() = runBoundedIntegrationTest {
+        val model = SimpleMarykModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        withServer(dataStore = store) { baseUrl, client ->
+            val first = model.key(ByteArray(16) { 1 })
+            val second = model.key(ByteArray(16) { 2 })
+            val firstValues = model.create { value with "haha first" }
+            val secondValues = model.create { value with "haha second" }
+            val added = store.execute(model.add(first to firstValues, second to secondValues))
+            assertTrue(added.statuses.all { it is AddSuccess<*> })
+            val request = model.getUpdates(second, first, second)
+            val expected = assertNotNull(store.execute(request).orderedView)
+            assertEquals(listOf(second, first, second), expected.values.map { it.key })
+            assertEquals(listOf(secondValues, firstValues, secondValues), expected.values.map { it.values })
+
+            val requestBytes = RemoteStoreCodec.encode(Requests.Serializer, Requests(request), testRequestContext())
+            suspend fun execute(orderedViewVersion: String? = null): ByteArray {
+                val response = client.post("$baseUrl${RemoteStoreProtocol.executePath}") {
+                    header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+                    header(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
+                    header(RemoteStoreProtocol.executeProtocolHeader, RemoteStoreProtocol.batchExecuteProtocol)
+                    orderedViewVersion?.let { header(RemoteStoreProtocol.orderedViewHeader, it) }
+                    setBody(requestBytes)
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                val bytes = response.bodyAsChannel().readBuffer().readByteArray()
+                val frame = assertNotNull(RemoteStoreCodec.readLengthPrefix(bytes, 0))
+                assertEquals(bytes.size, frame.nextOffset + frame.length)
+                return bytes.copyOfRange(frame.nextOffset, bytes.size)
+            }
+
+            for (version in listOf(null, "unrecognized")) {
+                val legacy = RemoteStoreCodec.decode(LegacyOrderedViewResponse.Serializer, execute(version), testRequestContext())
+                assertEquals(expected, legacy.orderedView)
+            }
+
+            val compact = execute(RemoteStoreProtocol.sharedOrderedViewVersion)
+            assertNull(RemoteStoreCodec.decode(LegacyOrderedViewResponse.Serializer, compact, testRequestContext()).orderedView)
+            assertEquals(expected, RemoteStoreCodec.decode(UpdatesResponse.Serializer, compact, testRequestContext()).orderedView)
+        }
+    }
+
+    @Test
+    fun histogramRoundTripsTheFirstRepresentableDateBucket() = runBoundedIntegrationTest {
+        val model = HistogramDateModel
+        val first = LocalDate.fromEpochDays(Int.MIN_VALUE)
+        val secondBucket = LocalDate(-5_877_000, 1, 1)
+        withServer(dataModelsById = mapOf(1u to model)) { url, _ ->
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = url))
+            try {
+                val inserted = remote.execute(model.add(*listOf(first, LocalDate.fromEpochDays(Int.MIN_VALUE + 1), secondBucket)
+                    .map { date -> model.create { day with date } }.toTypedArray()))
+                val keys = inserted.statuses.map { (it as AddSuccess<HistogramDateModel>).key }
+                val fetched = remote.execute(model.get(*keys.toTypedArray(), aggregations = Aggregations(
+                    "by millennium" to DateHistogram(model.ref { day }, Millennia),
+                )))
+                val histogram = fetched.aggregations?.namedAggregations?.get("by millennium") as DateHistogramResponse<*>
+                assertEquals(listOf(first to 2uL, secondBucket to 1uL), histogram.buckets.map { it.key to it.count })
+            } finally {
+                remote.close()
+            }
+        }
+    }
+
+    @Test
+    fun histogramRoundTripsDateTimeBucketsAtCalendarAndMillisecondBounds() = runBoundedIntegrationTest {
+        val model = HistogramDateModel
+        val firstCalendarTime = LocalDateTime(-999_999_999, 1, 1, 0, 0)
+        val firstMillis = Instant.fromEpochMilliseconds(Long.MIN_VALUE).toLocalDateTime(TimeZone.UTC)
+        val laterMillis = Instant.fromEpochMilliseconds(Long.MIN_VALUE + 1_000).toLocalDateTime(TimeZone.UTC)
+        withServer(dataModelsById = mapOf(1u to model)) { url, _ ->
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = url))
+            try {
+                val inserted = remote.execute(model.add(
+                    model.create {
+                        day with LocalDate(2000, 1, 1)
+                        second with firstCalendarTime
+                        millis with firstMillis
+                    },
+                    model.create {
+                        day with LocalDate(2000, 1, 2)
+                        second with LocalDateTime(-999_999_998, 6, 1, 0, 0)
+                        millis with laterMillis
+                    },
+                ))
+                val keys = inserted.statuses.map { (it as AddSuccess<HistogramDateModel>).key }
+                val fetched = remote.execute(model.get(*keys.toTypedArray(), aggregations = Aggregations(
+                    "seconds" to DateHistogram(model.ref { second }, Millennia),
+                    "milliseconds" to DateHistogram(model.ref { millis }, Millennia),
+                )))
+                val histograms = requireNotNull(fetched.aggregations).namedAggregations
+                for ((name, first) in listOf("seconds" to firstCalendarTime, "milliseconds" to firstMillis)) {
+                    val bucket = (histograms.getValue(name) as DateHistogramResponse<*>).buckets.single()
+                    assertEquals(first, bucket.key)
+                    assertEquals(2uL, bucket.count)
+                }
+            } finally {
+                remote.close()
+            }
+        }
+    }
+
     @Test
     fun rejectsUnauthenticatedPublicBindingByDefault() {
         val exception = assertFailsWith<IllegalArgumentException> {
@@ -1606,6 +1728,21 @@ class RemoteStoreServerTest {
     }
 }
 
+/** The old response's field 5. Its reader skips fields outside this projection, including field 6. */
+private object LegacyOrderedViewResponse : TypedObjectDataModel<
+    UpdatesResponse<*>, IsObjectDataModel<UpdatesResponse<*>>, RequestContext, RequestContext
+>() {
+    init {
+        addSingle(UpdatesResponse.orderedView)
+    }
+
+    override fun invoke(values: SimpleObjectValues<UpdatesResponse<*>>) =
+        UpdatesResponse(
+            SimpleMarykModel, emptyList(), null,
+            orderedView = values<InitialValuesUpdate<SimpleMarykModel>?>(5u),
+        )
+}
+
 private class TestMigrationAdminStore(
     private val delegate: IsDataStore,
     private val statusMessage: String? = null,
@@ -1890,6 +2027,12 @@ private object RegexRemoteModel : RootDataModel<RegexRemoteModel>(
     indexes = { listOf(AnyOf("text", RegexRemoteModel.value.ref())) },
 ) {
     val value by string(1u)
+}
+
+private object HistogramDateModel : RootDataModel<HistogramDateModel>() {
+    val day by date(1u)
+    val second by dateTime(2u, required = false)
+    val millis by dateTime(3u, precision = MILLIS, required = false)
 }
 
 private fun unsafeRegexMutationPayload(collect: Boolean): ByteArray {

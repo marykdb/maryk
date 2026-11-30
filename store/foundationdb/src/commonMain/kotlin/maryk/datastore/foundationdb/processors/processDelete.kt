@@ -30,6 +30,7 @@ import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.foundationdb.processors.helpers.readFilterStructure
 import maryk.datastore.foundationdb.processors.helpers.readMapByReference
 import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
@@ -41,7 +42,8 @@ import maryk.datastore.foundationdb.processors.helpers.setValue
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.unwrapFdb
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
-import maryk.datastore.foundationdb.processors.helpers.writeHistoricUnique
+import maryk.datastore.foundationdb.processors.helpers.writeHistoricUniqueRelease
+import maryk.datastore.foundationdb.processors.helpers.historicQualifierRange
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
 import maryk.datastore.shared.Cache
@@ -51,7 +53,9 @@ import maryk.datastore.shared.migration.legacyIncrementingMapProofKey
 import maryk.datastore.shared.helpers.convertToValue
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requireSafeUpdateVersion
+import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.foundationdb.Transaction
@@ -108,7 +112,8 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
             if (!exists && hardDelete) {
                 tr.set(tombstoneKey, HLC.toStorageBytes(version))
                 tr.recordHardDelete(tableDirs, version.timestamp, keyBytes)
-                persistDurableClockWatermark(tr, tableDirs, keyBytes, version)
+                if (tableDirs.updateHistoryPrefix != null) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
+                persistDurableClockWatermark(tr, dbIndex, tableDirs, keyBytes, version)
                 updateToEmit = Update.Deletion(dataModel, key, version.timestamp, true)
                 afterDeleteUpdatePrepared.value?.invoke(tr)
                 clusterUpdateLog?.append(
@@ -159,6 +164,9 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                         keyBytes,
                         propertyReference as SetReference<Any, IsPropertyContext>
                     ) as T?
+                } else if (requiresStoredReferenceStructure(propertyReference)) {
+                    @Suppress("UNCHECKED_CAST")
+                    tr.readFilterStructure(tableDirs, keyBytes, propertyReference, null, valueDecryptor) as T?
                 } else {
                     @Suppress("UNCHECKED_CAST")
                     tr.getValue(
@@ -233,7 +241,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
 
                             if (tableDirs is HistoricTableDirectories) {
                                 if (!hardDelete) {
-                                    writeHistoricUnique(tr, tableDirs, key.bytes, uniqueRef, versionBytes)
+                                    writeHistoricUniqueRelease(tr, tableDirs, uniqueRef, versionBytes)
                                 }
                             }
                         }
@@ -248,7 +256,6 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                         tableDirs,
                         reference,
                         key.bytes,
-                        versionBytes
                     )
                 }
 
@@ -328,11 +335,13 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
 
         if (hardDelete) {
             tr.recordHardDelete(tableDirs, writeVersion.timestamp, keyBytes)
+            if (ignoreIfVersionNotNewer && tableDirs.updateHistoryPrefix != null) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
         } else tableDirs.updateHistoryPrefix?.let { prefix ->
             tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), keyBytes), EMPTY_BYTEARRAY)
+            if (ignoreIfVersionNotNewer) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
         }
 
-        persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+        persistDurableClockWatermark(tr, dbIndex, tableDirs, keyBytes, writeVersion)
         updateToEmit = Update.Deletion(dataModel, key, writeVersion.timestamp, hardDelete)
         afterDeleteUpdatePrepared.value?.invoke(tr)
 
@@ -363,6 +372,9 @@ internal fun Transaction.recordHardDelete(directories: IsTableDirectories, versi
     val row = packKey(prefix, version.toReversedVersionBytes(), key)
     if (!repair || get(row).awaitResult()?.singleOrNull() != 1.toByte()) {
         set(row, byteArrayOf(1))
+        if (repair && updateHistory != null) {
+            set(packKey(directories.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
+        }
     }
 }
 
@@ -371,22 +383,19 @@ private fun deleteCurrentUniqueIndexEntryForKey(
     tableDirs: IsTableDirectories,
     reference: ByteArray,
     key: ByteArray,
-    versionBytes: ByteArray
 ) {
     val prefix = packKey(tableDirs.uniquePrefix, reference)
     val iterator = tr.getRange(FDBRange.startsWith(prefix)).iterator()
-
-    while (iterator.hasNext()) {
-        val kv = iterator.nextBlocking()
-        if (
-            kv.value.size == VERSION_BYTE_SIZE + key.size &&
-            kv.value.matchesRangePart(VERSION_BYTE_SIZE, key)
-        ) {
-            tr.clear(kv.key)
-            val uniqueRef = kv.key.copyOfRange(tableDirs.uniquePrefix.size, kv.key.size)
-            writeHistoricUnique(tr, tableDirs, key, uniqueRef, versionBytes)
-            break
+    try {
+        while (iterator.hasNext()) {
+            val kv = iterator.nextBlocking()
+            if (kv.value.size == VERSION_BYTE_SIZE + key.size && kv.value.matchesRangePart(VERSION_BYTE_SIZE, key)) {
+                tr.clear(kv.key)
+                break
+            }
         }
+    } finally {
+        iterator.cancel()
     }
 }
 
@@ -397,12 +406,34 @@ private fun deleteHistoricUniqueEntriesForKey(
     key: ByteArray,
 ) {
     val prefix = packKey(tableDirs.historicUniquePrefix, encodeZeroFreeUsing01(uniqueRef))
-    val iterator = tr.getRange(FDBRange.startsWith(prefix)).iterator()
-    while (iterator.hasNext()) {
-        val historicEntry = iterator.nextBlocking()
-        if (historicEntry.value.contentEquals(key)) {
-            tr.clear(historicEntry.key)
+    val iterator = tr.getRange(historicQualifierRange(prefix, ULong.MAX_VALUE.toReversedVersionBytes())).iterator()
+    val releases = mutableListOf<ByteArray>()
+    var removedClaim: ByteArray? = null
+    try {
+        while (iterator.hasNext()) {
+            val entry = iterator.nextBlocking()
+            if (entry.key.size != prefix.size + 1 + VERSION_BYTE_SIZE) continue
+            when {
+                entry.value.isEmpty() -> {
+                    releases += entry.key
+                    removedClaim = null
+                }
+                entry.value.contentEquals(key) -> {
+                    tr.clear(entry.key)
+                    releases.forEach { tr.clear(it) }
+                    releases.clear()
+                    removedClaim = entry.key
+                }
+                entry.value.size == key.size -> {
+                    // Erasing a transfer must leave the previous surviving owner's interval closed.
+                    removedClaim?.let { tr.set(it, EMPTY_BYTEARRAY) }
+                    removedClaim = null
+                    releases.clear()
+                }
+            }
         }
+    } finally {
+        iterator.cancel()
     }
 }
 

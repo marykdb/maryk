@@ -10,15 +10,12 @@ import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
 import maryk.core.query.responses.statuses.AddSuccess
-import maryk.datastore.foundationdb.model.modelHlcWatermarkPrefix
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.unwrapFdb
 import maryk.foundationdb.FDBException
-import maryk.foundationdb.Range
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -37,19 +34,13 @@ class FoundationDBApiImprovementsTest {
             var attempts = 0
             store.tc.run { outer ->
                 attempts++
-                store.persistDurableClockWatermark(outer, dirs, recordKey, high)
-                store.tc.run { inner -> store.persistDurableClockWatermark(inner, dirs, recordKey, low) }
+                store.persistDurableClockWatermark(outer, 1u, dirs, recordKey, high)
+                store.tc.run { inner -> store.persistDurableClockWatermark(inner, 1u, dirs, recordKey, low) }
             }
             assertEquals(1, attempts, "Concurrent writes to one watermark bucket must not trigger a retry")
-            val rows = store.tc.run { transaction ->
-                transaction.getRange(Range.startsWith(packKey(dirs.modelPrefix, modelHlcWatermarkPrefix))).asList().awaitResult()
-            }
-            val buckets = rows.filter { it.key.size == dirs.modelPrefix.size + 3 }
-            assertEquals(1, buckets.size)
-            assertContentEquals(HLC.toStorageBytes(high), buckets.single().value)
-            store.tc.run { transaction -> store.persistDurableClockWatermark(transaction, dirs, recordKey, low) }
-            val retained = store.tc.run { it.get(buckets.single().key).awaitResult() }
-            assertContentEquals(HLC.toStorageBytes(high), retained)
+            assertEquals(high.timestamp, store.tc.run { store.clockWatermarks.readMaximum(it) })
+            store.tc.run { transaction -> store.persistDurableClockWatermark(transaction, 1u, dirs, recordKey, low) }
+            assertEquals(high.timestamp, store.tc.run { store.clockWatermarks.readMaximum(it) })
         } finally { store.close() }
     }
 

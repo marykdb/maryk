@@ -28,6 +28,7 @@ import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.datastore.shared.UpdateHistoryIndexRows
 import maryk.datastore.shared.UpdateHistoryIndexEligibility
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.Excluded
@@ -110,7 +111,10 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
         val batchSize = if (checkEligibility == null) 256 else 32
         while (true) {
             val read: (Transaction) -> List<HistoryProofRow> = { tr ->
-                if (capture) requireCaptureRevision(tr)
+                if (capture) {
+                    requireCaptureRevision(tr)
+                    requireReferencedSchemas(tr, readContext, dbIndex)
+                }
                 tr.getRange(FDBRange(next, limit), batchSize).asList().awaitResult().map { row ->
                     val identity = row.key.copyOfRange(historyPrefix.size, row.key.size)
                     val hardDeleteMarker = row.value.singleOrNull() == 1.toByte()
@@ -144,23 +148,27 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
     }
 
     val erasureRevisionKey = packKey(tableDirs.modelPrefix, UpdateHistoryErasureRevisionKey.bytes)
+    val replayRevisionKey = packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes)
     val followsReferences = scanRequest.usesReferencedHistoryFilter()
-    fun readPagingRevisions(tr: Transaction): Pair<Bytes?, Bytes?> =
-        tr.get(erasureRevisionKey).awaitResult()?.let(::Bytes) to
-            if (followsReferences) tr.readTransactionRevision(transactionRevisionKey, false) else null
+    fun readPagingRevisions(tr: Transaction): Triple<Bytes?, Bytes?, Bytes?> {
+        val erasure = tr.get(erasureRevisionKey)
+        val replay = tr.get(replayRevisionKey)
+        val filter = if (followsReferences) tr.readTransactionRevision(transactionRevisionKey, false) else null
+        return Triple(erasure.awaitResult()?.let(::Bytes), filter, replay.awaitResult()?.let(::Bytes))
+    }
 
     val needsVerification = paging.requiresIndexVerification && paging.continuation?.verificationId == null
-    val (erasureRevision, filterRevision) = when {
+    val (erasureRevision, filterRevision, replayRevision) = when {
         needsVerification -> runTransaction(dbIndex) { tr ->
             requireCaptureRevision(tr)
             readPagingRevisions(tr)
         }
         paging.requiresIndexVerification -> runScanTransaction(::readPagingRevisions)
-        else -> null to null
+        else -> Triple(null, null, null)
     }
     val verified = if (paging.requiresIndexVerification) {
         updateHistoryScanIntegrity.prepare(
-            dbIndex, scanRequest, paging, erasureRevision, filterRevision, readIndex(capture = true),
+            dbIndex, scanRequest, paging, erasureRevision, filterRevision, replayRevision, readIndex(capture = true),
         ) {
             val complete = checkUpdateHistoryIndex(dbIndex, repair = false, scope = it)
             runTransaction(dbIndex, ::requireCaptureRevision)
@@ -168,10 +176,10 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
         }
     } else null
     var readFence: Bytes? = null
-    val (pageErasures, pageFilterRevision) = if (needsVerification) {
+    val (pageErasures, pageFilterRevision, pageReplayRevision) = if (needsVerification) {
         readContext.startDeferredSnapshotDeadline()
         runScanTransaction(::readPagingRevisions)
-    } else erasureRevision to filterRevision
+    } else Triple(erasureRevision, filterRevision, replayRevision)
     val historyStart = paging.continuation?.let {
         packKey(historyPrefix, it.version.toReversedVersionBytes(), it.key.bytes) + nextKeySuffix
     } ?: paging.toVersion?.let { packKey(historyPrefix, it.toReversedVersionBytes()) } ?: historyPrefix
@@ -184,8 +192,8 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
     while (updates.size.toUInt() < paging.scanLimit) {
         val result = runScanTransaction { tr ->
             if (verified == null && readFence == null) {
-                val (erasure, filter) = readPagingRevisions(tr)
-                readFence = paging.readFence(erasure, filter)
+                val (erasure, filter, replay) = readPagingRevisions(tr)
+                readFence = paging.readFence(erasure, filter, replay)
             }
             tr.forEachInRangeBatch(FDBRange(nextStart, historyEnd), false) { historyEntry ->
                 if (updates.size.toUInt() >= paging.scanLimit) return@forEachInRangeBatch false
@@ -298,7 +306,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
 
     storeAction.response.complete(
         if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))
-        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, pageErasures, pageFilterRevision, readIndex(capture = false))
+        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, pageErasures, pageFilterRevision, pageReplayRevision, readIndex(capture = false))
     )
 }
 

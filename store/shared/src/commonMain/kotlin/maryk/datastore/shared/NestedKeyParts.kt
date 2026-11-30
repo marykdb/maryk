@@ -8,11 +8,12 @@ import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.exceptions.AlreadySetException
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceWithParent
+import maryk.core.properties.references.ObjectReferencePropertyReference
 import maryk.core.values.IsValuesGetter
 
-/** Snapshot nested key components before edits that could replace their containing value. */
+/** Protect key components that can change through a containing value or a mutable reference property. */
 fun IsIndexable.captureNestedKeyParts(storedValues: () -> IsValuesGetter): ((IsValuesGetter) -> AlreadySetException?)? {
-    val parts = nestedKeyParts()
+    val parts = guardedKeyParts()
     if (parts.isEmpty()) return null
 
     val before = storedValues()
@@ -24,10 +25,12 @@ fun IsIndexable.captureNestedKeyParts(storedValues: () -> IsValuesGetter): ((IsV
     }
 }
 
-private fun IsIndexable.nestedKeyParts(): List<Pair<IsIndexable, AnyPropertyReference>> = when (this) {
-    is Multiple -> references.flatMap { it.nestedKeyParts() }
-    else -> keyPropertyReference()?.takeIf { it is IsPropertyReferenceWithParent<*, *, *, *> && it.parentReference != null }
-        ?.let { listOf(this to it) }.orEmpty()
+private fun IsIndexable.guardedKeyParts(): List<Pair<IsIndexable, AnyPropertyReference>> = when (this) {
+    is Multiple -> references.flatMap { it.guardedKeyParts() }
+    else -> keyPropertyReference()?.takeIf {
+        (it is IsPropertyReferenceWithParent<*, *, *, *> && it.parentReference != null) ||
+            (it is ObjectReferencePropertyReference<*, *, *, *> && (!it.propertyDefinition.final || !it.propertyDefinition.required))
+    }?.let { listOf(this to it) }.orEmpty()
 }
 
 private fun IsIndexable.keyPropertyReference(): AnyPropertyReference? = when (this) {

@@ -21,8 +21,10 @@ import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.test.HistoricFallbackCleanupRecord
 import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueModel.email
+import maryk.datastore.test.assertHardDeleteCleansInitiallyAbsentFallback
 import maryk.foundationdb.Range
 import maryk.test.models.Option
 import maryk.test.models.TestMarykModel
@@ -34,8 +36,45 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
+import maryk.core.clock.HLC
+import maryk.core.models.key
+import maryk.core.query.requests.AtomicRequest
+import maryk.core.query.responses.AtomicStatus
+import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
+import maryk.datastore.foundationdb.processors.helpers.getKeyByUniqueValue
+import maryk.datastore.foundationdb.processors.helpers.packVersionedKey
+import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.backup
+import maryk.datastore.shared.executeAtomic
+import maryk.datastore.shared.restore
+import maryk.datastore.test.AtomicRestoreBackup
 
 class HistoricIndexTimeTravelTest {
+    @Test
+    fun hardDeleteRemovesHistoricalFallbackForAnInitiallyAbsentValue() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "historic-index-optional-fallback-cleanup", Uuid.random().toString())
+        suspend fun open() = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to HistoricFallbackCleanupRecord))
+        fun FoundationDBDataStore.rows(): List<Pair<Bytes, Bytes>> {
+            val dirs = getTableDirs(1u) as HistoricTableDirectories
+            return runTransaction(1u) { tr ->
+                tr.getRange(Range.startsWith(dirs.historicIndexPrefix)).asList().awaitResult().map { Bytes(it.key) to Bytes(it.value) }
+            }
+        }
+
+        val store = open()
+        val expected = try {
+            assertHardDeleteCleansInitiallyAbsentFallback(store, store::rows)
+        } finally {
+            store.close()
+        }
+        val reopened = open()
+        try {
+            assertEquals(expected, reopened.rows())
+        } finally {
+            reopened.close()
+        }
+    }
+
     @Test
     fun hardDeleteRemovesFormerIndexRowsAndTheirReleaseMarkers() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "test", "historic-index-owned-revisions", Uuid.random().toString())
@@ -182,6 +221,85 @@ class HistoricIndexTimeTravelTest {
             assertEquals(0, afterChange.values.size)
         } finally {
             store.close()
+        }
+    }
+
+    @Test
+    fun historicUniqueErasureAndPortableRepairPreserveOwnershipIntervals() = runTest(timeout = 3.minutes) {
+        suspend fun open(): FoundationDBDataStore = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "historic-unique-transfer", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to UniqueModel),
+            keepAllVersions = true,
+        )
+
+        val property = UniqueModel.ref { email }
+        val address = "transfer@test.com"
+        val reference = property.toStorageByteArray() + byteArrayOf(TypeIndicator.NoTypeIndicator.byte) + address.encodeToByteArray()
+        fun values(address: String) = UniqueModel.create { email with address }
+        fun FoundationDBDataStore.owner(version: ULong, lookup: ByteArray = reference): Key<UniqueModel>? {
+            var owner: Key<UniqueModel>? = null
+            val directories = getTableDirs(UniqueModel)
+            runTransaction(1u) { tr ->
+                tr.getKeyByUniqueValue(directories, lookup, UniqueModel.Meta.keyByteSize, version) { bytes, offset, size, _ ->
+                    owner = UniqueModel.key(bytes.copyOfRange(offset, offset + size))
+                }
+            }
+            return owner
+        }
+
+        val source = open()
+        try {
+            val previous = assertIs<AddSuccess<UniqueModel>>(source.execute(UniqueModel.add(values(address))).statuses.single())
+            val receivingKey = UniqueModel.key(ByteArray(UniqueModel.Meta.keyByteSize) { 1 })
+            val transfer = source.executeAtomic(AtomicRequest("historic-transfer",
+                UniqueModel.change(previous.key.change(Change(property with "replacement@test.com"))),
+                UniqueModel.add(receivingKey to values(address)),
+            ))
+            assertEquals(AtomicStatus.Committed, transfer.status)
+            val moved = source.execute(UniqueModel.get(receivingKey)).values.single().lastVersion
+            assertEquals(receivingKey, source.owner(moved))
+            val erased = assertIs<DeleteSuccess<UniqueModel>>(source.execute(UniqueModel.delete(receivingKey, hardDelete = true)).statuses.single()).version
+            val reclaimed = assertIs<AddSuccess<UniqueModel>>(source.execute(UniqueModel.add(values(address))).statuses.single())
+            val released = assertIs<ChangeSuccess<UniqueModel>>(source.execute(UniqueModel.change(
+                reclaimed.key.change(Change(property with "another@test.com")),
+            )).statuses.single()).version
+            val reused = assertIs<AddSuccess<UniqueModel>>(source.execute(UniqueModel.add(receivingKey to values(address))).statuses.single())
+
+            val bounds = listOf(
+                previous.version to previous.key, moved - 1uL to previous.key,
+                moved to null, erased to null, reclaimed.version to reclaimed.key,
+                released to null, reused.version to receivingKey,
+            )
+            suspend fun assertOwnership(store: FoundationDBDataStore) {
+                for ((version, expected) in bounds) {
+                    val primary = store.execute(UniqueModel.get(previous.key, receivingKey, reclaimed.key, toVersion = version)).values
+                        .filter { it.values { email } == address }.map { it.key }
+                    val query = store.execute(UniqueModel.scan(where = Equals(property with address), toVersion = version))
+                    assertEquals(listOfNotNull(expected), primary, "Primary rows at $version")
+                    assertEquals(expected, store.owner(version), "Historic unique owner at $version")
+                    assertEquals(primary, query.values.map { it.key }, "Unique scan at $version")
+                }
+            }
+            assertOwnership(source)
+
+            // Reproduce the old physical erasure without modifying the primary evidence.
+            val directories = source.getTableDirs(UniqueModel) as HistoricTableDirectories
+            source.runTransaction(1u) { tr ->
+                tr.clear(packVersionedKey(directories.historicUniquePrefix, encodeZeroFreeUsing01(reference),
+                    version = HLC.toStorageBytes(HLC(moved))))
+            }
+            assertEquals(previous.key, source.owner(moved))
+            val archive = AtomicRestoreBackup()
+            source.backup(archive, snapshotVersion = reused.version + 1uL, batchSize = 1u)
+            val target = open()
+            try {
+                target.restore(archive)
+                assertOwnership(target)
+            } finally {
+                target.close()
+            }
+        } finally {
+            source.close()
         }
     }
 

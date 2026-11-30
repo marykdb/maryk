@@ -6,6 +6,7 @@ import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.Transaction
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
 import maryk.datastore.rocksdb.processors.helpers.createIndexRangeEnd
+import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
 import maryk.rocksdb.ColumnFamilyHandle
 
 /**
@@ -27,5 +28,6 @@ internal fun deleteCompleteIndexContents(
         indexEndStorageReference
     )
 
-    historicIndex?.let { transaction.deleteRange(it, indexStorageReference, indexEndStorageReference) }
+    // The iterator uses the historic comparator for seek. The delete loop compares the end bytewise.
+    historicIndex?.let { transaction.deleteRange(it, historicIndexPrefixBound(indexStorageReference), indexEndStorageReference) }
 }

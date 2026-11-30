@@ -1,6 +1,11 @@
 package maryk.datastore.test
 
 import kotlinx.datetime.LocalDate
+import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.metric.ValueCount
+import maryk.core.exceptions.RequestException
+import maryk.core.models.IsRootDataModel
+import maryk.core.models.graph
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
@@ -14,6 +19,8 @@ import maryk.core.properties.definitions.set
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.changes.Check
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.DataObjectVersionedChange
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
@@ -32,15 +39,24 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RestoreVersionRequest
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
+import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+
+private object ArchiveLabel : RootDataModel<ArchiveLabel>() {
+    val description by string(8u)
+}
 
 val modelContractModels = mapOf(1u to ModelContractModel)
 
@@ -149,6 +165,50 @@ class ModelContractRegressionCases(private val createStore: suspend (String) -> 
         assertEquals(TransactionStatus.Committed, removed.commit().status)
         val absent = store.execute(ModelContractModel.get(added.key)).values.single().values
         assertEquals(null, absent[ModelContractModel.ref { tags }]); assertEquals(null, absent[ModelContractModel.ref { numbers }]); assertEquals(null, absent[ModelContractModel.ref { labels }])
+    }
+
+    suspend fun requestFieldsBelongToTheirModel() = withStore("request-field-owner") { store ->
+        val model = ModelContractModel
+        val added = assertIs<AddSuccess<ModelContractModel>>(store.execute(model.add(model.create {
+            id with 1u
+            anchor with 2u
+            date with LocalDate(2026, 1, 1)
+            kind with 3u
+            text with "Atlas"
+        })).statuses.single())
+        val original = store.execute(model.get(added.key)).values.single()
+        val foreign = ArchiveLabel.ref { description }
+
+        // Both strings are field 8. Encoding their index alone would make them indistinguishable.
+        assertFailsWith<RequestException> { store.execute(model.change(added.key.change(Change(foreign with "Reference shelf")))) }
+        assertFailsWith<RequestException> { store.execute(model.get(added.key, where = Equals(foreign with "Atlas"))) }
+        assertFailsWith<RequestException> { store.execute(model.scan(order = foreign.ascending(), allowTableScan = true)) }
+        assertFailsWith<RequestException> { store.execute(model.get(added.key, select = model.graph { listOf(ArchiveLabel.description) })) }
+        assertFailsWith<RequestException> {
+            store.execute(model.get(added.key, aggregations = Aggregations("descriptions" to ValueCount(foreign))))
+        }
+        val revision = original.lastVersion + 1uL
+        val validChange = Change(model.ref { text } with "Revised title")
+        val foreignChange = Change(foreign with "Reference shelf")
+        assertFailsWith<RequestException> {
+            store.processUpdate(UpdateResponse(model, ChangeUpdate(added.key, revision, 0, listOf(foreignChange))))
+        }
+        val batch = DataObjectVersionedChange(added.key, changes = listOf(
+            VersionedChanges(revision, listOf(validChange)),
+            VersionedChanges(revision + 1uL, listOf(foreignChange)),
+        ))
+        assertFailsWith<RequestException> {
+            store.processUpdate(UpdateResponse(model, InitialChangesUpdate(revision + 1uL, listOf(batch))))
+        }
+        val restoreRecord = batch.copy(changes = listOf(VersionedChanges(revision, listOf(validChange, foreignChange))))
+        assertFailsWith<RequestException> {
+            RestoreVersionRequest(listOf(UpdateResponse<IsRootDataModel>(model, InitialChangesUpdate(revision, listOf(restoreRecord)))))
+        }
+        assertEquals(original, store.execute(model.get(added.key, where = Equals(model.ref { text } with "Atlas"))).values.single())
+        store.processUpdate(UpdateResponse(model, ChangeUpdate(added.key, revision, 0, listOf(validChange))))
+        val revised = store.execute(model.get(added.key)).values.single()
+        assertEquals("Revised title", revised.values { text })
+        assertEquals(revision, revised.lastVersion)
     }
 
     suspend fun collectionChecksUseCompleteValuesAndRejectMissingProperties() = withStore("collection-checks") { store ->

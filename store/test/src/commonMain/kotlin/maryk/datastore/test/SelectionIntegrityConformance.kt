@@ -187,6 +187,15 @@ suspend fun assertSelectionIntegrity(store: IsDataStore, indexedHistory: Boolean
         )))
         assertEquals(List(3) { storedPointKey }, appended.values { route })
 
+        val recreatedCollections = replayEdit(
+            Change(model.ref { route } with null, model.ref { pointSet } with null),
+            ListChange(model.ref { route }.change(addValuesToEnd = listOf(pointKey, pointKey))),
+            SetChange(model.ref { pointSet }.change(addValues = setOf(otherPoint))),
+            repeated = true,
+        )
+        assertEquals(listOf(storedPointKey, storedPointKey), recreatedCollections.values { route })
+        assertEquals(setOf(otherPoint), recreatedCollections.values { pointSet })
+
         val fullMap = model.graph { listOf(allocated) }
         replayEdit(Change(model.ref { allocated } with mapOf(1u to leaf)), projection = fullMap)
         val mapAppend = replayEdit(IncMapChange(model.ref { allocated }.change(addValues = listOf(

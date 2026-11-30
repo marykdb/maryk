@@ -22,23 +22,27 @@ import kotlinx.coroutines.withTimeoutOrNull
 import maryk.core.models.key
 import maryk.core.exceptions.StorageException
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.ValueIn
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.AddRequest
+import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AddResponse
+import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
-import maryk.core.query.responses.updates.RemovalReason.NotInRange
-import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.shared.updates.UpdateListenerForGet
 import maryk.core.values.Values
@@ -352,35 +356,32 @@ class RequestExecutionTest {
         runTest {
             withContext(Dispatchers.Default) {
                 val store = FlowRegistrationTestStore().apply {
-                    setInitialValue("already in snapshot")
-                    emitSnapshotUpdateBeforeResponse = true
+                    setOpeningValueWithDelayedChange("haha in snapshot")
                 }
                 try {
                     val flow = store.executeFlow(SimpleMarykModel.scan(allowTableScan = true))
                     val responses = async {
-                        flow.take(3).toList()
+                        flow.take(2).toList()
                     }
                     store.initialReadStarted.await()
                     store.releaseInitialRead.complete(Unit)
                     store.listenerAdded.await()
 
-                    store.enqueueMutation("after snapshot").await()
+                    store.changeValue("haha after snapshot")
                     val updates = withTimeout(2.seconds) { responses.await() }
 
-                    assertIs<InitialValuesUpdate<SimpleMarykModel>>(updates[0]).also {
-                        assertEquals("already in snapshot", it.values.single().values { value })
-                    }
-                    val removal = assertIs<RemovalUpdate<SimpleMarykModel>>(updates[1])
-                    assertEquals(NotInRange, removal.reason)
-                    assertIs<AdditionUpdate<SimpleMarykModel>>(updates[2]).also {
-                        assertEquals(2uL, it.version)
-                        assertEquals(removal.key, it.key)
-                        assertEquals("after snapshot", it.values { value })
-                    }
-                    val rows = updates.fold(emptyList<ValuesWithMetaData<SimpleMarykModel>>()) { cache, event ->
-                        processUpdateResponse(event, cache)
-                    }
-                    assertEquals("after snapshot", rows.single().values { value })
+                    val opening = assertIs<InitialValuesUpdate<SimpleMarykModel>>(updates[0]).values.single()
+                    assertEquals("haha in snapshot", opening.values { value })
+                    assertEquals(1uL, opening.firstVersion)
+                    assertEquals(2uL, opening.lastVersion)
+                    val change = assertIs<ChangeUpdate<SimpleMarykModel>>(updates[1])
+                    assertEquals(opening.key, change.key)
+                    assertEquals(3uL, change.version)
+
+                    val row = processUpdateResponse(change, listOf(opening)).single()
+                    assertEquals("haha after snapshot", row.values { value })
+                    assertEquals(1uL, row.firstVersion)
+                    assertEquals(3uL, row.lastVersion)
                 } finally {
                     store.releaseInitialRead.complete(Unit)
                     store.close()
@@ -702,9 +703,9 @@ private class FlowRegistrationTestStore : AbstractDataStore(
     val allListenerCleanup = CompletableDeferred<Unit>()
     private val key = SimpleMarykModel.key(ByteArray(16))
     private var values: Values<SimpleMarykModel>? = null
+    private var firstVersion = 0uL
     private var version = 0uL
     private var delayedSnapshotUpdate: FlowUpdate? = null
-    var emitSnapshotUpdateBeforeResponse = false
     var pauseActivation = false
     var listenerRemovalFailure: Throwable? = null
 
@@ -727,12 +728,16 @@ private class FlowRegistrationTestStore : AbstractDataStore(
         return response
     }
 
-    fun setInitialValue(value: String) {
-        values = SimpleMarykModel.create { this.value with value }
-        version = 1uL
-        delayedSnapshotUpdate = prepareFlowUpdate(
-            Update.Addition(SimpleMarykModel, key, version, requireNotNull(values))
-        )
+    fun setOpeningValueWithDelayedChange(value: String) {
+        firstVersion = 1uL
+        version = 2uL
+        val changes = listOf(Change(SimpleMarykModel.value.ref() with value))
+        values = SimpleMarykModel.create { this.value with "haha" }.change(changes)
+        delayedSnapshotUpdate = prepareFlowUpdate(Update.Change(SimpleMarykModel, key, version, changes))
+    }
+
+    suspend fun changeValue(value: String) {
+        execute(SimpleMarykModel.change(key.change(Change(SimpleMarykModel.value.ref() with value))))
     }
 
     init {
@@ -765,13 +770,11 @@ private class FlowRegistrationTestStore : AbstractDataStore(
                     is ScanRequest<*> -> {
                         check(readContext != null)
                         val snapshot = values?.let {
-                            ValuesWithMetaData(key, it, version, version, isDeleted = false)
+                            ValuesWithMetaData(key, it, firstVersion, version, isDeleted = false)
                         }
                         initialReadStarted.complete(Unit)
                         releaseInitialRead.await()
-                        if (emitSnapshotUpdateBeforeResponse && snapshot != null) {
-                            emitFlowUpdate(requireNotNull(delayedSnapshotUpdate))
-                        }
+                        delayedSnapshotUpdate?.let { emitFlowUpdate(it) }
                         @Suppress("UNCHECKED_CAST")
                         (action.response as CompletableDeferred<IsResponse>).complete(
                             ValuesResponse(SimpleMarykModel, listOfNotNull(snapshot))
@@ -783,6 +786,7 @@ private class FlowRegistrationTestStore : AbstractDataStore(
                         val nextValues = (action.request as AddRequest<SimpleMarykModel>).objects.single()
                         values = nextValues
                         version++
+                        firstVersion = version
                         emitFlowUpdate(
                             Update.Addition(
                                 SimpleMarykModel,
@@ -795,6 +799,17 @@ private class FlowRegistrationTestStore : AbstractDataStore(
                         @Suppress("UNCHECKED_CAST")
                         (action.response as CompletableDeferred<IsResponse>).complete(
                             AddResponse(SimpleMarykModel, emptyList())
+                        )
+                    }
+                    is ChangeRequest<*> -> {
+                        check(readContext == null)
+                        val changes = action.request.objects.single().changes
+                        values = checkNotNull(values).change(changes)
+                        version++
+                        emitFlowUpdate(Update.Change(SimpleMarykModel, key, version, changes))
+                        @Suppress("UNCHECKED_CAST")
+                        (action.response as CompletableDeferred<IsResponse>).complete(
+                            ChangeResponse(SimpleMarykModel, emptyList())
                         )
                     }
                     else -> error("Unexpected request ${action.request}")

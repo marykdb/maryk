@@ -405,20 +405,27 @@ class ProcessUpdateActorTest {
         val values = SimpleMarykModel.create { value with "value" }
         var processCount = 0
         val listener = CountingUpdateListener(key, values) { processCount++ }
-        val pendingListener = PendingUpdateListener()
+        val pendingListener = PendingUpdateListener(setOf(2u))
         val listenerRemoved = CompletableDeferred<Unit>()
+        val registrationChanges = mutableListOf<Pair<Set<UInt>, Boolean>>()
         val flow = flow {
             emit(AddPendingUpdateListenerAction(1u, pendingListener))
+            assertTrue(registrationChanges.isEmpty())
             emit(ActivatePendingUpdateListenerAction(1u, pendingListener, listener))
             emit(RemovePendingUpdateListenerAction(1u, pendingListener, listenerRemoved))
+            emit(RemoveUpdateListenerAction(1u, listener))
             emit(Update.Addition(SimpleMarykModel, key, 1uL, values))
             yield()
         }
 
-        TestDataStore.startProcessUpdateFlow(flow, CompletableDeferred())
+        TestDataStore.startProcessUpdateFlow(
+            flow, CompletableDeferred(),
+            onActiveRegistrationChanged = { models, added -> registrationChanges += models to added },
+        )
 
         assertEquals(Unit, listenerRemoved.await())
         assertEquals(0, processCount)
+        assertEquals(listOf(setOf(1u, 2u) to true, setOf(1u, 2u) to false), registrationChanges)
     }
 
     @Test
@@ -435,24 +442,31 @@ class ProcessUpdateActorTest {
         val blockedAdded = CompletableDeferred<Unit>()
         val healthyAdded = CompletableDeferred<Unit>()
         val healthyRemoved = CompletableDeferred<Unit>()
+        var activeRegistrations = 0
         val flow = flow {
             emit(AddUpdateListenerAction(1u, blockedListener, blockedAdded))
             emit(AddUpdateListenerAction(1u, healthyListener, healthyAdded))
+            assertEquals(2, activeRegistrations)
             repeat(70) { index ->
                 emit(Update.Addition(SimpleMarykModel, key, (index + 1).toULong(), values))
                 yield()
             }
+            assertEquals(1, activeRegistrations)
             emit(RemoveUpdateListenerAction(1u, healthyListener, healthyRemoved))
         }
 
         withTimeout(1.seconds) {
-            TestDataStore.startProcessUpdateFlow(flow, CompletableDeferred())
+            TestDataStore.startProcessUpdateFlow(
+                flow, CompletableDeferred(),
+                onActiveRegistrationChanged = { _, added -> if (added) activeRegistrations++ else activeRegistrations-- },
+            )
         }
 
         assertEquals(Unit, blockedAdded.await())
         assertEquals(Unit, healthyAdded.await())
         assertEquals(Unit, healthyRemoved.await())
         assertEquals(70, processCount)
+        assertEquals(0, activeRegistrations)
         val error = assertFailsWith<UpdateListenerOverflowException> {
             blockedListener.getFlow().collect()
         }
@@ -460,26 +474,118 @@ class ProcessUpdateActorTest {
     }
 
     @Test
-    fun removalCompletesAfterListenerWorkerStops() = runTest {
+    fun queuedNeutralCommitsShareOneReferencedRead() = runTest {
+        val model = SimpleMarykModel
+        val key = model.key(ByteArray(16))
+        val values = model.create { value with "existing" }
+        val listener = CountingUpdateListener(key, values)
+        val pending = PendingUpdateListener()
+        val readComplete = CompletableDeferred<Unit>()
+        val rows = (listener.response as ValuesResponse).values
+        var reads = 0
+        val view = ReferencedView(listener, {
+            reads++
+            ReferencedViewSnapshot(rows, FlowSnapshotBoundary(32))
+        }, { _, _ -> error("Identical view needs no owner read") }, { error("Identical view needs no checkpoint lookup") })
+        val actions = flow {
+            emit(AddPendingUpdateListenerAction(1u, pending))
+            for (index in 1..32) {
+                emit(FlowUpdate(Update.Change(model, key, index.toULong(), emptyList()), index.toLong()))
+            }
+            emit(ActivatePendingUpdateListenerAction(1u, pending, listener, refreshReferencedView = { batch, _ ->
+                assertEquals(32, batch.size)
+                view.refresh(batch) { error("Identical view needs no mailbox fence") }.also { readComplete.complete(Unit) }
+            }))
+            readComplete.await()
+        }
+        TestDataStore.startProcessUpdateFlow(actions, CompletableDeferred())
+        assertEquals(1, reads)
+    }
+
+    @Test
+    fun closingAReferencedListenerCancelsItsPendingMailboxFence() = runTest {
+        val key = SimpleMarykModel.key(ByteArray(16))
+        val values = SimpleMarykModel.create { value with "value" }
+        val listener = CountingUpdateListener(key, values)
+        val pending = PendingUpdateListener()
+        val slowListener = CountingUpdateListener(key, values)
+        val slowPending = PendingUpdateListener()
+        val outputFull = CompletableDeferred<Unit>()
+        val slowStopped = CompletableDeferred<Unit>()
+        val waiting = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        val fence = ReferencedViewFence(CompletableDeferred())
+        val actorAcknowledged = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+        val actions = flow {
+            emit(AddPendingUpdateListenerAction(1u, pending))
+            emit(ActivatePendingUpdateListenerAction(1u, pending, listener, refreshReferencedView = { _, _ ->
+                try {
+                    waiting.complete(Unit)
+                    fence.completion.await()
+                    emptyList()
+                } finally {
+                    released.complete(Unit)
+                }
+            }))
+            emit(AddPendingUpdateListenerAction(1u, slowPending))
+            emit(ActivatePendingUpdateListenerAction(1u, slowPending, slowListener, refreshReferencedView = { _, _ ->
+                val event = AdditionUpdate(key, 1uL, 1uL, 0, false, values)
+                try {
+                    repeat(64) { slowListener.publish(event) }
+                    outputFull.complete(Unit)
+                    slowListener.publish(event)
+                    emptyList()
+                } finally {
+                    slowStopped.complete(Unit)
+                }
+            }))
+            emit(Update.Addition(SimpleMarykModel, key, 1uL, values))
+            waiting.await()
+            outputFull.await()
+            emit(ReferencedViewFence(actorAcknowledged))
+            assertTrue(actorAcknowledged.isCompleted)
+            emit(RemoveAllUpdateListenersAction(closed))
+            assertTrue(released.isCompleted)
+            assertTrue(slowStopped.isCompleted)
+            emit(fence)
+        }
+        withTimeout(1.seconds) { TestDataStore.startProcessUpdateFlow(actions, CompletableDeferred()) }
+        assertTrue(closed.isCompleted)
+        assertTrue(fence.completion.isCompleted)
+    }
+
+    @Test
+    fun removalCompletesAfterListenerWorkerStops() = verifyWorkerStops()
+
+    @Test
+    fun backendGapCancelsInFlightListenerWorkBeforeAcknowledging() =
+        verifyWorkerStops(UpdateStreamGapException())
+
+    private fun verifyWorkerStops(gap: UpdateStreamGapException? = null) = runTest {
         val key = SimpleMarykModel.key(ByteArray(16))
         val values = SimpleMarykModel.create {
             value with "value"
         }
         val listener = ShutdownTrackingUpdateListener(key, values)
         val listenerRemoved = CompletableDeferred<Unit>()
+        var activeRegistrations = 0
         val flow = flow {
             emit(AddUpdateListenerAction(1u, listener, CompletableDeferred()))
             emit(Update.Addition(SimpleMarykModel, key, 1uL, values))
             listener.started.await()
-            emit(RemoveUpdateListenerAction(1u, listener, listenerRemoved))
+            if (gap == null) emit(RemoveUpdateListenerAction(1u, listener, listenerRemoved))
+            else emit(FailAllUpdateListenersAction(gap, listenerRemoved))
         }
 
         val processor = async {
-            TestDataStore.startProcessUpdateFlow(flow, CompletableDeferred())
+            TestDataStore.startProcessUpdateFlow(
+                flow, CompletableDeferred(),
+                onActiveRegistrationChanged = { _, added -> if (added) activeRegistrations++ else activeRegistrations-- },
+            )
         }
-        listener.shutdownStarted.await()
-
         try {
+            withTimeout(1.seconds) { listener.shutdownStarted.await() }
             assertFalse(listenerRemoved.isCompleted)
         } finally {
             listener.allowShutdown.complete(Unit)
@@ -487,6 +593,11 @@ class ProcessUpdateActorTest {
         processor.await()
         assertEquals(Unit, listenerRemoved.await())
         assertEquals(Unit, listener.stopped.await())
+        assertEquals(0, activeRegistrations)
+        if (gap != null) {
+            val reported = assertFailsWith<UpdateStreamGapException> { listener.getFlow().collect() }
+            assertEquals(gap.message, reported.message)
+        }
     }
 
     private suspend fun processSingleUpdateWithListenerFailure(error: Throwable) {

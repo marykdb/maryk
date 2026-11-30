@@ -30,6 +30,8 @@ class StoreAction<DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResp
         capturedExecutionContext = executionContext
     }
 
-    /** Whether this read establishes live-listener membership at a snapshot boundary. */
-    val isFlowSnapshotRead get() = onFlowSnapshotBoundary != null
+    internal var isReferencedViewRead = false
+
+    /** Whether this read produces a subscription's opening response. */
+    val isFlowSnapshotRead get() = onFlowSnapshotBoundary != null && !isReferencedViewRead
 }

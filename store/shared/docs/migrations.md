@@ -19,6 +19,13 @@ A compatible change to an embedded model can require publication of the
 root's stored schema bundle even when none of the root's own fields changed.
 The published bundle carries the embedded model's reservations forward.
 
+When a new secondary index can produce entries for existing records, opening
+builds those entries from primary records and retained revisions. An alternative
+index (`AnyOf`) can produce entries from any of its available branches. An index
+using `ReferenceToMax` can produce entries for records with the referenced
+field absent. Changing that fallback's encoded maximum also rebuilds the
+existing index and replaces the old entries before publishing the new schema.
+
 Adding an optional field with a default does not backfill existing records.
 The typed values accessor can return the default for an absent field while
 the raw value remains absent. A new record created with defaults enabled stores
@@ -126,6 +133,12 @@ fence to publish the rebuild. If a fenced rebuild is interrupted, reopen with
 the same model definitions and retention settings to resume it. After FoundationDB
 publishes a new fence epoch, reopen other connections that still use the old
 epoch. Run fresh scans or recreate subscriptions to get the repaired result set.
+
+These maintenance calls can delay requests queued on the same store handle.
+Schedule full checks and repairs outside latency-sensitive traffic. With
+FoundationDB, a separate open handle can run the check while other handles
+serve reads. A concurrent write can invalidate the check, which must then
+be retried.
 
 The check covers membership derived from readable data. Unique indexes and
 update-history indexes use separate coverage. Repair can restore membership

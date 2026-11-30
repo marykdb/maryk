@@ -22,11 +22,13 @@ import maryk.core.query.pairs.with
 import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
 import maryk.core.query.requests.add
+import maryk.core.query.requests.atomicRequest
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
+import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
@@ -41,6 +43,7 @@ import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.datastore.test.assertStatusIs
 import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.executeAtomic
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.Person
 import kotlin.random.Random
@@ -212,6 +215,51 @@ internal fun pollingDeliversWithoutBroadcastChannel() = runTest {
             assertEquals(null, responses.receiveQuietly(500))
         } finally {
             reader.closeAllListeners()
+            listener.cancelAndJoin()
+            reader.close()
+            writer.close()
+        }
+    }
+}
+
+internal fun failedBroadcastHintsPreserveCommitAndPeerDelivery() = runTest {
+    installIndexedDbForTests()
+    withoutWebLocks {
+        val databaseName = "maryk-indexeddb-broadcast-failure-${Random.nextInt()}"
+        val models = mapOf(1u to SimpleMarykModel)
+        val reader = IndexedDbDataStore.open(databaseName, models)
+        val writer = IndexedDbDataStore.open(databaseName, models)
+        val key = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize) { 6 })
+        val events = Channel<Any>(capacity = 4)
+        val listener = launch {
+            reader.executeFlow(SimpleMarykModel.getUpdates(key)).collect(events::send)
+        }
+        try {
+            assertIs<OrderedKeysUpdate<*>>(events.receiveResponse())
+            val initial = assertIs<InitialValuesUpdate<SimpleMarykModel>>(events.receiveResponse())
+            val restore = installBroadcastPostFailureForTests(databaseName) ?: return@withoutWebLocks
+            val hints: Int
+            try {
+                val added = assertIs<AddSuccess<SimpleMarykModel>>(writer.execute(
+                    SimpleMarykModel.add(key to SimpleMarykModel.create { value with "ha ordinary" })
+                ).statuses.single())
+                val addition = assertIs<AdditionUpdate<SimpleMarykModel>>(events.receiveResponse())
+                assertEquals(added.version, addition.version)
+                val request = atomicRequest(databaseName) {
+                    change(SimpleMarykModel, key.change(Change(SimpleMarykModel.ref { value } with "ha atomic")))
+                }
+                val committed = writer.executeAtomic(request)
+                assertEquals(AtomicStatus.Committed, committed.status)
+                val update = assertIs<ChangeUpdate<SimpleMarykModel>>(events.receiveResponse())
+                val cache = processUpdateResponse(update, processUpdateResponse(addition, initial.values))
+                assertEquals(reader.execute(SimpleMarykModel.get(key)).values, cache)
+                assertEquals(committed, reader.executeAtomic(request))
+                assertEquals(null, events.receiveQuietly(500))
+            } finally {
+                hints = restore()
+            }
+            assertEquals(3, hints, "Both native hint channels must fail")
+        } finally {
             listener.cancelAndJoin()
             reader.close()
             writer.close()

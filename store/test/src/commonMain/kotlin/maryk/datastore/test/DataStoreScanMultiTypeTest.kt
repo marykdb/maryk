@@ -1,10 +1,21 @@
 package maryk.datastore.test
 
 import kotlinx.datetime.LocalDateTime
+import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.AggregationsResponse
+import maryk.core.aggregations.metric.Sum
+import maryk.core.aggregations.metric.SumResponse
+import maryk.core.aggregations.metric.ValueCount
+import maryk.core.aggregations.metric.ValueCountResponse
 import maryk.core.models.graph
+import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.enum.invoke
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.invoke
 import maryk.core.query.ValueRange
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.Range
 import maryk.core.query.orders.Direction
@@ -13,15 +24,21 @@ import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
+import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.IsDataStore
+import maryk.test.models.ComplexModel
+import maryk.test.models.EmbeddedMarykModel
 import maryk.test.models.LengthMeasurement
 import maryk.test.models.LengthMeasurement.lengthInCm
+import maryk.test.models.MarykTypeEnum
 import maryk.test.models.Measurement
 import maryk.test.models.MeasurementType
 import maryk.test.models.WeightMeasurement
@@ -43,7 +60,8 @@ class DataStoreScanMultiTypeTest(
         "executeScanRequestWithSelect" to ::executeScanRequestWithSelect,
         "executeSimpleScanFilterRequest" to ::executeSimpleScanFilterRequest,
         "executeSimpleScanFilterOnIndexRequest" to ::executeSimpleScanFilterOnIndexRequest,
-        "executeScanOnTypeIndexRequest" to ::executeScanOnTypeIndexRequest
+        "executeScanOnTypeIndexRequest" to ::executeScanOnTypeIndexRequest,
+        "aggregatesOnlyActiveSimpleType" to { assertAggregatesOnlyActiveSimpleType(dataStore) },
     )
 
     private val measurements = arrayOf(
@@ -313,5 +331,71 @@ class DataStoreScanMultiTypeTest(
             expect(measurements[3]) { it.values }
             expect(keys[3]) { it.key }
         }
+    }
+}
+
+/** A simple branch contributes a value only when its type is active at the requested revision. */
+suspend fun assertAggregatesOnlyActiveSimpleType(dataStore: IsDataStore) {
+    @Suppress("UNCHECKED_CAST")
+    val number = ComplexModel.ref { multi simpleAtType MarykTypeEnum.T2 }
+        as IsPropertyReference<Int, IsPropertyDefinition<Int>, *>
+    val aggregations = Aggregations("count" to ValueCount(number), "sum" to Sum(number))
+    val select = ComplexModel.graph { listOf(mapStringString) }
+    val added = assertStatusIs<AddSuccess<ComplexModel>>(
+        dataStore.execute(ComplexModel.add(ComplexModel.create {
+            multi with MarykTypeEnum.T2(6)
+            mapStringString with mapOf("kept" to "selected")
+        })).statuses.single()
+    )
+    val key = added.key
+
+    suspend fun assertRevision(version: ULong?, expected: Int?) {
+        val stats = AggregationsResponse(
+            "count" to ValueCountResponse(number, if (expected == null) 0uL else 1uL),
+            "sum" to SumResponse(number, expected),
+        )
+        val get = dataStore.execute(ComplexModel.get(key, select = select, toVersion = version, aggregations = aggregations))
+        val scan = dataStore.execute(ComplexModel.scan(
+            startKey = key,
+            select = select,
+            toVersion = version,
+            aggregations = aggregations,
+            limit = 1u,
+            allowTableScan = true,
+        ))
+        for (response in listOf(get, scan)) {
+            expect(key) { response.values.single().key }
+            expect(ComplexModel.create { mapStringString with mapOf("kept" to "selected") }) {
+                response.values.single().values
+            }
+            expect(stats) { response.aggregations }
+        }
+    }
+
+    try {
+        assertRevision(null, 6)
+        val simple = assertStatusIs<ChangeSuccess<ComplexModel>>(dataStore.execute(ComplexModel.change(
+            key.change(Change(ComplexModel.multi.ref() with MarykTypeEnum.T1("other")))
+        )).statuses.single())
+        assertRevision(null, null)
+        assertStatusIs<ChangeSuccess<ComplexModel>>(dataStore.execute(ComplexModel.change(
+            key.change(Change(ComplexModel.multi.ref() with MarykTypeEnum.T3 {
+                value with "nested"
+            }))
+        )).statuses.single())
+        assertRevision(null, null)
+        if (dataStore.keepAllVersions) {
+            assertRevision(added.version, 6)
+            assertRevision(simple.version, null)
+        }
+        val deleted = assertStatusIs<ChangeSuccess<ComplexModel>>(dataStore.execute(ComplexModel.change(
+            key.change(Change(ComplexModel.multi.ref() with null))
+        )).statuses.single())
+        assertRevision(null, null)
+        if (dataStore.keepAllVersions) assertRevision(deleted.version, null)
+    } finally {
+        assertStatusIs<DeleteSuccess<ComplexModel>>(dataStore.execute(
+            ComplexModel.delete(key, hardDelete = true)
+        ).statuses.single())
     }
 }

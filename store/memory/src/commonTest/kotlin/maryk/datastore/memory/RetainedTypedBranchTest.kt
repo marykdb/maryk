@@ -14,7 +14,10 @@ import maryk.core.values.Values
 import maryk.core.processors.datastore.writeToStorage
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.test.StructuralFilterSource
+import maryk.datastore.test.assertDecodedWildcardTracksReferencedModelChanges
+import maryk.datastore.test.assertReferencedScalarDiscriminatorUsesTheSelectedRevision
 import maryk.datastore.test.assertStructuralFilterEquivalence
+import maryk.datastore.test.referencedWildcardModels
 import maryk.datastore.memory.records.DataRecordHistoricValues
 import maryk.datastore.memory.records.DataRecordValue
 import maryk.lib.extensions.compare.compareTo
@@ -27,6 +30,18 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class RetainedTypedBranchTest {
+    @Test
+    fun decodedWildcardTracksReferencedModelChanges() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = referencedWildcardModels)
+        try { assertDecodedWildcardTracksReferencedModelChanges(store) } finally { store.close() }
+    }
+
+    @Test
+    fun referencedScalarDiscriminatorUsesTheSelectedRevision() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = referencedWildcardModels, keepAllVersions = true)
+        try { assertReferencedScalarDiscriminatorUsesTheSelectedRevision(store) } finally { store.close() }
+    }
+
     @Test
     fun wildcardStructureComparisonMatchesExactAndReferencedPaths() = runTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ComplexModel, 2u to StructuralFilterSource), keepAllVersions = true)

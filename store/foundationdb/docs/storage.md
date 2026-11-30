@@ -206,8 +206,24 @@ Opening conversion rewrites source definitions and dependencies with their
 current codec markers. Once the store format is published, persisted schemas
 must carry those markers.
 
-Opening maintenance flags and clock/history backfills follow the
+Schema publication records a generation with the root definition, dependencies,
+and codec marker in one transaction. Startup can reuse preloaded bytes when
+the stored generation still matches. A missing or changed generation makes
+startup reread the stored schema. Schema publishers that share a store must all
+update the generation.
+
+Opening maintenance flags and history backfills follow the
 [shared opening contract](../../shared/docs/storage-format-upgrades.md#opening-maintenance).
+
+FoundationDB stores its durable mutation clock in 64 shared buckets at
+`__updates__/v1/hlc_max` under the store root. A committed record mutation
+atomically advances one bucket whether or not the cluster update log is
+enabled. Opening reads the bucket maximum to seed the local clock, including
+versions written by models omitted from the current configuration.
+
+This clock layout requires a fresh FoundationDB store. Opening rejects an
+existing store whose clock layout marker is absent or unsupported. All writers
+to the store must use the same clock layout.
 
 FoundationDB cluster logs distinguish released and current transport payloads
 in an existing type bit, including packed floating value objects and NANOS

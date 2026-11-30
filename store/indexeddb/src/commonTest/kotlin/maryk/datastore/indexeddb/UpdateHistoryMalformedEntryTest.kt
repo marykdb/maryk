@@ -14,6 +14,7 @@ import maryk.datastore.test.AtomicRestoreBackup
 import maryk.datastore.test.HistoryPagingErasure
 import maryk.datastore.test.assertHistoryPagingAfterManyHardDeletes
 import maryk.datastore.test.assertHistoryPagingIgnoresUnrelatedErasure
+import maryk.datastore.test.assertHistoryPagingRestartsAfterReplay
 import maryk.datastore.test.assertHistoryPagingPreservesEarlierHardDelete
 import maryk.datastore.test.assertHistoryPagingPreservesOlderRevisionsAfterEdit
 import maryk.datastore.test.assertHistoryPagingRejectsErasedLifetime
@@ -50,6 +51,7 @@ import maryk.datastore.test.assertHistoryRejectsMissingRevisionWithOtherRetained
 import maryk.datastore.indexeddb.processors.createHistoricSnapshotRowKey
 import maryk.core.models.RootDataModel
 import maryk.core.models.graph
+import maryk.core.models.key
 import maryk.core.properties.definitions.string
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
@@ -65,6 +67,7 @@ import maryk.datastore.indexeddb.processors.encodeCurrentSnapshot
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.processors.createUpdateHistoryRowKey
@@ -184,6 +187,9 @@ class UpdateHistoryMalformedEntryTest {
             writer.byteStore.delete("hdk:1", createHardDeleteHistoryRowKey(erased.key.bytes, deletion.version))
             assertNull(writer.byteStore.get("hd:1", erased.key.bytes))
             val history = assertIs<RemovalUpdate<Log>>(reader.execute(Log.getUpdateHistory(erased.key)).updates.single())
+            assertEquals(listOf(history), reader.execute(Log.getUpdateHistory(
+                erased.key, fromVersion = deletion.version, toVersion = deletion.version,
+            )).updates)
             val catchUp = Log.getUpdates(erased.key, fromVersion = deletion.version, toVersion = deletion.version)
 
             assertTrue(reader.execute(catchUp).updates.filterIsInstance<RemovalUpdate<*>>().isEmpty())
@@ -191,6 +197,30 @@ class UpdateHistoryMalformedEntryTest {
             writer.repairUpdateHistoryIndex(1u)
             assertTrue(writer.verifyUpdateHistoryIndex(1u))
             assertEquals(listOf(history), reader.execute(catchUp).updates.filterIsInstance<RemovalUpdate<*>>())
+        }
+    }
+
+    @Test
+    fun pointHistoryAdvancesPastAnEntirePageOfOtherKeys() = runTest {
+        withHistoryMutationStore { reader, writer ->
+            val added = assertIs<AddSuccess<Log>>(writer.execute(Log.add(Log("keep me"))).statuses.single())
+            val newer = added.version + 1uL
+            writer.byteStore.writeBatch(List(1025) { row ->
+                val bytes = added.key.bytes.copyOf()
+                bytes[0] = bytes[0].inc()
+                bytes[1] = (row ushr 8).toByte()
+                bytes[2] = row.toByte()
+                IndexedDbWriteOperation.Put("uh:1", createUpdateHistoryRowKey(newer, bytes), byteArrayOf(0))
+            })
+            val response = reader.execute(Log.getUpdateHistory(added.key, limit = 1u))
+            val history = assertIs<AdditionUpdate<Log>>(response.updates.single())
+            assertEquals(added.key, history.key)
+            assertEquals(added.version, history.version)
+            assertNull(response.nextCursor)
+            val unrelated = Log.key(added.key.bytes.copyOf().also { it[0] = it[0].inc() })
+            assertTrue(reader.execute(Log.getUpdateHistory(
+                unrelated, fromVersion = added.version, toVersion = added.version,
+            )).updates.isEmpty())
         }
     }
 
@@ -441,8 +471,41 @@ class UpdateHistoryMalformedEntryTest {
     }
 
     @Test
+    fun historyPageContinuesAfterTheOpeningBatchContainsOnlySoftDeletes() = runTest {
+        withHistoryMutationStore { reader, writer ->
+            val additions = (1..3).map { number ->
+                assertIs<AddSuccess<Log>>(writer.execute(Log.add(
+                    Log("record $number", timestamp = LocalDateTime(2026, 1, number, 0, 0)),
+                )).statuses.single())
+            }
+            val deleted = writer.execute(Log.delete(*additions.map { it.key }.toTypedArray())).statuses
+            for (status in deleted) {
+                assertTrue(assertIs<DeleteSuccess<Log>>(status).version > additions.last().version)
+            }
+
+            val request = Log.scanUpdateHistory(limit = 1u)
+            var page = reader.execute(request)
+            for ((index, added) in additions.asReversed().withIndex()) {
+                val event = assertIs<AdditionUpdate<Log>>(page.updates.single())
+                assertEquals(added.key, event.key)
+                assertEquals(added.version, event.version)
+                if (index < additions.lastIndex) {
+                    page = reader.execute(request.copy(cursor = assertNotNull(page.nextCursor)))
+                } else {
+                    assertNull(page.nextCursor)
+                }
+            }
+        }
+    }
+
+    @Test
     fun historyPagingContinuesAfterUnrelatedHardDeleteInSameModel() = runTest {
         withHistoryMutationStore { reader, writer -> assertHistoryPagingIgnoresUnrelatedErasure(reader, writer) }
+    }
+
+    @Test
+    fun historyPagingRestartsAfterReplay() = runTest {
+        withHistoryMutationStore { reader, writer -> assertHistoryPagingRestartsAfterReplay(reader, writer) }
     }
 
     @Test

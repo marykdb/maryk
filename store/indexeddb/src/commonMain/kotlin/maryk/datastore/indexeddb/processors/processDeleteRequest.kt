@@ -18,7 +18,6 @@ import maryk.datastore.indexeddb.IndexedDbTransactionMode
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decodeRecordMeta
-import maryk.datastore.indexeddb.getBatch
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.updates.Update
@@ -89,6 +88,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                     operations.put(hardDeleteStoreName, key.bytes, version.timestamp.toBigEndianBytes())
                     if (keepUpdateHistoryIndex) {
                         operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), byteArrayOf(1))
+                        if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                         operations.put(hardDeleteHistoryStoreName, createHardDeleteHistoryRowKey(key.bytes, version.timestamp), byteArrayOf(1))
                     }
                     commitIndexedDbUpdate(
@@ -155,18 +155,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                         }
                         operations.delete(historicIndexCleanupStoreName, cleanupRowKey)
                     }
-                    val uniqueCleanupRows = byteStore.historicCleanupRowsForKey(historicUniqueCleanupStoreName, key.bytes)
-                    val owners = byteStore.getBatch(historicUniqueStoreName, uniqueCleanupRows.map { it.second })
-                    for ((index, row) in uniqueCleanupRows.withIndex()) {
-                        val (cleanupRowKey, historicRowKey) = row
-                        // A different record can claim the same unique value at exactly this revision.
-                        val owner = owners[index]
-                        if (owner != null && (owner.contentEquals(key.bytes) || owner.isEmpty() &&
-                            byteStore.ownsHistoricUniqueRelease(historicUniqueStoreName, historicRowKey, key.bytes))) {
-                            operations.delete(historicUniqueStoreName, historicRowKey)
-                        }
-                        operations.delete(historicUniqueCleanupStoreName, cleanupRowKey)
-                    }
+                    operations.eraseHistoricUniqueRows(
+                        byteStore, historicUniqueStoreName, historicUniqueCleanupStoreName, key.bytes,
+                    )
                 }
                 for ((rowKey, _) in byteStore.scanObjectScopedRows(changeStoreName, key.bytes)) {
                     operations.delete(changeStoreName, rowKey)
@@ -179,6 +170,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                         operations.delete(updateHistoryStoreName, createUpdateHistoryRowKey(erasedVersion, key.bytes))
                     }
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), byteArrayOf(1))
+                    if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                     operations.put(hardDeleteHistoryStoreName, createHardDeleteHistoryRowKey(key.bytes, version.timestamp), byteArrayOf(1))
                 }
             } else {
@@ -199,7 +191,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                         oldTableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
                     )
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, key.bytes, oldIndexRows, version.timestamp, active = true)
-                    operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, oldUniqueRows, version.timestamp, active = true)
+                    operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, oldUniqueRows, version.timestamp, active = false)
                 }
                 val changePayload = operations.addChangeLog(
                     dataModel = request.dataModel,
@@ -212,6 +204,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 )
                 if (keepUpdateHistoryIndex && changePayload != null) {
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), changePayload)
+                    if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                 }
             }
 

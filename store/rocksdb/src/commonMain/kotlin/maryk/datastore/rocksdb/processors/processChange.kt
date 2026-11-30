@@ -64,6 +64,7 @@ import maryk.core.properties.references.MapReference
 import maryk.core.properties.references.MapValueReference
 import maryk.core.properties.references.SetItemReference
 import maryk.core.properties.references.SetReference
+import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.references.TypedValueReference
 import maryk.core.properties.references.toListIndex
 import maryk.core.properties.types.Bytes
@@ -130,14 +131,17 @@ import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.CurrentUniqueClaim
 import maryk.datastore.shared.isSkippableDataError
+import maryk.datastore.shared.helpers.convertToValue
 import maryk.datastore.shared.readValue
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.lib.bytes.combineToByteArray
 import maryk.core.extensions.bytes.invert
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
 import maryk.rocksdb.ReadOptions
+import kotlin.uuid.Uuid
 
 internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
     dataModel: DM,
@@ -388,8 +392,12 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                             val actual = if (!hasActiveType(reference)) null else if (reference.comparablePropertyDefinition !is IsSimpleValueDefinition<*, *>) {
                                 completeValues?.get(reference)
                             } else transaction.getValue(columnFamilies, defaultReadOptions, null, reference.toStorageByteArray(keyBytes)) { bytes, offset, length ->
-                                var readIndex = offset
-                                readValue(reference.comparablePropertyDefinition, { bytes[readIndex++] }) { offset + length - readIndex }
+                                if (reference is SimpleTypedValueReference<*, *, *>) {
+                                    bytes.convertToValue(reference, offset, length)
+                                } else {
+                                    var readIndex = offset
+                                    readValue(reference.comparablePropertyDefinition, { bytes[readIndex++] }) { offset + length - readIndex }
+                                }
                             }
                             if (actual != expected) addValidationFail(InvalidValueException(reference, expected.toString()))
                         }
@@ -1032,6 +1040,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                 setLatestVersion(transaction, columnFamilies, key, versionBytes, retainWatermark = true)
                 columnFamilies.updateHistory?.let {
                     transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+                    transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 }
                 updateHandler?.invoke(Update.Change(dataModel, key, version.timestamp, emptyList()))
                 return ChangeSuccess(version.timestamp, outChanges)
@@ -1047,6 +1056,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
         }
         columnFamilies.updateHistory?.let {
             transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+            if (advanceVersionOnNoop) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
         }
 
         var indexUpdates: MutableList<IsIndexUpdate>? = null

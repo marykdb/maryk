@@ -187,7 +187,6 @@ private fun <T : Any> Transaction.matchReferenced(
 
     if (referencedKey == null) return false
 
-    // When the reference points to another model, try to resolve its directories if available
     val nextDirs = tableDirs.dataStore.getTableDirs(referencedMatcher.reference.propertyDefinition.dataModel)
 
     return this.matchQualifier(

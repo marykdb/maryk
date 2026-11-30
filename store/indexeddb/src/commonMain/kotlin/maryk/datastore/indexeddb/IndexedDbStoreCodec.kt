@@ -296,5 +296,5 @@ internal fun IsRootDataModel.isReservedStorageRoot(qualifier: ByteArray): Boolea
     val reserved = Meta.reservedIndices.orEmpty()
     if (reserved.isEmpty()) return false
     var offset = 0
-    return decodeStorageIndex({ qualifier[offset++] }) { index, _ -> index in reserved }
+    return decodeStorageIndex({ qualifier[offset++] }) { index, _ -> this[index] == null && index in reserved }
 }

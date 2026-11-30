@@ -3,6 +3,8 @@ package maryk.datastore.shared
 import maryk.core.exceptions.RequestException
 import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.IsUpdatesRequest
+import maryk.datastore.shared.updates.QueryCheckpoint
+import maryk.datastore.shared.updates.RecordRevision
 
 /**
  * Checks if toVersion is allowed on request. It is only allowed if [keepAllVersions] is true.
@@ -15,7 +17,5 @@ fun IsFetchRequest<*, *>.checkToVersion(keepAllVersions: Boolean) {
 }
 
 /** Preserve the caller's last processed revision even if the result window shrinks. */
-fun IsUpdatesRequest<*, *>.responseCheckpoint(observedVersion: ULong): ULong {
-    val previousCheckpoint = if (fromVersion == 0uL) 0uL else fromVersion - 1uL
-    return minOf(toVersion ?: ULong.MAX_VALUE, maxOf(observedVersion, previousCheckpoint))
-}
+fun IsUpdatesRequest<*, *>.responseCheckpoint(observedVersion: ULong): ULong =
+    QueryCheckpoint.forResponse(RecordRevision(observedVersion), fromVersion, toVersion).value

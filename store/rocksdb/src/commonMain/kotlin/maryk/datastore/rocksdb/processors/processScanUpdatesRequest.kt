@@ -21,12 +21,14 @@ import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.toAdditionUpdate
+import maryk.datastore.shared.updates.QueryCheckpoint
 import maryk.datastore.shared.updates.appendOrderedOpeningSnapshots
+import maryk.datastore.shared.updates.finishOrderedScanUpdates
+import maryk.datastore.shared.updates.orderedDeparture
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.RemovalReason.SoftDelete
@@ -53,7 +55,6 @@ import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.responseCheckpoint
-import maryk.datastore.shared.sortChronologicalUpdates
 import maryk.datastore.shared.findHardDeleteRevisions
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
@@ -337,12 +338,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             }
         }
 
-        updates.sortChronologicalUpdates()
-        updates.add(0, OrderedKeysUpdate(
-            version = lastResponseVersion,
-            keys = matchingKeys,
+        updates.finishOrderedScanUpdates(
+            matchingKeys, QueryCheckpoint(lastResponseVersion),
             sortingKeys = sortingKeys?.map { Bytes(it) },
-        ))
+        )
 
         storeAction.response.complete(
             UpdatesResponse(
@@ -380,15 +379,20 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.reconcileRemovedKeys(
             else -> NotInRange
         }
     }
+    val candidates = reasons.filterValues { it == HardDelete }.keys
     val actual = findHardDeleteRevisions(
-        reasons.filterValues { it == HardDelete }.keys, request.fromVersion, request.toVersion,
+        candidates, request.fromVersion, request.toVersion,
         readLatest = { key -> dbAccessor.readPointHardDelete(families, readContext.sequentialReadOptions, key.bytes) },
         visitHistory = { visit ->
-            dbAccessor.visitHardDeleteHistory(request, families, readContext.sequentialReadOptions, visit = visit)
+            dbAccessor.visitHardDeleteHistory(
+                request, families, readContext.sequentialReadOptions,
+                candidates = candidates, visit = visit,
+            )
         },
         visitRetainedHistory = if (families.updateHistory == null) { visit ->
             dbAccessor.visitHardDeleteHistory(
-                request, families, readContext.sequentialReadOptions, retainedIndex = true, visit = visit,
+                request, families, readContext.sequentialReadOptions, retainedIndex = true,
+                candidates = candidates, visit = visit,
             )
         } else null,
     )
@@ -397,10 +401,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.reconcileRemovedKeys(
         else dbAccessor.softDeletionRevision(families, readContext.sequentialReadOptions, key.bytes, request.fromVersion, request.toVersion)?.let { key to it }
     }.toMap()
     val watermark = maxOf(responseVersion, actual.values.maxOrNull() ?: 0uL, softDeletes.values.maxOrNull() ?: 0uL)
-    for ((key, reason) in reasons) {
-        val deletion = actual[key] ?: softDeletes[key]
-        val membershipReason = if (deletion == null) NotInRange else reason
-        updates += RemovalUpdate(key, deletion ?: watermark, membershipReason)
+    for (key in reasons.keys) {
+        updates += key.orderedDeparture(QueryCheckpoint(watermark), actual[key], softDeletes[key])
     }
     return watermark
 }
@@ -419,6 +421,7 @@ internal fun <DM : IsRootDataModel> DBAccessor.visitHardDeleteHistory(
     families: TableColumnFamilies,
     readOptions: ReadOptions,
     retainedIndex: Boolean = false,
+    candidates: Set<Key<DM>>? = null,
     visit: (Key<DM>, ULong) -> Boolean,
 ) {
     val indexedHistory = if (retainedIndex) {
@@ -445,12 +448,15 @@ internal fun <DM : IsRootDataModel> DBAccessor.visitHardDeleteHistory(
                 val version = row.readReversedVersionBytes(prefix.size)
                 if (version < request.fromVersion) break
                 if (iterator.value().singleOrNull() == 1.toByte()) {
-                    val key = row.copyOfRange(keyOffset, keyLength)
-                    if (readCreationVersion(this, families, readOptions, key, version) == null) {
-                        if (readCreationVersion(this, families, readOptions, key) == null) {
-                            dataStore.requireAbsentRecord(this, families, key, readOptions)
+                    val keyBytes = row.copyOfRange(keyOffset, keyLength)
+                    val key = candidates?.let { keys -> request.dataModel.key(keyBytes).takeIf(keys::contains) }
+                    if ((candidates == null || key != null) &&
+                        readCreationVersion(this, families, readOptions, keyBytes, version) == null
+                    ) {
+                        if (readCreationVersion(this, families, readOptions, keyBytes) == null) {
+                            dataStore.requireAbsentRecord(this, families, keyBytes, readOptions)
                         }
-                        if (!visit(request.dataModel.key(key), version)) break
+                        if (!visit(key ?: request.dataModel.key(keyBytes), version)) break
                     }
                 }
             }
@@ -478,6 +484,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val scanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
     var lastResponseVersion = 0uL
+    var lowestSelectedVersion: ULong? = null
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     DBAccessor(this).use { dbAccessor ->
@@ -557,11 +564,9 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         if (version < scanRequest.fromVersion) {
                             break
                         }
-                        val lowestSelectedVersion = matchingVersions.values.minOrNull()
                         if (
                             matchingKeys.size.toUInt() >= scanRequest.limit &&
-                            lowestSelectedVersion != null &&
-                            version < lowestSelectedVersion
+                            lowestSelectedVersion?.let { version < it } == true
                         ) {
                             break
                         }
@@ -647,6 +652,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         seenKeys.add(key)
                         matchingKeys += key
                         matchingVersions[key] = version
+                        // The descending revision scan makes each accepted revision the new minimum.
+                        lowestSelectedVersion = version
                         matchingOrder[key] = matchingKeys.lastIndex
                         lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
                         if (reconcileOpening || scanRequest.orderedKeysSet?.contains(key) == false) {
@@ -766,12 +773,10 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         }
                     }
                 }
-                updates.sortChronologicalUpdates()
-                updates.add(0, OrderedKeysUpdate(
-                    version = lastResponseVersion,
-                    keys = matchingKeys,
+                updates.finishOrderedScanUpdates(
+                    matchingKeys, QueryCheckpoint(lastResponseVersion),
                     sortingKeys = matchingKeys.map { Bytes(matchingVersions.getValue(it).toByteArray()) },
-                ))
+                )
                 }
             }
         }

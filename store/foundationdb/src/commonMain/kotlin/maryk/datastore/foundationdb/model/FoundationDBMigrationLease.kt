@@ -38,9 +38,9 @@ internal class FoundationDBMigrationLease(
         val key = modelPrefixesById[modelId]?.let { packKey(it, modelMigrationLeaseKey) } ?: return false
 
         val acquired = tc.run { tr ->
+            val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
             val nowMs = clockMillis()
             val expiresAtMs = nowMs.plusSaturating(leaseTimeoutMs)
-            val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
             if (existing != null && existing.expiresAtMs > nowMs && existing.ownerToken != ownerToken) {
                 null
             } else {
@@ -94,6 +94,11 @@ internal class FoundationDBMigrationLease(
         ) {
             val cause = leaseLost(modelId, migrationId, "persisted ownership changed or expired")
             throw cause
+        }
+        // A progressing migration can renew in the same fenced transaction if the
+        // background heartbeat is delayed. The expiry check above forbids revival.
+        if (existing.expiresAtMs <= nowMs.plusSaturating(heartbeatIntervalMs)) {
+            transaction.set(key, existing.copy(expiresAtMs = nowMs.plusSaturating(leaseTimeoutMs)).toPersistedBytes())
         }
     }
 

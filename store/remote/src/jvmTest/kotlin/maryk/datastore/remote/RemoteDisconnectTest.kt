@@ -41,6 +41,7 @@ import maryk.core.query.pairs.with
 import maryk.core.query.requests.IsFlowRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.Requests
+import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
@@ -212,6 +213,76 @@ class RemoteDisconnectTest {
     @Test
     fun orderedScanNetworkRetryClearsAnEmptyResultWithoutLosingTheCheckpoint() =
         assertOrderedScanRetryRemovesPartialCache(removedDuringDisconnect = 0..3, finalKey = null)
+
+    @Test
+    fun ordinaryScanNetworkRetryDoesNotDuplicateAnUnchangedRow() =
+        assertOrdinaryScanRetryRebuildsCache(deleteWhileDisconnected = false)
+
+    @Test
+    fun ordinaryScanNetworkRetryClearsADeletedRow() =
+        assertOrdinaryScanRetryRebuildsCache(deleteWhileDisconnected = true)
+
+    private fun assertOrdinaryScanRetryRebuildsCache(deleteWhileDisconnected: Boolean) = runBoundedIntegrationTest<Unit> {
+        val model = SimpleMarykModel
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val row = assertIs<AddSuccess<SimpleMarykModel>>(source.execute(
+            model.add(model.create { value with "ha ordinary scan retry" }),
+        ).statuses.single())
+        val openings = AtomicInteger()
+        val retryOpeningSize = CompletableDeferred<Int>()
+        val served = object : IsDataStore by source {
+            override suspend fun <DM : IsRootDataModel, RQ : IsFlowRequest<DM, RP>, RP : IsDataResponse<DM>> executeFlow(
+                request: RQ,
+            ): Flow<IsUpdateResponse<DM>> {
+                val updates = source.executeFlow(request)
+                return if (openings.incrementAndGet() == 1) {
+                    updates.take(2).onCompletion { error ->
+                        if (error == null && deleteWhileDisconnected) source.execute(model.delete(row.key, hardDelete = true))
+                    }
+                } else {
+                    val retry = assertIs<ScanUpdatesRequest<*>>(request)
+                    val backendOpeningSize = if (deleteWhileDisconnected) 1 else 2
+                    // An ordered retry adds a local cache reset to the backend header and rows.
+                    retryOpeningSize.complete(backendOpeningSize + if (retry.orderedKeys != null) 1 else 0)
+                    updates
+                }
+            }
+        }
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) { remoteStoreModule(served) }.start(wait = false)
+        try {
+            val port = server.engine.resolvedConnectors().single().port
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(
+                "http://127.0.0.1:$port",
+                flowRetryPolicy = RemoteFlowRetryPolicy(maxReconnectAttempts = 1u, initialDelayMillis = 0),
+            ))
+            try {
+                var cache = emptyList<ValuesWithMetaData<SimpleMarykModel>>()
+                var headers = 0
+                var resets = 0
+                var retryFrames = 0
+                withTimeout(5_000) {
+                    remote.executeFlow(model.scanUpdates(limit = 1u)).takeWhile { update ->
+                        if (update is OrderedKeysUpdate && ++headers == 2) {
+                            assertEquals(listOf(row.key), cache.map { it.key })
+                            assertEquals(0, resets)
+                        }
+                        if (update is InitialValuesUpdate) resets++
+                        cache = processUpdateResponse(update, cache)
+                        headers < 2 || ++retryFrames < retryOpeningSize.await()
+                    }.collect()
+                }
+                assertEquals(source.execute(model.scan(limit = 1u, allowTableScan = true)).values, cache)
+                assertEquals(2, headers)
+                assertEquals(1, resets)
+                assertEquals(2, openings.get())
+            } finally {
+                remote.close()
+            }
+        } finally {
+            server.stop(0, 1_000)
+            source.close()
+        }
+    }
 
     private fun assertOrderedScanRetryRemovesPartialCache(
         removedDuringDisconnect: IntRange,

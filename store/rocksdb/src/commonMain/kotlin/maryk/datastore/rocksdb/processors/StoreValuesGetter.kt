@@ -21,6 +21,7 @@ import maryk.rocksdb.ReadOptions
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.processors.helpers.readFilterStructure
+import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.datastore.shared.requiresStoredStructure
 import kotlin.math.max
 
@@ -53,16 +54,23 @@ internal class StoreValuesGetter(
             return cache[propertyReference] as T?
         }
 
-        val value = when (propertyReference) {
-            is IsMapReference<*, *, *, *> -> {
+        val value = when {
+            propertyReference is IsMapReference<*, *, *, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 readMapValue(currentKey, propertyReference as IsMapReference<Any, Any, IsPropertyContext, *>?) as T?
             }
 
-            is SetReference<*, *> -> {
+            propertyReference is SetReference<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 DBIterator(db.newIterator(columnFamilies.table, readOptions)).use { iterator ->
                     iterator.readCurrentSet(currentKey, propertyReference as SetReference<Any, IsPropertyContext>)
+                } as T?
+            }
+
+            requiresStoredReferenceStructure(propertyReference) -> {
+                @Suppress("UNCHECKED_CAST")
+                DBAccessor(dataStore).use { accessor ->
+                    accessor.readFilterStructure(columnFamilies, readOptions, currentKey, propertyReference, null, null)
                 } as T?
             }
 

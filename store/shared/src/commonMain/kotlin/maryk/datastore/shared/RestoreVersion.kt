@@ -24,6 +24,7 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.ProcessResponse
+import maryk.core.values.Values
 
 /** Explicit capability for atomic replay; decorators can forward it independently of ordinary replication. */
 interface VersionedRestoreDataStore {
@@ -203,6 +204,7 @@ private fun snapshotRestoreUpdates(updates: List<UpdateResponse<IsRootDataModel>
     var remaining = MAX_ATOMIC_BYTES
     return updates.map { response ->
         val update = response.update as? InitialChangesUpdate ?: throw RequestException("Restore requires versioned record changes")
+        response.validateFieldReferences()
         val records = update.changes.map { record ->
             val encoded = codec.encode(response.dataModel.Meta.name, record, remaining)
             remaining -= encoded.size
@@ -221,6 +223,19 @@ data class RestoreUniqueClaim(
     val value: Comparable<Any>,
     val encodedValue: ByteArray,
 )
+
+internal fun Values<IsRootDataModel>.forEachRestoreUniqueClaim(
+    key: Key<IsRootDataModel>,
+    emit: (RestoreUniqueClaim) -> Unit,
+) {
+    writeToStorage { type, qualifier, definition, value ->
+        if (type == Value && definition is IsComparableDefinition<*, *> && definition.unique) {
+            @Suppress("UNCHECKED_CAST")
+            emit(RestoreUniqueClaim(dataModel, key, qualifier, value as Comparable<Any>,
+                Value.castDefinition(definition).toStorageBytes(value, TypeIndicator.NoTypeIndicator.byte)))
+        }
+    }
+}
 
 /** Called only inside a backend's transaction/copy and its buffered update context. */
 suspend fun applyRestoreVersion(
@@ -266,13 +281,7 @@ suspend fun applyRestoreVersion(
     fun claims(records: List<ValuesWithMetaData<IsRootDataModel>>) = buildList {
         for (record in records) {
             if (record.isDeleted || record.values.dataModel !in uniqueModels) continue
-            record.values.writeToStorage { type, qualifier, definition, value ->
-                if (type == Value && definition is IsComparableDefinition<*, *> && definition.unique) {
-                    @Suppress("UNCHECKED_CAST")
-                    add(RestoreUniqueClaim(record.values.dataModel, record.key, qualifier, value as Comparable<Any>,
-                        Value.castDefinition(definition).toStorageBytes(value, TypeIndicator.NoTypeIndicator.byte)))
-                }
-            }
+            record.values.forEachRestoreUniqueClaim(record.key) { add(it) }
         }
     }
     if (uniqueModels.isNotEmpty()) clearUnique(claims(before))

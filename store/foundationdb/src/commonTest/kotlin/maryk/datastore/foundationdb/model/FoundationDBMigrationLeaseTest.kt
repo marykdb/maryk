@@ -285,6 +285,37 @@ class FoundationDBMigrationLeaseTest {
         }
     }
 
+    @Test
+    fun fencedProgressRenewsBeforeExpiryEvenWithoutHeartbeat() = runBoundedIntegrationTest<Unit> {
+        val dataStore = FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster",
+            directoryPath = listOf("maryk", "test", "fdb-progress-lease", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to SimpleMarykModel),
+        )
+        val prefix = dataStore.getTableDirs(1u).modelPrefix
+        val key = packKey(prefix, modelMigrationLeaseKey)
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        var now = 1000L
+        val lease = FoundationDBMigrationLease(dataStore.tc, mapOf(1u to prefix), scope,
+            leaseTimeoutMs = 100_000, heartbeatIntervalMs = 40_000, clockMillis = { now })
+        try {
+            assertTrue(lease.tryAcquire(1u, "upgrade"))
+            now = 71_000
+            dataStore.tc.run { lease.requireOwnership(it, 1u, "upgrade") }
+            val renewed = dataStore.tc.run { it.get(key).awaitResult()?.decodeToString() }
+            assertTrue(renewed.orEmpty().lineSequence().any { it == "expires=171000" })
+            now = 120_000
+            dataStore.tc.run { lease.requireOwnership(it, 1u, "upgrade") }
+            now = 171_000
+            assertFailsWith<FoundationDBMigrationLeaseLostException> {
+                dataStore.tc.run { lease.requireOwnership(it, 1u, "upgrade") }
+            }
+        } finally {
+            scope.cancel()
+            dataStore.close()
+        }
+    }
+
     private class ConflictOnFirstAttemptTransactionContext(
         private val delegate: TransactionContext,
         private val conflictKey: ByteArray,

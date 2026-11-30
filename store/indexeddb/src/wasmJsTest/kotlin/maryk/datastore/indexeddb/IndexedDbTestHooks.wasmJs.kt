@@ -125,6 +125,47 @@ private fun installCursorContinueHook(cursorPrototype: JsAny, hook: () -> Unit):
     """
     )
 
+internal actual fun installReceiptQueueFailureForTests(databaseName: String, message: String): (() -> Boolean)? = js(
+    """
+    (function() {
+        if (typeof IDBObjectStore === "undefined") return null;
+        const prototype = IDBObjectStore.prototype;
+        const original = prototype.put;
+        let failed = false;
+        prototype.put = function(value, key) {
+            if (!failed && this.name === "meta" && this.transaction.db.name === databaseName &&
+                key && new TextDecoder().decode(Uint8Array.from(key)).startsWith("maryk.transaction/")) {
+                failed = true;
+                throw new DOMException(message, "QuotaExceededError");
+            }
+            return original.apply(this, arguments);
+        };
+        return function() { prototype.put = original; return failed; };
+    })()
+    """
+)
+
+internal actual fun installBroadcastPostFailureForTests(databaseName: String): (() -> Int)? = js(
+    """
+    (function() {
+        if (typeof BroadcastChannel !== "function") return null;
+        const prototype = BroadcastChannel.prototype;
+        const original = prototype.postMessage;
+        let failed = 0;
+        prototype.postMessage = function(message) {
+            const kind = this.name === "maryk-indexeddb-lease:" + databaseName ? 1 :
+                this.name === "maryk-indexeddb-updates:" + databaseName ? 2 : 0;
+            if (kind) {
+                failed |= kind;
+                throw new DOMException("Injected BroadcastChannel post failure", "InvalidStateError");
+            }
+            return original.call(this, message);
+        };
+        return function() { prototype.postMessage = original; return failed; };
+    })()
+    """
+)
+
 private fun loadFakeIndexedDb(): Promise<JsAny> = js("import('fake-indexeddb')")
 
 private fun fakeIndexedDb(module: JsAny): JsAny = js("module.indexedDB")

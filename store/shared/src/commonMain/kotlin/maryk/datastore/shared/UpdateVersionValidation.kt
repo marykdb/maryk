@@ -46,6 +46,7 @@ private fun validateUpdateVersions(update: IsUpdateResponse<*>, envelopeIsSnapsh
 
 /** Validate identities, versions and resolved allocations before any record can be committed. */
 internal fun UpdateResponse<*>.validateForReplication(envelopeIsSnapshot: Boolean = false) {
+    validateFieldReferences()
     fun checkKey(key: Key<*>) {
         if (key.size != dataModel.Meta.keyByteSize) {
             throw RequestException("Invalid key byte length ${key.size}; expected ${dataModel.Meta.keyByteSize} for ${dataModel.Meta.name}")

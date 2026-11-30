@@ -15,7 +15,7 @@ import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.packVersionedKey
 import maryk.datastore.foundationdb.processors.helpers.requireVersionedValue
 import maryk.datastore.foundationdb.processors.helpers.setUniqueIndexValue
-import maryk.datastore.foundationdb.processors.helpers.writeHistoricUnique
+import maryk.datastore.foundationdb.processors.helpers.writeHistoricUniqueRelease
 import maryk.datastore.shared.hasStoredValuePayload
 import maryk.datastore.shared.isAffectedUniqueClaim
 import maryk.datastore.shared.uniqueClaimScopes
@@ -86,7 +86,7 @@ internal fun FoundationDBDataStore.reconcileCurrentUniqueClaims(
     for (claim in obsoleteUniqueClaims(before, after)) {
         if (owner(claim.storageKey)?.contentEquals(key) == true) {
             transaction.clear(packKey(directories.uniquePrefix, claim.storageKey))
-            writeHistoricUnique(transaction, directories, key, claim.storageKey, version)
+            writeHistoricUniqueRelease(transaction, directories, claim.storageKey, version)
         }
     }
     for (claim in after) {

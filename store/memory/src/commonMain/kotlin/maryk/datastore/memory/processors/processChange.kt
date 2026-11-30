@@ -54,6 +54,7 @@ import maryk.core.properties.references.MapReference
 import maryk.core.properties.references.MapValueReference
 import maryk.core.properties.references.SetItemReference
 import maryk.core.properties.references.SetReference
+import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.references.TypedValueReference
 import maryk.core.properties.references.toListIndex
 import maryk.core.properties.types.Bytes
@@ -99,6 +100,7 @@ import maryk.datastore.shared.requireWritableValueReference
 import maryk.datastore.shared.requireStoredReferenceParents
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.hasActiveStoredType
+import maryk.datastore.shared.helpers.readStoredSimpleTypeValue
 import maryk.datastore.shared.indexesToReconcile
 import maryk.datastore.shared.diffIndexValues
 import maryk.datastore.shared.captureNestedKeyParts
@@ -231,7 +233,8 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
             try {
                 when (change) {
                     is ObjectSoftDeleteChange -> {
-                        val wasDeleted = getValue<Boolean>(newValueList, objectSoftDeleteQualifier, version)?.value == true
+                        // A previous operation in this request may have staged a marker at this revision.
+                        val wasDeleted = getValue<Boolean>(newValueList, objectSoftDeleteQualifier)?.value == true
                         if (wasDeleted == change.isDeleted) {
                             continue
                         }
@@ -253,15 +256,22 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                         // Use the statement's staged state, not the original record
                         // or a collection count stored at its root qualifier.
                         val completeValues = if (change.referenceValuePairs.any { it.reference.comparablePropertyDefinition !is IsSimpleValueDefinition<*, *> }) {
-                            val currentRecord = objectToChange.copy(values = newValueList.map { node ->
-                                if (node is DataRecordHistoricValues<*>) (node.toAdd as DataRecordNode?) ?: node else node
-                            })
+                            val currentRecord = objectToChange.copy(values = newValueList)
                             dataModel.recordToValueWithMeta(null, null, currentRecord)?.values
                         } else null
                         for ((reference, expected) in change.referenceValuePairs) {
-                            val actual = if (!hasActiveType(reference)) null
-                                else if (reference.comparablePropertyDefinition is IsSimpleValueDefinition<*, *>) getValue<Any>(newValueList, reference.toStorageByteArray())?.value
-                                else completeValues?.get(reference)
+                            val actual = when {
+                                !hasActiveType(reference) -> null
+                                reference.comparablePropertyDefinition is IsSimpleValueDefinition<*, *> -> {
+                                    val stored = getValue<Any>(newValueList, reference.toStorageByteArray())?.value
+                                    if (reference is SimpleTypedValueReference<*, *, *> && stored != null) {
+                                        readStoredSimpleTypeValue<Any>(reference, stored)
+                                    } else {
+                                        stored
+                                    }
+                                }
+                                else -> completeValues?.get(reference)
+                            }
                             if (actual != expected) addValidationFail(InvalidValueException(reference, expected.toString()))
                         }
                     }

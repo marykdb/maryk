@@ -63,6 +63,7 @@ import maryk.core.models.asValues
 import maryk.core.models.serializers.IsObjectDataModelSerializer
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.index.Normalize
+import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.definitions.index.namedSearchIndex
 import maryk.core.properties.references.AnyPropertyReference
@@ -419,6 +420,8 @@ internal fun Application.remoteStoreModule(
                     call.request.headers[RemoteStoreProtocol.executeProtocolHeader] ==
                         RemoteStoreProtocol.batchExecuteProtocol ||
                         rawRequests.size > 1
+                val allowSharedOrderedView = call.request.headers[RemoteStoreProtocol.orderedViewHeader] ==
+                    RemoteStoreProtocol.sharedOrderedViewVersion
                 val preparedRequests = rawRequests.map { rawRequest ->
                     try {
                         call.prepareExecuteRequest(
@@ -490,7 +493,9 @@ internal fun Application.remoteStoreModule(
                         )
                     }
                     val dataModel = storeRequest?.dataModel
-                    val responseContext = RequestContext(requestContext.definitionsContext, dataModel = dataModel)
+                    val responseContext = RequestContext(requestContext.definitionsContext, dataModel = dataModel).also {
+                        it.allowSharedOrderedView = allowSharedOrderedView
+                    }
                     @Suppress("UNCHECKED_CAST")
                     val responseBytes = try {
                         RemoteStoreCodec.encode(
@@ -1290,6 +1295,7 @@ private tailrec fun IsIndexablePropertyReference<String>.toPropertyReferenceOrNu
     when (this) {
         is Normalize -> reference.toPropertyReferenceOrNull()
         is Split -> reference.toPropertyReferenceOrNull()
+        is Reversed -> reference
         is IsPropertyReference<*, *, *> -> this
         else -> null
     }

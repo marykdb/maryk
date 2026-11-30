@@ -11,6 +11,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 
 class IndexedDbWriteLockTest {
     @Test
@@ -29,6 +30,39 @@ class IndexedDbWriteLockTest {
         }
         assertEquals(1, released)
         assertEquals(1, signalled)
+    }
+
+    @Test
+    fun leaseCleanupRetriesWithoutChangingTheBlockResult() = runTest {
+        for (releaseFailures in 0..2) {
+            var attempts = 0
+            var signals = 0
+            val result = withIndexedDbLease(
+                databaseName = "test", ownerId = "owner",
+                tryAcquire = { true }, awaitSignal = { error("Already acquired") },
+                renew = { true }, release = {
+                    if (++attempts <= releaseFailures) throw IllegalStateException("Lease cleanup failed")
+                }, signalRelease = { signals++ },
+            ) { "committed" }
+
+            assertEquals("committed", result)
+            assertEquals(if (releaseFailures == 0) 1 else 2, attempts)
+            assertEquals(1, signals)
+        }
+    }
+
+    @Test
+    fun leaseCleanupPreservesTheOriginalBlockFailure() = runTest {
+        val original = IllegalStateException("Write aborted")
+        val actual = assertFailsWith<IllegalStateException> {
+            withIndexedDbLease(
+                databaseName = "test", ownerId = "owner",
+                tryAcquire = { true }, awaitSignal = { error("Already acquired") },
+                renew = { true }, release = { throw IllegalStateException("Lease cleanup failed") },
+                signalRelease = {},
+            ) { throw original }
+        }
+        assertSame(original, actual)
     }
 
     @Test

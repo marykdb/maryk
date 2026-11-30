@@ -15,6 +15,7 @@ import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.requests.ScanContinuation
 import maryk.core.query.responses.DataFetchType
@@ -34,9 +35,15 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexKey
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
 import maryk.datastore.rocksdb.processors.helpers.createIndexRangeEnd
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyWithPrefix
+import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.admitsOrderedSingleton
+import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.shared.accepts
+import maryk.datastore.shared.indexScanWindow
+import maryk.datastore.shared.frozenIndexStart
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.requiredIndexReadSelection
 import maryk.datastore.shared.ScanType.IndexScan
@@ -62,6 +69,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     defaultReadOptions: ReadOptions,
     softDeleteCache: RequestKeySoftDeleteCache? = null,
     historicalReader: HistoricalTableReader? = null,
+    onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
+    orderedLookup: OrderedIndexLookup<DM>? = null,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -71,7 +80,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         return FetchByIndexScan(indexReference, indexScan.direction, null, null)
     }
 
-    val startKey = continuation?.let {
+    val frozenStart = scanRequest.frozenIndexStart
+    val startKey = if (frozenStart != null) frozenStart.window?.orderKey?.bytes else continuation?.let {
         it.orderKey?.bytes ?: throw RequestException("Scan cursor has no index ordering boundary")
     } ?: scanRequest.primaryStartInEqualityIndex(indexScan, indexScanRange) ?: scanRequest.startKey?.let { startKey ->
         DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { startValuesGetter ->
@@ -128,15 +138,23 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         }
     }
 
-    var overallStartKey: ByteArray? = null
-    var overallStopKey: ByteArray? = null
-    overallStartKey = when (indexScan.direction) {
-        ASC -> startKey?.let {
-            indexScanRange.ranges.first().getAscendingStartKey(it, keyScanRange.includeStart)
-        } ?: indexScanRange.ranges.first().start
-        DESC -> indexScanRange.ranges.last().getDescendingStartKey(startKey, keyScanRange.includeStart)
+    val originalWindow = indexScanWindow(continuation, scanRequest, startKey)
+    if (originalWindow != null) onIndexWindow?.invoke(originalWindow)
+
+    val includeStart = keyScanRange.includeStart
+    // The next lexicographic bound after a complete variable-width key is that key followed by zero.
+    val ascendingStart = startKey?.takeIf { indexScan.direction == ASC }?.let {
+        if (includeStart) it else it + 0.toByte()
     }
-    overallStopKey = when (indexScan.direction) {
+    val overallStartKey = when (indexScan.direction) {
+        ASC -> ascendingStart?.let {
+            indexScanRange.ranges.first().getAscendingStartKey(it)
+        } ?: indexScanRange.ranges.first().start
+        DESC -> indexScanRange.ranges.last().getDescendingStartKey(startKey)
+    }
+    val startKeyExclusive =
+        indexScan.direction == DESC && !includeStart && startKey != null && overallStartKey === startKey
+    val overallStopKey = when (indexScan.direction) {
         ASC -> indexScanRange.ranges.last().getDescendingStartKey()
         DESC -> indexScanRange.ranges.first().getAscendingStartKey()
     }
@@ -156,19 +174,53 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     var currentSize = 0u
     val seenKeys = mutableSetOf<ByteArrayKey>()
 
+    if (orderedLookup != null && indexScanRange.valueMatches.isNullOrEmpty()) {
+        val key = orderedLookup.key
+        if (key != null && continuation?.key != key && scanRequest.limit > 0u) {
+            val bytes = key.bytes
+            val sortKey = DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { values ->
+                values.moveToKey(bytes, dbAccessor)
+                selectIndexKeyForScan(values, indexScan.index, indexScan.direction, bytes, indexScanRange)
+            }
+            if (sortKey != null && continuation.admitsOrderedSingleton(key, sortKey, indexScan.direction) &&
+                dbAccessor.get(indexColumnHandle, defaultReadOptions, createIndexKeyWithPrefix(indexKeyPrefix, sortKey)) != null
+            ) {
+                val created = readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, bytes, null)
+                if (created != null && !scanRequest.shouldBeFiltered(
+                        dbAccessor, columnFamilies, defaultReadOptions, bytes, 0, bytes.size,
+                        created, null, indexScan.index, softDeleteCache = softDeleteCache,
+                    )
+                ) {
+                    val _ = processStoreValue(key, created, sortKey.takeIf { includeSortingKey })
+                }
+            }
+        }
+        return FetchByIndexScan(indexReference, indexScan.direction, overallStartKey, overallStopKey, startKeyExclusive)
+            .withOpeningIndexWindow(originalWindow)
+    }
+
     if (scanRequest.toVersion != null) {
         val toVersion = scanRequest.toVersion ?: throw StorageException("Historic scan requires toVersion")
         data class HistoricIndexRecord(val sort: ByteArray, val keyBytes: ByteArray, val createdVersion: ULong)
 
         val latestByKey = hashMapOf<ByteArrayKey, HistoricIndexRecord>()
         val filterCache = mutableMapOf<ByteArrayKey, Pair<ULong, Boolean>>()
+        val continuationStart = startKey.takeIf { continuation != null }
+
+        // Equal inclusive endpoints require the encoded index value to start with these bytes.
+        // The range and residual checks below still enforce the complete predicate.
+        val valuePrefix = indexScanRange.ranges.singleOrNull()?.takeIf {
+            it.start.isNotEmpty() && it.startInclusive && it.endInclusive && it.start.contentEquals(it.end)
+        }?.start
+        val historicPrefix = valuePrefix?.let { indexKeyPrefix + it } ?: indexKeyPrefix
+        val historicEnd = if (valuePrefix == null) indexReferenceUpperBound else bytewisePrefixLimit(historicPrefix)
 
         dbAccessor.getIterator(defaultReadOptions, indexColumnHandle).use { iterator ->
-            iterator.seek(indexKeyPrefix)
+            iterator.seek(historicIndexPrefixBound(historicPrefix))
 
             while (iterator.isValid()) {
                 val indexRecord = iterator.key()
-                if (!isKeyInIndexRange(indexRecord, indexKeyPrefix, indexReferenceUpperBound)) {
+                if (!isKeyInIndexRange(indexRecord, historicPrefix, historicEnd)) {
                     break
                 }
 
@@ -186,6 +238,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
 
                 val keyOffset = qualifierSize - keySize
                 if (
+                    // Canonical entries come from the original window on every page.
+                    originalWindow?.accepts(
+                        indexRecord, indexScan.direction, valueOffset, qualifierSize - valueOffset
+                    ) == false ||
                     indexScanRange.ranges.none { range ->
                         range.matchesIndexValue(indexScanRange, indexRecord, valueSize, valueOffset)
                     } ||
@@ -277,14 +333,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             if (currentSize == scanRequest.limit) {
                 break
             }
-            if (startKey != null) {
-                val comparison = result.sort.compareToRange(startKey, 0)
-                if (
-                    (indexScan.direction == ASC && (comparison < 0 || (!keyScanRange.includeStart && comparison == 0))) ||
-                    (indexScan.direction == DESC && (comparison > 0 || (!keyScanRange.includeStart && comparison == 0)))
-                ) {
-                    continue
-                }
+            if (continuationStart != null) {
+                val comparison = result.sort compareTo continuationStart
+                if (if (indexScan.direction == ASC) comparison <= 0 else comparison >= 0) continue
             }
             if (continuation?.key?.bytes?.contentEquals(result.keyBytes) == true) {
                 continue
@@ -303,20 +354,16 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             direction = indexScan.direction,
             startKey = overallStartKey,
             stopKey = overallStopKey,
-        )
+            startKeyExclusive = startKeyExclusive,
+        ).withOpeningIndexWindow(originalWindow)
     }
 
     dbAccessor.getIterator(defaultReadOptions, indexColumnHandle).use { iterator ->
         when (indexScan.direction) {
             ASC -> {
-                overallStartKey = startKey?.let {
-                    indexScanRange.ranges.first().getAscendingStartKey(it, keyScanRange.includeStart)
-                } ?: indexScanRange.ranges.first().start
-                overallStopKey = indexScanRange.ranges.last().getDescendingStartKey()
-
                 for (indexRange in indexScanRange.ranges) {
-                    val indexStartKey = startKey?.let {
-                        indexRange.getAscendingStartKey(it, keyScanRange.includeStart)
+                    val indexStartKey = ascendingStart?.let {
+                        indexRange.getAscendingStartKey(it)
                     } ?: indexRange.start
 
                     iterator.seek(indexKeyPrefix + indexStartKey)
@@ -338,6 +385,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         includeSortingKey,
                         continuation?.key?.bytes,
                         continuation != null,
+                        originalWindow,
                         currentSize,
                         processStoreValue,
                         { indexRecord, valueSize ->
@@ -355,11 +403,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                 }
             }
             DESC -> {
-                overallStartKey = indexScanRange.ranges.last().getDescendingStartKey(startKey, keyScanRange.includeStart)
-                overallStopKey = indexScanRange.ranges.first().getAscendingStartKey()
-
                 for (indexRange in indexScanRange.ranges.reversed()) {
-                    val indexStartKey = indexRange.getDescendingStartKey(startKey, keyScanRange.includeStart)?.let {
+                    val indexStartKey = indexRange.getDescendingStartKey(startKey)?.let {
                         // If was not highered it was not possible so scan to lastIndex
                         if (indexRange.endInclusive && indexRange.end === it) null else it
                     }
@@ -372,7 +417,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                             iterator.seekToLast()
                         }
                     } else {
-                        iterator.seekForPrev(indexKeyPrefix + indexStartKey)
+                        val seekKey = indexKeyPrefix + indexStartKey
+                        iterator.seekForPrev(seekKey)
+                        // A same-width predecessor can skip longer keys before the cursor.
+                        if (
+                            !includeStart && indexStartKey === startKey &&
+                            iterator.isValid() && iterator.key().contentEquals(seekKey)
+                        ) {
+                            iterator.prev()
+                        }
                     }
 
                     currentSize = checkAndProcess(
@@ -392,6 +445,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         includeSortingKey,
                         continuation?.key?.bytes,
                         continuation != null,
+                        originalWindow,
                         currentSize,
                         processStoreValue,
                         { indexRecord, valueSize ->
@@ -416,7 +470,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         direction = indexScan.direction,
         startKey = overallStartKey,
         stopKey = overallStopKey,
-    )
+        startKeyExclusive = startKeyExclusive,
+    ).withOpeningIndexWindow(originalWindow)
 }
 
 private fun selectIndexKeyForScan(
@@ -424,11 +479,13 @@ private fun selectIndexKeyForScan(
     index: maryk.core.properties.definitions.index.IsIndexable,
     direction: Direction,
     keyBytes: ByteArray,
-    indexScanRange: IndexableScanRanges
+    indexScanRange: IndexableScanRanges,
+    originalWindow: IndexScanWindow? = null,
 ): ByteArray? {
     val allIndexValues = index.toStorageByteArraysForIndex(valuesGetter, keyBytes)
     return allIndexValues
         .filter { indexValue ->
+            if (originalWindow?.accepts(indexValue, direction) == false) return@filter false
             resolveIndexRangeValueSize(indexValue, index.indexPartCount, indexScanRange.keyScanRange.keySize)?.let { valueSize ->
                 indexScanRange.matchesPartials(indexValue, length = valueSize) &&
                     indexScanRange.ranges.any { range ->
@@ -522,7 +579,7 @@ private fun findHistoricIndexEntryForKey(
     var matchedValueAndKey: ByteArray? = null
 
     dbAccessor.getIterator(readOptions, columnFamilies.historic.index).use { iterator ->
-        iterator.seek(indexKeyPrefix)
+        iterator.seek(historicIndexPrefixBound(indexKeyPrefix))
 
         while (iterator.isValid()) {
             val indexRecord = iterator.key()
@@ -684,6 +741,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
     includeSortingKey: Boolean,
     excludedKey: ByteArray?,
     canonicalizeCursorEntries: Boolean,
+    originalWindow: IndexScanWindow?,
     emitted: UInt,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean,
     isPastRange: (ByteArray, Int) -> Boolean,
@@ -761,6 +819,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
                                 direction = indexScan.direction,
                                 keyBytes = keyBytes,
                                 indexScanRange = indexScanRange,
+                                originalWindow = originalWindow,
                             )
                         }
                         val currentIndexValue = indexRecord.copyOfRange(valueOffset, indexRecord.size)
@@ -986,13 +1045,12 @@ private fun hasMatchingPrefixValue(
     includeSoftDeleted: Boolean
 ): Boolean {
     val prefixWithReference = combineToByteArray(indexKeyPrefix, prefix)
+    val prefixLimit = bytewisePrefixLimit(prefixWithReference)
+    val lower = if (toVersion == null) prefixWithReference else historicIndexPrefixBound(prefixWithReference)
+    val upper = if (toVersion == null) prefixLimit else prefixLimit?.let(::historicIndexPrefixBound)
 
-    dbAccessor.withBoundedIterator(
-        readOptions, indexColumnHandle,
-        lower = prefixWithReference.takeIf { toVersion == null },
-        upper = if (toVersion == null) bytewisePrefixLimit(prefixWithReference) else null,
-    ) { iterator ->
-        iterator.seek(prefixWithReference)
+    dbAccessor.withBoundedIterator(readOptions, indexColumnHandle, lower, upper) { iterator ->
+        iterator.seek(lower)
 
         while (iterator.isValid()) {
             val indexRecord = iterator.key()

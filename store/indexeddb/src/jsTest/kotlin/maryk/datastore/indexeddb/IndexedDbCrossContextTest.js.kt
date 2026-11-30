@@ -13,6 +13,9 @@ class IndexedDbCrossContextTest {
     fun orderedFlowsObserveIndexChanges() = orderedFlowReplaysCrossContextIndexChange()
 
     @Test
+    fun failedBroadcastHintsPreserveCommitAndDelivery() = failedBroadcastHintsPreserveCommitAndPeerDelivery()
+
+    @Test
     fun pollingWorksWithoutBroadcastChannel() = pollingDeliversWithoutBroadcastChannel()
 
     @Test

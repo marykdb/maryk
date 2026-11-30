@@ -91,7 +91,7 @@ private class WasmIndexedDbByteStore(
     private val database: JsAny,
     private val databaseName: String,
     private val lockName: String,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe {
+) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -140,22 +140,27 @@ private class WasmIndexedDbByteStore(
     }
 
     override suspend fun getRecordsWithSchemaRevision(storeName: String, keys: List<ByteArray>): List<ByteArray?> =
-        readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, includesSchemaRevision = true)
+        readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, leadingStore = "meta")
+
+    override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray): Pair<ByteArray?, ByteArray?> {
+        val (first, second) = readBatchValues(secondStore, listOf(firstKey, secondKey), leadingStore = firstStore)
+        return first to second
+    }
 
     override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?> =
-        readBatchValues(storeName, keys, includesSchemaRevision = false)
+        readBatchValues(storeName, keys, leadingStore = null)
 
     override suspend fun <T> mapBatchValues(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
-        readBatchValues(storeName, keys, false, transform)
+        readBatchValues(storeName, keys, null, transform)
 
     override suspend fun <T> mapRecordsWithSchemaRevision(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
-        readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, true, transform)
+        readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, "meta", transform)
 
-    private suspend fun readBatchValues(storeName: String, keys: List<ByteArray>, includesSchemaRevision: Boolean): List<ByteArray?> =
-        readBatchValues(storeName, keys, includesSchemaRevision) { _, value -> value }
+    private suspend fun readBatchValues(storeName: String, keys: List<ByteArray>, leadingStore: String?): List<ByteArray?> =
+        readBatchValues(storeName, keys, leadingStore) { _, value -> value }
 
     private suspend fun <T> readBatchValues(
-        storeName: String, keys: List<ByteArray>, includesSchemaRevision: Boolean, transform: (Int, ByteArray?) -> T,
+        storeName: String, keys: List<ByteArray>, leadingStore: String?, transform: (Int, ByteArray?) -> T,
     ): List<T> {
         if (keys.isEmpty()) return emptyList()
         val nativeKeys = JsArray<JsArray<JsNumber>>()
@@ -163,7 +168,7 @@ private class WasmIndexedDbByteStore(
         val results = MutableList<T?>(keys.size) { null }
         return suspendCancellableCoroutine { continuation ->
             var cancelRead: (() -> Unit)? = null
-            getIndexedDbValues(database, storeName, nativeKeys, includesSchemaRevision,
+            getIndexedDbValues(database, storeName, nativeKeys, leadingStore?.toJsString(),
                 onValue = { index, value ->
                     if (continuation.isActive) {
                         try {
@@ -199,10 +204,31 @@ private class WasmIndexedDbByteStore(
         }
     }
 
-    override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?): List<ByteArray> {
-        if (startKey != null && endKey != null && startKey.compareIndexedDbKey(endKey) > 0) return emptyList()
+    override suspend fun readJournalPrunePrefix(
+        acknowledgedThrough: ByteArray?, retentionLimit: Int,
+    ): JournalPrunePrefix {
+        require(retentionLimit >= 0) { "Journal retention limit must be nonnegative" }
+        val (keys, remaining) = suspendCancellableCoroutine<Pair<JsArray<JsAny>, Int>> { continuation ->
+            readIndexedDbJournalPrunePrefix(database, CommitJournalStoreName, acknowledgedThrough?.toIndexedDbKey(), retentionLimit,
+                onSuccess = { keys, remaining ->
+                    if (continuation.isActive) continuation.resume(keys to remaining)
+                },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+        return JournalPrunePrefix(keys.toList().map { it.toByteArrayFromIndexed() }, remaining)
+    }
+
+    override suspend fun getAllKeys(
+        storeName: String, startKey: ByteArray?, endKey: ByteArray?, includeStart: Boolean, limit: Int?,
+    ): List<ByteArray> {
+        if (startKey != null && endKey != null) {
+            val order = startKey.compareIndexedDbKey(endKey)
+            if (order > 0 || (order == 0 && !includeStart)) return emptyList()
+        }
         val keys = suspendCancellableCoroutine<JsArray<JsAny>> { continuation ->
-            getIndexedDbKeys(database, storeName, startKey?.toIndexedDbKey(), endKey?.toIndexedDbKey(),
+            getIndexedDbKeys(database, storeName, startKey?.toIndexedDbKey(), endKey?.toIndexedDbKey(), includeStart, limit ?: 0,
                 onSuccess = { if (continuation.isActive) continuation.resume(it) },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
                 onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
@@ -265,7 +291,11 @@ private class WasmIndexedDbByteStore(
                 lockName = lockName,
                 leaseOwnerId = leaseOwnerId,
                 onSuccess = { continuation.resume(Unit) },
-                onError = { continuation.resumeWithException(IllegalStateException(it)) },
+                onError = { message, leaseLost ->
+                    continuation.resumeWithException(
+                        if (leaseLost) IndexedDbWriteLeaseLostException(databaseName) else IllegalStateException(message)
+                    )
+                },
                 onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
             )
         }
@@ -280,6 +310,8 @@ private class WasmIndexedDbByteStore(
         reverse: Boolean,
         limit: UInt,
     ): List<Pair<ByteArray, ByteArray>> {
+        if (limit == 0u) return emptyList()
+
         if (startKey != null && endKey != null) {
             val comparison = startKey.compareIndexedDbKey(endKey)
             if (comparison > 0 || (comparison == 0 && (!includeStart || !includeEnd))) {
@@ -328,7 +360,7 @@ private class WasmIndexedDbByteStore(
     }
 
     override fun signalCommittedUpdate() {
-        postCommittedUpdate(committedUpdateChannelName(databaseName), committedUpdateSenderId)
+        postBroadcastHint(committedUpdateChannelName(databaseName), committedUpdateSenderId)
     }
 
     override fun contextId() = committedUpdateSenderId
@@ -481,7 +513,7 @@ private fun writeIndexedDbBatch(
     lockName: String,
     leaseOwnerId: JsString?,
     onSuccess: () -> Unit,
-    onError: (String) -> Unit,
+    onError: (String, Boolean) -> Unit,
     onCancel: ((() -> Unit) -> Unit),
 ) {
     js(
@@ -494,10 +526,10 @@ private fun writeIndexedDbBatch(
                 onSuccess();
             }
         };
-        const fail = (message) => {
+        const fail = (message, leaseLost = false) => {
             if (!done) {
                 done = true;
-                onError(message);
+                onError(message, leaseLost);
             }
         };
         try {
@@ -531,10 +563,15 @@ private fun writeIndexedDbBatch(
                 leaseRequest.onsuccess = () => {
                     const lease = leaseRequest.result;
                     if (!lease || lease.ownerId !== leaseOwnerId || lease.expiresAt <= Date.now()) {
-                        fail("Lost IndexedDB write lease");
+                        fail("Lost IndexedDB write lease", true);
                         try { transaction.abort(); } catch (_) {}
                     } else {
-                        queueOperations();
+                        try {
+                            queueOperations();
+                        } catch (error) {
+                            try { transaction.abort(); } catch (_) {}
+                            fail(error?.message ?? "IndexedDB batch failed");
+                        }
                     }
                 };
                 leaseRequest.onerror = () => {
@@ -580,11 +617,47 @@ private fun probeIndexedDbKeys(
     )
 }
 
+private fun readIndexedDbJournalPrunePrefix(
+    database: JsAny,
+    storeName: String,
+    acknowledgedThrough: JsArray<JsNumber>?,
+    retentionLimit: Int,
+    onSuccess: (JsArray<JsAny>, Int) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        let done = false;
+        let keys = [];
+        let remaining = 0;
+        const transaction = database.transaction([storeName], "readonly");
+        const fail = message => { if (!done) { done = true; onError(message); } };
+        onCancel(() => { done = true; try { transaction.abort(); } catch (_) {} });
+        transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB journal prefix read aborted");
+        transaction.oncomplete = () => { if (!done) { done = true; onSuccess(keys, remaining); } };
+        const store = transaction.objectStore(storeName);
+        const total = store.count();
+        const acknowledged = acknowledgedThrough === null ? null : store.count(globalThis.IDBKeyRange.upperBound(acknowledgedThrough));
+        (acknowledged ?? total).onsuccess = () => {
+            const limit = Math.max(acknowledged?.result ?? 0, total.result - retentionLimit);
+            remaining = total.result - limit;
+            if (limit > 0) {
+                const request = store.getAllKeys(undefined, limit);
+                request.onsuccess = () => { keys = request.result; };
+            }
+        };
+        """
+    )
+}
+
 private fun getIndexedDbKeys(
     database: JsAny,
     storeName: String,
     startKey: JsArray<JsNumber>?,
     endKey: JsArray<JsNumber>?,
+    includeStart: Boolean,
+    limit: Int,
     onSuccess: (JsArray<JsAny>) -> Unit,
     onError: (String) -> Unit,
     onCancel: ((() -> Unit) -> Unit),
@@ -597,13 +670,14 @@ private fun getIndexedDbKeys(
         onCancel(() => { done = true; try { transaction.abort(); } catch (_) {} });
         let range;
         if (startKey !== null && endKey !== null) {
-            range = globalThis.IDBKeyRange.bound(startKey, endKey);
+            range = globalThis.IDBKeyRange.bound(startKey, endKey, !includeStart);
         } else if (startKey !== null) {
-            range = globalThis.IDBKeyRange.lowerBound(startKey);
+            range = globalThis.IDBKeyRange.lowerBound(startKey, !includeStart);
         } else if (endKey !== null) {
             range = globalThis.IDBKeyRange.upperBound(endKey);
         }
-        const request = transaction.objectStore(storeName).getAllKeys(range);
+        const store = transaction.objectStore(storeName);
+        const request = limit === 0 ? store.getAllKeys(range) : store.getAllKeys(range, limit);
         request.onsuccess = () => { if (!done) { done = true; onSuccess(request.result); } };
         request.onerror = () => fail(request.error?.message ?? "IndexedDB key read failed");
         transaction.onerror = () => fail(transaction.error?.message ?? "IndexedDB key read failed");
@@ -616,7 +690,7 @@ private fun getIndexedDbValues(
     database: JsAny,
     storeName: String,
     keys: JsArray<JsArray<JsNumber>>,
-    includesSchemaRevision: Boolean,
+    leadingStore: JsString?,
     onValue: (Int, JsAny?) -> Unit,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
@@ -625,7 +699,7 @@ private fun getIndexedDbValues(
     js(
         """
         let done = false;
-        const transaction = database.transaction(includesSchemaRevision ? ["meta", storeName] : [storeName], "readonly");
+        const transaction = database.transaction(leadingStore != null ? [leadingStore, storeName] : [storeName], "readonly");
         const fail = message => { if (!done) { done = true; onError(message); } };
         onCancel(() => { done = true; try { transaction.abort(); } catch (_) {} });
         transaction.oncomplete = () => { if (!done) { done = true; onSuccess(); } };
@@ -633,7 +707,7 @@ private fun getIndexedDbValues(
         transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB batch read aborted");
         const store = transaction.objectStore(storeName);
         keys.forEach((key, index) => {
-            const source = includesSchemaRevision && index === 0 ? transaction.objectStore("meta") : store;
+            const source = leadingStore != null && index === 0 ? transaction.objectStore(leadingStore) : store;
             const request = source.get(key);
             request.onsuccess = () => {
                 if (!done) onValue(index, request.result ?? null);
@@ -819,12 +893,14 @@ private fun scanIndexedDbValues(
                 return;
             }
             const cursor = request.result;
-            if (cursor && rows.length < limit) {
+            if (cursor) {
                 rows.push([cursor.key, cursor.value]);
-                cursor.continue();
-            } else {
-                succeed(rows);
+                if (rows.length < limit) {
+                    cursor.continue();
+                    return;
+                }
             }
+            succeed(rows);
         };
         request.onerror = () => fail(request.error?.message ?? "IndexedDB cursor failed");
         transaction.onerror = () => fail(transaction.error?.message ?? "IndexedDB transaction failed");
@@ -923,11 +999,25 @@ private fun acquireOrRenewWriteLease(
     js(
         """
         let completed = false;
+        let cancelled = false;
         let acquired = false;
         const transaction = database.transaction([leaseStoreName], "readwrite");
         const store = transaction.objectStore(leaseStoreName);
         const request = store.get(lockName);
+        const fail = (message) => {
+            if (!completed) {
+                completed = true;
+                onError(message);
+            }
+        };
+        const abort = () => {
+            try {
+                transaction.abort();
+            } catch (_) {
+            }
+        };
         request.onsuccess = () => {
+            if (cancelled || completed) return;
             const now = Date.now();
             const current = request.result;
             if (
@@ -935,20 +1025,19 @@ private fun acquireOrRenewWriteLease(
                 current.ownerId === ownerId ||
                 (allowExpiredOwner && current.expiresAt <= now)
             ) {
-                acquired = true;
-                store.put({ ownerId, expiresAt: now + leaseDurationMillis }, lockName);
-            }
-        };
-        const fail = (message) => {
-            if (!completed) {
-                completed = true;
-                onError(message);
+                try {
+                    store.put({ ownerId, expiresAt: now + leaseDurationMillis }, lockName);
+                    acquired = true;
+                } catch (error) {
+                    abort();
+                    fail(error?.message ?? "IndexedDB write lease update failed");
+                }
             }
         };
         transaction.oncomplete = () => {
             if (!completed) {
                 completed = true;
-                if (acquired && handoffHook) handoffHook();
+                if (acquired && !cancelled && handoffHook) handoffHook();
                 onComplete(acquired);
             }
         };
@@ -959,11 +1048,10 @@ private fun acquireOrRenewWriteLease(
             transaction.error?.message ?? "IndexedDB write lease transaction aborted"
         );
         onCancel(() => {
-            completed = true;
-            try {
-                transaction.abort();
-            } catch (_) {
-            }
+            // An aborted request may still deliver success. A committed lease must
+            // report completion so the cancelled waiter can release its ownership.
+            cancelled = true;
+            if (!completed) abort();
         });
         """
     )
@@ -1002,15 +1090,20 @@ private fun releaseIndexedDbWriteLease(
         const transaction = database.transaction([leaseStoreName], "readwrite");
         const store = transaction.objectStore(leaseStoreName);
         const request = store.get(lockName);
-        request.onsuccess = () => {
-            if (request.result && request.result.ownerId === ownerId) {
-                store.delete(lockName);
-            }
-        };
         const fail = (message) => {
             if (!completed) {
                 completed = true;
                 onError(message);
+            }
+        };
+        request.onsuccess = () => {
+            if (request.result && request.result.ownerId === ownerId) {
+                try {
+                    store.delete(lockName);
+                } catch (error) {
+                    try { transaction.abort(); } catch (_) {}
+                    fail(error?.message ?? "IndexedDB write lease release failed");
+                }
             }
         };
         transaction.oncomplete = () => {
@@ -1064,19 +1157,7 @@ private fun waitForWriteLeaseSignal(
 }
 
 private fun signalWriteLeaseRelease(databaseName: String): Unit =
-    postWriteLeaseRelease(writeLeaseChannelName(databaseName))
-
-private fun postWriteLeaseRelease(channelName: String) {
-    js(
-        """
-        if (typeof BroadcastChannel === "function") {
-            const channel = new BroadcastChannel(channelName);
-            channel.postMessage("released");
-            channel.close();
-        }
-        """
-    )
-}
+    postBroadcastHint(writeLeaseChannelName(databaseName), "released")
 
 private fun createLeaseOwnerId(): String =
     createLeaseOwnerIdJs().toString()
@@ -1107,13 +1188,20 @@ private fun closeCommittedUpdateChannel(channel: JsAny) {
     js("channel.close();")
 }
 
-private fun postCommittedUpdate(channelName: String, senderId: String) {
+private fun postBroadcastHint(channelName: String, message: String) {
     js(
         """
         if (typeof BroadcastChannel === "function") {
-            const channel = new BroadcastChannel(channelName);
-            channel.postMessage(senderId);
-            channel.close();
+            try {
+                const channel = new BroadcastChannel(channelName);
+                try {
+                    channel.postMessage(message);
+                } finally {
+                    channel.close();
+                }
+            } catch (_) {
+                // Journal polling and lease acquisition retries also work without a notification.
+            }
         }
         """
     )

@@ -59,6 +59,23 @@ suspend fun assertSameRequestAllocationWatermark(store: IsDataStore) {
         mapOf(102u to "after explicit", 103u to "after rejection"),
         store.execute(model.get(key)).values.single().values { entries },
     )
+
+    assertIs<ChangeSuccess<StateAllocationRecord>>(store.execute(model.change(key.change(
+        Change(reference with mapOf(200u to "temporary"), reference with emptyMap<UInt, String>()),
+        IncMapChange(reference.change(addValues = listOf("after both assignments"))),
+    ))).statuses.single())
+    assertEquals(mapOf(201u to "after both assignments"),
+        store.execute(model.get(key)).values.single().values { entries })
+
+    val retained = mapOf(201u to "after both assignments")
+    assertIs<ChangeSuccess<StateAllocationRecord>>(store.execute(model.change(key.change(
+        Change(reference with mapOf(300u to "temporary across requests"), reference with retained),
+    ))).statuses.single())
+    assertEquals(retained, store.execute(model.get(key)).values.single().values { entries })
+    assertIs<ChangeSuccess<StateAllocationRecord>>(store.execute(model.change(key.change(
+        IncMapChange(reference.change(addValues = listOf("later request"))),
+    ))).statuses.single())
+    assertEquals(retained + (301u to "later request"), store.execute(model.get(key)).values.single().values { entries })
 }
 
 /** The live map is empty after the issuing revision, with a different next ID on either side. */

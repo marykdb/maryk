@@ -6,11 +6,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDateTime
 import maryk.core.query.requests.add
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.datastore.test.dataModelsForTests
 import maryk.test.models.Log
 import maryk.test.models.Severity.INFO
@@ -210,6 +213,85 @@ class ClusterUpdateLogObservabilityTest {
             }
         } finally {
             store.close()
+        }
+    }
+
+    @Test
+    fun closedCollectorCannotDisableClusterUpdatesForItsReplacement() = runBoundedIntegrationTest {
+        val root = listOf("maryk", "test", "observability", "listener-replacement", Uuid.random().toString())
+        suspend fun openStore(consumerId: String) = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = root,
+            dataModelsById = mapOf(4u to Log),
+            keepAllVersions = false,
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true,
+                clusterUpdateLogConsumerId = consumerId,
+            ),
+        )
+
+        val writer = openStore("writer")
+        try {
+            val reader = openStore("reader")
+            try {
+                fun listenerCount() = reader.getClusterUpdateLogStats()!!.activeListenerCountsByModelId.getValue(4u)
+
+                val oldOpening = CompletableDeferred<Unit>()
+                val releaseOldCollector = CompletableDeferred<Unit>()
+                val oldCollector = launch {
+                    reader.executeFlow(Log.scan()).collect {
+                        assertIs<InitialValuesUpdate<Log>>(it)
+                        oldOpening.complete(Unit)
+                        releaseOldCollector.await()
+                    }
+                }
+                try {
+                    withTimeout(10_000.milliseconds) { oldOpening.await() }
+                    assertEquals(1, listenerCount())
+
+                    withTimeout(10_000.milliseconds) { reader.closeAllListeners() }
+                    assertEquals(0, listenerCount())
+
+                    val replacementOpening = CompletableDeferred<Unit>()
+                    val replacementUpdate = CompletableDeferred<AdditionUpdate<Log>>()
+                    val replacement = launch {
+                        reader.executeFlow(Log.scan()).collect {
+                            when (it) {
+                                is InitialValuesUpdate -> replacementOpening.complete(Unit)
+                                is AdditionUpdate -> replacementUpdate.complete(it)
+                                else -> error("Unexpected replacement listener update: $it")
+                            }
+                        }
+                    }
+                    try {
+                        withTimeout(10_000.milliseconds) { replacementOpening.await() }
+                        assertEquals(1, listenerCount())
+
+                        releaseOldCollector.complete(Unit)
+                        withTimeout(10_000.milliseconds) { oldCollector.join() }
+
+                        val status = assertIs<AddSuccess<Log>>(
+                            writer.execute(Log.add(
+                                Log(message = "peer write", severity = INFO, timestamp = LocalDateTime(2026, 1, 1, 10, 0)),
+                            )).statuses.single()
+                        )
+                        val delivered = withTimeoutOrNull(5_000.milliseconds) { replacementUpdate.await() }
+                        assertEquals(status.key, delivered?.key, "Replacement listener count: ${listenerCount()}")
+                        assertEquals(status.version, delivered?.version)
+                        assertEquals(1, listenerCount())
+                    } finally {
+                        replacement.cancelAndJoin()
+                    }
+                    assertEquals(0, listenerCount())
+                } finally {
+                    releaseOldCollector.complete(Unit)
+                    oldCollector.cancelAndJoin()
+                }
+            } finally {
+                reader.close()
+            }
+        } finally {
+            writer.close()
         }
     }
 

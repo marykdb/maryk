@@ -183,7 +183,7 @@ private fun deleteCurrentUniqueIndexEntryForKey(
         ) {
             tr.clear(kv.key)
             val uniqueRef = kv.key.copyOfRange(tableDirs.uniquePrefix.size, kv.key.size)
-            writeHistoricUnique(tr, tableDirs, key, uniqueRef, versionBytes)
+            writeHistoricUniqueRelease(tr, tableDirs, uniqueRef, versionBytes)
             break
         }
     }

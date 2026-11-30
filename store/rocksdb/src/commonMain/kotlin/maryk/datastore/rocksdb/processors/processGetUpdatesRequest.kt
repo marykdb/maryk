@@ -7,13 +7,10 @@ import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.requests.GetUpdatesRequest
-import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
-import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.rocksdb.DBAccessor
@@ -28,9 +25,7 @@ import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.findHardDeleteRevisions
-import maryk.datastore.shared.responseCheckpoint
-import maryk.datastore.shared.sortChronologicalUpdates
-import maryk.datastore.shared.updates.appendPointOpening
+import maryk.datastore.shared.updates.buildPointUpdates
 import maryk.datastore.shared.checkToVersion
 
 internal typealias GetUpdatesStoreAction<DM> = StoreAction<DM, GetUpdatesRequest<DM>, UpdatesResponse<DM>>
@@ -50,7 +45,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
     getRequest.checkMaxVersions(keepAllVersions)
 
     val expectedSize = getRequest.keys.size.coerceAtLeast(4)
-    val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val viewRows = ArrayList<ValuesWithMetaData<DM>>(expectedSize)
     var lastResponseVersion = 0uL
@@ -116,7 +110,6 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
 
                                 insertionIndex++
 
-                                matchingKeys.add(key)
 
                                 val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                                     cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -216,11 +209,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
             hardDeleteCandidates, getRequest.fromVersion, getRequest.toVersion,
             readLatest = { key -> dbAccessor.readPointHardDelete(columnFamilies, sequentialReadOptions, key.bytes) },
             visitHistory = { visit ->
-                dbAccessor.visitHardDeleteHistory(getRequest, columnFamilies, sequentialReadOptions, visit = visit)
+                dbAccessor.visitHardDeleteHistory(
+                    getRequest, columnFamilies, sequentialReadOptions,
+                    candidates = hardDeleteCandidates, visit = visit,
+                )
             },
             visitRetainedHistory = if (columnFamilies.updateHistory == null) { visit ->
                 dbAccessor.visitHardDeleteHistory(
-                    getRequest, columnFamilies, sequentialReadOptions, retainedIndex = true, visit = visit,
+                    getRequest, columnFamilies, sequentialReadOptions, retainedIndex = true,
+                    candidates = hardDeleteCandidates, visit = visit,
                 )
             } else null,
         )
@@ -231,25 +228,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
     }
 
     // Sort all updates on version, they are before sorted on data object order and then version
-    updates.sortChronologicalUpdates()
-
-    lastResponseVersion = getRequest.responseCheckpoint(lastResponseVersion)
-    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, lastResponseVersion)
-
-    updates.add(0,
-        OrderedKeysUpdate(
-            version = lastResponseVersion,
-            keys = matchingKeys
-        )
-    )
-
     storeAction.response.complete(
-        UpdatesResponse(
-            dataModel = getRequest.dataModel,
-            updates = updates,
-            dataFetchType = FetchByKey,
-            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(lastResponseVersion, viewRows),
-        )
+        getRequest.buildPointUpdates(viewRows, updates, lastResponseVersion, liveOpening = storeAction.isFlowSnapshotRead)
     )
 }
 

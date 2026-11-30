@@ -4,24 +4,41 @@ import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import maryk.core.properties.types.Key
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.change
-import maryk.core.query.pairs.with
 import maryk.core.query.filters.Equals
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
+import maryk.core.query.responses.AddResponse
+import maryk.core.query.responses.AtomicResponse
+import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialValuesUpdate
+import maryk.core.query.responses.updates.IsUpdateResponse
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.assertRecoveredHistoryRejectsErasure
 import maryk.datastore.test.seedHistoryForRecovery
@@ -31,6 +48,73 @@ import maryk.test.models.Severity
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+
+private data class RecoveryCase(
+    val history: Boolean,
+    val added: AddSuccess<UniqueModel>,
+    val softDeletedKey: Key<UniqueModel>,
+    val request: AtomicRequest,
+    val receipt: AtomicResponse,
+    val generated: AddSuccess<UniqueModel>,
+)
+
+private suspend fun openRecoveryJournal(cluster: File, consumer: String) = FoundationDBDataStore.open(
+    fdbClusterFilePath = cluster.path,
+    directoryPath = listOf("maryk", "recovery-journal"),
+    dataModelsById = mapOf(1u to LaggedSnapshotRecord),
+    clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+        enableClusterUpdateLog = true,
+        clusterUpdateLogConsumerId = consumer,
+        clusterUpdateLogShardCount = 1,
+    ),
+)
+
+private suspend fun FoundationDBDataStore.appendRecoveryItem(key: Key<LaggedSnapshotRecord>, value: String): ULong {
+    val model = LaggedSnapshotRecord
+    val append = ListChange(model.ref { items }.change(addValuesToEnd = listOf(value)))
+    return assertIs<ChangeSuccess<LaggedSnapshotRecord>>(execute(model.change(key.change(append))).statuses.single()).version
+}
+
+private suspend fun verifyRecoveryAppends(
+    reader: FoundationDBDataStore,
+    writer: FoundationDBDataStore,
+    key: Key<LaggedSnapshotRecord>,
+    before: List<String>,
+    vararg appends: String,
+): ByteArray = withTimeout(20_000) {
+    coroutineScope {
+        val model = LaggedSnapshotRecord
+        val request = model.get(key)
+        val events = Channel<IsUpdateResponse<LaggedSnapshotRecord>>(8)
+        val listener = launch { reader.executeFlow(request).collect(events::send) }
+        try {
+            var image = assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(events.receive()).values
+            assertEquals(before, image.single().values { items })
+            val log = requireNotNull(reader.clusterUpdateLog)
+            val versions = appends.map { writer.appendRecoveryItem(key, it) }
+            for (version in versions) {
+                val change = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(events.receive())
+                assertEquals(version, change.version)
+                image = processUpdateResponse(change, image)
+            }
+            assertEquals(before + appends.toList(), image.single().values { items })
+            assertEquals(reader.execute(request).values, image)
+
+            // The listener can receive a change before its consumer cursor is durable.
+            var durableCursor: ByteArray? = null
+            while (durableCursor == null) {
+                durableCursor = reader.runTransaction { tr ->
+                    log.readCursorKey(tr, 0, 1u)?.takeIf { log.tailOnce(tr, 0, 1u, it, limit = 1).lastKey == null }
+                }
+                if (durableCursor == null) delay(10)
+            }
+            durableCursor
+        } finally {
+            listener.cancelAndJoin()
+            events.cancel()
+        }
+    }
+}
 
 /** Explicit operator drill, outside jvmTest: never connects to the configured application/test cluster. */
 fun main() = runBlocking {
@@ -111,9 +195,16 @@ fun main() = runBlocking {
                 val added = assertIs<AddSuccess<UniqueModel>>(store.execute(UniqueModel.add(
                     UniqueModel.create { email with "before@example.org" }
                 )).statuses.single())
-                assertIs<ChangeSuccess<UniqueModel>>(store.execute(UniqueModel.change(
-                    added.key.change(Change(UniqueModel.email.ref() with "after@example.org"))
-                )).statuses.single())
+                val request = AtomicRequest(
+                    "physical-recovery-$history",
+                    UniqueModel.change(added.key.change(Change(UniqueModel.email.ref() with "after@example.org"))),
+                    UniqueModel.add(UniqueModel.create { email with "receipt@example.org" }),
+                )
+                val receipt = store.executeAtomic(request)
+                assertEquals(AtomicStatus.Committed, receipt.status)
+                val generated = assertIs<AddSuccess<UniqueModel>>(
+                    assertIs<AddResponse<UniqueModel>>(receipt.responses[1]).statuses.single()
+                )
                 val deleted = assertIs<AddSuccess<UniqueModel>>(store.execute(UniqueModel.add(
                     UniqueModel.create { email with "deleted@example.org" }
                 )).statuses.single())
@@ -124,7 +215,7 @@ fun main() = runBlocking {
                 assertIs<DeleteSuccess<UniqueModel>>(store.execute(
                     UniqueModel.delete(purged.key, hardDelete = true)
                 ).statuses.single())
-                Triple(history, added, deleted.key)
+                RecoveryCase(history, added, deleted.key, request, receipt, generated)
             } finally {
                 store.close()
             }
@@ -138,6 +229,25 @@ fun main() = runBlocking {
         } finally {
             legacy.close()
         }
+        val journalWriter = openRecoveryJournal(source, "writer")
+        val (journalKey, savedCursor) = try {
+            val model = LaggedSnapshotRecord
+            val added = assertIs<AddSuccess<LaggedSnapshotRecord>>(journalWriter.execute(model.add(model.create {
+                enabled with "yes"
+                rank with "stable"
+                items with listOf("initial")
+            })).statuses.single())
+            val reader = openRecoveryJournal(source, "reader")
+            val cursor = try {
+                verifyRecoveryAppends(reader, journalWriter, added.key, listOf("initial"), "before backup")
+            } finally {
+                reader.close()
+            }
+            journalWriter.appendRecoveryItem(added.key, "covered by opening snapshot")
+            added.key to cursor
+        } finally {
+            journalWriter.close()
+        }
         val expected = userRows(source)
         check(expected.isNotEmpty())
         val backupBase = File(workspace, "backups").apply { mkdirs() }.toPath().toUri().toString()
@@ -149,7 +259,7 @@ fun main() = runBlocking {
         val live = open(source, false)
         try {
             assertIs<DeleteSuccess<UniqueModel>>(live.execute(
-                UniqueModel.delete(checks.first().second.key, hardDelete = true)
+                UniqueModel.delete(checks.first().added.key, hardDelete = true)
             ).statuses.single())
         } finally {
             live.close()
@@ -157,7 +267,27 @@ fun main() = runBlocking {
         check(userRows(source) != expected)
         command("fdbrestore", "start", "--dest-cluster-file", target.path, "-r", container, "-w")
         assertEquals(expected, userRows(target), "Restored user keyspace differs, including directory metadata")
-        for ((history, added, deletedKey) in checks) {
+        val restoredReader = openRecoveryJournal(target, "reader")
+        try {
+            val log = requireNotNull(restoredReader.clusterUpdateLog)
+            val recoveredCursor = restoredReader.runTransaction { log.readCursorKey(it, 0, 1u) }
+            check(recoveredCursor != null && savedCursor.contentEquals(recoveredCursor)) {
+                "The durable consumer cursor changed during backup and recovery"
+            }
+            val restoredWriter = openRecoveryJournal(target, "writer")
+            try {
+                verifyRecoveryAppends(
+                    restoredReader, restoredWriter, journalKey,
+                    listOf("initial", "before backup", "covered by opening snapshot"),
+                    "after recovery", "barrier",
+                )
+            } finally {
+                restoredWriter.close()
+            }
+        } finally {
+            restoredReader.close()
+        }
+        for ((history, added, deletedKey, request, receipt, generated) in checks) {
             val restored = open(target, history)
             try {
                 val current = restored.execute(UniqueModel.get(added.key)).values.single()
@@ -168,6 +298,13 @@ fun main() = runBlocking {
                 )).values.single().values { message })
                 assertEquals(0, restored.execute(UniqueModel.get(deletedKey)).values.size)
                 assertEquals(1, restored.execute(UniqueModel.get(deletedKey, filterSoftDeleted = false)).values.size)
+                assertEquals(receipt, restored.executeAtomic(request), "Retry after recovery must return the original receipt")
+                val recoveredAddition = restored.execute(UniqueModel.scan(
+                    where = Equals(UniqueModel.email.ref() with "receipt@example.org")
+                )).values.single()
+                assertEquals(generated.key, recoveredAddition.key)
+                assertEquals(generated.version, recoveredAddition.firstVersion)
+                assertEquals(generated.version, recoveredAddition.lastVersion)
                 if (history) {
                     assertEquals("before@example.org", restored.execute(UniqueModel.get(
                         added.key, toVersion = added.version
@@ -195,7 +332,7 @@ fun main() = runBlocking {
         } finally {
             restoredLegacy.close()
         }
-        println("PASS: exact user-keyspace recovery; Maryk reopen, current/history reads, soft deletes, unique claims, new writes and legacy history cursor erasure detection.")
+        println("PASS: exact keyspace, current/history reads, uniqueness, generated-key receipts, live journal resume and history cursor erasure detection.")
     } finally {
         children.asReversed().forEach { process ->
             if (process.isAlive) {

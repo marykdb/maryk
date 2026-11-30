@@ -27,6 +27,7 @@ import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.indexeddb.createTableRowKey
 import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.encodeStorageValue
+import maryk.datastore.indexeddb.getPair
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UniqueException
@@ -71,8 +72,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
         try {
             byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
                 val key = request.keysForObjects?.getOrNull(index) ?: request.dataModel.key(values)
-                val currentMeta = byteStore.get(keyStoreName, key.bytes)?.let(::decodeRecordMeta)
-                val tombstoneVersion = byteStore.get("hd:$modelId", key.bytes)?.readTombstoneVersion()
+                val (record, tombstone) = byteStore.getPair(keyStoreName, key.bytes, "hd:$modelId", key.bytes)
+                val currentMeta = record?.let(::decodeRecordMeta)
+                val tombstoneVersion = tombstone?.readTombstoneVersion()
                 checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, key.bytes) }) {
                     statuses += ServerFail(it)
                     return@transaction
@@ -183,6 +185,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                 )
                 if (keepUpdateHistoryIndex && changePayload != null) {
                     operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), changePayload)
+                    if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                 }
 
                 val update = Update.Addition(request.dataModel, key, version.timestamp, values, isDeleted, firstVersion)

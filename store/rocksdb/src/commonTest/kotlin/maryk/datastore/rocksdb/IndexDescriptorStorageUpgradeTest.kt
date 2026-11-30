@@ -6,11 +6,15 @@ import maryk.datastore.test.MissingUniqueIndexRecord
 import maryk.datastore.test.assertUniqueScanRecoversMissingEntry
 import maryk.datastore.test.legacyFloatBytes
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
+import maryk.core.models.key
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.AlreadyExists
+import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.get
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
@@ -56,6 +60,7 @@ import maryk.datastore.test.RestoreTargetEvidence.HistoryOnly
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.extensions.compare.nextByteInSameLength
 import maryk.datastore.test.assertSecondaryIndexMigration
+import maryk.datastore.test.assertIndexBackfillAcrossSchemaChanges
 import maryk.datastore.test.assertInterruptedIndexRemoval
 import maryk.datastore.test.assertSecondaryIndexAddedWithoutHistoryMode
 import maryk.datastore.test.assertRetiredIndexRowsAreRemoved
@@ -68,9 +73,13 @@ import maryk.rocksdb.Options
 import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.openRocksDB
 import kotlin.test.assertEquals
+import kotlin.test.assertContentEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import maryk.test.models.AnyValueSetIndexModel
+import maryk.test.models.SimpleMarykModel
 
 private object DescriptorUpgradeLeaf : DataModel<DescriptorUpgradeLeaf>() {
     val n by number(1u, type = SInt32)
@@ -87,6 +96,57 @@ private fun ByteArray.replacePrefix(current: ByteArray, released: ByteArray): By
     if (size >= current.size && current.indices.all { this[it] == current[it] }) released + copyOfRange(current.size, size) else this
 
 class IndexDescriptorStorageUpgradeTest {
+    @Test
+    fun batchAddRejectsOrphanedPrimaryRowsAndSeesItsPreviousCommits() = runTest {
+        val directory = createTestDBFolder("batch-add-record-directory")
+        val model = SimpleMarykModel
+        val (first, currentOrphan, historicOrphan, last) = (1..4).map { id ->
+            model.key(ByteArray(model.Meta.keyByteSize) { id.toByte() })
+        }
+        val qualifier = model.value.ref().toStorageByteArray()
+        val store = RocksDBDataStore.open(relativePath = directory, dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        try {
+            val seeded = store.execute(model.add(
+                currentOrphan to model.create { value with "ha-current" },
+                historicOrphan to model.create { value with "ha-historic" },
+            )).statuses
+            val historicalVersion = assertIs<AddSuccess<SimpleMarykModel>>(seeded[1]).version
+            assertIs<AddSuccess<SimpleMarykModel>>(seeded[0])
+            val families = assertIs<HistoricTableColumnFamilies>(store.getColumnFamilies(1u))
+            val currentKey = currentOrphan.bytes + qualifier
+            val historicKey = historicOrphan.bytes + qualifier + historicalVersion.toReversedVersionBytes()
+            val savedCurrent = assertNotNull(store.db.get(families.table, currentKey))
+            val savedHistory = assertNotNull(store.db.get(families.historic.table, historicKey))
+            Transaction(store).use {
+                it.delete(families.keys, currentOrphan.bytes)
+                it.delete(families.keys, historicOrphan.bytes)
+                it.deletePrefix(families.table, historicOrphan.bytes)
+                it.commit()
+            }
+
+            val result = store.execute(model.add(
+                first to model.create { value with "ha-first" },
+                currentOrphan to model.create { value with "ha-overwrite" },
+                historicOrphan to model.create { value with "ha-overwrite" },
+                first to model.create { value with "ha-duplicate" },
+                last to model.create { value with "ha-last" },
+            )).statuses
+            assertIs<AddSuccess<SimpleMarykModel>>(result[0])
+            assertIs<ServerFail<SimpleMarykModel>>(result[1])
+            assertIs<ServerFail<SimpleMarykModel>>(result[2])
+            assertIs<AlreadyExists<SimpleMarykModel>>(result[3])
+            assertIs<AddSuccess<SimpleMarykModel>>(result[4])
+            assertEquals(listOf("ha-first", "ha-last"), store.execute(model.get(first, last)).values.map { it.values { value } })
+            assertNull(store.db.get(families.keys, currentOrphan.bytes))
+            assertNull(store.db.get(families.keys, historicOrphan.bytes))
+            assertContentEquals(savedCurrent, store.db.get(families.table, currentKey))
+            assertContentEquals(savedHistory, store.db.get(families.historic.table, historicKey))
+        } finally {
+            store.close()
+            deleteFolder(directory)
+        }
+    }
+
     @Test
     fun repairsSetMembersLeftInTheIndexAfterReplacement() = runTest {
         val model = AnyValueSetIndexModel
@@ -571,6 +631,23 @@ class IndexDescriptorStorageUpgradeTest {
             }
         } finally {
             deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun backfillsIndexesAcrossCompatibleSchemaChanges() = runTest {
+        val folders = mutableMapOf<String, String>()
+        try {
+            assertIndexBackfillAcrossSchemaChanges { scope, model, handler ->
+                RocksDBDataStore.open(
+                    relativePath = folders.getOrPut(scope) { createTestDBFolder("schema-index-backfill-$scope") },
+                    dataModelsById = mapOf(1u to model),
+                    keepAllVersions = true,
+                    versionUpdateHandler = handler?.let { update -> { store, _, _ -> update(store) } },
+                )
+            }
+        } finally {
+            folders.values.forEach(::deleteFolder)
         }
     }
 

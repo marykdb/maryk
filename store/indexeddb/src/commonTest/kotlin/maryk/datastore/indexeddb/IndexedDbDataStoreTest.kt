@@ -44,7 +44,9 @@ import maryk.core.models.migration.MigrationRetryPolicy
 import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.MigrationStateStatus
 import maryk.core.properties.definitions.fixedBytes
+import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
+import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Version
@@ -173,6 +175,10 @@ class IndexedDbDataStoreTest {
     @Test
     fun historicIndexedScanUsesOneCommitAcrossSnapshotReads() = runTest {
         installIndexedDbForTests()
+        for (fixedWidth in listOf(false, true)) assertHistoricIndexCommitBoundary(fixedWidth)
+    }
+
+    private suspend fun assertHistoricIndexCommitBoundary(fixedWidth: Boolean) {
         val model = CrossRevisionIndexedRecord
         val databaseName = "maryk-index-batch-revision-${Random.nextInt()}"
         val models = mapOf(1u to model)
@@ -194,6 +200,7 @@ class IndexedDbDataStoreTest {
             val records = (0..2).map { index -> model.create {
                 id with Bytes(ByteArray(16) { index.toByte() })
                 rank with "rank $index"
+                fixedRank with index
                 secret with "before"
             } }
             val added = writer.execute(model.add(*records.toTypedArray())).statuses.map {
@@ -205,7 +212,8 @@ class IndexedDbDataStoreTest {
                 transaction.execute(model.delete(*changedKeys.toTypedArray(), hardDelete = true))
                 assertEquals(TransactionStatus.Committed, transaction.commit().status)
             }
-            val response = reader.execute(model.scan(order = model.rank.ref().ascending(), toVersion = added.maxOf { it.version }))
+            val order = if (fixedWidth) model.fixedRank.ref().ascending() else model.rank.ref().ascending()
+            val response = reader.execute(model.scan(order = order, toVersion = added.maxOf { it.version }, limit = 2u))
             assertNull(afterFirstRead, "The test writer must commit while the scan is reading")
             assertIs<FetchByIndexScan>(response.dataFetchType)
             assertEquals(listOf(added[1].key), response.values.map { it.key })
@@ -1633,6 +1641,7 @@ class IndexedDbDataStoreTest {
             runTestCase(DataStoreChangeComplexTest(dataStore), "executeChangeDeleteMapTypedSubValueRequest")
             runTestCase(DataStoreChangeComplexTest(dataStore), "executeChangeChangeValueRequest")
             runTestCase(DataStoreChangeComplexTest(dataStore), "executeChangeInsertValueRequest")
+            runTestCase(DataStoreChangeComplexTest(dataStore), "checksUseActiveSimpleType")
             runTestCase(DataStoreChangeValidationTest(dataStore), "executeChangeChangeWithValidationExceptionRequest")
             runTestCase(DataStoreChangeValidationTest(dataStore), "executeChangeListWithTooManyItemsValidationExceptionRequest")
             runTestCase(DataStoreChangeValidationTest(dataStore), "executeChangeSetWithMaxSizeValidationExceptionRequest")
@@ -3222,6 +3231,43 @@ class IndexedDbDataStoreTest {
     }
 
     @Test
+    fun tableScanFillsBothDirectionsAfterAnOpeningBatchOfSoftDeletes() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            databaseName = "maryk-indexeddb-table-limit-${Random.nextInt()}",
+            dataModelsById = dataModelsForTests,
+        )
+        try {
+            val keys = List(8) { index ->
+                Person.key(ByteArray(Person.Meta.keyByteSize).also { it[it.lastIndex] = index.toByte() })
+            }
+            val rows = keys.mapIndexed { index, key ->
+                key to Person.create { firstName with "Row-$index"; surname with "Paged" }
+            }
+            store.execute(Person.add(*rows.toTypedArray())).statuses.forEach { assertStatusIs<AddSuccess<Person>>(it) }
+            store.execute(Person.delete(keys[1], keys[2], keys[5], keys[6])).statuses.forEach {
+                assertStatusIs<DeleteSuccess<Person>>(it)
+            }
+
+            val ascending = store.execute(Person.scan(startKey = keys[1], limit = 2u, allowTableScan = true))
+            assertEquals(listOf(keys[3], keys[4]), ascending.values.map { it.key })
+            assertEquals(listOf(keys[7]), store.execute(Person.scan(
+                cursor = assertNotNull(ascending.nextCursor), limit = 2u, allowTableScan = true,
+            )).values.map { it.key })
+
+            val descending = store.execute(Person.scan(
+                startKey = keys[6], order = descendingOrder, limit = 2u, allowTableScan = true,
+            ))
+            assertEquals(listOf(keys[4], keys[3]), descending.values.map { it.key })
+            assertEquals(listOf(keys[0]), store.execute(Person.scan(
+                cursor = assertNotNull(descending.nextCursor), order = descendingOrder, limit = 2u, allowTableScan = true,
+            )).values.map { it.key })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun indexedScanLimitCountsMatchedRowsAfterSoftDeleteSkips() = runTest(timeout = indexedDbLongTestTimeout) {
         installIndexedDbForTests()
 
@@ -3604,12 +3650,13 @@ private object SensitiveIndexedRecord : RootDataModel<SensitiveIndexedRecord>(
 
 private object CrossRevisionIndexedRecord : RootDataModel<CrossRevisionIndexedRecord>(
     keyDefinition = { CrossRevisionIndexedRecord.id.ref() },
-    indexes = { listOf(CrossRevisionIndexedRecord.rank.ref()) },
+    indexes = { listOf(CrossRevisionIndexedRecord.rank.ref(), CrossRevisionIndexedRecord.fixedRank.ref()) },
     minimumKeyScanByteRange = 0u,
 ) {
     val id by fixedBytes(1u, byteSize = 16, final = true)
     val rank by string(2u)
     val secret by string(3u, sensitive = true)
+    val fixedRank by number(4u, SInt32)
 }
 
 private object SensitiveUniqueRecord : RootDataModel<SensitiveUniqueRecord>(

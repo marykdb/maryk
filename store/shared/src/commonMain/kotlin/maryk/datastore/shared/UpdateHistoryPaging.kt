@@ -61,8 +61,11 @@ class UpdateHistoryPaging<DM : IsRootDataModel>(
     fun fencedResponse(updates: List<IsUpdateResponse<DM>>, readFence: Bytes): UpdatesResponse<DM> =
         buildResponse(updates, verificationId = null, readFence)
 
-    fun readFence(erasureRevision: Bytes?, filterRevision: Bytes?): Bytes {
-        val erasure = erasureRevision?.bytes ?: byteArrayOf()
+    fun readFence(erasureRevision: Bytes?, filterRevision: Bytes?): Bytes =
+        readFence(erasureRevision, filterRevision, null)
+
+    fun readFence(erasureRevision: Bytes?, filterRevision: Bytes?, replayRevision: Bytes?): Bytes {
+        val erasure = (erasureRevision?.bytes ?: byteArrayOf()) + (replayRevision?.bytes ?: byteArrayOf())
         val filter = filterRevision?.bytes ?: byteArrayOf()
         check(erasure.size <= 32 && filter.size <= 32) { "Invalid update history revision metadata" }
         val current = Bytes(byteArrayOf(erasure.size.toByte(), filter.size.toByte()) + erasure + filter)

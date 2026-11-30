@@ -277,6 +277,7 @@ private inline fun visitSnapshotRows(
         if (!row(qualifierOffset, qualifierSize, index, valueSize)) return -1
         index += valueSize
     }
+    require(index == bytes.size) { "Unexpected trailing bytes in IndexedDB snapshot" }
     return count
 }
 

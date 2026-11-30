@@ -31,9 +31,11 @@ import maryk.datastore.rocksdb.metadata.LEGACY_INDEX_KEY_FORMAT_VERSION
 import maryk.datastore.rocksdb.metadata.StoreMeta
 import maryk.datastore.rocksdb.metadata.writeStoreMetaFile
 import maryk.datastore.rocksdb.metadata.readMetaFile
+import maryk.datastore.rocksdb.metadata.readStoreMetaFile
 import maryk.datastore.rocksdb.model.RocksDBLocalMigrationLease
 import maryk.datastore.rocksdb.model.modelDefinitionKey
 import maryk.datastore.rocksdb.model.modelDependentsDefinitionKey
+import maryk.datastore.rocksdb.model.modelInitializationNameKey
 import maryk.datastore.rocksdb.model.modelMigrationStateKey
 import maryk.datastore.rocksdb.model.modelNameKey
 import maryk.datastore.rocksdb.model.modelVersionKey
@@ -146,6 +148,84 @@ class RocksDBDataStoreMigrationTest {
             assertEquals("ABCD", reopened.execute(model.get(key)).values.single().values { value })
         } finally {
             reopened.close()
+        }
+    }
+
+    @Test
+    fun interruptedInitialSeedCannotRebindTheModelUnderAnotherId() = runTest {
+        for (keepNameReservation in listOf(true, false)) {
+            val path = createTestDBFolder("interruptedModelIdReservation")
+            val model = SeedWritingModel
+            val initial = mapOf(1u to SimpleMarykModel)
+            val original = initial + (2u to model)
+            val values = model.create { value with "retained seed" }
+            val key = model.key(values)
+            try {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = initial).close()
+                assertFailsWith<IllegalStateException> {
+                    RocksDBDataStore.open(
+                        relativePath = path,
+                        dataModelsById = original,
+                        versionUpdateHandler = { store, _, _ ->
+                            assertIs<AddSuccess<*>>(store.execute(model.add(key to values)).statuses.single())
+                            if (!keepNameReservation) {
+                                store.db.delete(store.getColumnFamilies(2u).model, modelInitializationNameKey)
+                            }
+                            error("Interrupted after writing the seed")
+                        },
+                    ).close()
+                }
+                RocksDBDataStore.open(relativePath = path, dataModelsById = initial).close()
+                assertFailsWith<MigrationException> {
+                    RocksDBDataStore.open(relativePath = path, dataModelsById = initial + (3u to model)).close()
+                }
+                RocksDBDataStore.open(
+                    relativePath = path,
+                    dataModelsById = original,
+                    versionUpdateHandler = { store, _, _ ->
+                        assertEquals("retained seed", store.execute(model.get(key)).values.single().values { value })
+                    },
+                ).close()
+                val reopened = RocksDBDataStore.open(relativePath = path, dataModelsById = original)
+                try {
+                    assertEquals("retained seed", reopened.execute(model.get(key)).values.single().values { value })
+                } finally {
+                    reopened.close()
+                }
+            } finally {
+                deleteFolder(path)
+            }
+        }
+    }
+
+    @Test
+    fun publishedSchemaProtectsItsIdWhenTheSidecarLags() = runTest {
+        val path = createTestDBFolder("publishedModelIdReservation")
+        val model = SeedWritingModel
+        val initial = mapOf(1u to SimpleMarykModel)
+        val original = initial + (2u to model)
+        val values = model.create { value with "published seed" }
+        val key = model.key(values)
+        try {
+            val store = RocksDBDataStore.open(relativePath = path, dataModelsById = original)
+            try {
+                assertIs<AddSuccess<*>>(store.execute(model.add(key to values)).statuses.single())
+            } finally {
+                store.close()
+            }
+            val meta = readStoreMetaFile(path)
+            writeStoreMetaFile(path, meta.copy(models = meta.models - 2u))
+            assertFailsWith<StorageException> {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = initial + (3u to model)).close()
+            }
+            val reopened = RocksDBDataStore.open(relativePath = path, dataModelsById = original)
+            try {
+                assertEquals("published seed", reopened.execute(model.get(key)).values.single().values { value })
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            deleteFolder(path)
         }
     }
 
@@ -1190,6 +1270,7 @@ class RocksDBDataStoreMigrationTest {
         val baseStarted = CompletableDeferred<Unit>()
         val releaseBase = CompletableDeferred<Unit>()
         val dependentStarted = CompletableDeferred<Unit>()
+        val releaseDependent = CompletableDeferred<Unit>()
         val dataStore = RocksDBDataStore.open(
             keepAllVersions = true,
             relativePath = path,
@@ -1206,7 +1287,10 @@ class RocksDBDataStoreMigrationTest {
                             baseStarted.complete(Unit)
                             releaseBase.await()
                         }
-                        "Phase6OrderDependent" -> dependentStarted.complete(Unit)
+                        "Phase6OrderDependent" -> {
+                            dependentStarted.complete(Unit)
+                            releaseDependent.await()
+                        }
                     }
                     MigrationOutcome.Success
                 },
@@ -1230,12 +1314,16 @@ class RocksDBDataStoreMigrationTest {
             withContext(Dispatchers.Default.limitedParallelism(1)) {
                 withTimeout(5_000.milliseconds) {
                     dataStore.awaitMigration(2u)
+                    dependentStarted.await()
+                    assertFailsWith<RequestException> { dataStore.execute(Phase6OrderDependentV2.scan()) }
+                    releaseDependent.complete(Unit)
                     dataStore.awaitMigration(1u)
                 }
             }
             assertTrue(dependentStarted.isCompleted)
         } finally {
             releaseBase.complete(Unit)
+            releaseDependent.complete(Unit)
             dataStore.close()
             deleteFolder(path)
         }

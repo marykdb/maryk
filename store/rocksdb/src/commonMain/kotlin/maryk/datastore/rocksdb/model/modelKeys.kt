@@ -15,6 +15,7 @@ internal val modelStorageFormatKey = "maryk.storage/source-schema-format".encode
 
 internal val modelMigrationTargetKey = "maryk.migration/target-schema".encodeToByteArray()
 internal val modelInitializationSchemaKey = "maryk.migration/initial-schema".encodeToByteArray()
+internal val modelInitializationNameKey = "maryk.migration/initial-name".encodeToByteArray()
 internal val modelIndexTransitionKey = "maryk.migration/index-transition".encodeToByteArray()
 internal val modelSecondaryIndexCoverageKey = "maryk.storage/secondary-index-coverage".encodeToByteArray()
 internal val modelPendingHistoryDeletePrefix = "maryk.history/pending-hard-deletes/".encodeToByteArray()

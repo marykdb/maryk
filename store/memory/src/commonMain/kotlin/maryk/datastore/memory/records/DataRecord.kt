@@ -39,6 +39,7 @@ import maryk.datastore.memory.processors.changers.getValueAtIndex
 import maryk.datastore.memory.processors.objectSoftDeleteQualifier
 import maryk.datastore.memory.processors.recordToValueWithMeta
 import maryk.datastore.shared.helpers.readFuzzyValue
+import maryk.datastore.shared.helpers.readStoredSimpleTypeValue
 import maryk.datastore.shared.hasActiveStoredType
 import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.requiresStoredStructure
@@ -90,6 +91,10 @@ internal data class DataRecord<DM : IsRootDataModel>(
         if (propertyReference is SetReference<*, *>) {
             @Suppress("UNCHECKED_CAST")
             return readSetValue(propertyReference as SetReference<Any, IsPropertyContext>?) as T?
+        }
+        if (dataModel != null && requiresStoredReferenceStructure(propertyReference)) {
+            @Suppress("UNCHECKED_CAST")
+            return readStructure(dataModel, propertyReference, null) as T?
         }
         return getValue<T>(this.values, propertyReference.toStorageByteArray())?.value
     }
@@ -371,15 +376,10 @@ internal data class DataRecord<DM : IsRootDataModel>(
     /** Get value by [reference] */
     operator fun <T : Any> get(orgReference: AnyPropertyReference?, reference: ByteArray, toVersion: HLC? = null): T? =
         getValue<Any>(this.values, reference, toVersion)?.value?.let {
-            @Suppress("UNCHECKED_CAST")
             if (orgReference is SimpleTypedValueReference<*, *, *>) {
-                val typedValue = it as TypedValue<*, *>
-                if (it.type == orgReference.type) {
-                    typedValue.value as T
-                } else {
-                    null
-                }
+                readStoredSimpleTypeValue(orgReference, it)
             } else {
+                @Suppress("UNCHECKED_CAST")
                 it as T
             }
         }

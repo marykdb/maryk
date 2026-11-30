@@ -93,16 +93,21 @@ suspend fun IsDataStore.captureSnapshotVersion(): ULong {
     if (!keepAllVersions) {
         throw RequestException("Point-in-time snapshots require keepAllVersions")
     }
-    val provider = this as? SnapshotVersionProvider
-        ?: throw RequestException(
+    if (!supportsSnapshotVersion) {
+        throw RequestException(
             "Data store does not provide an authoritative snapshot version; " +
                 "pass an explicit cluster-authoritative snapshotVersion"
         )
-    return provider.captureSnapshotVersion()
+    }
+    return (this as SnapshotVersionProvider).captureSnapshotVersion()
 }
 
 /**
  * Streams a versioned, point-in-time logical backup.
+ *
+ * [snapshotVersion] is exclusive. To include a particular revision, pass a
+ * boundary strictly after that revision. With no explicit boundary, the store
+ * captures one before reading the data.
  *
  * The format is additive and versioned. Records are emitted in bounded chunks and
  * scans resume through opaque cursors.
@@ -120,6 +125,8 @@ suspend fun IsDataStore.backup(
 
 /**
  * Streams a versioned, point-in-time logical backup with a bound for one record's history.
+ *
+ * [snapshotVersion] is exclusive, as in the three-argument overload.
  *
  * A record exceeding [maxHistoryVersionsPerRecord] stops the incomplete backup before it can
  * silently omit older versions.
@@ -292,6 +299,8 @@ suspend fun IsDataStore.restore(
 
     val codec = RestoreCodec(dataModelsById.values.associateBy { it.Meta.name })
     val staged = StagedBackupReader(codec, options)
+    val uniqueMergeModels = if (requireEmpty) emptySet() else models.values.filterTo(mutableSetOf()) { it.mayContainUniqueValues() }
+    val uniqueOwnership = if (uniqueMergeModels.isEmpty()) null else HistoryMergeUniqueOwnership()
     val creationVerifier = (restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)
         ?.takeIf { requireEmpty && it.supportsRestoreTargetCreation }
     var restored = 0uL
@@ -309,7 +318,9 @@ suspend fun IsDataStore.restore(
         }
         restored += stagedCount.toULong()
         if (!requireEmpty) {
-            verifyHistoryMergeLifetimes(model, staged.snapshotLastChunk(chunk.modelName, stagedCount))
+            verifyHistoryMergeLifetimes(
+                model, staged.snapshotLastChunk(chunk.modelName, stagedCount), uniqueOwnership.takeIf { model in uniqueMergeModels },
+            )
         } else if (creationVerifier != null) {
             val stagedChunk = staged.snapshotLastChunk(chunk.modelName, stagedCount)
             for (batch in stagedChunk.records.chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
@@ -318,6 +329,7 @@ suspend fun IsDataStore.restore(
         }
     }
     currentCoroutineContext().ensureActive()
+    uniqueOwnership?.verify(this)
     val groups = staged.orderedEvents().groupBy { it.version }.values.map { events ->
         currentCoroutineContext().ensureActive()
         val byModel = events.groupBy { it.modelName }
@@ -333,19 +345,6 @@ suspend fun IsDataStore.restore(
             }
             UpdateResponse(model, InitialChangesUpdate(manifest.snapshotVersion, changes))
         }
-        var upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
-            byModel.entries.sumOf { (name, records) -> codec.replayByteUpperBound(name, records) }
-        }
-        val records = events.size.toUInt()
-        val capabilities = requireNotNull(target.restoreCapabilities)
-        val byteLimit = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong())
-        if (upperBound > byteLimit) {
-            upperBound = updates.sumOf { update ->
-                val size = codec.replaySize(update.dataModel.Meta.name, manifest.snapshotVersion, (update.update as InitialChangesUpdate).changes)
-                if (size < 0) throw RequestException("Serialized restore group size exceeds the supported range")
-                size.toLong()
-            }
-        }
         val allocations = byModel.mapNotNull { (name, modelEvents) ->
             val allocatedRecords = modelEvents.mapNotNull { event -> event.allocations?.let { event.record.key to it } }.toMap()
             if (allocatedRecords.isEmpty()) null else models.getValue(name) to allocatedRecords
@@ -353,7 +352,20 @@ suspend fun IsDataStore.restore(
         val allocationBytes = allocations.values.sumOf { records ->
             records.entries.sumOf { (key, allocation) -> historyRestoreAllocationBytes(key, allocation) }
         }
-        if (records > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS) || upperBound + allocationBytes > byteLimit) {
+        var upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
+            byModel.entries.sumOf { (name, records) -> codec.replayByteUpperBound(name, records) }
+        }
+        val records = events.size.toUInt()
+        val capabilities = requireNotNull(target.restoreCapabilities)
+        val updateByteLimit = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong()) - allocationBytes
+        if (upperBound > updateByteLimit) {
+            upperBound = updates.sumOf { update ->
+                val size = codec.replaySize(update.dataModel.Meta.name, manifest.snapshotVersion, (update.update as InitialChangesUpdate).changes)
+                if (size < 0) throw RequestException("Serialized restore group size exceeds the supported range")
+                size.toLong()
+            }
+        }
+        if (records > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS) || upperBound > updateByteLimit) {
             throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
         }
         Triple(updates, upperBound, allocations)
@@ -369,28 +381,35 @@ suspend fun IsDataStore.restore(
 }
 
 /** A stale archive is harmless, but a newer revision can only update its own record lifetime. */
-private suspend fun IsDataStore.verifyHistoryMergeLifetimes(model: IsRootDataModel, chunk: DataStoreBackupChunk) {
+private suspend fun IsDataStore.verifyHistoryMergeLifetimes(
+    model: IsRootDataModel,
+    chunk: DataStoreBackupChunk,
+    uniqueOwnership: HistoryMergeUniqueOwnership?,
+) {
     val identitiesOnly = model.graph { emptyList() }
     val absenceVerifier = restoreTargetAbsenceVerifier
     for (batch in chunk.records.chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
         val sourceByKey = batch.associateBy { it.key }
         val existing = execute(model.get(
             *sourceByKey.keys.toTypedArray(), select = identitiesOnly, filterSoftDeleted = false,
-        ))
-        if (absenceVerifier != null && existing.values.size != sourceByKey.size) {
+        )).values.associateBy { it.key }
+        if (absenceVerifier != null && existing.size != sourceByKey.size) {
             if (!absenceVerifier.supportsRestoreTargetAbsence) {
                 throw RequestException("Restore target cannot verify missing records before a history merge")
             }
-            val found = existing.values.mapTo(HashSet()) { it.key }
-            val absent = sourceByKey.keys.filterNot(found::contains)
+            val absent = sourceByKey.keys.filterNot(existing::containsKey)
             if (absenceVerifier is RestoreTargetCreationVerifier && absenceVerifier.supportsRestoreTargetCreation) {
                 absenceVerifier.verifyRestoreTargetCreation(model, absent.associateWith { sourceByKey.getValue(it).changes.first().version })
             } else {
                 absenceVerifier.verifyRestoreTargetAbsence(model, absent)
             }
         }
-        for (record in existing.values) {
-            val archived = sourceByKey.getValue(record.key)
+        for (archived in batch) {
+            val record = existing[archived.key]
+            if (record == null) {
+                uniqueOwnership?.include(model, archived, null)
+                continue
+            }
             val allocations = chunk.allocations[record.key].orEmpty()
             val lastVersion = maxOf(archived.changes.last().version, allocations.keys.maxOrNull() ?: 0uL)
             val archivedCreationVersion = archived.changes.first().version
@@ -407,6 +426,7 @@ private suspend fun IsDataStore.verifyHistoryMergeLifetimes(model: IsRootDataMod
             val head = execute(model.get(record.key, filterSoftDeleted = false)).values.singleOrNull()
             if (head == null || head.key != record.key || head.firstVersion != record.firstVersion) lifetimeConflict()
             verifyOverlappingHistory(model, archived, allocations, head)
+            uniqueOwnership?.include(model, archived, head)
         }
     }
 }

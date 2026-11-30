@@ -1,6 +1,11 @@
 package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.properties.types.Key
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.atomicRequest
+import maryk.core.query.requests.get
+import maryk.core.query.responses.AtomicStatus
 import maryk.datastore.test.dataModelsForTests
 import maryk.datastore.test.runTransactionDataStoreTests
 import maryk.datastore.test.runAtomicDataStoreTests
@@ -14,7 +19,13 @@ import maryk.datastore.test.testAtomicCompetingStores
 import maryk.datastore.shared.supportsAtomicRequests
 import kotlin.test.assertTrue
 import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.random.Random
+import maryk.test.models.Person
+import maryk.test.models.SimpleMarykModel
 
 class AtomicRequestTest {
     @Test
@@ -54,4 +65,59 @@ class AtomicRequestTest {
         try { runTransactionDataStoreTests(store) } finally { store.close() }
     }
 
+    @Test
+    fun failedReceiptQueueRollsBackTheNativeBatchUnderTheWriteLease() = runTest {
+        installIndexedDbForTests()
+        withoutWebLocks {
+            val database = "maryk-atomic-queue-failure-${Random.nextInt()}"
+            val writer = IndexedDbDataStore.open(database, dataModelsForTests)
+            try {
+                val observer = IndexedDbDataStore.open(database, dataModelsForTests)
+                try {
+                    val row = SimpleMarykModel.create { value with "haha-atomic-queue-failure" }
+                    val person = Person.create { firstName with "Queue"; surname with "Failure" }
+                    lateinit var key: Key<SimpleMarykModel>
+                    lateinit var personKey: Key<Person>
+                    val request = atomicRequest(database) {
+                        key = add(SimpleMarykModel, row)
+                        personKey = add(Person, person)
+                    }
+                    val receiptKey = "maryk.transaction/${request.changeSetId}".encodeToByteArray()
+                    val before = observer.byteStore.scan(CommitJournalStoreName)
+                    val failure = "Injected native receipt queue failure"
+                    val restore = installReceiptQueueFailureForTests(database, failure) ?: return@withoutWebLocks
+                    val failureInjected: Boolean
+                    val failed = try {
+                        writer.executeAtomic(request)
+                    } finally {
+                        failureInjected = restore()
+                    }
+                    assertTrue(failureInjected, "The native receipt write must be reached")
+                    assertEquals(AtomicStatus.OutcomeUnknown, failed.status)
+                    assertContains(assertNotNull(failed.message), failure)
+                    assertTrue(observer.execute(SimpleMarykModel.get(key)).values.isEmpty())
+                    assertTrue(observer.execute(Person.get(personKey)).values.isEmpty())
+                    assertNull(observer.byteStore.get("meta", receiptKey))
+                    val after = observer.byteStore.scan(CommitJournalStoreName)
+                    assertEquals(before.size, after.size)
+                    before.zip(after).forEach { (original, observed) ->
+                        assertContentEquals(original.first, observed.first)
+                        assertContentEquals(original.second, observed.second)
+                    }
+
+                    val committed = observer.executeAtomic(request)
+                    assertEquals(AtomicStatus.Committed, committed.status)
+                    val receipt = assertNotNull(observer.byteStore.get("meta", receiptKey))
+                    assertEquals(committed, writer.executeAtomic(request))
+                    assertContentEquals(receipt, observer.byteStore.get("meta", receiptKey))
+                    assertEquals(row, observer.execute(SimpleMarykModel.get(key)).values.single().values)
+                    assertEquals(person, observer.execute(Person.get(personKey)).values.single().values)
+                } finally {
+                    observer.close()
+                }
+            } finally {
+                writer.close()
+            }
+        }
+    }
 }

@@ -62,6 +62,8 @@ import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.delete
 import maryk.core.query.responses.IsResponse
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.test.assertAggregatesOnlyActiveSimpleType
+import maryk.datastore.test.assertChecksUseActiveSimpleType
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.types.invoke
@@ -75,6 +77,7 @@ import maryk.core.query.requests.Requests
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.UpdatesResponse
@@ -88,12 +91,75 @@ import maryk.core.properties.references.dsl.ref
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.AuthFail
 import maryk.datastore.memory.InMemoryDataStore
+import maryk.datastore.shared.updates.UpdateStreamGapException
+import maryk.datastore.test.assertDecodedWildcardTracksReferencedModelChanges
+import maryk.datastore.test.assertReferencedScalarDiscriminatorUsesTheSelectedRevision
+import maryk.datastore.test.referencedWildcardModels
 import maryk.test.models.ReferencesModel
+import maryk.test.models.ComplexModel
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.time.Duration.Companion.milliseconds
 
 class RemoteDataStoreTest {
+    @Test
+    fun aggregatesOnlyActiveSimpleTypeOverHttp() = withRetainedComplexStore(::assertAggregatesOnlyActiveSimpleType)
+
+    @Test
+    fun checksUseActiveSimpleTypeOverHttp() = withRetainedComplexStore(::assertChecksUseActiveSimpleType)
+
+    private fun withRetainedComplexStore(block: suspend (RemoteDataStore) -> Unit) = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ComplexModel), keepAllVersions = true)
+        try {
+            val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+                remoteStoreModule(store)
+            }.start(wait = false)
+            try {
+                val port = engine.engine.resolvedConnectors().single().port
+                val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+                try {
+                    block(remote)
+                } finally {
+                    remote.close()
+                }
+            } finally {
+                engine.stop(500, 500)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun decodedWildcardTracksReferencedModelChangesOverHttp() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = referencedWildcardModels)
+        try {
+            val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+                remoteStoreModule(store)
+            }.start(wait = false)
+            try {
+                val port = engine.engine.resolvedConnectors().single().port
+                val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+                try { assertDecodedWildcardTracksReferencedModelChanges(remote) } finally { remote.close() }
+            } finally { engine.stop(500, 500) }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun referencedScalarDiscriminatorUsesTheSelectedRevisionOverHttp() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = referencedWildcardModels, keepAllVersions = true)
+        try {
+            val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+                remoteStoreModule(store)
+            }.start(wait = false)
+            try {
+                val port = engine.engine.resolvedConnectors().single().port
+                val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+                try { assertReferencedScalarDiscriminatorUsesTheSelectedRevision(remote) } finally { remote.close() }
+            } finally { engine.stop(500, 500) }
+        } finally { store.close() }
+    }
+
     @Test
     fun nonFlowResponseRejectsOversizedOpenBodyBeforeEof() = runBoundedIntegrationTest {
         val failure = rejectOpenInfoResponse(bytesToWrite = 16 * 1024 * 1024 + 1)
@@ -775,6 +841,38 @@ class RemoteDataStoreTest {
     }
 
     @Test
+    fun ordinaryScanNetworkRetryReportsGapWhenPeerCannotRebuild() = runBoundedIntegrationTest {
+        val connections = AtomicInteger()
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            // This peer sends a header-only opening and does not negotiate the ordered rebuild generation.
+            progressOnEachConnectionFlowModule(connections, keepConnectionOpenAt = 2)
+        }.start(wait = false)
+        try {
+            val port = server.engine.resolvedConnectors().single().port
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(
+                "http://127.0.0.1:$port",
+                flowRetryPolicy = RemoteFlowRetryPolicy(maxReconnectAttempts = 1u, initialDelayMillis = 0),
+            ))
+            try {
+                val openingVersions = mutableListOf<ULong>()
+                assertFailsWith<UpdateStreamGapException> {
+                    withTimeout(5_000) {
+                        remote.executeFlow(SimpleMarykModel.scanUpdates(limit = 1u)).collect { update ->
+                            openingVersions += assertIs<OrderedKeysUpdate<*>>(update).version
+                        }
+                    }
+                }
+                assertEquals(listOf(1uL), openingVersions)
+                assertEquals(2, connections.get())
+            } finally {
+                remote.close()
+            }
+        } finally {
+            server.stop(0, 1_000)
+        }
+    }
+
+    @Test
     fun executeFlowReconnectsAfterServiceUnavailable() = runBoundedIntegrationTest {
         val connections = AtomicInteger()
         val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
@@ -1367,8 +1465,10 @@ class RemoteDataStoreTest {
     @Test
     fun remoteExecuteBatchReturnsEveryResponseInOrder() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            remoteStoreModule(store)
+        }.start(wait = false)
+        val port = engine.engine.resolvedConnectors().single().port
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {

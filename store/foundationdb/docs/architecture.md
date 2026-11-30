@@ -63,12 +63,15 @@ Subspaces (under the configured store root):
 - `__updates__/v1/log`: append-only log entries written in the same transaction as the table mutation.
   - Current keys order by commit: `(shard, modelId, versionstamp, hlc_be_8, keyBytes, originIdBytes)`. Retained legacy keys use `(shard, modelId, hlc_be_8, keyBytes, originIdBytes, versionstamp)`.
   - Value contains `(originId, modelId, type, version, keyBytes, payload)` where payload is values (Add), changes (Change), or hardDelete flag (Delete).
-  - Readers validate the complete six-field stored identity and require its model, event HLC, record key and origin to match the decoded payload in both formats. Malformed or mismatched entries are skipped while the physical cursor advances; stored rows remain untouched. Chunked payloads use the same check after reconstruction. Commit versions come from the validated versionstamp, independently of the event HLC.
+  - Readers validate the six-field identities of current entries. Decoded payloads must match their stored model, event HLC, record key and origin. The same check applies to chunked payloads after reconstruction. An unreadable current entry closes listeners with a gap and leaves the cursor at the last complete batch. Commit versions come from the validated versionstamp, independently of the event HLC.
 - `__updates__/v1/consumers/<consumerId>`: per-consumer cursors, one per shard. Each node/process must use a unique `consumerId`.
 - `__updates__/v1/heads`: "wake keys" updated with versionstamped values. Tailers watch these to avoid polling the entire log when idle.
 - `__updates__/v1/hlc`: per-node HLC markers. Each writer updates `hlc/<consumerId>` (8 bytes big-endian HLC timestamp) on every append.
-- `__updates__/v1/hlc_max`: shard-local cluster HLC max markers. Each writer updates `hlc_max/<shard>` via atomic `BYTE_MAX` on every append.
-  - A background HLC syncer on every node watches heads and refreshes `max(hlc_max/*, hlc/*)` so local write versions never lag behind cluster HLC, even with zero active `executeFlow` listeners.
+- `__updates__/v1/hlc_max`: the durable store clock, shared by all models and
+  independent of the optional journal. A committed mutation updates one of 64
+  buckets with atomic `BYTE_MAX`. Each node refreshes the observed maximum in
+  the background, with journal heads as an additional wake-up signal when
+  logging is enabled.
 
 ### Sensitive Field Encryption (Optional)
 
@@ -83,7 +86,7 @@ Subspaces (under the configured store root):
 Semantics:
 
 - Delivery is at-least-once. On failure/restart (or on `consumerId` change), consumers can see duplicate updates within the retention window.
-- No strict global order across shards. Ordering is stable within a shard (HLC + versionstamp).
+- Within each shard and model, current entries follow native commit order. Interleaving across shards has no global order guarantee.
 - Retention is time-based. A background GC clears per-shard ranges older than a cutoff (retention + skew margin) using HLC order.
 
 ### TableDirectories
@@ -256,7 +259,10 @@ Ordinary Gets use one native transaction's snapshot. Scans and reusable contexts
 pin a read version, while explicit contexts and flow boundaries capture it before
 callbacks can suspend. Later native transactions reuse that version and check the
 current schema fence. Schema readiness is checked within each transaction,
-including when metadata reads overlap record preparation.
+including when metadata reads overlap record preparation. A filter that follows
+record references checks the schema of every model it can read in that same
+snapshot. The check runs per native transaction, regardless of how many rows the
+filter examines.
 
 State backup uses the datastore's durable mutation revision instead of retaining
 one native snapshot. Each page and allocation read checks that revision in a

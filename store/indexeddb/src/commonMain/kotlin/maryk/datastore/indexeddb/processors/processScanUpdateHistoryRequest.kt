@@ -16,8 +16,11 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.getBatch
+import maryk.datastore.indexeddb.getPair
 import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.scanInBatches
+import maryk.datastore.indexeddb.scanKeyPages
 import maryk.datastore.indexeddb.TransactionRevisionKey
 import maryk.datastore.shared.UpdateHistoryIndexRows
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.Excluded
@@ -27,13 +30,22 @@ import maryk.datastore.shared.UpdateHistoryPaging
 import maryk.datastore.shared.VerifiedUpdateHistoryRequest
 import maryk.datastore.shared.usesReferencedHistoryFilter
 
+internal fun updateHistoryReplayRevisionKey(modelId: UInt) = "update-history-replay:$modelId".encodeToByteArray()
+
 internal fun updateHistoryErasureRevisionKey(modelId: UInt) = "update-history-erasure:$modelId".encodeToByteArray()
 
 internal fun updateHistoryLifetimeKey(modelId: UInt, key: ByteArray): ByteArray =
     "update-history-lifetime:$modelId:".encodeToByteArray() + key
 
+internal class IndexedDbHistoryReadRevisions(
+    val erasure: ByteArray?,
+    val replay: ByteArray?,
+    val transaction: ByteArray?,
+)
+
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdateHistoryRequest(
     storeAction: ScanUpdateHistoryStoreAction<DM>,
+    openingRevisions: IndexedDbHistoryReadRevisions?,
     publishCursorProof: (suspend () -> Unit) -> Unit,
 ) {
     val verification = storeAction.request as? VerifiedUpdateHistoryRequest<DM>
@@ -45,11 +57,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
 
     val modelId = getDataModelId(request.dataModel)
     val historicTableStoreName = "ht:$modelId"
+    val changeLogStoreName = "c:$modelId"
+    val historyStoreName = "uh:$modelId"
     val select = request.select
     val readSelect = request.dataModel.requiredReadSelection(select, request.where, null)
     suspend fun matchesHistoryFilter(record: ValuesWithMetaData<DM>, version: ULong): Boolean =
         (!request.filterSoftDeleted || !record.isDeleted) &&
-            valuesMatchFilter(request.dataModel, record.values, request.where, version)
+            valuesMatchFilter(record.values, request.where, version)
     suspend fun readSnapshot(key: ByteArray, version: ULong): ValuesWithMetaData<DM>? =
         readHistoricRecordDecrypted(
             byteStore, request.dataModel, historicTableStoreName, key, version, readSelect, requireExactVersion = true,
@@ -57,7 +71,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
 
     val readIndex: UpdateHistoryIndexRows = { start, end, checkEligibility, visit ->
         byteStore.scanInBatches(
-            "uh:$modelId", startKey = start, endKey = end, includeEnd = false, targetLimit = UInt.MAX_VALUE,
+            historyStoreName, startKey = start, endKey = end, includeEnd = false, targetLimit = UInt.MAX_VALUE,
         ) { row, payload ->
             val hardDeleteMarker = payload.isHardDeleteTombstone()
             var lifetime: ByteArray? = null
@@ -79,38 +93,43 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
             true
         }
     }
-    val erasureRevision = byteStore.get("meta", updateHistoryErasureRevisionKey(modelId))?.let(::Bytes)
-    val filterRevision = if (request.usesReferencedHistoryFilter()) {
-        Bytes(byteStore.get("meta", TransactionRevisionKey) ?: byteArrayOf())
-    } else null
+    val followsReferences = request.usesReferencedHistoryFilter()
+    val revisions = openingRevisions ?: run {
+        val revisionKeys = buildList {
+            add(updateHistoryErasureRevisionKey(modelId))
+            add(updateHistoryReplayRevisionKey(modelId))
+            if (followsReferences) add(TransactionRevisionKey)
+        }
+        val values = byteStore.getBatch("meta", revisionKeys)
+        IndexedDbHistoryReadRevisions(values[0], values[1], values.getOrNull(2))
+    }
+    val erasureRevision = revisions.erasure?.let(::Bytes)
+    val replayRevision = revisions.replay?.let(::Bytes)
+    val filterRevision = if (followsReferences) Bytes(revisions.transaction ?: byteArrayOf()) else null
     val verified = if (paging.requiresIndexVerification) {
-        updateHistoryScanIntegrity.prepare(modelId, request, paging, erasureRevision, filterRevision, readIndex) {
+        updateHistoryScanIntegrity.prepare(modelId, request, paging, erasureRevision, filterRevision, replayRevision, readIndex) {
             checkUpdateHistoryIndex(modelId, repair = false, scope = it)
         }
     } else null
-    val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision) else null
+    val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision, replayRevision) else null
     val updates = mutableListOf<IsUpdateResponse<DM>>()
 
-    byteStore.scanInBatches(
-        storeName = "uh:$modelId",
-        startKey = paging.continuation?.let { createUpdateHistoryRowKey(it.version, it.key.bytes) }
-            ?: paging.toVersion?.let { (ULong.MAX_VALUE - it).toBigEndianBytes() },
-        includeStart = paging.continuation == null,
-        targetLimit = UInt.MAX_VALUE,
-    ) { rowKey, rowValue ->
-        if (!rowKey.isUpdateHistoryRowKey(request.dataModel.Meta.keyByteSize)) return@scanInBatches true
+    suspend fun processEvent(rowKey: ByteArray, prefetchedValue: ByteArray?): Boolean {
+        if (!rowKey.isUpdateHistoryRowKey(request.dataModel.Meta.keyByteSize)) return true
         val version = rowKey.readInvertedVersion()
         val toVersion = paging.toVersion
-        if (version < request.fromVersion) return@scanInBatches false
-        if (toVersion != null && version > toVersion) return@scanInBatches true
+        if (version < request.fromVersion) return false
+        if (toVersion != null && version > toVersion) return true
 
         val keyBytes = rowKey.copyOfRange(rowKey.size - request.dataModel.Meta.keyByteSize, rowKey.size)
         val key = request.dataModel.key(keyBytes)
-        if (!paging.accepts(version, key)) return@scanInBatches true
+        if (!paging.accepts(version, key)) return true
+        val rowValue = prefetchedValue ?: byteStore.get(historyStoreName, rowKey)
+            ?: throw StorageException("IndexedDB update-history event for $key disappeared at version $version")
         val hardDeleteMarker = rowValue.isHardDeleteTombstone()
         val payload = if (hardDeleteMarker) {
             // Hard delete erases the change log and snapshots of the deleted lifetime.
-            val change = byteStore.get("c:$modelId", createChangeLogRowKey(keyBytes, version))
+            val change = byteStore.get(changeLogStoreName, createChangeLogRowKey(keyBytes, version))
             if (change == null) {
                 val current = byteStore.get("k:$modelId", keyBytes)?.let(::decodeRecordMeta)
                 val historic = byteStore.readHistoricSnapshotBytes(
@@ -127,7 +146,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
                         reason = HardDelete,
                     )
                 }
-                return@scanInBatches updates.size.toUInt() < paging.scanLimit
+                return updates.size.toUInt() < paging.scanLimit
             }
             change
         } else rowValue
@@ -141,13 +160,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
                 )
             }
 
-            if (!matchesHistoryFilter(historicRecord, version)) return@scanInBatches true
+            if (!matchesHistoryFilter(historicRecord, version)) return true
 
             val selectedValues = if (readSelect === select) historicRecord.values else historicRecord.values.filterWithSelect(select)
             val changes = (listOf(ObjectCreate) + selectedValues.toChanges().toList()).mapNotNull { change ->
                 if (select == null) change else change.filterWithSelect(select)
             }
-            if (changes.isEmpty()) return@scanInBatches true
+            if (changes.isEmpty()) return true
 
             updates += AdditionUpdate(
                 key = historicRecord.key,
@@ -157,7 +176,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
                 isDeleted = historicRecord.isDeleted,
                 values = selectedValues,
             )
-            return@scanInBatches updates.size.toUInt() < paging.scanLimit
+            return updates.size.toUInt() < paging.scanLimit
         }
 
         val decoded = decodeStoredVersionedChange(
@@ -166,13 +185,37 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
             keyBytes,
             version,
         )
-        val historicRecord = readSnapshot(decoded.key.bytes, version)
+        // A predicate can exclude the event before we need its retained log.
+        val readTogether = !hardDeleteMarker && request.where == null
+        val historicSnapshot: ValuesWithMetaData<DM>?
+        val retainedChange: ByteArray?
+        if (readTogether) {
+            val snapshotRow = createHistoricSnapshotRowKey(keyBytes, version)
+            val (snapshot, retained) = byteStore.getPair(
+                historicTableStoreName, snapshotRow, changeLogStoreName, createChangeLogRowKey(keyBytes, version),
+            )
+            historicSnapshot = snapshot?.let {
+                checkSnapshotRevision(snapshotRow, it)
+                decodeHistoricRecord(request.dataModel, keyBytes, it, readSelect) { qualifier, value ->
+                    sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value)
+                }
+            }
+            retainedChange = retained
+        } else {
+            historicSnapshot = readSnapshot(keyBytes, version)
+            retainedChange = null
+        }
+        val historicRecord = historicSnapshot
             ?: throw StorageException("IndexedDB update-history event for $key is missing its snapshot at version $version")
-        if (!matchesHistoryFilter(historicRecord, version)) return@scanInBatches true
+        if (!matchesHistoryFilter(historicRecord, version)) return true
 
-        val versionedChanges = decoded.changes.firstOrNull() ?: return@scanInBatches true
+        val versionedChanges = decoded.changes.firstOrNull() ?: return true
         versionedChanges.checkCreationRevision(key, historicRecord.firstVersion)
-        val retained = if (hardDeleteMarker) null else byteStore.get("c:$modelId", createChangeLogRowKey(keyBytes, version))
+        val retained = when {
+            hardDeleteMarker -> null
+            readTogether -> retainedChange
+            else -> byteStore.get(changeLogStoreName, createChangeLogRowKey(keyBytes, version))
+        }
         if (retained == null) {
             if (historicRecord.firstVersion != version) {
                 validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload)
@@ -194,7 +237,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
                 }
             }
         }
-        if (filteredChanges.isEmpty() && (select != null || versionedChanges.changes.isNotEmpty())) return@scanInBatches true
+        if (filteredChanges.isEmpty() && (select != null || versionedChanges.changes.isNotEmpty())) return true
 
         if (filteredChanges.any { it is ObjectCreate }) {
             val selectedValues = if (readSelect === select) historicRecord.values else historicRecord.values.filterWithSelect(select)
@@ -214,13 +257,48 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
                 changes = filteredChanges,
             )
         }
-        updates.size.toUInt() < paging.scanLimit
+        return updates.size.toUInt() < paging.scanLimit
+    }
+
+    val point = request.historyKey.takeIf { verified == null }
+    val continuation = paging.continuation
+    val toVersion = paging.toVersion
+    val startKey = continuation?.let { createUpdateHistoryRowKey(it.version, it.key.bytes) }
+        ?: toVersion?.let { (ULong.MAX_VALUE - it).toBigEndianBytes() }
+    // A single unfiltered result usually needs only its payload and one
+    // lookahead. Filtered and wider pages reuse the bulk value reads.
+    val reader = if (point != null && request.limit == 1u && request.where == null && select == null) {
+        historyKeyReader()
+    } else null
+    if (point != null && continuation == null && toVersion != null && toVersion == request.fromVersion) {
+        val row = createUpdateHistoryRowKey(toVersion, point.bytes)
+        byteStore.get(historyStoreName, row)?.let { processEvent(row, it) }
+    } else if (reader != null) {
+        // Keep the authoritative index order for the cursor watermark and
+        // avoid copying payloads for other keys.
+        reader.scanKeyPages(historyStoreName, startKey, continuation == null, pageSize = 1024) { row ->
+            processEvent(row, null)
+        }
+    } else {
+        // Start with the page and one lookahead. Later batches fill the page
+        // when the opening rows are excluded, for example by soft deletion.
+        val firstBatchSize = if (verified == null && point == null && request.where == null && select == null) {
+            paging.scanLimit
+        } else UInt.MAX_VALUE
+        byteStore.scanInBatches(
+            storeName = historyStoreName,
+            startKey = startKey,
+            includeStart = continuation == null,
+            targetLimit = UInt.MAX_VALUE,
+            firstBatchSize = firstBatchSize,
+            process = ::processEvent,
+        )
     }
 
     if (verified != null) beforeUpdateHistoryPageVerification?.invoke()
     storeAction.response.complete(
         if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))
-        else updateHistoryScanIntegrity.completePage(request, paging, verified, updates, erasureRevision, filterRevision, readIndex) {
+        else updateHistoryScanIntegrity.completePage(request, paging, verified, updates, erasureRevision, filterRevision, replayRevision, readIndex) {
             publishCursorProof(it)
         }
     )

@@ -1,5 +1,6 @@
 package maryk.datastore.test
 
+import maryk.core.exceptions.StorageException
 import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
@@ -7,25 +8,79 @@ import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.definitions.embed
+import maryk.core.properties.definitions.flexBytes
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Version
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
+import maryk.core.query.filters.Equals
+import maryk.core.query.filters.Exists
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.getUpdates
+import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.datastore.shared.IsDataStore
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+private object ObsoleteReferenceTarget : RootDataModel<ObsoleteReferenceTarget>(name = "ReferenceSchemaTarget") {
+    val payload by flexBytes(1u)
+}
+
+private object CurrentReferenceTarget : RootDataModel<CurrentReferenceTarget>(name = "ReferenceSchemaTarget") {
+    val payload by string(1u)
+}
+
+private object ObsoleteReferenceOwner : RootDataModel<ObsoleteReferenceOwner>() {
+    val target by reference(1u, dataModel = { ObsoleteReferenceTarget })
+}
+
+private object CurrentReferenceOwner : RootDataModel<CurrentReferenceOwner>() {
+    val target by reference(1u, dataModel = { CurrentReferenceTarget })
+}
+
+/** A key can be stored without resolving its target. A dereference must use the registered definition. */
+suspend fun assertReferenceReadsUseRegisteredSchema(open: suspend (Map<UInt, IsRootDataModel>) -> IsDataStore) {
+    val store = open(mapOf(1u to CurrentReferenceTarget, 2u to ObsoleteReferenceOwner, 3u to CurrentReferenceOwner))
+    try {
+        val payload = "bytes that also decode as UTF-8"
+        val target = CurrentReferenceTarget
+        val targetKey = assertIs<AddSuccess<CurrentReferenceTarget>>(store.execute(target.add(target.create {
+            this.payload with payload
+        })).statuses.single()).key
+        val obsolete = ObsoleteReferenceOwner
+        val obsoleteKey = assertIs<AddSuccess<ObsoleteReferenceOwner>>(store.execute(obsolete.add(obsolete.create {
+            this.target with ObsoleteReferenceTarget.key(targetKey.bytes)
+        })).statuses.single()).key
+        val current = CurrentReferenceOwner
+        val currentKey = assertIs<AddSuccess<CurrentReferenceOwner>>(store.execute(current.add(current.create {
+            this.target with targetKey
+        })).statuses.single()).key
+
+        val matching = Equals(current.ref { this.target { this.payload } } with payload)
+        assertEquals(currentKey, store.execute(current.get(currentKey, where = matching)).values.single().key)
+        assertEquals(obsoleteKey, store.execute(obsolete.get(obsoleteKey)).values.single().key)
+
+        val wrongReference = obsolete.ref { this.target { this.payload } }
+        val incompatible = Equals(wrongReference with Bytes(payload.encodeToByteArray()))
+        assertFailsWith<StorageException> { store.execute(obsolete.get(obsoleteKey, where = incompatible)) }
+        assertFailsWith<StorageException> { store.execute(obsolete.scan(where = Exists(wrongReference), allowTableScan = true)) }
+    } finally {
+        store.close()
+    }
+}
 
 private object OriginalChild : DataModel<OriginalChild>({ DataModelDefinition("SchemaReservationChild") }) {
     val retained by string(1u)

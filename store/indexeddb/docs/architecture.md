@@ -53,6 +53,10 @@ wait for the remaining lease lifetime. The current lease expires 30 seconds
 after its last renewal. The fencing check protects the write even if a stalled
 context later resumes.
 
+Lease release retries once if its native transaction fails. If that retry also
+fails, the lease expires normally. Broadcast failures leave commit results intact.
+Other contexts still find commits through journal polling and retry contended leases.
+
 Atomic requests keep the fenced lease for the complete planning
 phase. A coroutine-local byte-store overlay provides read-your-own-writes without
 exposing staged data to background readers. Record writes, index/history changes,
@@ -158,6 +162,10 @@ refresh heartbeats.
 If notification publication fails after the journal cursor advances, existing
 subscriptions fail with `UpdateStreamGapException`. A fresh subscription reads
 the committed state and resumes after the accepted snapshot.
+
+If a poll loses its lease before acknowledging delivered updates, the next
+poll resumes from the in-memory cursor. If retention overtakes that cursor,
+the poll reports a gap.
 
 Bulk mutations reuse journal preparation only while holding the same writer
 fence. Each record still commits its data and journal entry together. When the

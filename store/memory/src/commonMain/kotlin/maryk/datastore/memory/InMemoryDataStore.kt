@@ -27,7 +27,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import maryk.core.clock.HLC
-import maryk.core.exceptions.DefNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.TypeException
 import maryk.core.models.IsRootDataModel
@@ -139,6 +138,7 @@ class InMemoryDataStore private constructor(
 
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxStagedNodes = MAX_ATOMIC_STAGED_NODES.toUInt())
     override val supportsAtomicRequests: Boolean = true
+    override val hasAuthoritativeLiveNotices: Boolean get() = true
     private val atomicDataStores = mutableMapOf<UInt, DataStore<*>>()
     private val atomicReceipts = mutableMapOf<String, ByteArray>()
 
@@ -388,7 +388,7 @@ class InMemoryDataStore private constructor(
                         }
 
                         val dataStoreFetcher: (IsRootDataModel) -> DataStore<IsRootDataModel> = { model: IsRootDataModel ->
-                            val index = dataModelIdsByString[model.Meta.name] ?: throw DefNotFoundException(model.Meta.name)
+                            val index = getDataModelId(model)
                             @Suppress("UNCHECKED_CAST")
                             dataStores.getOrPut(index) {
                                 DataStore<IsRootDataModel>(keepAllVersions, keepUpdateHistoryIndex, model)

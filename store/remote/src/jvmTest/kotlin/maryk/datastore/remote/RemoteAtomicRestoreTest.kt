@@ -21,6 +21,11 @@ import maryk.datastore.test.atomicRestoreModels
 import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
 import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
+import maryk.datastore.test.checkGroupedUniqueSwapHistory
+import maryk.datastore.test.checkHistoryMergeContinuesExistingUniqueOwner
+import maryk.datastore.test.checkHistoryMergeUniqueOwnership
+import maryk.datastore.test.checkHistoryMergeRejectsTemporaryUniqueDuplicate
+import maryk.datastore.test.historyMergeUniqueBoundaries
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -59,6 +64,26 @@ class RemoteAtomicRestoreTest {
     @Test
     fun restoresAtomicTransfersAcrossModelsOverHttp() = runBoundedIntegrationTest {
         withRemote { source, remote, _ -> checkAtomicRestore(source, remote, receiverFirst = true, batchSize = 1u) }
+    }
+
+    @Test
+    fun populatedHistoryMergeChecksEveryHistoricalUniqueInterval() = runBoundedIntegrationTest {
+        for ((start, end) in historyMergeUniqueBoundaries) {
+            withRemote { source, target, _ -> checkHistoryMergeUniqueOwnership(source, target, start, end) }
+        }
+        withRemote { source, target, _ -> checkHistoryMergeRejectsTemporaryUniqueDuplicate(source, target) }
+    }
+
+    @Test
+    fun populatedHistoryMergeContinuesAUniqueOwnerLifetime() = runBoundedIntegrationTest {
+        withRemote { source, target, _ -> checkHistoryMergeContinuesExistingUniqueOwner(source, target) }
+    }
+
+    @Test
+    fun groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry() = runBoundedIntegrationTest {
+        for (reverse in listOf(false, true)) {
+            withRemote { _, remote, _ -> checkGroupedUniqueSwapHistory(remote, reverse) }
+        }
     }
 
     @Test

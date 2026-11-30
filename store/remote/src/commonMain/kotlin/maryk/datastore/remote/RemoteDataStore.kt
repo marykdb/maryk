@@ -64,6 +64,11 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import maryk.datastore.shared.updates.OrderedOpeningMode
+import maryk.datastore.shared.updates.OrderedReconnect
+import maryk.datastore.shared.updates.OrderedScanStart
+import maryk.datastore.shared.updates.QueryCheckpoint
+import maryk.datastore.shared.updates.orderedScanStart
 import maryk.datastore.shared.updates.UpdateStreamGapException
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
@@ -106,16 +111,18 @@ import maryk.core.query.requests.AtomicCapabilities
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.validateAtomicCounts
 import maryk.datastore.shared.AtomicDataStore
-import maryk.core.query.changes.IncMapChange
-import maryk.core.query.requests.ChangeRequest
+import maryk.datastore.shared.CommittedResponseShape
+import maryk.datastore.shared.requireMatchingAddAcknowledgements
 import maryk.core.query.requests.GetUpdatesRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.IsTransportableRequest
 import maryk.core.query.requests.RequestType
 import maryk.core.query.requests.Requests
 import maryk.core.query.requests.ScanUpdatesRequest
+import maryk.core.query.requests.copyWithOwnedQuery
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.AddResponse
+import maryk.core.query.requests.AddRequest
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.DeleteResponse
@@ -124,12 +131,9 @@ import maryk.core.query.responses.IsDataModelResponse
 import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.UpdatesResponse
-import maryk.core.query.responses.updates.AdditionUpdate
-import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.ProcessResponse
-import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.ObjectValues
 import maryk.datastore.shared.IsDataStore
@@ -143,14 +147,13 @@ private data class BatchRequestDescriptor(
     val responseModel: IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>,
     val dataModel: IsRootDataModel,
     val models: List<IsRootDataModel> = listOf(dataModel),
+    val commitShape: CommittedResponseShape? = null,
     val transactionRequest: TransactionRequest? = null,
     val atomicRequest: AtomicRequest? = null,
+    val addExpectation: AddExpectation? = null,
 )
 
-// Only incrementing-map responses recover caller-supplied values from the submitted operations.
-private fun List<IsStoreRequest<*, *>>.hasGeneratedMapValues() = any { request ->
-    request is ChangeRequest<*> && request.objects.any { record -> record.changes.any { it is IncMapChange } }
-}
+private data class AddExpectation(val count: Int, val keys: List<Key<*>>?)
 
 private class SshTunnelReconnect(
     private val config: RemoteSshConfig,
@@ -538,6 +541,7 @@ class RemoteDataStore private constructor(
                 headers {
                     appendTypedRequestHeaders()
                     append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
+                    append(RemoteStoreProtocol.orderedViewHeader, RemoteStoreProtocol.sharedOrderedViewVersion)
                     append(
                         RemoteStoreProtocol.executeProtocolHeader,
                         RemoteStoreProtocol.batchExecuteProtocol,
@@ -645,8 +649,19 @@ class RemoteDataStore private constructor(
             length,
         ).let { response ->
             when {
+                response is AddResponse<*> -> response.also {
+                    descriptor.addExpectation?.let { expected ->
+                        it.requireMatchingAddAcknowledgements(descriptor.dataModel.Meta.name, expected.count, expected.keys)
+                    }
+                }
                 response is TransactionResponse && descriptor.transactionRequest != null -> restoreTransactionGeneratedValues(response, descriptor.transactionRequest)
                 response is AtomicResponse && descriptor.atomicRequest != null -> restoreAtomicGeneratedValues(response, descriptor.atomicRequest)
+                response is AtomicResponse && response.status == AtomicStatus.Committed -> response.also {
+                    descriptor.commitShape?.validate(it.responses)
+                }
+                response is TransactionResponse && response.status == TransactionStatus.Committed -> response.also {
+                    descriptor.commitShape?.validate(it.responses)
+                }
                 else -> response as IsResponse
             }
         }
@@ -679,13 +694,17 @@ class RemoteDataStore private constructor(
         if (executableRequest is TransactionRequest) {
             val models = (executableRequest.requests + executableRequest.initialGuards).map { it.dataModel }
                 .ifEmpty { dataModelsById.values.firstOrNull()?.let(::listOf) ?: listOf(EmptyRemoteTransactionAnchor) }
+            val shape = CommittedResponseShape(executableRequest.requests)
             @Suppress("UNCHECKED_CAST")
-            return BatchRequestDescriptor(TransactionResponse as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>, models.first(), models, transactionRequest = executableRequest.takeIf { it.requests.hasGeneratedMapValues() })
+            return BatchRequestDescriptor(TransactionResponse as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>,
+                models.first(), models, commitShape = shape, transactionRequest = executableRequest.takeIf { shape.needsGeneratedValues })
         }
         if (executableRequest is AtomicRequest) {
             val models = (executableRequest.requests + executableRequest.guards).map { it.dataModel }
+            val shape = CommittedResponseShape(executableRequest.requests)
             @Suppress("UNCHECKED_CAST")
-            return BatchRequestDescriptor(AtomicResponse as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>, models.first(), models, atomicRequest = executableRequest.takeIf { it.requests.hasGeneratedMapValues() })
+            return BatchRequestDescriptor(AtomicResponse as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>,
+                models.first(), models, commitShape = shape, atomicRequest = executableRequest.takeIf { shape.needsGeneratedValues })
         }
         val storeRequest = executableRequest as? IsStoreRequest<*, *>
             ?: throw IllegalArgumentException(
@@ -695,6 +714,7 @@ class RemoteDataStore private constructor(
         return BatchRequestDescriptor(
             executableRequest.responseModel as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>,
             storeRequest.dataModel,
+            addExpectation = (storeRequest as? AddRequest<*>)?.let { AddExpectation(it.objects.size, it.keysForObjects?.toList()) },
         )
     }
 
@@ -726,21 +746,31 @@ class RemoteDataStore private constructor(
             RequestType.Collect, RequestType.Atomic -> error("Composite request handled above")
         } as IsTypedObjectDataModel<in IsResponse, *, RequestContext, RequestContext>
 
-        return BatchRequestDescriptor(responseModel, dataModel)
+        val addExpectation = if (type == RequestType.Add) values.addExpectation() else null
+        return BatchRequestDescriptor(responseModel, dataModel, addExpectation = addExpectation)
+    }
+
+    private fun ObjectValues<*, *>.addExpectation(): AddExpectation? {
+        val count = (original(AddRequest.objects.index) as? List<*>)?.size ?: return null
+        val keys = (original(AddRequest.keysForObjects.index) as? List<*>)?.map {
+            it as? Key<*> ?: return AddExpectation(count, null)
+        }
+        return AddExpectation(count, keys)
     }
 
     override suspend fun <DM : IsRootDataModel, RQ : IsFlowRequest<DM, RP>, RP : IsDataResponse<DM>> executeFlow(
         request: RQ,
     ): Flow<IsUpdateResponse<DM>> {
         check(currentTransaction(this) == null) { "Subscriptions are not transaction operations" }
-        val transportable = request as? IsTransportableRequest<*>
+        val retryEnabled = flowRetryPolicy.maxReconnectAttempts > 0u
+        val reconnectableScan = if (retryEnabled) (request as? ScanUpdatesRequest<*>)?.copyWithOwnedQuery() else null
+        val transportable = (reconnectableScan ?: request) as? IsTransportableRequest<*>
             ?: throw IllegalArgumentException("Request ${request::class.simpleName} is not transportable")
         val context = requestContext(request.dataModel)
         val payload = RemoteStoreCodec.encode(Requests.Serializer, Requests(transportable), context, MAX_REQUEST_BODY_BYTES)
-        val retriesPointOpening = request is GetUpdatesRequest<*> && flowRetryPolicy.maxReconnectAttempts > 0u
-        val scanRetryPayload = (request as? ScanUpdatesRequest<*>)?.takeIf {
-            it.orderedKeys != null && flowRetryPolicy.maxReconnectAttempts > 0u
-        }?.run {
+        val retriesPointOpening = request is GetUpdatesRequest<*> && retryEnabled
+        val requiresScanRebuildSupport = reconnectableScan != null && reconnectableScan.orderedKeys == null
+        val scanRetryPayload = reconnectableScan?.run {
             val rebuild = dataModel.scanUpdates(
                 startKey = startKey, where = where, order = order, limit = limit, includeStart = includeStart,
                 fromVersion = fromVersion, toVersion = toVersion, maxVersions = maxVersions,
@@ -760,15 +790,16 @@ class RemoteDataStore private constructor(
                     flowRetryPolicy.heartbeatTimeoutMillis != null
                 var reconnectAttempts = 0u
                 var reconnectDelayMillis = flowRetryPolicy.initialDelayMillis
-                var openingCheckpoint: ULong? = null
+                var openingCheckpoint: QueryCheckpoint? = null
+                var openingSupportsGapFrame = false
                 while (true) {
                     try {
                         if (reconnectAttempts > 0u) reopenInactiveSshTunnel()
                         var receivedFrame = false
-                        val rebuild = if (retriesPointOpening) {
-                            RemoteOrderedOpening<DM>(openingCheckpoint ?: 0uL, awaitingPointReset = true)
+                        var rebuild = if (retriesPointOpening) {
+                            OrderedReconnect<DM>(openingCheckpoint ?: QueryCheckpoint(0uL), OrderedOpeningMode.Point)
                         } else {
-                            openingCheckpoint?.let { RemoteOrderedOpening<DM>(it, awaitingPointReset = false) }
+                            openingCheckpoint?.let { OrderedReconnect<DM>(it, OrderedOpeningMode.Scan) }
                         }
                         val statement = httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.flowPath)) {
                             headers {
@@ -802,6 +833,12 @@ class RemoteDataStore private constructor(
                             requireContentType(response, RemoteStoreProtocol.streamContentType, "flow")
                             val supportsGapFrame = response.headers[RemoteStoreProtocol.flowGapHeader] ==
                                 RemoteStoreProtocol.flowGapVersion
+                            // Peers from before gap negotiation can send chronological rows instead of a complete opening.
+                            if (rebuild != null && !supportsGapFrame &&
+                                (requiresScanRebuildSupport || !orderedScanStart(reconnectableScan, payload).canResume(false))
+                            ) {
+                                throw UpdateStreamGapException("Remote store cannot rebuild the interrupted scan. Open a fresh subscription.")
+                            }
                             val channel = response.bodyAsChannel()
                             val handle = RemoteFlowHandle(response, channel)
                             listeners.add(handle)
@@ -872,13 +909,18 @@ class RemoteDataStore private constructor(
                                     for (decodedUpdate in updatesResponse.updates) {
                                         @Suppress("UNCHECKED_CAST")
                                         val update = decodedUpdate as IsUpdateResponse<DM>
-                                        if (rebuild != null && !rebuild.complete) {
-                                            rebuild.deliver(update, ::deliver)
+                                        val opening = rebuild
+                                        if (opening != null && !opening.complete) {
+                                            val step = opening.accept(update)
+                                            for (event in step.events) deliver(event)
+                                            rebuild = step.state
                                         } else {
                                             deliver(update)
                                         }
                                         if (!receivedFrame && (scanRetryPayload != null || retriesPointOpening) && update is OrderedKeysUpdate) {
-                                            openingCheckpoint = maxOf(openingCheckpoint ?: 0uL, update.version)
+                                            if (openingCheckpoint == null) openingSupportsGapFrame = supportsGapFrame
+                                            openingCheckpoint = (openingCheckpoint ?: QueryCheckpoint(0uL))
+                                                .advanceTo(QueryCheckpoint(update.version))
                                         }
                                         receivedFrame = true
                                         if (rebuild?.complete != false) {
@@ -944,6 +986,12 @@ class RemoteDataStore private constructor(
                             reconnectAttempts >= flowRetryPolicy.maxReconnectAttempts
                         ) {
                             throw error
+                        }
+                        if (openingCheckpoint != null && !orderedScanStart(reconnectableScan, payload).canResume(openingSupportsGapFrame)) {
+                            throw UpdateStreamGapException(
+                                "Remote store cannot preserve the interrupted scan's index start. Open a fresh subscription.",
+                                error,
+                            )
                         }
                         reconnectAttempts++
                         if (reconnectDelayMillis > 0) {
@@ -1201,6 +1249,9 @@ class RemoteDataStore private constructor(
 
     override suspend fun captureSnapshotVersion(): ULong {
         requireOpen()
+        if (!supportsSnapshotVersion) {
+            throw RequestException("Remote store does not provide an authoritative snapshot version")
+        }
         val responseBytes = readNonFlowResponseBytes("snapshot version", validateResponse = ::verifyTypedResponseSchema) {
             httpClient.prepareGet(buildUrl(baseUrl, RemoteStoreProtocol.snapshotVersionPath)) {
                 headers {
@@ -1327,6 +1378,19 @@ class RemoteDataStore private constructor(
         }
     }
 
+    private fun orderedScanStart(request: ScanUpdatesRequest<*>?, payload: ByteArray): OrderedScanStart {
+        if (request?.startKey == null) return OrderedScanStart.Stable
+        // Compatible client definitions can omit or reorder indexes. Plan with the server's request binding.
+        val model = dataModelsById.values.firstOrNull { it.Meta.name == request.dataModel.Meta.name } ?: return OrderedScanStart.Unknown
+        val scan = if (model === request.dataModel) request else {
+            val requests = RemoteStoreCodec.decode(Requests.Serializer, payload, requestContext(model))
+            val rawRequests: List<Any> = requests.requests
+            val raw = rawRequests.single()
+            (if (raw is ObjectValues<*, *>) raw.toDataObject() else raw) as ScanUpdatesRequest<*>
+        }
+        return scan.orderedScanStart()
+    }
+
     private fun requestContext(
         dataModel: IsRootDataModel,
         localModels: Collection<IsRootDataModel> = listOf(dataModel),
@@ -1347,52 +1411,6 @@ class RemoteDataStore private constructor(
 
     private fun isDecodedRemoteModel(model: IsRootDataModel): Boolean =
         dataModelsById.values.any { it === model }
-}
-
-/** Track opening completion and rebase retry envelopes while preserving record revisions. */
-private class RemoteOrderedOpening<DM : IsRootDataModel>(
-    private var checkpoint: ULong,
-    private var awaitingPointReset: Boolean,
-) {
-    private var keys: List<Key<DM>>? = null
-    private var nextIndex = 0
-
-    val complete: Boolean get() = !awaitingPointReset && keys?.size == nextIndex
-
-    suspend fun deliver(update: IsUpdateResponse<DM>, emit: suspend (IsUpdateResponse<DM>) -> Unit) {
-        val openingKeys = keys
-        if (openingKeys == null) {
-            check(update is OrderedKeysUpdate) { "Remote rebuild is missing its ordered opening" }
-            keys = update.keys.toList()
-            checkpoint = maxOf(checkpoint, update.version)
-            emit(update.copy(version = checkpoint))
-            if (!awaitingPointReset) emit(InitialValuesUpdate(version = checkpoint, values = emptyList()))
-        } else if (awaitingPointReset) {
-            // Retained deletions precede a point reset and carry their actual revisions.
-            if (update is RemovalUpdate) {
-                emit(update)
-                return
-            }
-            awaitingPointReset = false
-            if (update is InitialValuesUpdate) {
-                emit(update.copy(version = maxOf(checkpoint, update.version)))
-                if (update.values.isNotEmpty()) nextIndex = openingKeys.size
-            } else {
-                // Older peers emit point changes directly without a reset.
-                nextIndex = openingKeys.size
-                emit(update)
-            }
-        } else {
-            check(update is AdditionUpdate && update.insertionIndex == nextIndex && update.key == openingKeys[nextIndex]) {
-                "Remote rebuild did not return its next ordered snapshot row"
-            }
-            val row = if (update.version < checkpoint) {
-                update.copy(version = checkpoint, recordVersion = update.recordVersion ?: update.version)
-            } else update
-            emit(row)
-            nextIndex++
-        }
-    }
 }
 
 internal fun isRetryableRemoteFlowFailure(error: Throwable): Boolean =

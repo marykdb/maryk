@@ -22,6 +22,7 @@ import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.beginTransaction
 import kotlin.random.Random
 import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertReferenceReadsUseRegisteredSchema
 import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,6 +45,15 @@ private object PendingOtherTarget : RootDataModel<PendingOtherTarget>(name = "Pe
 }
 
 class PendingMigrationSchemaTest {
+    @Test
+    fun referencedReadsUseTheRegisteredSchema() = runTest {
+        installIndexedDbForTests()
+        val database = "reference-schema-${Random.nextInt()}"
+        assertReferenceReadsUseRegisteredSchema { models ->
+            IndexedDbDataStore.open(database, models, keepAllVersions = true)
+        }
+    }
+
     @Test
     fun publishedBundleRetainsEmbeddedReservations() = runTest {
         installIndexedDbForTests()

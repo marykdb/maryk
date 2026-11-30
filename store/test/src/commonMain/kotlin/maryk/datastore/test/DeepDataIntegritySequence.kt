@@ -122,6 +122,15 @@ class DeepDataIntegritySequence(private val source: IsDataStore, private val tar
             Change(DeepIntegrityRecord.ref { token } with "alpha"),
         ))).statuses.single())
         secondImage = secondImage.copy(token = "alpha")
+        val stillHidden = Detail("edited while remaining hidden")
+        mutate(image.copy(details = stillHidden), deleted = true, changes = arrayOf(
+            ObjectSoftDeleteChange(false),
+            ObjectSoftDeleteChange(true),
+            Change(DeepIntegrityRecord.ref { details } with stillHidden.values()),
+        ))
+        assertEquals(listOf(second), source.execute(DeepIntegrityRecord.scan(
+            where = Equals(DeepIntegrityRecord.ref { token } with "alpha"),
+        )).values.map { it.key })
         assertIs<ValidationFail<DeepIntegrityRecord>>(source.execute(DeepIntegrityRecord.change(first.change(ObjectSoftDeleteChange(false)))).statuses.single())
         assertImage(source, first, history.last(), historic = false)
         mutate(image.copy(token = "gamma", details = Detail()), deleted = true, changes = arrayOf(Change(

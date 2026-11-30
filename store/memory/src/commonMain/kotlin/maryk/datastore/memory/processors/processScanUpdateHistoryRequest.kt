@@ -33,6 +33,7 @@ internal fun <DM : IsRootDataModel> processScanUpdateHistoryRequest(
         throw updateHistoryNotAvailable()
     }
 
+    val readFence = paging.readFence(null, null, dataStore.historyReplayRevision)
     val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
 
@@ -130,7 +131,7 @@ internal fun <DM : IsRootDataModel> processScanUpdateHistoryRequest(
     }
 
     storeAction.response.complete(
-        paging.response(updates)
+        paging.fencedResponse(updates, readFence)
     )
 }
 

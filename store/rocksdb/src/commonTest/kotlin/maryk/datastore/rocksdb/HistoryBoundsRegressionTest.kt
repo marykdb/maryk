@@ -4,10 +4,18 @@ import kotlinx.coroutines.test.runTest
 import maryk.datastore.test.HistoryBoundsRegressionCases
 import maryk.datastore.test.historyBoundsModels
 import maryk.datastore.test.GeoLocation
+import maryk.datastore.test.OrderedSingletonRecord
+import maryk.datastore.test.ReversedSearchDocument
+import maryk.datastore.test.NestedSearchDocument
+import maryk.datastore.test.assertGeoPolygonCandidateCoverage
+import maryk.datastore.test.assertOrderedSingletonScan
+import maryk.datastore.test.assertReversedNamedSearch
+import maryk.datastore.test.assertNestedNamedSearch
 import maryk.datastore.test.assertGeoRadiusCandidateCoverage
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 import maryk.createTestDBFolder
+import maryk.deleteFolder
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 
 class HistoryBoundsRegressionTest {
@@ -120,6 +128,57 @@ class HistoryBoundsRegressionTest {
         )
         try {
             assertGeoRadiusCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows() = runTest(timeout = 3.minutes) {
+        val store = RocksDBDataStore.open(
+            relativePath = createTestDBFolder("geo-polygon-cover"), dataModelsById = mapOf(1u to GeoLocation)
+        )
+        try {
+            assertGeoPolygonCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun orderedSingletonScanPreservesPhysicalMembershipAndCursor() = runTest(timeout = 3.minutes) {
+        val store = RocksDBDataStore.open(
+            relativePath = createTestDBFolder("ordered-singleton"), dataModelsById = mapOf(1u to OrderedSingletonRecord)
+        )
+        try {
+            assertOrderedSingletonScan(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun nestedNamedSearchPreservesMembershipAcrossPagesAndChanges() = runTest(timeout = 3.minutes) {
+        val folder = createTestDBFolder("nested-named-search")
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to NestedSearchDocument))
+            try {
+                assertNestedNamedSearch(store)
+            } finally {
+                store.close()
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun reversedNamedSearchMatchesPrimaryValues() = runTest(timeout = 3.minutes) {
+        val store = RocksDBDataStore.open(
+            relativePath = createTestDBFolder("reversed-named-search"), dataModelsById = mapOf(1u to ReversedSearchDocument)
+        )
+        try {
+            assertReversedNamedSearch(store)
         } finally {
             store.close()
         }

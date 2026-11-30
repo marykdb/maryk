@@ -10,8 +10,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import maryk.datastore.shared.runCatchingNonFatal
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal class IndexedDbWriteLeaseLostException(databaseName: String) :
+    IllegalStateException("Lost IndexedDB write lease for $databaseName")
 
 /**
  * Web Locks reduce contention; the fenced IndexedDB lease still guards every writer.
@@ -85,7 +89,7 @@ internal suspend inline fun <T> withIndexedDbLease(
             while (isActive) {
                 delay(writeLeaseRenewIntervalMillis)
                 if (!renew()) {
-                    leaseFailure = IllegalStateException("Lost IndexedDB write lease for $databaseName")
+                    leaseFailure = IndexedDbWriteLeaseLostException(databaseName)
                     break
                 }
             }
@@ -98,7 +102,10 @@ internal suspend inline fun <T> withIndexedDbLease(
         } finally {
             withContext(NonCancellable) {
                 renewal.cancelAndJoin()
-                release()
+                // Release is cleanup after the fenced block. Expiry covers a failed retry.
+                if (runCatchingNonFatal { release() }.isFailure) {
+                    runCatchingNonFatal { release() }
+                }
                 signalRelease()
             }
         }

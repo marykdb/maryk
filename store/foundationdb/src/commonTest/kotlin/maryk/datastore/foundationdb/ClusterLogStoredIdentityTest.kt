@@ -171,7 +171,6 @@ class ClusterLogStoredIdentityTest {
         consumerPrefix = prefix + byteArrayOf(1),
         headPrefix = null,
         headGroupCount = 0,
-        hlcMaxPrefix = null,
         shardCount = 1,
         originId = origin,
         dataModelsById = mapOf(1u to SimpleMarykModel),

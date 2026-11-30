@@ -7,8 +7,10 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.createCursor
+import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
@@ -19,7 +21,7 @@ import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.getValue
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
-import maryk.datastore.shared.helpers.convertToValue
+import maryk.datastore.shared.helpers.convertToAggregationValue
 
 internal typealias ScanStoreAction<DM> = StoreAction<DM, ScanRequest<DM>, ValuesResponse<DM>>
 internal typealias AnyScanStoreAction = ScanStoreAction<IsRootDataModel>
@@ -42,6 +44,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     }
     var lastEmittedKey: Key<DM>? = null
     var lastEmittedOrderKey: ByteArray? = null
+    var originalWindow: IndexScanWindow? = null
 
     readContext.withAccessor(this) { transaction ->
         val columnToScan = if (scanRequest.toVersion != null && columnFamilies is HistoricTableColumnFamilies) {
@@ -70,7 +73,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     defaultReadOptions,
                     includeSortingKey = true,
                     softDeleteCache = softDeleteCache,
-                    historicalReader = reader
+                    historicalReader = reader,
+                    onIndexWindow = { originalWindow = it },
                 ) { key, creationVersion, orderKey ->
                     val cacheReader =
                         { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
@@ -114,7 +118,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                                 it.toStorageByteArray(key.bytes),
                                 reader
                             ) { valueBytes, offset, length ->
-                                valueBytes.convertToValue(it, offset, length)
+                                valueBytes.convertToAggregationValue(it, offset, length)
                             }
                     }
                     true
@@ -128,7 +132,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         dataFetchType = dataFetchType,
                         nextCursor = lastEmittedKey
                             ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
-                            ?.let { scanRequest.createCursor(it, lastEmittedOrderKey) },
+                            ?.let {
+                                scanRequest.createCursor(
+                                    it,
+                                    lastEmittedOrderKey,
+                                    originalWindow.takeIf { dataFetchType is FetchByIndexScan },
+                                )
+                            },
                     )
                 )
             }

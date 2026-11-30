@@ -6,6 +6,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -360,7 +362,8 @@ class HistoryBoundsRegressionCases(private val createStore: suspend (String) -> 
     suspend fun repeatedPointKeysDoNotRepeatRevisions() = withStore("point-update-duplicate-keys") { store ->
         val added = store.addRecord()
         val response = store.execute(HistoryBoundsModel.getUpdates(added.key, added.key))
-        assertEquals(listOf(added.key), response.updates.filterIsInstance<OrderedKeysUpdate<HistoryBoundsModel>>().single().keys)
+        assertEquals(listOf(added.key, added.key), response.updates.filterIsInstance<OrderedKeysUpdate<HistoryBoundsModel>>().single().keys)
+        assertEquals(store.execute(HistoryBoundsModel.get(added.key, added.key)).values, processUpdateResponse(response, emptyList()))
         assertEquals(listOf(added.version), response.updates.filterIsInstance<AdditionUpdate<HistoryBoundsModel>>().map { it.version })
     }
 
@@ -369,7 +372,7 @@ class HistoryBoundsRegressionCases(private val createStore: suspend (String) -> 
             val model = HistoryBoundsModel
             val firstKey = model.key(ByteArray(model.Meta.keyByteSize))
             val secondKey = model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = 1 })
-            val request = model.getUpdates(firstKey, firstKey, secondKey)
+            val request = model.getUpdates(firstKey, secondKey, firstKey)
             val events = Channel<IsUpdateResponse<HistoryBoundsModel>>(4)
             val listener = launch { store.executeFlow(request).collect { events.send(it) } }
             try {
@@ -377,22 +380,35 @@ class HistoryBoundsRegressionCases(private val createStore: suspend (String) -> 
                     assertEquals(emptyList(), assertIs<OrderedKeysUpdate<HistoryBoundsModel>>(events.receive()).keys)
                     assertEquals(emptyList(), assertIs<InitialValuesUpdate<HistoryBoundsModel>>(events.receive()).values)
                     val values = model.create { first with "live first"; second with "live second" }
-                    for ((position, key) in listOf(firstKey, secondKey).withIndex()) {
-                        assertIs<AddSuccess<HistoryBoundsModel>>(store.execute(model.add(key to values)).statuses.single())
-                        val event = assertIs<AdditionUpdate<HistoryBoundsModel>>(events.receive())
-                        assertEquals(key, event.key)
-                        assertEquals(position, event.insertionIndex)
+                    var cache = emptyList<ValuesWithMetaData<HistoryBoundsModel>>()
+                    suspend fun applyNextAddition(key: Key<HistoryBoundsModel>, vararg positions: Int) {
+                        for (position in positions) {
+                            val event = assertIs<AdditionUpdate<HistoryBoundsModel>>(events.receive())
+                            assertEquals(key, event.key)
+                            assertEquals(position, event.insertionIndex)
+                            cache = processUpdateResponse(event, cache)
+                        }
+                        assertEquals(store.execute(model.get(firstKey, secondKey, firstKey)).values, cache)
                     }
+                    assertIs<AddSuccess<HistoryBoundsModel>>(store.execute(model.add(firstKey to values)).statuses.single())
+                    applyNextAddition(firstKey, 0, 1)
+                    assertIs<AddSuccess<HistoryBoundsModel>>(store.execute(model.add(secondKey to values)).statuses.single())
+                    applyNextAddition(secondKey, 1)
                     val deleted = assertIs<DeleteSuccess<HistoryBoundsModel>>(store.execute(
                         model.delete(firstKey, hardDelete = true),
                     ).statuses.single())
-                    assertEquals(RemovalUpdate(firstKey, deleted.version, HardDelete), events.receive())
+                    val removal = events.receive()
+                    assertEquals(RemovalUpdate(firstKey, deleted.version, HardDelete), removal)
+                    cache = processUpdateResponse(removal, cache)
                     assertIs<AddSuccess<HistoryBoundsModel>>(store.execute(model.add(firstKey to values)).statuses.single())
-                    val replacement = assertIs<AdditionUpdate<HistoryBoundsModel>>(events.receive())
-                    assertEquals(firstKey, replacement.key)
-                    assertEquals(0, replacement.insertionIndex)
+                    applyNextAddition(firstKey, 0, 2)
                     val latest = store.execute(request)
-                    assertEquals(listOf(firstKey, secondKey), assertIs<OrderedKeysUpdate<HistoryBoundsModel>>(latest.updates.first()).keys)
+                    assertEquals(listOf(firstKey, secondKey, firstKey), assertIs<OrderedKeysUpdate<HistoryBoundsModel>>(latest.updates.first()).keys)
+                    val reconnect = model.getUpdates(firstKey, secondKey, firstKey, fromVersion = latest.updates.first().version)
+                    val reopened = store.executeFlow(reconnect).take(5).toList()
+                    assertEquals(cache, reopened.fold(emptyList<ValuesWithMetaData<HistoryBoundsModel>>()) { current, event ->
+                        processUpdateResponse(event, current)
+                    })
                 }
             } finally {
                 listener.cancelAndJoin()

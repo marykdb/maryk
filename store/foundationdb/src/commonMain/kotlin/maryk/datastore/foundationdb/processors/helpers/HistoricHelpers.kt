@@ -34,6 +34,14 @@ internal fun writeHistoricUnique(
     }
 }
 
+/** An empty owner value ends the active unique interval at this revision. */
+internal fun writeHistoricUniqueRelease(
+    tr: Transaction,
+    tableDirs: IsTableDirectories,
+    qualifier: ByteArray,
+    version: ByteArray,
+) = writeHistoricUnique(tr, tableDirs, byteArrayOf(), qualifier, version)
+
 internal fun writeHistoricIndex(
     tr: Transaction,
     tableDirs: IsTableDirectories,

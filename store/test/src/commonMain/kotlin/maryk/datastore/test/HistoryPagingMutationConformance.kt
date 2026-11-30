@@ -30,6 +30,7 @@ import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.UpdateHistoryIndexMaintenance
 import maryk.datastore.shared.readVerifiedUpdateHistory
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.backup
@@ -231,7 +232,7 @@ suspend fun assertRecoveredHistoryRejectsErasure(
         val scanError = assertFailsWith<StorageException> { reader.readVerifiedUpdateHistory(scanTail) }
         val getError = assertFailsWith<StorageException> { reader.readVerifiedUpdateHistory(getTail) }
         for (error in listOf(scanError, getError)) {
-            assertContains(error.message.orEmpty(), "Unread update history changed")
+            assertContains(error.message.orEmpty(), "restart the scan")
         }
     }
 
@@ -396,6 +397,33 @@ suspend fun assertHistoryPagingAfterManyHardDeletes(
             assertNull(page.nextCursor)
         }
     }
+}
+
+/** A replayed revision above the cursor position would otherwise be skipped by every subsequent page. */
+suspend fun assertHistoryPagingRestartsAfterReplay(store: IsDataStore, writer: IsDataStore) {
+    suspend fun publish(version: ULong, keySuffix: Int) {
+        val values = Log("revision $version", timestamp = LocalDateTime(2026, 1, 1, 0, keySuffix))
+        val key = Log.key(values)
+        writer.processUpdate(UpdateResponse(Log, AdditionUpdate(key, version, version, 0, false, values)))
+    }
+    publish(10uL, 1)
+    publish(30uL, 2)
+    publish(50uL, 3)
+    val query = Log.scanUpdateHistory(limit = 2u)
+    val ordinary = store.execute(query)
+    val verified = if (store is UpdateHistoryIndexMaintenance) store.readVerifiedUpdateHistory(query) else null
+    assertEquals(listOf(50uL, 30uL), ordinary.updates.map { it.version })
+    if (verified != null) assertEquals(ordinary.updates, verified.updates)
+
+    publish(40uL, 4)
+
+    val staleCursor = assertNotNull(ordinary.nextCursor)
+    val stale = assertFailsWith<Exception> { store.execute(query.copy(cursor = staleCursor)) }
+    assertContains(stale.message.orEmpty(), "restart the scan")
+    if (verified != null) {
+        assertFailsWith<StorageException> { store.readVerifiedUpdateHistory(query.copy(cursor = assertNotNull(verified.nextCursor))) }
+    }
+    assertEquals(listOf(50uL, 40uL, 30uL, 10uL), store.execute(query.copy(limit = 10u)).updates.map { it.version })
 }
 
 suspend fun assertHistoryPagingPreservesEarlierHardDelete(store: IsDataStore, writer: IsDataStore) {

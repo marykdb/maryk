@@ -14,6 +14,7 @@ import maryk.core.query.changes.Change
 import maryk.core.query.changes.IndexChange
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
+import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
 import maryk.core.query.orders.IsOrder
 import maryk.core.query.orders.ascending
@@ -76,6 +77,7 @@ class DataStoreScanOnAnyValueIndexTest(
         "executeScanOnSetRefToAnyIndexRequestDoesNotDuplicateMultiValueObject" to ::executeScanOnSetRefToAnyIndexRequestDoesNotDuplicateMultiValueObject,
         "executeCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject" to ::executeCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject,
         "executeCursorPagingWithWildcardEquals" to ::executeCursorPagingWithWildcardEquals,
+        "wildcardConjunctionMatchesDifferentCollectionMembers" to ::wildcardConjunctionMatchesDifferentCollectionMembers,
         "executeDescendingCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject" to ::executeDescendingCursorPagingOnAnyValueIndexDoesNotDuplicateMultiValueObject,
         "historicCursorPagingKeepsEveryRecordOnce" to ::historicCursorPagingKeepsEveryRecordOnce,
         "paginatedMultiEntryPlanMatchesPrimary" to { assertPaginatedMultiEntryPlanMatchesPrimary(dataStore) },
@@ -277,6 +279,47 @@ class DataStoreScanOnAnyValueIndexTest(
         val cursor = assertNotNull(page.nextCursor)
         val next = dataStore.execute(AnyValueSetIndexModel.scan(where = filter, order = order, cursor = cursor, limit = 1u))
         assertEquals(emptyList(), next.values)
+    }
+
+    private suspend fun wildcardConjunctionMatchesDifferentCollectionMembers() {
+        val sets = AnyValueSetIndexModel
+        val setMember = sets.ref { setValues.any() }
+        val changed = dataStore.execute(sets.change(*setKeys.take(2).map { key ->
+            key.change(Change(sets.ref { setValues } with setOf("s2", "s3")))
+        }.toTypedArray())).statuses.map { assertStatusIs<ChangeSuccess<AnyValueSetIndexModel>>(it) }
+
+        suspend fun checkSetPages(toVersion: ULong?) {
+            val first = setMember with "s2"
+            val second = setMember with "s3"
+            for (filter in listOf(And(Equals(first), Equals(second)), Equals(second, first))) {
+                val expected = dataStore.execute(sets.get(*setKeys.toTypedArray(), where = filter, toVersion = toVersion))
+                    .values.sortedBy { it.key }
+                assertEquals(setKeys.take(2).sorted(), expected.map { it.key })
+                val page = dataStore.execute(sets.scan(where = filter, order = setMember.ascending(), toVersion = toVersion, limit = 1u))
+                assertIs<FetchByIndexScan>(page.dataFetchType)
+                assertEquals(expected.take(1), page.values)
+                val next = dataStore.execute(sets.scan(where = filter, order = setMember.ascending(),
+                    cursor = assertNotNull(page.nextCursor), toVersion = toVersion, limit = 1u))
+                assertEquals(expected.drop(1), next.values)
+            }
+        }
+        checkSetPages(null)
+        if (dataStore.keepAllVersions) {
+            dataStore.execute(sets.change(setKeys.first().change(Change(sets.ref { setValues } with setOf("s2")))))
+                .statuses.single().let { assertStatusIs<ChangeSuccess<AnyValueSetIndexModel>>(it) }
+            checkSetPages(changed.maxOf { it.version })
+        }
+
+        val maps = AnyValueMapIndexModel
+        val mapKey = maps.ref { mapValues.anyKey() }
+        dataStore.execute(maps.change(mapKeys.first().change(Change(maps.ref { mapValues } with mapOf("k1" to "m3", "k2" to "m2")))))
+            .statuses.single().let { assertStatusIs<ChangeSuccess<AnyValueMapIndexModel>>(it) }
+        val filter = And(Equals(mapKey with "k2"), Equals(mapKey with "k1"))
+        val expected = dataStore.execute(maps.get(*mapKeys.toTypedArray(), where = filter)).values
+        assertEquals(listOf(mapKeys.first()), expected.map { it.key })
+        val indexed = dataStore.execute(maps.scan(where = filter, order = mapKey.ascending()))
+        assertIs<FetchByIndexScan>(indexed.dataFetchType)
+        assertEquals(expected, indexed.values)
     }
 
     private suspend fun executeScanOnMapRefToAnyIndexRequest() {

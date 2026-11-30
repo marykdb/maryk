@@ -50,9 +50,12 @@ Notes:
   and must reopen to obtain a fresh snapshot. The tailer then resumes from
   the recorded key. Remove old pruning binaries during the coordinated
   upgrade so every subsequent prune participates in gap detection.
-- Cluster HLC sync:
-  - writers update `__updates__/v1/hlc_max/<shard>` using FDB atomic `BYTE_MAX` (8-byte big-endian HLC), so cluster max advances without read-modify-write contention or per-consumer marker growth.
-  - each node runs a background HLC syncer (independent from update listeners) which watches heads and refreshes the `hlc_max/*` values to keep local version generation safely at/above the cluster floor.
+- The durable store clock uses 64 shared `__updates__/v1/hlc_max/<shard>`
+  buckets regardless of the configured journal shard count. Each mutation
+  updates one bucket with atomic `BYTE_MAX` even if logging is disabled.
+  Each node refreshes the maximum in the background. It watches journal heads
+  when logging is enabled and also periodically reads the shared clock so it
+  can observe writers with logging disabled.
 - `clusterUpdateLogConfiguration.clusterUpdateLogConsumerId` should be stable per node/process across restarts. Changing it creates a fresh cursor and can duplicate delivery for up to the retention window.
 - Log keys include `modelId` early, so consumers can range-scan only the models they care about.
 - Upgrading from the legacy HLC-ordered cluster log to the commit-ordered log is a coordinated operation: stop or quiesce every reader and writer, upgrade all binaries, then restart them. Consumers drain persisted legacy entries before storing a one-way commit-ordered cursor. Do not run mixed old/new binaries or roll back after that cursor is stored; old binaries cannot enforce or understand the transition.

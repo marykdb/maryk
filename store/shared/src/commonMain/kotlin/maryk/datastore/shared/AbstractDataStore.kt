@@ -42,7 +42,9 @@ import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.types.Key
+import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.IsFlowRequest
+import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsGetRequest
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.requests.IsStoreRequest
@@ -65,6 +67,11 @@ import maryk.datastore.shared.updates.FlowUpdate
 import maryk.datastore.shared.updates.FailAllUpdateListenersAction
 import maryk.datastore.shared.updates.IsUpdateAction
 import maryk.datastore.shared.updates.PendingUpdateListener
+import maryk.datastore.shared.updates.ReferencedView
+import maryk.datastore.shared.updates.ReferencedViewFence
+import maryk.datastore.shared.updates.referencedOwnerReader
+import maryk.datastore.shared.updates.referencedViewModels
+import maryk.datastore.shared.updates.referencedViewReader
 import maryk.datastore.shared.updates.AddPendingUpdateListenerAction
 import maryk.datastore.shared.updates.RemoveAllUpdateListenersAction
 import maryk.datastore.shared.updates.RemovePendingUpdateListenerAction
@@ -186,7 +193,11 @@ abstract class AbstractDataStore(
 
     open fun startFlows() {
         this.launch {
-            startProcessUpdateFlow(updateSharedFlow, updateSharedFlowHasStarted) { error ->
+            startProcessUpdateFlow(
+                updateSharedFlow,
+                updateSharedFlowHasStarted,
+                onActiveRegistrationChanged = ::onActiveUpdateListenerRegistrationChanged,
+            ) { error ->
                 updateProcessorFailure.value = error
                 failPendingResponses(error)
             }
@@ -213,6 +224,11 @@ abstract class AbstractDataStore(
 
     override val supportsAtomicRequests: Boolean get() = false
 
+    /** Whether an overtaking primary mutation has an ordered notice or invalidates active listeners. */
+    protected open val hasAuthoritativeLiveNotices: Boolean get() = false
+
+    internal fun canAwaitLiveNotice(): Boolean = hasAuthoritativeLiveNotices
+
     override val atomicCapabilities: AtomicCapabilities? get() = null
 
     override val transactionCapabilities: TransactionCapabilities? get() = null
@@ -226,6 +242,9 @@ abstract class AbstractDataStore(
             return abort.response.asTransactionResponse()
         }
         modelIds.forEach { assertRequestModelReady(it) }
+        for (member in submitted.requests) {
+            if (member is IsFetchRequest<*, *>) assertReferencedModelsReady(member)
+        }
         return execute(TransactionStoreRequest(submitted, dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor))
     }
 
@@ -305,6 +324,7 @@ abstract class AbstractDataStore(
         } else {
             if (owned !is TransactionStoreRequest && owned !is StateBackupRequest) {
                 assertRequestModelReady(getDataModelId(owned.dataModel))
+                if (owned is IsFetchRequest<*, *>) assertReferencedModelsReady(owned)
                 if (owned is UpdateResponse<*>) owned.validateForReplication()
             }
             owned
@@ -326,6 +346,26 @@ abstract class AbstractDataStore(
         }
     }
 
+    internal suspend fun <DM : IsRootDataModel, RQ : IsFetchRequest<DM, RP>, RP : IsDataResponse<DM>> executeReferencedViewRead(
+        request: RQ,
+    ): Pair<RP, FlowSnapshotBoundary> {
+        waitForInit()
+        assertRequestModelReady(getDataModelId(request.dataModel))
+        assertReferencedModelsReady(request)
+        val response = CompletableDeferred<RP>()
+        val boundary = CompletableDeferred<FlowSnapshotBoundary>()
+        trackPendingResponse(response)
+        try {
+            val executionContext = requestExecutionContext()
+            storeChannel.send(StoreAction(
+                request, response, null, { boundary.complete(it) }, executionContext,
+            ).also { it.isReferencedViewRead = true })
+            return response.await() to boundary.await()
+        } finally {
+            untrackPendingResponse(response)
+        }
+    }
+
     override suspend fun <DM : IsRootDataModel> processUpdate(
         updateResponse: UpdateResponse<DM>
     ): ProcessResponse<DM> {
@@ -341,6 +381,9 @@ abstract class AbstractDataStore(
         if (submitted.toVersion != null) {
             throw RequestException("Cannot use toVersion on an executeFlow request")
         }
+        val referencedModels = submitted.referencedViewModels()
+        val referencedModelIds = if (referencedModels.isEmpty()) emptySet() else
+            referencedModels.mapNotNullTo(mutableSetOf()) { dataModelIdsByString[it.Meta.name] }
 
         waitForInit()
         assertRequestModelReady(getDataModelId(submitted.dataModel))
@@ -350,8 +393,10 @@ abstract class AbstractDataStore(
 
             val dataModelId = getDataModelId(submitted.dataModel)
             assertRequestModelReady(dataModelId)
+            assertReferencedModelsReady(submitted)
 
-            val pendingListener = PendingUpdateListener()
+            val pendingListener = PendingUpdateListener(referencedModelIds)
+            val listenerModelIds = referencedModelIds + dataModelId
             var listenerAddedToStore = false
             var listenerCleanupComplete = false
             try {
@@ -398,6 +443,10 @@ abstract class AbstractDataStore(
                 }
                 val boundary = snapshotBoundary.await()
                 val listener = submitted.createUpdateListener(initialResponse)
+                val referencedView = if (referencedModelIds.isEmpty()) null else ReferencedView(
+                    listener, referencedViewReader(listener), referencedOwnerReader(submitted.dataModel, ::readReferencedOwnerRows),
+                    ::readReferencedViewCheckpoint,
+                )
                 val listenerActivated = CompletableDeferred<Unit>()
                 awaitPendingResponse(listenerActivated) {
                     updateSharedFlow.emit(
@@ -407,12 +456,20 @@ abstract class AbstractDataStore(
                             listener,
                             boundary,
                             listenerActivated,
+                            referencedView?.let { view ->
+                                { notifications, queued ->
+                                    view.refresh(notifications) {
+                                        awaitReferencedViewFence()
+                                        queued()
+                                    }
+                                }
+                            },
                         ) {
                             onUpdateListenerActivatedBeforeCompletion(dataModelId)
                         }
                     )
                 }
-                onUpdateListenerAdded(dataModelId)
+                listenerModelIds.forEach(::onUpdateListenerAdded)
                 listenerAddedToStore = true
 
                 listener.getFlow().onCompletion {
@@ -421,7 +478,7 @@ abstract class AbstractDataStore(
                         awaitPendingResponse(listenerRemoved) {
                             updateSharedFlow.emit(RemoveUpdateListenerAction(dataModelId, listener, listenerRemoved))
                         }
-                        onUpdateListenerRemoved(dataModelId)
+                        listenerModelIds.forEach(::onUpdateListenerRemoved)
                         listenerCleanupComplete = true
                     }
                 }.collect { emit(it) }
@@ -433,7 +490,7 @@ abstract class AbstractDataStore(
                             updateSharedFlow.emit(RemovePendingUpdateListenerAction(dataModelId, pendingListener, listenerRemoved))
                         }
                         if (listenerAddedToStore) {
-                            onUpdateListenerRemoved(dataModelId)
+                            listenerModelIds.forEach(::onUpdateListenerRemoved)
                         }
                     }
                 }
@@ -454,6 +511,11 @@ abstract class AbstractDataStore(
         }
     }
 
+    private suspend fun awaitReferencedViewFence() {
+        val routed = CompletableDeferred<Unit>()
+        awaitPendingResponse(routed) { updateSharedFlow.emit(ReferencedViewFence(routed)) }
+    }
+
     private fun isShutdownSignal(error: Throwable): Boolean {
         // Coroutine stacktrace recovery can copy an exception while retaining
         // the original as its cause. Match only this store's shutdown signal.
@@ -465,13 +527,25 @@ abstract class AbstractDataStore(
     protected open suspend fun onUpdateListenerActivatedBeforeCompletion(dataModelId: UInt) {}
     protected open fun onUpdateListenerRemoved(dataModelId: UInt) {}
     protected open fun onAllUpdateListenersRemoved() {}
+    /** Observe active registrations on the update actor, independently of downstream collection. */
+    protected open fun onActiveUpdateListenerRegistrationChanged(modelIds: Set<UInt>, added: Boolean) {}
     protected open suspend fun onBeforeFlowSnapshotBoundary() {}
+    /** Logical upper revision from this exact read when notification delivery can lag it. */
+    protected open suspend fun readReferencedViewCheckpoint(boundary: FlowSnapshotBoundary): ULong? = null
+
+    /** Read the primary metadata at the referenced view's native snapshot when available. */
+    protected open suspend fun <DM : IsRootDataModel> readReferencedOwnerRows(
+        request: GetRequest<DM>,
+        boundary: FlowSnapshotBoundary,
+    ): List<ValuesWithMetaData<DM>> = execute(request).values
     /** Preserve existing preparation hooks while allowing a backend to specialize ordinary reads. */
     protected open suspend fun onBeforeReadBoundary(isFlowSnapshot: Boolean) = onBeforeFlowSnapshotBoundary()
     /** A backend that retries its opening read must publish the boundary for the accepted attempt. */
     protected open val capturesFlowBoundaryDuringRead: Boolean get() = false
     /** Backend hook for coroutine-scoped request permissions such as migration handlers. */
     protected open suspend fun assertRequestModelReady(dataModelId: UInt) = assertModelReady(dataModelId)
+    /** Check local readiness before admitting a snapshot that can read other models. */
+    protected open suspend fun assertReferencedModelsReady(request: IsFetchRequest<*, *>) {}
     /** Backend hook to carry coroutine-scoped permissions to the request processor. */
     protected open suspend fun requestExecutionContext(): Any? = null
     protected open fun assertModelReady(dataModelId: UInt) {}
@@ -630,7 +704,7 @@ abstract class AbstractDataStore(
         for (action in storeChannel) {
             readJobs.removeAll { it.isCompleted }
             if (action.request.requestExecutionKind == RequestExecutionKind.Read) {
-                val deferFlowBoundary = action.isFlowSnapshotRead && capturesFlowBoundaryDuringRead
+                val deferFlowBoundary = action.onFlowSnapshotBoundary != null && capturesFlowBoundaryDuringRead
                 readSemaphore.acquire()
                 try {
                     action.onBeforeReadContext?.invoke()
@@ -663,7 +737,7 @@ abstract class AbstractDataStore(
                     if (action.onFlowSnapshotBoundary != null || action.request is StateBackupRequest) {
                         (readContext as? DeferredReadSnapshot)?.captureSnapshot()
                     }
-                    if (!deferFlowBoundary) onBeforeReadBoundary(action.isFlowSnapshotRead || action.request is StateBackupRequest)
+                    if (!deferFlowBoundary) onBeforeReadBoundary(action.onFlowSnapshotBoundary != null || action.request is StateBackupRequest)
                 } catch (e: CancellationException) {
                     if (readContext != null) {
                         try {
@@ -827,8 +901,6 @@ abstract class AbstractDataStore(
     protected suspend fun failAllListeners(cause: Throwable) {
         if (isClosed) return
         updateSharedFlow.emit(FailAllUpdateListenersAction(cause))
-        // Active collectors still account for their own removal during cleanup.
-        // A global reset here could make that cleanup decrement a new listener.
     }
 
     suspend fun use(block: suspend AbstractDataStore.() -> Unit) {
@@ -940,7 +1012,7 @@ private fun <DM : IsRootDataModel, RQ : IsFlowRequest<DM, RP>, RP : IsDataRespon
                 cursor = cursor,
             )
             val cursor = continuation?.let {
-                fullScan(null).createCursor(Key(it.key.bytes), it.orderKey?.bytes)
+                fullScan(null).createCursor(Key(it.key.bytes), it.orderKey?.bytes, it.originalWindow)
             }
             fullScan(cursor) as RQ
         }

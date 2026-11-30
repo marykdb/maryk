@@ -31,3 +31,8 @@ def main : IO Unit := do
     for rows in trace do IO.println s!"        {encodePrefix rows},"
     IO.println "    ),"
   IO.println ")"
+  IO.println ""
+  IO.println "internal val leanReconnectEditOrders = listOf("
+  for order in reconnectEditOrders do
+    IO.println s!"    listOf({String.intercalate ", " (order.map toString)}),"
+  IO.println ")"

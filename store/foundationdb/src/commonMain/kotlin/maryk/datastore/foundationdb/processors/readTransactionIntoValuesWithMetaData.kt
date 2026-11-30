@@ -152,69 +152,37 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
 
         val prefixWithKeyRange = packKey(tableDirs.historicTablePrefix, key.bytes)
 
-        val iterator = FDBIterator(
-            (preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)).awaitRows().iterator()
-        )
-
-        checkExistence(iterator, prefixWithKeyRange)
-
-        var currentVersion = 0uL
-        // Will start by going to next key so will miss the creation timestamp
-        val getQualifier = iterator.historicQualifierRetriever(prefixWithKeyRange, toVersion, 1u) { version ->
-            currentVersion = version
-            maxVersion = maxOf(currentVersion, maxVersion)
-        }
-
-        this.readStorageToValues(
-            getQualifier = getQualifier,
-            select = select,
-            processValue = { storageType, reference ->
-                val storedKey = iterator.current.key
-                val qualifierEnd = storedKey.size - VERSION_BYTE_SIZE - 1
-                val qualifier = decodeZeroFreeUsing01OrNull(
-                    storedKey, prefixWithKeyRange.size, qualifierEnd - prefixWithKeyRange.size
-                ) ?: return@readStorageToValues false
-                if (storageType == ObjectDelete) {
-                    if (qualifier.singleOrNull() == REPLAY_WATERMARK_INDICATOR) return@readStorageToValues null
-                    val cached = cachedRead(reference, currentVersion) {
-                        val value = iterator.current.value
-                        val payload = decryptValue?.invoke(tableDirs.modelId, value, 0, value.size, key.bytes, qualifier) ?: value
-                        if (payload.isNotEmpty()) decodeStoredSoftDeleteFlag(payload[0]) else true
+        val read = preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)
+        try {
+            val iterator = FDBIterator(read.awaitRows().iterator())
+            checkExistence(iterator, prefixWithKeyRange)
+            read.historicQualifierReader(tr, prefixWithKeyRange, toVersion, prefetchNext = select == null).use { qualifiers ->
+                var currentVersion = 0uL
+                val getQualifier = if (qualifiers == null) {
+                    iterator.historicQualifierRetriever(prefixWithKeyRange, toVersion, 1u) { version ->
+                        currentVersion = version
+                        maxVersion = maxOf(maxVersion, version)
                     }
-                    if (cached is Boolean) {
-                        isDeleted = cached
-                    }
-                    cached
                 } else {
-                    cachedRead(reference, currentVersion) {
-                        val value = decryptValue?.invoke(tableDirs.modelId, iterator.current.value, 0, iterator.current.value.size, key.bytes, qualifier) ?: iterator.current.value
-                        if (value.isHistoricDeleteMarker()) {
-                            return@cachedRead null
-                        }
-                        when (storageType) {
-                            Value -> {
-                                val definition =
-                                    (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
-                                        ?: reference.propertyDefinition
-                                readStoredValue(definition, value, 0, value.size)
+                    { emit: ((Int) -> Byte, Int) -> Unit ->
+                        qualifiers.next(emit).also { found ->
+                            if (found) {
+                                currentVersion = qualifiers.version
+                                maxVersion = maxOf(maxVersion, currentVersion)
                             }
-                            ListSize -> {
-                                readStoredCount(value)
-                            }
-                            SetSize -> {
-                                readStoredCount(value)
-                            }
-                            MapSize -> {
-                                readStoredCount(value)
-                            }
-                            Embed -> if (value.isHistoricDeleteMarker(allowLegacyMarker = true)) null else Unit
-                            TypeValue -> throw StorageException("Not used in direct encoding")
-                            ObjectDelete -> null
                         }
                     }
                 }
+                readHistoricStorageValues(
+                    getQualifier, select, prefixWithKeyRange.size, tableDirs.modelId, key, cachedRead, decryptValue,
+                    currentVersion = { currentVersion },
+                    currentKey = { qualifiers?.key ?: iterator.current.key },
+                    currentValue = { qualifiers?.value() ?: iterator.current.value },
+                )
             }
-        )
+        } finally {
+            if (preparedRead == null) read.release()
+        }
     }
 
     // Reconcile legacy current-only transitions after reading older historic values.
@@ -231,4 +199,44 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         firstVersion = creationVersion,
         lastVersion = maxVersion
     )
+}
+
+private fun <DM : IsRootDataModel> DM.readHistoricStorageValues(
+    getQualifier: (((Int) -> Byte, Int) -> Unit) -> Boolean,
+    select: RootPropRefGraph<DM>?,
+    prefixSize: Int,
+    modelId: UInt,
+    key: Key<DM>,
+    cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?,
+    decryptValue: DecryptValue?,
+    currentVersion: () -> ULong,
+    currentKey: () -> ByteArray,
+    currentValue: () -> ByteArray,
+): Values<DM> = readStorageToValues(getQualifier, select) { storageType, reference ->
+    val storedKey = currentKey()
+    val qualifierEnd = storedKey.size - VERSION_BYTE_SIZE - 1
+    val qualifier = decodeZeroFreeUsing01OrNull(storedKey, prefixSize, qualifierEnd - prefixSize)
+        ?: return@readStorageToValues false
+    if (storageType == ObjectDelete && qualifier.singleOrNull() == REPLAY_WATERMARK_INDICATOR) {
+        return@readStorageToValues null
+    }
+    cachedRead(reference, currentVersion()) {
+        val raw = currentValue()
+        val value = decryptValue?.invoke(modelId, raw, 0, raw.size, key.bytes, qualifier) ?: raw
+        if (storageType == ObjectDelete) {
+            return@cachedRead if (value.isNotEmpty()) decodeStoredSoftDeleteFlag(value[0]) else true
+        }
+        if (value.isHistoricDeleteMarker()) return@cachedRead null
+        when (storageType) {
+            Value -> {
+                val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
+                    ?: reference.propertyDefinition
+                readStoredValue(definition, value, 0, value.size)
+            }
+            ListSize, SetSize, MapSize -> readStoredCount(value)
+            Embed -> if (value.isHistoricDeleteMarker(allowLegacyMarker = true)) null else Unit
+            TypeValue -> throw StorageException("Not used in direct encoding")
+            ObjectDelete -> null
+        }
+    }
 }

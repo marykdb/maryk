@@ -84,7 +84,9 @@ internal suspend fun <DM : IsRootDataModel> processDelete(
                     objectSoftDeleteQualifier,
                     true,
                     version,
-                    dataStore.keepAllVersions
+                    dataStore.keepAllVersions,
+                    // Every successful delete acknowledges its own revision, even if already hidden.
+                    recordSameValue = dataStore.keepAllVersions,
                 )
                 newValues.forEach { it.commit() }
 

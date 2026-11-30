@@ -38,7 +38,7 @@ private fun <DM : IsRootDataModel> GetChangesRequest<DM>.copyGetChanges() =
     copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
 
 private fun <DM : IsRootDataModel> GetUpdatesRequest<DM>.copyGetUpdates() =
-    copy(keys = keys.distinct(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
 
 private fun <DM : IsRootDataModel> ScanRequest<DM>.copyScan() =
     copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())

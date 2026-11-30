@@ -99,6 +99,7 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
 
 /** Historical revisions include unselected cells and replay revisions with no changed cells. */
 internal fun DataRecord<*>.historicalVersionAt(cutoff: HLC): HLC {
+    if (cutoff == firstVersion) return firstVersion
     var latest = firstVersion
     for (node in values) {
         val version = node.visibleValue(cutoff)?.version ?: continue
@@ -108,10 +109,10 @@ internal fun DataRecord<*>.historicalVersionAt(cutoff: HLC): HLC {
     return if (replay != null && replay > latest.timestamp) HLC(replay) else latest
 }
 
-private fun DataRecordNode.visibleValue(cutoff: HLC?): IsDataRecordValue<*>? = when (this) {
+internal fun DataRecordNode.visibleValue(cutoff: HLC?): IsDataRecordValue<*>? = when (this) {
     is DataRecordValue<*> -> takeIf { cutoff == null || version <= cutoff }
     is DeletedValue<*> -> takeIf { cutoff == null || version <= cutoff }
-    is DataRecordHistoricValues<*> -> if (cutoff == null) history.lastOrNull()
+    is DataRecordHistoricValues<*> -> if (cutoff == null) toAdd ?: history.lastOrNull()
         else history.getOrNull(history.lastVersionIndex(cutoff) { it.version })
 }
 
@@ -129,7 +130,7 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     for (node in record.values) {
         val index = (node.reference[0].toInt() ushr 3).toUInt()
         if (select != null && selectedRoots and (1 shl index.toInt()) == 0) continue
-        val latest = if (node is DataRecordHistoricValues<*>) node.history.lastOrNull() else node
+        val latest = node.visibleValue(null)
         when (latest) {
             is DataRecordValue<*> -> {
                 if (latest.version > maxVersion) maxVersion = latest.version
@@ -164,7 +165,7 @@ private fun IsRootDataModel.hasSimpleRootValues(record: DataRecord<*>): Boolean 
         if (wrapper !is FlexBytesDefinitionWrapper<*, *, *, *, *> &&
             wrapper !is FixedBytesDefinitionWrapper<*, *, *, *, *>) return false
         if (wrapper.definition !is IsSimpleValueDefinition<*, *>) return false
-        val latest = if (node is DataRecordHistoricValues<*>) node.history.lastOrNull() else node
+        val latest = node.visibleValue(null)
         if (latest is DataRecordValue<*> && (latest.value is TypeEnum<*> || latest.value is TypedValue<*, *>)) return false
     }
     return true

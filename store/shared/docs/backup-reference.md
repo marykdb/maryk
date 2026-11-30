@@ -101,6 +101,10 @@ When an archive and target have different creation versions for the same key,
 merge can skip the archive's record only if every archived revision and allocation
 predates the target's creation. Overlap, including at the creation version,
 causes the merge to fail before replay.
+For a populated history merge, preflight checks unique ownership over the
+retained source and target histories. It also catches an older archived
+interval that would conflict with an installed current owner during replay.
+Target history reads project the schema roots that can hold unique values.
 
 Custom history targets must implement `VersionedRestoreDataStore`; unsupported
 targets fail before replay. Remote negotiates the equivalent server capability.

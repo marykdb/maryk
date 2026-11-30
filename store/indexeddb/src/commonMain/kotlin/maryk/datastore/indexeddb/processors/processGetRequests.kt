@@ -13,22 +13,17 @@ import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.FetchByKey
-import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
-import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.getBatch
 import maryk.datastore.indexeddb.IndexedDbBatchReadStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.responseCheckpoint
-import maryk.datastore.shared.sortChronologicalUpdates
-import maryk.datastore.shared.updates.appendPointOpening
+import maryk.datastore.shared.updates.buildPointUpdates
 import maryk.datastore.shared.fromReplicationChanges
 import maryk.datastore.shared.normalizeReplicationChanges
 import maryk.datastore.shared.RequestRecordCache
@@ -108,7 +103,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetRequest
             }).also { records?.put(key, it) })
                 ?: continue
             if (request.filterSoftDeleted && record.isDeleted) continue
-            if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) continue
+            if (!valuesMatchFilter(record.values, request.where, request.toVersion)) continue
 
             val selectedRecord = if (readSelect == request.select) record
                 else record.copy(values = record.values.filterWithSelect(request.select))
@@ -152,7 +147,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetChanges
                 ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, "t:$modelId", key.bytes, null)
         }) ?: continue
         if (request.filterSoftDeleted && record.isDeleted) continue
-        if (!valuesMatchFilter(request.dataModel, record.values, request.where, toVersion)) continue
+        if (!valuesMatchFilter(record.values, request.where, toVersion)) continue
 
         val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
@@ -216,7 +211,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetUpdates
         }
         if (record == null) continue
         if (request.filterSoftDeleted && record.isDeleted) continue
-        if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) continue
+        if (!valuesMatchFilter(record.values, request.where, request.toVersion)) continue
 
         keys += key
         highestVersion = maxOf(highestVersion, record.lastVersion)
@@ -247,17 +242,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetUpdates
         }
     }
 
-    updates.sortChronologicalUpdates()
-    highestVersion = request.responseCheckpoint(highestVersion)
-    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, highestVersion)
-
     storeAction.response.complete(
-        UpdatesResponse(
-            dataModel = request.dataModel,
-            updates = listOf(OrderedKeysUpdate(keys, highestVersion)) + updates,
-            dataFetchType = FetchByKey,
-            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(highestVersion, viewRows),
-        )
+        request.buildPointUpdates(viewRows, updates, highestVersion, liveOpening = storeAction.isFlowSnapshotRead)
     )
 }
 

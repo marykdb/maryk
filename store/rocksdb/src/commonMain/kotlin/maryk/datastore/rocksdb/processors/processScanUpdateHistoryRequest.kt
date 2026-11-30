@@ -29,6 +29,7 @@ import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.datastore.shared.UpdateHistoryIndexRows
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.Excluded
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.HardDelete as EligibleHardDelete
@@ -95,15 +96,16 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
         }
     }
     val erasureRevision = db.get(columnFamilies.model, defaultReadOptions, UpdateHistoryErasureRevisionKey.bytes)?.let(::Bytes)
+    val replayRevision = db.get(columnFamilies.model, defaultReadOptions, UpdateHistoryReplayRevisionKey.bytes)?.let(::Bytes)
     val filterRevision = if (scanRequest.usesReferencedHistoryFilter()) {
         Bytes(db.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey) ?: byteArrayOf())
     } else null
     val verified = if (paging.requiresIndexVerification) {
-        updateHistoryScanIntegrity.prepare(dbIndex, scanRequest, paging, erasureRevision, filterRevision, readIndex) {
+        updateHistoryScanIntegrity.prepare(dbIndex, scanRequest, paging, erasureRevision, filterRevision, replayRevision, readIndex) {
             checkUpdateHistoryIndex(dbIndex, repair = false, readOptions = defaultReadOptions, scope = it)
         }
     } else null
-    val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision) else null
+    val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision, replayRevision) else null
     val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val keySize = scanRequest.dataModel.Meta.keyByteSize
@@ -172,18 +174,19 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 historyIterator.next()
                 continue
             }
-            val creationVersion = readCreationVersion(
+            val latestCreationVersion = readCreationVersion(
                 dbAccessor,
                 historicColumnFamilies,
                 defaultReadOptions,
                 key.bytes,
-                version
+                ULong.MAX_VALUE
             )
+            val creationVersion = latestCreationVersion?.takeIf { it <= version }
             val isHardDelete = creationVersion == null && historyIterator.value().singleOrNull() == 1.toByte()
             // A tombstone belongs to this event, even if the key now identifies a newer record.
             if (isHardDelete) {
                 if (scanRequest.where == null) {
-                    if (readCreationVersion(dbAccessor, historicColumnFamilies, defaultReadOptions, key.bytes, ULong.MAX_VALUE) == null) {
+                    if (latestCreationVersion == null) {
                         requireAbsentRecord(dbAccessor, historicColumnFamilies, key.bytes, sequentialReadOptions)
                     }
                     updates += RemovalUpdate(key = key, version = version, reason = HardDelete)
@@ -276,7 +279,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
 
     storeAction.response.complete(
         if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))
-        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, erasureRevision, filterRevision, readIndex)
+        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, erasureRevision, filterRevision, replayRevision, readIndex)
     )
 }
 

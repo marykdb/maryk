@@ -13,8 +13,8 @@ class FlowUpdate(
 
     fun isIncludedIn(boundary: FlowSnapshotBoundary): Boolean =
         if (foundationDbCommitVersion != null && boundary.foundationDbReadVersion != null) {
-            foundationDbCommitVersion <= boundary.foundationDbReadVersion
+            FoundationDbCommitPosition(foundationDbCommitVersion) <= FoundationDbCommitPosition(boundary.foundationDbReadVersion)
         } else {
-            localEmissionSequence <= boundary.localEmissionSequence
+            LocalEmissionPosition(localEmissionSequence) <= LocalEmissionPosition(boundary.localEmissionSequence)
         }
 }

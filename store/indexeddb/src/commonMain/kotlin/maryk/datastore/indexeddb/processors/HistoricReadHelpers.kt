@@ -7,6 +7,7 @@ import maryk.core.models.emptyValues
 import maryk.core.models.key
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.graph.RootPropRefGraph
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Bytes
 import maryk.core.query.ValuesWithMetaData
@@ -258,7 +259,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
     return returnedCreationChanges + limitedNonCreationChanges
 }
 
-/** Preserve map presence when a hidden entry creates a container at this revision. */
+/** Preserve map presence when a hidden entry creates or recreates a container at this revision. */
 internal suspend fun <DM : IsRootDataModel> List<IsChange>.projectHistoryChanges(
     select: RootPropRefGraph<DM>,
     version: ULong,
@@ -269,16 +270,22 @@ internal suspend fun <DM : IsRootDataModel> List<IsChange>.projectHistoryChanges
     if (parents.isEmpty()) return filtered
     val after = readSnapshot(version, true)
         ?: throw StorageException("IndexedDB projected change is missing its snapshot at version $version")
-    val before = if (version > after.firstVersion) {
+    val assignedReferences: Set<AnyPropertyReference> = filtered.asSequence().filterIsInstance<Change>()
+        .flatMap { it.referenceValuePairs.asSequence() }.map { it.reference }.toSet()
+    val assignedParents = parents.filterTo(mutableSetOf()) { parent ->
+        assignedReferences.isNotEmpty() && parent.unwrap().any { it in assignedReferences }
+    }
+    val before = if (version > after.firstVersion && assignedParents.size < parents.size) {
         readSnapshot(version - 1uL, false)?.takeIf { it.firstVersion == after.firstVersion }
     } else null
-    val created = parents.mapNotNull { parent ->
+    val restored = parents.mapNotNull { parent ->
         @Suppress("UNCHECKED_CAST")
         val map = parent as IsPropertyReference<Map<Any, Any>, IsMapDefinition<Any, Any, *>, *>
         val selectedMap = after.values[map] ?: return@mapNotNull null
-        if (before?.values?.get(map) == null) map with selectedMap else null
+        // The retained assignments can clear a map that existed before the revision.
+        if (parent in assignedParents || before?.values?.get(map) == null) map with selectedMap else null
     }
-    return if (created.isEmpty()) filtered else filtered + Change(*created.toTypedArray())
+    return if (restored.isEmpty()) filtered else filtered + Change(*restored.toTypedArray())
 }
 
 /** The target is part of the scoped cleanup key. Never follow a separate value as a pointer. */
@@ -305,7 +312,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbByteStore.readHistoricRecor
         val rowKey = createHistoricSnapshotRowKey(keyBytes, toVersion)
         get(storeName, rowKey)?.also { checkSnapshotRevision(rowKey, it) }
     } else readHistoricSnapshotBytes(storeName, keyBytes, toVersion)
-    val value = snapshot ?: return null
+    return snapshot?.let { decodeHistoricRecord(dataModel, keyBytes, it, select, decryptValue) }
+}
+
+internal suspend fun <DM : IsRootDataModel> decodeHistoricRecord(
+    dataModel: DM,
+    keyBytes: ByteArray,
+    value: ByteArray,
+    select: RootPropRefGraph<DM>?,
+    decryptValue: suspend (ByteArray, ByteArray) -> ByteArray,
+): ValuesWithMetaData<DM> {
     val (meta, storageRows) = decodeSelectedSnapshot(dataModel, value, select)
     val values = decodeStorageRowsToValues(
         dataModel,
@@ -359,19 +375,6 @@ internal suspend fun IndexedDbByteStore.readHistoricUniqueKey(
     )?.second?.takeUnless { it.isEmpty() }
 }
 
-/** A release stores an empty payload. Its preceding claim identifies the releasing record. */
-internal suspend fun IndexedDbByteStore.ownsHistoricUniqueRelease(
-    storeName: String,
-    rowKey: ByteArray,
-    recordKey: ByteArray,
-): Boolean {
-    if (rowKey.size <= ULong.SIZE_BYTES) return false
-    val version = rowKey.readTrailingInvertedVersion()
-    if (version == 0uL) return false
-    val uniqueKey = rowKey.copyOfRange(0, rowKey.size - ULong.SIZE_BYTES)
-    return readHistoricUniqueKey(storeName, uniqueKey, version - 1uL, recordKey.size)?.contentEquals(recordKey) == true
-}
-
 internal suspend fun IndexedDbByteStore.readHistoricIndexRows(
     storeName: String,
     startKey: ByteArray,
@@ -410,6 +413,34 @@ internal suspend fun IndexedDbByteStore.readHistoricIndexRows(
     activeRows.sortWith { first, second -> first.first compareTo second.first }
 
     return if (reverse) activeRows.asReversed() else activeRows
+}
+
+/** Equal-width qualifiers are contiguous, with each qualifier's newest revision first. */
+internal suspend fun IndexedDbByteStore.forEachHistoricIndexRowOfSize(
+    storeName: String,
+    startKey: ByteArray,
+    endKey: ByteArray,
+    baseKeySize: Int,
+    toVersion: ULong,
+    firstBatchSize: UInt,
+    process: suspend (ByteArray) -> Boolean,
+) {
+    var settledKey: ByteArray? = null
+    scanInBatches(
+        storeName = storeName,
+        startKey = startKey,
+        endKey = endKey,
+        includeEnd = false,
+        targetLimit = UInt.MAX_VALUE,
+        firstBatchSize = firstBatchSize,
+    ) { rowKey, marker ->
+        if (rowKey.size != baseKeySize + ULong.SIZE_BYTES || !marker.isHistoricIndexMarker()) return@scanInBatches true
+        if (settledKey?.let { rowKey.matchesRangePart(0, it) } == true) return@scanInBatches true
+        if (rowKey.readTrailingInvertedVersion() > toVersion) return@scanInBatches true
+        val baseKey = rowKey.copyOfRange(0, baseKeySize)
+        settledKey = baseKey
+        marker[0] != 1.toByte() || process(baseKey)
+    }
 }
 
 internal fun ByteArray.isHistoricIndexMarker(): Boolean =

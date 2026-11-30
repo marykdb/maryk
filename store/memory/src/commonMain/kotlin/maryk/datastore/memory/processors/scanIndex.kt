@@ -16,6 +16,7 @@ import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.requests.IsScanRequest
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.ScanContinuation
 import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByIndexScan
@@ -23,6 +24,10 @@ import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
 import maryk.datastore.memory.records.index.AbstractIndexValues
 import maryk.datastore.shared.primaryStartInEqualityIndex
+import maryk.datastore.shared.accepts
+import maryk.datastore.shared.canSeekOrderedSingleton
+import maryk.datastore.shared.indexScanWindow
+import maryk.datastore.shared.frozenIndexStart
 import maryk.datastore.shared.requiredIndexReadSelection
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.lib.bytes.combineToByteArray
@@ -37,6 +42,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
     indexScan: IndexScan,
     keyScanRange: KeyScanRanges,
     continuation: ScanContinuation?,
+    onIndexWindow: ((IndexScanWindow) -> Unit)?,
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -55,12 +61,13 @@ internal fun <DM : IsRootDataModel> scanIndex(
     val toVersion = scanRequest.toVersion?.let(::HLC)
     val indexSelection by lazy { scanRequest.dataModel.requiredIndexReadSelection(indexScan.index) }
 
-    fun canonicalIndexEntry(record: DataRecord<DM>): ByteArray? {
+    fun canonicalIndexEntry(record: DataRecord<DM>, window: IndexScanWindow? = null): ByteArray? {
         val values = if (toVersion == null) record else {
             scanRequest.dataModel.recordToValueWithMeta(indexSelection, toVersion, record)?.values ?: return null
         }
         val candidates = indexScan.index.toStorageByteArraysForIndex(values, record.key.bytes)
             .filter { candidate ->
+                if (window != null && !window.accepts(candidate, indexScan.direction)) return@filter false
                 resolveIndexValueSize(candidate, keyScanRange.keySize, indexScan.index.indexPartCount)?.let { valueSize ->
                     indexScanRange.matchesPartials(candidate, length = valueSize) &&
                         indexScanRange.ranges.any { range -> range.matchesIndexValue(indexScanRange, candidate, valueSize) }
@@ -72,11 +79,28 @@ internal fun <DM : IsRootDataModel> scanIndex(
         }
     }
 
-    val startKey = continuation?.let {
+    val indexValues = if (scanRequest.canSeekOrderedSingleton(indexScan, keyScanRange, continuation)) {
+        val candidate = if (keyScanRange.isSingleKey()) {
+            dataStore.getByKeyAtVersion(keyScanRange.ranges.single().start, null)
+        } else {
+            val unique = checkNotNull(keyScanRange.uniques).first()
+            @Suppress("UNCHECKED_CAST")
+            val value = unique.value as Comparable<Any>
+            dataStore.getOrCreateUniqueIndex(unique.reference).resolveRecordForValue(value, null, false, dataStore)
+        }
+        val sortKey = candidate?.let { canonicalIndexEntry(it) }
+        val position = sortKey?.let { sort -> index.indexValues.binarySearch { it.value compareTo sort } } ?: -1
+        if (position < 0) emptyList() else index.indexValues.subList(position, position + 1)
+    } else index.indexValues
+
+    val frozenStart = scanRequest.frozenIndexStart
+    val startKey = if (frozenStart != null) frozenStart.window?.orderKey?.bytes else continuation?.let {
         it.orderKey?.bytes ?: throw RequestException("Scan cursor has no index ordering boundary")
     } ?: scanRequest.primaryStartInEqualityIndex(indexScan, indexScanRange) ?: scanRequest.startKey?.let { startKey ->
-        dataStore.getByKeyAtVersion(startKey.bytes, toVersion)?.let(::canonicalIndexEntry)
+        dataStore.getByKeyAtVersion(startKey.bytes, toVersion)?.let { canonicalIndexEntry(it) }
     }
+    val originalWindow = indexScanWindow(continuation, scanRequest, startKey)
+    if (originalWindow != null) onIndexWindow?.invoke(originalWindow)
     val excludedStartIndexValue = startKey.takeIf { !keyScanRange.includeStart }
     val excludedStartRecordKey = continuation?.key ?: scanRequest.startKey
         ?.takeIf { excludedStartIndexValue != null }
@@ -85,7 +109,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
     val includeSoftDeleted = !scanRequest.filterSoftDeleted
 
     fun isCanonicalCursorEntry(dataRecord: DataRecord<DM>, indexValue: ByteArray): Boolean =
-        continuation == null || canonicalIndexEntry(dataRecord)?.contentEquals(indexValue) == true
+        continuation == null || canonicalIndexEntry(dataRecord, continuation.originalWindow)?.contentEquals(indexValue) == true
 
     when (indexScan.direction) {
         ASC -> {
@@ -102,15 +126,15 @@ internal fun <DM : IsRootDataModel> scanIndex(
                     indexRange.getAscendingStartKey(it)
                 } ?: indexRange.start
 
-                val startIndex = index.indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
+                val startIndex = indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
                     when {
                         valueIndex < 0 -> valueIndex * -1 - 1
                         else -> valueIndex
                     }
                 }
 
-                for (i in startIndex until index.indexValues.size) {
-                    val indexRecord = index.indexValues[i]
+                for (i in startIndex until indexValues.size) {
+                    val indexRecord = indexValues[i]
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
                     val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
@@ -170,19 +194,19 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
                 val startIndex = lastKey?.let { endRange ->
                     if (endRange.isEmpty()) {
-                        index.indexValues.lastIndex
+                        indexValues.lastIndex
                     } else {
-                        index.indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
+                        indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
                             when {
                                 valueIndex < 0 -> valueIndex * -1 - 2 // Start before the insertion point.
                                 else -> valueIndex
                             }
                         }
                     }
-                } ?: index.indexValues.lastIndex
+                } ?: indexValues.lastIndex
 
-                for (i in min(startIndex, index.indexValues.lastIndex) downTo 0) {
-                    val indexRecord = index.indexValues[i]
+                for (i in min(startIndex, indexValues.lastIndex) downTo 0) {
+                    val indexRecord = indexValues[i]
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
 
@@ -231,7 +255,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
         startKey = overallStartKey,
         stopKey = overallStopKey,
         startKeyExclusive = startKeyExclusive,
-    )
+    ).withOpeningIndexWindow(originalWindow)
 }
 
 private fun <DM : IsRootDataModel> hasAdditionalMatches(

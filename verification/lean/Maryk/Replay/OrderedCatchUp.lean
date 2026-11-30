@@ -198,11 +198,11 @@ theorem point_resume_retry {RowT : Type} (old firstSnapshot nextSnapshot : List 
 theorem point_resume_exact {Primary Payload : Type} (old : List (Row Payload))
     (primary : List (Row Primary)) (keys : List Key) (accepts : Row Primary → Bool)
     (project : Primary → Payload) :
-    let expected := points primary keys.eraseDups accepts project
+    let expected := points primary keys accepts project
     replay old (pointResume expected) = some expected := by
   dsimp
   simpa [pointResume, replay, applyEdit] using
-    replay_appendEdits ([] : List (Row Payload)) (points primary keys.eraseDups accepts project)
+    replay_appendEdits ([] : List (Row Payload)) (points primary keys accepts project)
 
 theorem exact_reconstruction {RowT : Type} [DecidableEq RowT] (cache target : List RowT) :
     replay cache (plan cache target) = some target := by
@@ -324,27 +324,99 @@ theorem zero_opening_replaces_all {RowT KeyT : Type} [DecidableEq KeyT] (keyOf :
   intro row member
   simpa using (List.mem_map_of_mem (f := keyOf) member)
 
-/-- Ordered scan openings clear the declared cache and append complete
-    primary rows, including when a restore reused their key and revisions. -/
+inductive OpeningRemoval
+  | membership (key : Key)
+  | record (key : Key) (revision : Revision)
+  deriving DecidableEq, Repr
+
+/-- In the opening wire model, the lifetime field is the row's creation revision. -/
+def OpeningRemoval.removes {Payload : Type} (event : OpeningRemoval) (row : Row Payload) : Bool :=
+  match event with
+  | .membership key => row.key == key
+  | .record key version => row.key == key && decide (row.lifetime ≤ version)
+
+def applyOpeningRemovals {Payload : Type} (cache : List (Row Payload)) :
+    List OpeningRemoval → List (Row Payload)
+  | [] => cache
+  | event :: rest => applyOpeningRemovals (cache.filter fun row => !event.removes row) rest
+
+/-- The shared planner counts only unconditional membership removals against
+    the declaration. Refreshed rows use target order, followed by other keys. -/
+def openingRemovals (declared target : List Key) (prior : List OpeningRemoval) : List OpeningRemoval :=
+  let pending := declared.eraseDups.filter fun key => .membership key ∉ prior
+  let refresh := target.eraseDups.filter (· ∈ pending)
+  prior ++ (refresh ++ pending.filter (· ∉ target)).map OpeningRemoval.membership
+
+theorem opening_removals_cover_declaration (declared target : List Key) (prior : List OpeningRemoval)
+    (key : Key) (present : key ∈ declared) : .membership key ∈ openingRemovals declared target prior := by
+  by_cases old : OpeningRemoval.membership key ∈ prior
+  · exact List.mem_append_left _ old
+  rw [openingRemovals, List.mem_append]
+  apply Or.inr
+  apply List.mem_map_of_mem
+  by_cases found : key ∈ target <;> simp [found, old, present]
+
+private theorem survived_opening_removals {Payload : Type} (row : Row Payload)
+    (cache : List (Row Payload)) (events : List OpeningRemoval)
+    (remains : row ∈ applyOpeningRemovals cache events) :
+    row ∈ cache ∧ OpeningRemoval.membership row.key ∉ events := by
+  induction events generalizing cache with
+  | nil => exact ⟨remains, by simp⟩
+  | cons event rest ih =>
+    obtain ⟨before, missing⟩ := ih _ remains
+    obtain ⟨original, kept⟩ := List.mem_filter.mp before
+    refine ⟨original, ?_⟩
+    simp only [List.mem_cons, not_or]
+    refine ⟨?_, missing⟩
+    intro same
+    subst event
+    simp [OpeningRemoval.removes] at kept
+
+/-- All declared rows are gone after the removal phase, regardless of the
+    relative order of historical deletions and membership removals. -/
+theorem opening_removals_clear_cache {Payload : Type} (cache : List (Row Payload))
+    (events : List OpeningRemoval)
+    (covered : ∀ key ∈ cache.map Row.key, OpeningRemoval.membership key ∈ events) :
+    applyOpeningRemovals cache events = [] := by
+  apply List.eq_nil_iff_forall_not_mem.mpr
+  intro row remains
+  obtain ⟨old, missing⟩ := survived_opening_removals row cache events remains
+  exact missing (covered row.key (List.mem_map_of_mem old))
+
+/-- The chronological sort must place the removal phase before snapshots and
+    preserve their order. The phase clears the declaration even when an actual
+    delete belongs to a lifetime older than the cached one. -/
 theorem full_scan_refresh_matches_primary {Primary Payload : Type} (cache : List (Row Payload))
     (primary : List (Row Primary)) (accepts : Row Primary → Bool)
-    (ordered : Row Primary → Row Primary → Bool) (limit : Nat) (project : Primary → Payload) :
+    (ordered : Row Primary → Row Primary → Bool) (limit : Nat) (project : Primary → Payload)
+    (prior : List OpeningRemoval) (events : List OpeningRemoval)
+    (orderedEvents : events.Perm (openingRemovals (cache.map Row.key)
+      ((scan primary accepts ordered limit project).map Row.key) prior)) :
     let target := scan primary accepts ordered limit project
-    let cleared := removeKeys Row.key cache (cache.map Row.key)
+    let cleared := applyOpeningRemovals cache events
     let additions := appendEdits 0 target
     replay cleared additions = some target ∧
-      ∀ first rest, additions = first ++ rest → ∃ current, replay cleared first = some current := by
+      ∀ count, replay cleared (additions.take count) = some (target.take count) := by
   dsimp
-  have cleared : removeKeys Row.key cache (cache.map Row.key) = [] := by
-    rw [removeKeys_eq_filter]
-    apply List.filter_eq_nil_iff.mpr
-    intro row member
-    simpa using List.mem_map_of_mem (f := Row.key) member
-  rw [cleared]
-  have complete := replay_appendEdits ([] : List (Row Payload)) (scan primary accepts ordered limit project)
-  refine ⟨complete, ?_⟩
-  intro first rest split
-  exact successful_replay_has_safe_prefix [] _ first rest (by rw [← split]; exact complete)
+  rw [opening_removals_clear_cache cache events (fun key present =>
+    orderedEvents.mem_iff.mpr (opening_removals_cover_declaration _ _ _ key present))]
+  refine ⟨replay_appendEdits [] _, ?_⟩
+  intro count
+  rw [take_appendEdits]
+  exact replay_appendEdits [] _
+
+private def cacheAfterBackup : List (Row Nat) := [⟨1, 30, 30, 100⟩, ⟨2, 10, 10, 200⟩]
+private def olderRecordDeletion : OpeningRemoval := .record 1 20
+
+-- An older deletion correctly leaves the newer cached lifetime alone.
+example : applyOpeningRemovals cacheAfterBackup [olderRecordDeletion] = cacheAfterBackup := by decide
+
+-- The opening still clears every cache row before inserting the recovered view.
+example : applyOpeningRemovals cacheAfterBackup (openingRemovals [1, 2] [2] [olderRecordDeletion]) = [] := by decide
+
+-- Repeated declarations and an already planned membership removal produce no new duplicate.
+example : openingRemovals [1, 1, 2, 2] [2] [OpeningRemoval.membership 1] =
+    [OpeningRemoval.membership 1, OpeningRemoval.membership 2] := by decide
 
 private def cachedBeforeRestore : Row Nat := ⟨1, 1, 10, 100⟩
 private def restoredAtSameRevision : Row Nat := ⟨1, 2, 10, 200⟩
@@ -376,6 +448,24 @@ theorem scan_retry_reconstructs {Primary Payload : Type} (old : List (Row Payloa
     replay_appendEdits ([] : List (Row Payload))
       (scan primary accepts ordered limit project)
 
+/-- A retry without a declared cache needs a complete opening. A peer that
+    cannot supply it must report a gap before emitting edits. -/
+def retryScanEdits {RowT : Type} (completeSnapshots : Bool) (snapshot : List RowT) :
+    Option (List (Edit RowT)) :=
+  if completeSnapshots then some (pointResume snapshot) else none
+
+theorem retry_scan_rebuilds_any_received_prefix_or_signals_gap
+    {RowT : Type} (old snapshot : List RowT) (earlier : List (Edit RowT))
+    (cached : List RowT) (delivered : replay old earlier = some cached)
+    (completeSnapshots : Bool) :
+    (retryScanEdits completeSnapshots snapshot).bind (fun edits => replay old (earlier ++ edits)) =
+      if completeSnapshots then some snapshot else none := by
+  cases completeSnapshots
+  · rfl
+  · change replay old (earlier ++ pointResume snapshot) = some snapshot
+    rw [replay_append, delivered]
+    simpa [pointResume, replay, applyEdit] using replay_appendEdits ([] : List RowT) snapshot
+
 theorem scan_retry_checkpoint (prior fresh : Revision) :
     prior ≤ max prior fresh ∧ fresh ≤ max prior fresh := by
   exact ⟨Nat.le_max_left .., Nat.le_max_right ..⟩
@@ -391,6 +481,14 @@ structure SnapshotRevisionEnvelope where
 
 def effectiveRecordRevision (row : SnapshotRevisionEnvelope) : Revision :=
   row.recordRevision.getD row.eventRevision
+
+def snapshotRevisionEnvelope (checkpoint revision : Revision) : SnapshotRevisionEnvelope :=
+  ⟨checkpoint, if revision = checkpoint then none else some revision⟩
+
+theorem opening_snapshot_keeps_record_revision (checkpoint revision : Revision) :
+    effectiveRecordRevision (snapshotRevisionEnvelope checkpoint revision) = revision := by
+  by_cases atCheckpoint : revision = checkpoint <;>
+    simp [snapshotRevisionEnvelope, effectiveRecordRevision, atCheckpoint]
 
 def raiseSnapshotCheckpoint (minimum : Revision) (row : SnapshotRevisionEnvelope) :
     SnapshotRevisionEnvelope :=
@@ -478,7 +576,7 @@ theorem inconsistent_finite_view_rejected {Payload : Type} (keys : List Key)
 theorem finite_point_view_reconstructs {Primary Payload : Type}
     (primary : List (Row Primary)) (requested : List Key) (accepts : Row Primary → Bool)
     (project : Primary → Payload) (fromRevision observed : Revision) (upper : Option Revision) :
-    let target := points primary requested.eraseDups accepts project
+    let target := points primary requested accepts project
     let checkpoint := responseCheckpoint fromRevision observed upper
     acceptFiniteView (target.map Row.key) checkpoint checkpoint target 0 = some target := by
   simp [acceptFiniteView]
@@ -651,8 +749,8 @@ theorem unbounded_point_view_with_history {Primary Payload : Type}
     (accepts : Row Primary → Bool) (project : Primary → Payload)
     (maxVersions : Nat) (multiple : 1 < maxVersions) :
     readsPointHistory none maxVersions = true ∧
-    points (pointSnapshot current historical none) requested.eraseDups accepts project =
-      points current requested.eraseDups accepts project := by
+    points (pointSnapshot current historical none) requested accepts project =
+      points current requested accepts project := by
   simp [readsPointHistory, multiple, pointSnapshot]
 
 theorem bounded_point_view_uses_requested_revision {Primary Payload : Type}
@@ -660,8 +758,8 @@ theorem bounded_point_view_uses_requested_revision {Primary Payload : Type}
     (upper : Revision) (requested : List Key) (accepts : Row Primary → Bool)
     (project : Primary → Payload) (maxVersions : Nat) :
     readsPointHistory (some upper) maxVersions = true ∧
-    points (pointSnapshot current historical (some upper)) requested.eraseDups accepts project =
-      points (historical upper) requested.eraseDups accepts project := by
+    points (pointSnapshot current historical (some upper)) requested accepts project =
+      points (historical upper) requested accepts project := by
   simp [readsPointHistory, pointSnapshot]
 
 structure SoftDeleteMarker where
@@ -936,5 +1034,174 @@ private def offlineEdits : List ((List Nat × Nat) → (List Nat × Nat)) :=
 -- Even a correctly positioned creation and latest change can omit an earlier field edit.
 example : (offlineEdits.drop 1).foldl (fun fields edit => edit fields) creationFields ≠
     offlineEdits.foldl (fun fields edit => edit fields) creationFields := by decide
+
+/-- Refill rows may have a newer lifetime, but a known hard deletion excludes its old one. -/
+def refillIdentityAllowed (delivered : List Key) (deletions : List (Key × Revision))
+    (key : Key) (created : Revision) : Prop :=
+  key ∉ delivered ∧ ∀ deletion ∈ deletions, deletion.1 = key → deletion.2 < created
+
+theorem deleted_lifetime_cannot_refill (delivered : List Key) (deletions : List (Key × Revision))
+    (key : Key) (created deleted : Revision) (known : (key, deleted) ∈ deletions)
+    (old : created ≤ deleted) : ¬ refillIdentityAllowed delivered deletions key created := by
+  intro accepted
+  exact Nat.not_lt_of_ge old (accepted.2 (key, deleted) known rfl)
+
+theorem delivered_key_cannot_refill (delivered : List Key) (deletions : List (Key × Revision))
+    (key : Key) (created : Revision) (seen : key ∈ delivered) :
+    ¬ refillIdentityAllowed delivered deletions key created :=
+  fun accepted => accepted.1 seen
+
+/-- An entry carries a row or refers to a chronological addition. Full row equality
+    includes the lifetime metadata, projection, and effective record revision. -/
+inductive WireViewRow (RowT : Type) where
+  | inline (row : RowT)
+  | shared (index : Nat)
+
+def encodeViewRow {RowT : Type} (samePayload : RowT → RowT → Bool)
+    (events : List (Option RowT)) (row : RowT) (candidate : Nat) : WireViewRow RowT :=
+  match events[candidate]?.join with
+  | some existing => if samePayload existing row then .shared candidate else .inline row
+  | none => .inline row
+
+def expandViewRow {RowT : Type} (events : List (Option RowT)) : WireViewRow RowT → Option RowT
+  | .inline row => some row
+  | .shared index => events[index]?.join
+
+theorem expand_encoded_view_row {RowT : Type} (samePayload : RowT → RowT → Bool)
+    (sound : ∀ a b, samePayload a b = true → a = b)
+    (events : List (Option RowT)) (row : RowT) (candidate : Nat) :
+    expandViewRow events (encodeViewRow samePayload events row candidate) = some row := by
+  cases available : events[candidate]?.join with
+  | none => simp [encodeViewRow, expandViewRow, available]
+  | some existing =>
+    cases compared : samePayload existing row with
+    | false => simp [encodeViewRow, expandViewRow, available, compared]
+    | true =>
+      simp only [encodeViewRow, available, compared, ite_true, expandViewRow]
+      exact congrArg some (sound _ _ compared)
+
+theorem wire_view_preserves_order_and_occurrences {RowT : Type} (samePayload : RowT → RowT → Bool)
+    (sound : ∀ a b, samePayload a b = true → a = b)
+    (events : List (Option RowT)) (layout : List (RowT × Nat)) :
+    (layout.map fun entry => expandViewRow events (encodeViewRow samePayload events entry.1 entry.2)) =
+      layout.map (fun entry => some entry.1) := by
+  simp [expand_encoded_view_row samePayload sound]
+
+-- Equal under a coarse numeric comparison, distinct under the wire representation.
+example :
+    let events : List (Option (Nat × Nat)) := [some (1, 1)]
+    let sameClass : Nat × Nat → Nat × Nat → Bool := fun a b => a.1 == b.1
+    expandViewRow events (encodeViewRow sameClass events (1, 2) 0) = some (1, 1) := by
+  rfl
+
+/-- Enumerate the schedules for three independent reconnect edit groups. -/
+def reconnectEditOrders : List (List Nat) :=
+  let labels := [0, 1, 2]
+  labels.flatMap fun first =>
+    let remaining := labels.erase first
+    remaining.flatMap fun second =>
+      (remaining.erase second).map fun third => [first, second, third]
+
+theorem reconnect_edit_orders_complete (order : List Nat) :
+    order ∈ reconnectEditOrders ↔ order.Perm [0, 1, 2] := by
+  constructor
+  · intro generated
+    have sound : ∀ candidate ∈ reconnectEditOrders, List.Perm candidate [0, 1, 2] := by decide
+    exact sound order generated
+  · intro permutation
+    have length : order.length = 3 := permutation.length_eq
+    rw [List.eq_getElem_of_length_eq_three order length] at permutation ⊢
+    obtain ⟨firstPresent, afterFirst⟩ := List.cons_perm_iff_perm_erase.mp permutation
+    obtain ⟨secondPresent, afterSecond⟩ := List.cons_perm_iff_perm_erase.mp afterFirst
+    obtain ⟨thirdPresent, _⟩ := List.cons_perm_iff_perm_erase.mp afterSecond
+    exact List.mem_flatMap.mpr ⟨_, firstPresent, List.mem_flatMap.mpr
+      ⟨_, secondPresent, List.mem_map.mpr ⟨_, thirdPresent, rfl⟩⟩⟩
+
+theorem reconnect_edit_orders_distinct :
+    reconnectEditOrders.length = 6 ∧ reconnectEditOrders.Nodup ∧
+      ∀ order ∈ reconnectEditOrders, List.Nodup order := by decide
+
+inductive OrderedDeparture
+  | hardDelete (revision : Revision)
+  | softDelete (revision : Revision)
+  | membership (checkpoint : Revision)
+
+def orderedDeparture (checkpoint : Revision) (hard soft : Option Revision) : OrderedDeparture :=
+  match hard, soft with
+  | some revision, _ => .hardDelete revision
+  | none, some revision => .softDelete revision
+  | none, none => .membership checkpoint
+
+theorem ordered_departure_preserves_source_revision (checkpoint revision : Revision)
+    (soft : Option Revision) :
+    orderedDeparture checkpoint (some revision) soft = .hardDelete revision ∧
+    orderedDeparture checkpoint none (some revision) = .softDelete revision ∧
+    orderedDeparture checkpoint none none = .membership checkpoint := by
+  exact ⟨rfl, rfl, rfl⟩
+
+inductive ReconnectFrame
+  | header (keys : List Key) (revision : Revision)
+  | reset (revision : Revision) (hasRows : Bool)
+  | deletion (key : Key) (revision : Revision)
+  | row (key : Key) (index : Nat) (revision : Revision) (recordRevision : Option Revision)
+  | legacy (key : Key) (index : Nat) (revision : Revision)
+  deriving DecidableEq
+
+structure ReconnectOpening where
+  checkpoint : Revision
+  awaitingPointReset : Bool
+  keys : Option (List Key) := none
+  nextIndex : Nat := 0
+
+def ReconnectOpening.complete (state : ReconnectOpening) : Bool :=
+  !state.awaitingPointReset && state.keys.any (fun keys => keys.length == state.nextIndex)
+
+def ReconnectOpening.step (state : ReconnectOpening) (input : ReconnectFrame) :
+    Option (ReconnectOpening × List ReconnectFrame) :=
+  match state.keys with
+  | none => match input with
+    | .header keys revision =>
+      let checkpoint := max state.checkpoint revision
+      let header := ReconnectFrame.header keys checkpoint
+      some ({ state with checkpoint, keys := some keys },
+        if state.awaitingPointReset then [header] else [header, .reset checkpoint false])
+    | _ => none
+  | some keys =>
+    if state.awaitingPointReset then
+      match input with
+      | .deletion .. => some (state, [input])
+      | .reset revision hasRows =>
+        some ({ state with awaitingPointReset := false, nextIndex := if hasRows then keys.length else 0 },
+          [.reset (max state.checkpoint revision) hasRows])
+      | _ => some ({ state with awaitingPointReset := false, nextIndex := keys.length }, [input])
+    else
+      match input with
+      | .row key index revision recordRevision =>
+        if index = state.nextIndex ∧ keys[index]? = some key then
+          let envelope := raiseSnapshotCheckpoint state.checkpoint ⟨revision, recordRevision⟩
+          some ({ state with nextIndex := index + 1 }, [.row key index envelope.eventRevision envelope.recordRevision])
+        else none
+      | _ => none
+
+theorem reconnect_rejects_wrong_occurrence (state : ReconnectOpening) (keys : List Key)
+    (key : Key) (index : Nat) (revision : Revision) (recordRevision : Option Revision)
+    (declared : state.keys = some keys) (rowsPhase : state.awaitingPointReset = false)
+    (wrong : ¬ (index = state.nextIndex ∧ keys[index]? = some key)) :
+    state.step (.row key index revision recordRevision) = none := by
+  simp [ReconnectOpening.step, declared, rowsPhase, wrong]
+
+theorem reconnect_accepts_next_occurrence_preserving_revision (state : ReconnectOpening) (keys : List Key)
+    (key : Key) (index : Nat) (revision : Revision) (recordRevision : Option Revision)
+    (declared : state.keys = some keys) (rowsPhase : state.awaitingPointReset = false)
+    (occurrence : index = state.nextIndex ∧ keys[index]? = some key) :
+    ∃ next emitted, state.step (.row key index revision recordRevision) =
+      some (next, [.row key index emitted.eventRevision emitted.recordRevision]) ∧
+      next.nextIndex = index + 1 ∧
+      effectiveRecordRevision emitted = effectiveRecordRevision ⟨revision, recordRevision⟩ := by
+  rcases occurrence with ⟨rfl, present⟩
+  refine ⟨{ state with nextIndex := state.nextIndex + 1 },
+    raiseSnapshotCheckpoint state.checkpoint ⟨revision, recordRevision⟩, ?_, rfl, ?_⟩
+  · simp [ReconnectOpening.step, declared, rowsPhase, present]
+  · exact retry_keeps_snapshot_record_revision ..
 
 end Maryk.OrderedCatchUp

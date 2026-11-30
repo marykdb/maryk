@@ -408,16 +408,30 @@ suspend fun assertDamagedDeletionHistoryIsHandled(
     action: DamagedDeletionHistory,
     damage: suspend (Key<Log>, ULong) -> Unit,
 ) {
-    val erasedValues = Log("erased record")
+    val oldest = assertIs<AddSuccess<Log>>(writer.execute(
+        Log.add(Log("oldest survivor", timestamp = LocalDateTime(2025, 1, 1, 0, 0))),
+    ).statuses.single())
+    val older = assertIs<AddSuccess<Log>>(writer.execute(
+        Log.add(Log("older survivor", timestamp = LocalDateTime(2025, 1, 2, 0, 0))),
+    ).statuses.single())
+    val erasedValues = Log("erased record", timestamp = LocalDateTime(2025, 1, 3, 0, 0))
     val added = assertIs<AddSuccess<Log>>(writer.execute(Log.add(erasedValues)).statuses.single())
     val deletion = assertIs<DeleteSuccess<Log>>(writer.execute(Log.delete(added.key, hardDelete = true)).statuses.single())
-    val newer = assertIs<AddSuccess<Log>>(writer.execute(Log.add(Log("unrelated", severity = Severity.ERROR))).statuses.single())
+    val newer = assertIs<AddSuccess<Log>>(writer.execute(
+        Log.add(Log("unrelated", severity = Severity.ERROR, timestamp = LocalDateTime(2025, 1, 4, 0, 0))),
+    ).statuses.single())
     val scan = Log.scanUpdateHistory(limit = 1u)
     val first = reader.readVerifiedUpdateHistory(scan)
     assertEquals(newer.version, first.updates.single().version)
     val cursor = assertNotNull(first.nextCursor)
 
     damage(added.key, deletion.version)
+    val ordinary = Log.scanUpdateHistory(limit = 2u, toVersion = newer.version)
+    val ordinaryCursor = if (action == DamagedDeletionHistory.Compact || action == DamagedDeletionHistory.ReuseKey) {
+        val beforeRepair = reader.execute(ordinary)
+        assertEquals(listOf(newer.version, older.version), beforeRepair.updates.map { it.version })
+        assertNotNull(beforeRepair.nextCursor)
+    } else null
 
     val maintenance = assertIs<UpdateHistoryIndexMaintenance>(writer)
     when (action) {
@@ -440,6 +454,14 @@ suspend fun assertDamagedDeletionHistoryIsHandled(
             assertIs<AddSuccess<Log>>(writer.execute(Log.add(added.key to replacement)).statuses.single())
             assertTrue(maintenance.verifyUpdateHistoryIndex(1u))
         }
+    }
+
+    if (ordinaryCursor != null) {
+        assertFailsWith<RequestException> { reader.execute(ordinary.copy(cursor = ordinaryCursor)) }
+        val restarted = reader.execute(ordinary)
+        assertEquals(listOf(newer.version, deletion.version), restarted.updates.map { it.version })
+        assertEquals(listOf(older.version, oldest.version),
+            reader.execute(ordinary.copy(cursor = assertNotNull(restarted.nextCursor))).updates.map { it.version })
     }
 
     val history = reader.execute(Log.getUpdateHistory(added.key, fromVersion = deletion.version, toVersion = deletion.version))

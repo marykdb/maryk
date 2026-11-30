@@ -12,17 +12,29 @@ import maryk.core.models.migration.MigrationStateStatus
 import maryk.core.models.migration.MigrationOutcome
 import maryk.core.models.migration.NoopMigrationLease
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.SInt64
+import maryk.core.query.filters.Equals
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.add
+import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.scanUpdateHistory
+import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.TransactionResponse
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.datastore.foundationdb.model.modelMigrationStateKey
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.shared.readVerifiedUpdateHistory
 import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertReferenceReadsUseRegisteredSchema
 import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,7 +56,80 @@ private class PendingOtherTarget(version: Version) : RootDataModel<PendingOtherT
     val value by number(index = 1u, type = SInt64)
 }
 
+private object PendingOwner : RootDataModel<PendingOwner>() {
+    val target by reference(1u, dataModel = { PendingSource })
+}
+
 class PendingMigrationSchemaTest {
+    @Test
+    fun referencedReadsUseTheRegisteredSchema() = runTest {
+        val directory = listOf("maryk", "reference-schema", Uuid.random().toString())
+        assertReferenceReadsUseRegisteredSchema { models ->
+            FoundationDBDataStore.open(directoryPath = directory, dataModelsById = models)
+        }
+    }
+
+    @Test
+    fun pendingTargetMigrationBlocksReadsThroughItsReferences() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "pending-referenced-model", Uuid.random().toString())
+        val old = FoundationDBDataStore.open(
+            directoryPath = directory, dataModelsById = mapOf(1u to PendingSource, 2u to PendingOwner),
+            keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        try {
+            val target = assertIs<AddSuccess<PendingSource>>(old.execute(
+                PendingSource.add(PendingSource.create { value with "before migration" }),
+            ).statuses.single())
+            val owner = assertIs<AddSuccess<PendingOwner>>(old.execute(
+                PendingOwner.add(PendingOwner.create { this.target with target.key }),
+            ).statuses.single())
+            val filter = Equals(PendingOwner.ref { this.target { value } } with "before migration")
+            val get = PendingOwner.get(owner.key, where = filter)
+            val scan = PendingOwner.scan(where = filter, allowTableScan = true)
+            assertEquals(listOf(owner.key), old.execute(get).values.map { it.key })
+            assertEquals(listOf(owner.key), old.execute(scan).values.map { it.key })
+
+            var failures: Map<String, Throwable?>? = null
+            var transactionResult: TransactionResponse? = null
+            val newModel = PendingTarget(Version(2))
+            assertFailsWith<MigrationException> {
+                FoundationDBDataStore.open(
+                    directoryPath = directory, dataModelsById = mapOf(1u to newModel, 2u to PendingOwner),
+                    keepAllVersions = true, keepUpdateHistoryIndex = true,
+                    migrationConfiguration = MigrationConfiguration(
+                        migrationAuditEventReporter = {},
+                        migrationHandler = { context ->
+                            assertIs<AddSuccess<PendingTarget>>(context.store.execute(
+                                newModel.add(newModel.create { value with 42 }),
+                            ).statuses.single())
+                            val history = PendingOwner.scanUpdateHistory(where = filter)
+                            failures = mapOf(
+                                "get" to runCatching { old.execute(get) }.exceptionOrNull(),
+                                "scan" to runCatching { old.execute(scan) }.exceptionOrNull(),
+                                "get updates" to runCatching { old.execute(PendingOwner.getUpdates(owner.key, where = filter)) }.exceptionOrNull(),
+                                "scan updates" to runCatching { old.execute(PendingOwner.scanUpdates(where = filter)) }.exceptionOrNull(),
+                                "history" to runCatching { old.execute(history) }.exceptionOrNull(),
+                                "verified history" to runCatching { old.readVerifiedUpdateHistory(history) }.exceptionOrNull(),
+                            )
+                            transactionResult = old.executeTransaction(TransactionRequest("pending-filter-read", listOf(get)))
+                            MigrationOutcome.Fatal("stop after staging data with the target schema")
+                        },
+                    ),
+                )
+            }
+            assertFailsWith<StorageException> { old.execute(PendingSource.get(target.key)) }
+            assertEquals(listOf(owner.key), old.execute(PendingOwner.get(owner.key)).values.map { it.key })
+            for ((operation, failure) in requireNotNull(failures)) {
+                assertTrue(assertIs<StorageException>(failure, operation).message.orEmpty().contains("pending migration"), operation)
+            }
+            val transaction = requireNotNull(transactionResult)
+            assertEquals(TransactionStatus.Aborted, transaction.status)
+            assertTrue(transaction.message.orEmpty().contains("pending migration"))
+        } finally {
+            old.close()
+        }
+    }
+
     @Test
     fun publishedBundleRetainsEmbeddedReservations() = runTest {
         val directory = listOf("maryk", "embedded-schema-reservations", Uuid.random().toString())

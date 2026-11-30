@@ -175,7 +175,7 @@ private fun FoundationDBSchemaState.encode(): ByteArray = buildString {
     }
 }.encodeToByteArray()
 
-private fun decodeSchemaState(bytes: ByteArray): FoundationDBSchemaState {
+internal fun decodeSchemaState(bytes: ByteArray): FoundationDBSchemaState {
     val values = bytes.decodeToString()
         .lineSequence()
         .mapNotNull { line -> line.indexOf('=').takeIf { it > 0 }?.let { index -> line.substring(0, index) to line.substring(index + 1) } }

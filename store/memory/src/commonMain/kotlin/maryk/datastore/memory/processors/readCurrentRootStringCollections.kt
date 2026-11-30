@@ -17,11 +17,8 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ValueItem
 import maryk.datastore.memory.records.DataRecord
-import maryk.datastore.memory.records.DataRecordHistoricValues
-import maryk.datastore.memory.records.DataRecordNode
 import maryk.datastore.memory.records.DataRecordValue
 import maryk.datastore.memory.records.DeletedValue
-import maryk.datastore.memory.records.IsDataRecordValue
 import maryk.lib.bytes.initString
 import maryk.lib.exceptions.ParseException
 
@@ -55,7 +52,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRootStringCollections(record: 
         if (qualifier.size != 1) return null
         val header = qualifier[0].toInt()
         if (header < 0) return null
-        val current = node.currentNode() ?: return null
+        val current = node.visibleValue(null) ?: return null
         if (current.version > maxVersion) maxVersion = current.version
         if (header == DELETE.value.toInt()) {
             when (current) {
@@ -94,7 +91,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRootStringCollections(record: 
                     val itemIndex = ((bytes[1].toInt() and 255) shl 24) or
                         ((bytes[2].toInt() and 255) shl 16) or
                         ((bytes[3].toInt() and 255) shl 8) or (bytes[4].toInt() and 255)
-                    val latest = member.currentNode() ?: return null
+                    val latest = member.visibleValue(null) ?: return null
                     if (latest.version > maxVersion) maxVersion = latest.version
                     when (latest) {
                         is DataRecordValue<*> -> {
@@ -121,7 +118,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRootStringCollections(record: 
                     val bytes = member.reference
                     if (bytes.isEmpty() || bytes[0] != qualifier[0]) break
                     val key = readStringMapKey(bytes) ?: return null
-                    val latest = member.currentNode() ?: return null
+                    val latest = member.visibleValue(null) ?: return null
                     if (latest.version > maxVersion) maxVersion = latest.version
                     when (latest) {
                         is DataRecordValue<*> -> {
@@ -157,10 +154,4 @@ private fun readStringMapKey(bytes: ByteArray): String? {
     }
     if (length < 0 || length != bytes.size - offset) return null
     return initString(length) { bytes[offset++] }
-}
-
-private fun DataRecordNode.currentNode(): IsDataRecordValue<*>? = when (this) {
-    is DataRecordHistoricValues<*> -> history.lastOrNull()
-    is DataRecordValue<*> -> this
-    is DeletedValue<*> -> this
 }

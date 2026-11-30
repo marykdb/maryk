@@ -27,6 +27,9 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processAddRequest(
         val columnFamilies = getColumnFamilies(dbIndex)
 
         withTransaction { transaction ->
+            // The write actor serializes this action. Ordinary batch members commit before the
+            // next member starts, so database reads see all record rows relevant to admission.
+            val recordAccessor = if (transaction.atomicOwner) transaction else readAccessor
             for ((index, objectToAdd) in addRequest.objects.withIndex()) {
                 val key = addRequest.keysForObjects?.getOrNull(index)
                     ?: addRequest.dataModel.key(objectToAdd)
@@ -41,12 +44,12 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processAddRequest(
                     key,
                     version,
                     objectToAdd,
+                    recordAccessor = recordAccessor,
                 ) { update ->
                     updateToEmit = update
                 }
 
                 transaction.commit()
-
                 emitUpdate(updateToEmit)
             }
         }

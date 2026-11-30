@@ -10,6 +10,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.createCursor
 import maryk.core.query.responses.ValuesResponse
@@ -18,7 +19,7 @@ import maryk.datastore.foundationdb.FoundationDBReadContext
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
-import maryk.datastore.shared.helpers.convertToValue
+import maryk.datastore.shared.helpers.convertToAggregationValue
 
 internal typealias ScanStoreAction<DM> = StoreAction<DM, ScanRequest<DM>, ValuesResponse<DM>>
 internal typealias AnyScanStoreAction = ScanStoreAction<IsRootDataModel>
@@ -37,6 +38,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
     val aggregator = scanRequest.aggregations?.let { scanRequest.dataModel.createRecordAggregator(it, scanRequest.select) }
     var lastEmittedKey: Key<DM>? = null
     var lastEmittedOrderKey: ByteArray? = null
+    var originalIndexWindow: IndexScanWindow? = null
 
     val pending = ArrayList<PendingScanRecord<DM>>(8)
     fun materialize(tr: Transaction, record: PendingScanRecord<DM>) {
@@ -72,7 +74,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
                     referenceBytes = it.toStorageByteArray(),
                     decryptValue = valueDecryptor
                 ) { valueBytes, offset, length ->
-                    valueBytes.convertToValue(it, offset, length)
+                    valueBytes.convertToAggregationValue(it, offset, length)
                 }
         }
     }
@@ -91,6 +93,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             tableDirs = tableDirs,
             readContext = readContext,
             scanComplete = ::drain,
+            onIndexWindow = { originalIndexWindow = it },
         ) { tr, key, creationVersion, orderKey ->
             val read = if (scanRequest.toVersion != null && scanRequest.select?.properties?.isEmpty() == true) null else {
                 scanRequest.dataModel.prepareRecordRead(
@@ -113,7 +116,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             dataFetchType = responseFetchType,
             nextCursor = lastEmittedKey
                 ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
-                ?.let { scanRequest.createCursor(it, lastEmittedOrderKey) },
+                ?.let { scanRequest.createCursor(it, lastEmittedOrderKey, originalIndexWindow) },
         )
     )
 }

@@ -30,8 +30,14 @@ import maryk.core.models.migration.MigrationRetryPolicy
 import maryk.core.models.migration.MigrationRuntimeState
 import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.MigrationStateStatus
+import maryk.core.models.migration.MigrationStatus
 import maryk.core.models.migration.NoopMigrationLease
+import maryk.datastore.foundationdb.metadata.toMetadataBytes
 import maryk.datastore.foundationdb.model.modelMigrationStateKey
+import maryk.datastore.foundationdb.model.checkModelIfMigrationIsNeeded
+import maryk.datastore.foundationdb.model.modelSchemaGenerationKey
+import maryk.datastore.foundationdb.model.readStoredModelDefinitionBatch
+import maryk.datastore.foundationdb.model.storeModelDefinition
 import maryk.datastore.foundationdb.model.modelMigrationLeaseKey
 import maryk.datastore.foundationdb.model.modelMigrationAuditLogKey
 import maryk.datastore.foundationdb.model.FoundationDBMigrationLease
@@ -63,6 +69,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
+import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.test.dataModelsForTests
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
@@ -91,7 +98,48 @@ private object SeedIncorrectModel : RootDataModel<SeedIncorrectModel>(name = "Se
     val value by number(1u, type = SInt32)
 }
 
+private class DirectoryBatchModel(name: String) : RootDataModel<DirectoryBatchModel>(name = name) {
+    val value by string(1u)
+}
+
 class FoundationDBDataStoreMigrationTest {
+    @Test
+    fun startupBatchesExistingDirectoriesAlongsideDirectoryCreation() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "fdb-directory-batch", Uuid.random().toString())
+        val models = (1u..10u).associateWith { DirectoryBatchModel("DirectoryBatch$it") }
+        val first = models.getValue(1u)
+        val ninth = models.getValue(9u)
+        val tenth = models.getValue(10u)
+        val seed = FoundationDBDataStore.open(
+            directoryPath = path,
+            dataModelsById = models - 10u,
+            keepAllVersions = true,
+        )
+        val firstRecord = try {
+            val added = assertIs<AddSuccess<DirectoryBatchModel>>(
+                seed.execute(first.add(first.create { value with "retained" })).statuses.single(),
+            )
+            seed.runTransaction { transaction ->
+                seed.rootDirectory.remove(transaction, listOf(ninth.Meta.name, "replication_tombstones")).awaitResult()
+            }
+            added
+        } finally {
+            seed.close()
+        }
+        val reopened = FoundationDBDataStore.open(directoryPath = path, dataModelsById = models, keepAllVersions = true)
+        try {
+            assertEquals("retained", reopened.execute(first.get(firstRecord.key)).values.single().values { value })
+            assertIs<AddSuccess<DirectoryBatchModel>>(
+                reopened.execute(ninth.add(ninth.create { value with "recreated" })).statuses.single(),
+            )
+            assertIs<AddSuccess<DirectoryBatchModel>>(
+                reopened.execute(tenth.add(tenth.create { value with "new model" })).statuses.single(),
+            )
+        } finally {
+            reopened.close()
+        }
+    }
+
     @Test
     fun missingDirectoryAndSchemaCannotBindSurvivingRecordsToAnotherSchema() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "test", "fdb-missing-directory-and-schema", Uuid.random().toString())
@@ -171,6 +219,26 @@ class FoundationDBDataStoreMigrationTest {
         val store = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to ModelV1))
         try { assertEquals(mapOf(1u to ModelV1.Meta.name), store.readStoredModelNamesById()) }
         finally { store.close() }
+    }
+
+    @Test
+    fun reopenRejectsOneStoredModelNameMappedToTwoIds() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "duplicate-model-catalogue", Uuid.random().toString())
+        suspend fun open() = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to ModelV1))
+        val source = open()
+        try {
+            val extraId = source.tc.run { transaction ->
+                val prefix = source.rootDirectory.open(transaction, listOf("__meta__", "models_by_id")).awaitResult().pack()
+                (prefix + 2u.toMetadataBytes()).also { transaction.set(it, ModelV1.Meta.name.encodeToByteArray()) }
+            }
+            val failure = assertFailsWith<StorageException> { open().close() }
+            assertTrue(failure.message.orEmpty().contains("multiple model IDs"))
+            assertEquals(mapOf(1u to ModelV1.Meta.name, 2u to ModelV1.Meta.name), source.readStoredModelNamesById())
+            source.tc.run { it.clear(extraId) }
+        } finally { source.close() }
+        val reopened = open()
+        try { assertEquals(mapOf(1u to ModelV1.Meta.name), reopened.readStoredModelNamesById()) }
+        finally { reopened.close() }
     }
 
     @Test
@@ -474,6 +542,66 @@ class FoundationDBDataStoreMigrationTest {
                         migrationHandler = { MigrationOutcome.Success },
                     )
                 )
+            }
+        }
+    }
+
+    @Test
+    fun pendingMigrationInSecondStartupBatchStopsEarlierVersionHooks() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "fdb-migration-second-batch", Uuid.random().toString())
+        val models = (1u..65u).associateWith { DirectoryBatchModel("MigrationBatch$it") }
+        val lastId = 65u
+        val seed = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(lastId to models.getValue(lastId)))
+        try {
+            seed.runTransaction { transaction ->
+                val key = packKey(seed.getTableDirs(lastId).modelPrefix, modelMigrationStateKey)
+                transaction.set(key, "not migration state".encodeToByteArray())
+            }
+        } finally {
+            seed.close()
+        }
+
+        var versionHookCount = 0
+        assertFailsWith<MigrationException> {
+            FoundationDBDataStore.open(
+                directoryPath = path,
+                dataModelsById = models,
+                versionUpdateHandler = { _, _, _ -> versionHookCount++ },
+            ).close()
+        }
+        assertEquals(0, versionHookCount)
+    }
+
+    @Test
+    fun startupSchemaReuseRequiresTheCurrentGeneration() = runTest(timeout = 3.minutes) {
+        for (removeGeneration in listOf(false, true)) {
+            val path = listOf("maryk", "test", "fdb-schema-generation", Uuid.random().toString())
+            val id = 1u
+            val store = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(id to SeedWritingModel))
+            try {
+                val prefix = store.getTableDirs(id).modelPrefix
+                val metadata = store.runTransaction { transaction ->
+                    store.rootDirectory.open(transaction, listOf("__meta__", "models_by_id")).awaitResult().pack()
+                }
+                val preloaded = assertNotNull(readStoredModelDefinitionBatch(store.tc, mapOf(id to prefix))[id])
+                assertNotNull(preloaded.generation)
+                storeModelDefinition(store.tc, metadata, id, prefix, SeedIncorrectModel)
+                if (removeGeneration) store.runTransaction { transaction ->
+                    transaction.clear(packKey(prefix, modelSchemaGenerationKey))
+                }
+                val (migration, _) = checkModelIfMigrationIsNeeded(
+                    store.tc,
+                    metadata,
+                    id,
+                    prefix,
+                    SeedWritingModel,
+                    onlyCheckModelVersion = false,
+                    conversionContext = StoredModelDefinitionsContext(),
+                    preloadedDefinition = preloaded,
+                ) {}
+                assertIs<MigrationStatus.NeedsMigration>(migration)
+            } finally {
+                store.close()
             }
         }
     }
@@ -1694,12 +1822,26 @@ class FoundationDBDataStoreMigrationTest {
             2u to Phase6ReferenceTargetModel,
         )
 
-        FoundationDBDataStore.open(
+        val owner = Phase6ReferenceOwnerModel
+        val targetKey = Phase6ReferenceTargetModel.key(ByteArray(16) { 7 })
+        val original = FoundationDBDataStore.open(
             keepAllVersions = true,
             fdbClusterFilePath = "fdb.cluster",
             directoryPath = dirPath,
             dataModelsById = models,
-        ).close()
+        )
+        val ownerKey = try {
+            assertIs<AddSuccess<Phase6ReferenceTargetModel>>(
+                original.execute(Phase6ReferenceTargetModel.add(
+                    targetKey to Phase6ReferenceTargetModel.create { value with "stored target" },
+                )).statuses.single(),
+            )
+            assertIs<AddSuccess<Phase6ReferenceOwnerModel>>(
+                original.execute(owner.add(owner.create { target with targetKey })).statuses.single(),
+            ).key
+        } finally {
+            original.close()
+        }
 
         FoundationDBDataStore.open(
             keepAllVersions = true,
@@ -1707,6 +1849,18 @@ class FoundationDBDataStoreMigrationTest {
             directoryPath = dirPath,
             dataModelsById = models,
         ).close()
+
+        val reopened = FoundationDBDataStore.open(
+            keepAllVersions = true,
+            fdbClusterFilePath = "fdb.cluster",
+            directoryPath = dirPath,
+            dataModelsById = mapOf(1u to owner),
+        )
+        try {
+            assertEquals(targetKey, reopened.execute(owner.get(ownerKey)).values.single().values { target })
+        } finally {
+            reopened.close()
+        }
     }
 
     @Test

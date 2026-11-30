@@ -134,6 +134,25 @@ suspend fun assertStaleDeletionMarkersDoNotRankLiveRecords(
     checkWindow(2u, listOf(newerKey to 45uL, olderKey to 40uL))
 }
 
+suspend fun assertNewestFirstScanKeepsBoundaryTies(store: IsDataStore) {
+    suspend fun add(vararg seconds: Int, severity: Severity = Severity.ERROR): List<AddSuccess<Log>> =
+        store.execute(Log.add(*seconds.map { second ->
+            Log("record $second", severity = severity, timestamp = LocalDateTime(2026, 1, 1, 0, 0, second))
+        }.toTypedArray())).statuses.map { assertIs<AddSuccess<Log>>(it) }
+
+    add(0)
+    val tied = add(1, 2, 3)
+    assertEquals(1, tied.map { it.version }.distinct().size)
+    add(4, severity = Severity.INFO)
+    val head = add(5).single()
+
+    val page = store.execute(Log.scanUpdates(where = Equals(Log.ref { severity } with Severity.ERROR), limit = 2u))
+    assertIs<FetchByUpdateHistoryIndex>(page.dataFetchType)
+    val opening = assertIs<OrderedKeysUpdate<Log>>(page.updates.first())
+    assertEquals(head.version, opening.version)
+    assertEquals(listOf(head.key, tied.maxOf { it.key }), opening.keys)
+}
+
 suspend fun assertScanUpdatesRejectsAStaleIndexEntryForTheLiveHead(
     store: IsDataStore,
     remove: suspend (Key<Log>, ULong) -> Unit,

@@ -49,6 +49,7 @@ import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.datastore.foundationdb.clusterlog.ClusterLogAddition
 import maryk.core.properties.types.Bytes
 import kotlin.uuid.Uuid
@@ -123,6 +124,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             }
             tableDirs.updateHistoryPrefix?.let { prefix ->
                 tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), keyBytes), EMPTY_BYTEARRAY)
+                if (ignoreIfVersionNotNewer) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
             }
 
             var checks: MutableList<() -> Unit>? = null
@@ -224,7 +226,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
                 }
             }
 
-            persistDurableClockWatermark(tr, tableDirs, keyBytes, versionBytes)
+            persistDurableClockWatermark(tr, dataModelId, tableDirs, keyBytes, versionBytes)
 
             val finalValues = objectToAdd.change(emptyList())
             val firstVersion = currentCoroutineContext()[RestoreCreationContext]

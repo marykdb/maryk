@@ -1,13 +1,16 @@
 package maryk.datastore.foundationdb.model
 
-import maryk.foundationdb.TransactionContext
 import maryk.core.models.RootDataModel
 import maryk.core.models.migration.StorageFormat
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.shared.StoredModelDefinitionBytes
+import maryk.foundationdb.FdbFuture
+import maryk.foundationdb.Transaction
+import maryk.foundationdb.TransactionContext
 
+internal val modelSchemaGenerationKey = "maryk.storage/schema-generation".encodeToByteArray()
 internal val sourceSchemaStorageFormatKey = "maryk.storage/source-schema-format".encodeToByteArray()
 
 fun readStoredModelDefinition(
@@ -21,18 +24,43 @@ internal fun readStoredModelDefinition(
     modelPrefix: ByteArray,
     conversionContext: DefinitionsConversionContext,
     storeFormat: Int,
-): RootDataModel<*>? {
-    val modelDefKey = packKey(modelPrefix, modelDefinitionKey)
-    val dependentsKey = packKey(modelPrefix, modelDependentsDefinitionKey)
+): RootDataModel<*>? = tc.run { tr ->
+    tr.prepareStoredModelDefinition(modelPrefix).read()
+}?.decode(conversionContext, storeFormat)
 
-    val (definition, schemaStamp) = tc.run { tr ->
-        val dependentsFuture = tr.get(dependentsKey)
-        val modelFuture = tr.get(modelDefKey)
-        val stampFuture = tr.get(packKey(modelPrefix, sourceSchemaStorageFormatKey))
-        val modelBytes = modelFuture.awaitResult() ?: return@run null
-        StoredModelDefinitionBytes(modelBytes, dependentsFuture.awaitResult()) to stampFuture.awaitResult()
-    } ?: return null
+/** Read schema bytes together without mutating the conversion context inside a retryable transaction. */
+internal fun readStoredModelDefinitionBatch(
+    tc: TransactionContext,
+    modelPrefixes: Map<UInt, ByteArray>,
+): Map<UInt, StoredModelDefinitionRecord?> = tc.run { tr ->
+    val pending = modelPrefixes.mapValues { (_, prefix) -> tr.prepareStoredModelDefinition(prefix, includeGeneration = true) }
+    pending.mapValues { (_, definition) -> definition.read() }
+}
 
-    // Publish definitions only after the retryable read has returned successfully.
-    return definition.decode(conversionContext, schemaStamp, storeFormat)
+internal data class StoredModelDefinitionRecord(
+    val definition: StoredModelDefinitionBytes,
+    val schemaStamp: ByteArray?,
+    val generation: ByteArray?,
+) {
+    fun decode(conversionContext: DefinitionsConversionContext, storeFormat: Int): RootDataModel<*> =
+        definition.decode(conversionContext, schemaStamp, storeFormat)
+}
+
+private fun Transaction.prepareStoredModelDefinition(prefix: ByteArray, includeGeneration: Boolean = false) = PendingStoredModelDefinition(
+    model = get(packKey(prefix, modelDefinitionKey)),
+    dependents = get(packKey(prefix, modelDependentsDefinitionKey)),
+    stamp = get(packKey(prefix, sourceSchemaStorageFormatKey)),
+    generation = if (includeGeneration) get(packKey(prefix, modelSchemaGenerationKey)) else null,
+)
+
+private class PendingStoredModelDefinition(
+    val model: FdbFuture<ByteArray?>,
+    val dependents: FdbFuture<ByteArray?>,
+    val stamp: FdbFuture<ByteArray?>,
+    val generation: FdbFuture<ByteArray?>?,
+) {
+    fun read(): StoredModelDefinitionRecord? {
+        val modelBytes = model.awaitResult() ?: return null
+        return StoredModelDefinitionRecord(StoredModelDefinitionBytes(modelBytes, dependents.awaitResult()), stamp.awaitResult(), generation?.awaitResult())
+    }
 }

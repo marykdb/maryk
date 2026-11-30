@@ -14,6 +14,8 @@ import maryk.datastore.memory.processors.changers.getValue
 import maryk.datastore.memory.records.index.IndexValues
 import maryk.datastore.memory.records.index.UniqueIndexValues
 import maryk.datastore.shared.UniqueException
+import maryk.datastore.shared.updates.FlowUpdateEmitter
+import kotlin.uuid.Uuid
 import maryk.lib.extensions.compare.compareTo
 
 /**
@@ -48,6 +50,13 @@ internal class DataStore<DM : IsRootDataModel>(
     private val hardDeleteTombstones = mutableMapOf<Bytes, HLC>()
     private val updateHistoryEntries = mutableListOf<UpdateHistoryRecord>()
     val updateHistory: List<UpdateHistoryRecord> get() = updateHistoryEntries
+    var historyReplayRevision: Bytes? = null
+        private set
+
+    fun onHistoryReplay(emit: FlowUpdateEmitter): FlowUpdateEmitter = { update ->
+        if (keepUpdateHistoryIndex) historyReplayRevision = Bytes(Uuid.random().toByteArray())
+        emit(update)
+    }
     // Share immutable revision chains when staging a transaction.
     private val hardDeleteHistoryByKey = mutableMapOf<Bytes, HardDeleteRevision>()
     private val indexes: MutableList<IndexValues<DM>> = mutableListOf()
@@ -82,6 +91,7 @@ internal class DataStore<DM : IsRootDataModel>(
         }
         copy.hardDeleteTombstones.putAll(hardDeleteTombstones)
         copy.updateHistoryEntries.addAll(updateHistoryEntries)
+        copy.historyReplayRevision = historyReplayRevision
         copy.hardDeleteHistoryByKey.putAll(hardDeleteHistoryByKey)
         fun <T : Any> index(from: AbstractIndexValues<DM, T>, to: AbstractIndexValues<DM, T>) {
             for (item in from.indexValues) {

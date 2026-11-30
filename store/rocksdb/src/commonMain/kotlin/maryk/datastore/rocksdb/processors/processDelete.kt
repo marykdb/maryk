@@ -48,6 +48,7 @@ import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.rocksDBNotFound
 import kotlin.uuid.Uuid
 import maryk.datastore.shared.updateHistoryLifetimeKey
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 
 internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
     dataModel: DM,
@@ -89,6 +90,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                 transaction.put(columnFamilies.replicationTombstones, key.bytes, versionBytes)
                 recordUnretainedWrite(transaction, columnFamilies)
                 transaction.recordHardDelete(columnFamilies, version.timestamp, key.bytes)
+                if (columnFamilies.updateHistory != null) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 transaction.commit()
             }
             emitUpdate(Deletion(dataModel, key, version.timestamp, true))
@@ -262,8 +264,10 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                 }
                 if (hardDelete) {
                     transaction.recordHardDelete(columnFamilies, version.timestamp, key.bytes)
+                    if (ignoreIfVersionNotNewer && columnFamilies.updateHistory != null) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 } else columnFamilies.updateHistory?.let {
                     transaction.put(it, version.timestamp.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
+                    if (ignoreIfVersionNotNewer) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 }
                 transaction.commit()
                 DeleteSuccess(version.timestamp)
@@ -293,6 +297,9 @@ internal fun Transaction.recordHardDelete(families: TableColumnFamilies, version
     val row = if (updateHistory == null) modelPendingHistoryDeletePrefix + historyKey else historyKey
     if (!repair || get(table, rocksDBDataStore.defaultReadOptions, row)?.singleOrNull() != 1.toByte()) {
         put(table, row, byteArrayOf(1))
+        if (repair && updateHistory != null) {
+            put(families.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
+        }
     }
 }
 

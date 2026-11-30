@@ -104,6 +104,7 @@ import maryk.datastore.foundationdb.processors.helpers.hasActiveStoredType
 import maryk.datastore.foundationdb.processors.helpers.handleMapAdditionCount
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.foundationdb.processors.helpers.readFilterStructure
 import maryk.datastore.foundationdb.processors.helpers.readMapByReference
 import maryk.datastore.foundationdb.processors.helpers.readSetByReference
 import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
@@ -124,7 +125,7 @@ import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.foundationdb.processors.helpers.withCountUpdate
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricTable
-import maryk.datastore.foundationdb.processors.helpers.writeHistoricUnique
+import maryk.datastore.foundationdb.processors.helpers.writeHistoricUniqueRelease
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.areSameStoredScalarValues
 import maryk.datastore.shared.hasStoredValuePayload
@@ -133,6 +134,7 @@ import maryk.datastore.shared.readStoredCount
 import maryk.datastore.shared.findStoredFinalParent
 import maryk.datastore.shared.requireWritableValueReference
 import maryk.datastore.shared.requireStoredReferenceParents
+import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.normalizeReplicationChanges
 import maryk.datastore.shared.helpers.convertToValue
@@ -142,8 +144,10 @@ import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
+import kotlin.uuid.Uuid
 
 private class EarlyStatus(val status: IsChangeResponseStatus<*>) : RuntimeException()
 
@@ -251,7 +255,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             val versionBytes = HLC.toStorageBytes(writeVersion)
             fun advanceReplayWatermark() {
                 setLatestVersion(tr, tableDirs, keyBytes, versionBytes, retainWatermark = true)
-                persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+                if (tableDirs.updateHistoryPrefix != null) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
+                persistDurableClockWatermark(tr, dataModelId, tableDirs, keyBytes, writeVersion)
                 updateToEmit = Update.Change(dataModel, key, writeVersion.timestamp, emptyList())
                 clusterUpdateLog?.append(
                     tr = tr,
@@ -295,8 +300,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                         return cache[propertyReference] as T?
                     }
 
-                    val value = when (propertyReference) {
-                        is IsMapReference<*, *, *, *> -> {
+                    val value = when {
+                        propertyReference is IsMapReference<*, *, *, *> -> {
                             @Suppress("UNCHECKED_CAST")
                             tr.readMapByReference(
                                 tableDirs,
@@ -306,7 +311,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                             ) as T?
                         }
 
-                        is SetReference<*, *> -> {
+                        propertyReference is SetReference<*, *> -> {
                             @Suppress("UNCHECKED_CAST")
                             tr.readSetByReference(
                                 tableDirs.tablePrefix,
@@ -315,7 +320,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                             ) as T?
                         }
 
-                        is ListReference<*, *> -> {
+                        propertyReference is ListReference<*, *> -> {
                             @Suppress("UNCHECKED_CAST")
                             tr.getList(
                                 tableDirs,
@@ -323,6 +328,11 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                 propertyReference as ListReference<Any, IsPropertyContext>,
                                 { modelId, value, offset, length, recordKey, qualifier -> decryptValueIfNeeded(modelId, recordKey, qualifier, value, offset, length) },
                             ) as T?
+                        }
+
+                        requiresStoredReferenceStructure(propertyReference) -> {
+                            @Suppress("UNCHECKED_CAST")
+                            tr.readFilterStructure(tableDirs, keyBytes, propertyReference, null, valueDecryptor) as T?
                         }
 
                         else -> {
@@ -1046,8 +1056,9 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             val finalChanges = changes + outChanges
             tableDirs.updateHistoryPrefix?.let { prefix ->
                 tr.set(packKey(prefix, writeVersion.timestamp.toReversedVersionBytes(), keyBytes), EMPTY_BYTEARRAY)
+                if (ignoreIfVersionNotNewer) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
             }
-            persistDurableClockWatermark(tr, tableDirs, keyBytes, writeVersion)
+            persistDurableClockWatermark(tr, dataModelId, tableDirs, keyBytes, writeVersion)
             updateToEmit = Update.Change(dataModel, key, writeVersion.timestamp, finalChanges)
 
             clusterUpdateLog?.append(
@@ -1101,7 +1112,7 @@ private fun deleteCurrentUniqueIndexEntryForKey(
         ) {
             tr.clear(kv.key)
             val uniqueRef = kv.key.copyOfRange(tableDirs.uniquePrefix.size, kv.key.size)
-            writeHistoricUnique(tr, tableDirs, key, uniqueRef, versionBytes)
+            writeHistoricUniqueRelease(tr, tableDirs, uniqueRef, versionBytes)
         }
     }
 }

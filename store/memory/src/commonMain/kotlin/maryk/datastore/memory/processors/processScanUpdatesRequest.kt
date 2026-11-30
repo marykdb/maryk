@@ -19,10 +19,7 @@ import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
-import maryk.core.query.responses.updates.RemovalReason.NotInRange
-import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.memory.IsStoreFetcher
 import maryk.datastore.memory.records.DataRecord
@@ -36,9 +33,10 @@ import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.responseCheckpoint
-import maryk.datastore.shared.sortChronologicalUpdates
-import maryk.datastore.shared.stampMembershipRemovals
+import maryk.datastore.shared.updates.QueryCheckpoint
 import maryk.datastore.shared.updates.appendOrderedOpeningSnapshots
+import maryk.datastore.shared.updates.finishOrderedScanUpdates
+import maryk.datastore.shared.updates.orderedDeparture
 
 internal typealias ScanUpdatesStoreAction<DM> = StoreAction<DM, ScanUpdatesRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyScanUpdatesStoreAction = ScanUpdatesStoreAction<IsRootDataModel>
@@ -147,17 +145,9 @@ internal fun <DM : IsRootDataModel> processScanUpdatesRequest(
                 val softDelete = if (scanRequest.filterSoftDeleted) {
                     record?.softDeletionRevision(scanRequest.fromVersion, scanRequest.toVersion)
                 } else null
-                val deletion = hardDelete ?: softDelete
-                if (deletion != null) lastResponseVersion = maxOf(lastResponseVersion, deletion)
-                updates += RemovalUpdate(
-                    key = removedKey,
-                    version = deletion ?: lastResponseVersion,
-                    reason = when {
-                        hardDelete != null -> HardDelete
-                        softDelete != null -> SoftDelete
-                        else -> NotInRange
-                    }
-                )
+                val removal = removedKey.orderedDeparture(QueryCheckpoint(lastResponseVersion), hardDelete, softDelete)
+                lastResponseVersion = maxOf(lastResponseVersion, removal.version)
+                updates += removal
             }
         }
 
@@ -185,13 +175,11 @@ internal fun <DM : IsRootDataModel> processScanUpdatesRequest(
         }
     }
 
-    if (scanRequest.orderedKeys != null) updates.stampMembershipRemovals(lastResponseVersion)
-    updates.sortChronologicalUpdates()
-    updates.add(0, OrderedKeysUpdate(
-        version = lastResponseVersion,
-        keys = matchingKeys,
+    updates.finishOrderedScanUpdates(
+        matchingKeys, QueryCheckpoint(lastResponseVersion),
         sortingKeys = sortingKeys?.map { Bytes(it) },
-    ))
+        stampMembership = scanRequest.orderedKeys != null,
+    )
     storeAction.response.complete(
         UpdatesResponse(
             dataModel = scanRequest.dataModel,
@@ -309,17 +297,9 @@ private fun <DM : IsRootDataModel> processScanUpdatesByUpdateHistory(
             val softDelete = if (scanRequest.filterSoftDeleted) {
                 record?.softDeletionRevision(scanRequest.fromVersion, scanRequest.toVersion)
             } else null
-            val deletion = hardDelete ?: softDelete
-            if (deletion != null) lastResponseVersion = maxOf(lastResponseVersion, deletion)
-            updates += RemovalUpdate(
-                key = removedKey,
-                version = deletion ?: lastResponseVersion,
-                reason = when {
-                    hardDelete != null -> HardDelete
-                    softDelete != null -> SoftDelete
-                    else -> NotInRange
-                }
-            )
+            val removal = removedKey.orderedDeparture(QueryCheckpoint(lastResponseVersion), hardDelete, softDelete)
+            lastResponseVersion = maxOf(lastResponseVersion, removal.version)
+            updates += removal
         }
 
         val snapshots = ArrayList<ValuesWithMetaData<DM>>(matchingKeys.size)
@@ -345,13 +325,11 @@ private fun <DM : IsRootDataModel> processScanUpdatesByUpdateHistory(
         }
     }
 
-    if (scanRequest.orderedKeys != null) updates.stampMembershipRemovals(lastResponseVersion)
-    updates.sortChronologicalUpdates()
-    updates.add(0, OrderedKeysUpdate(
-        version = lastResponseVersion,
-        keys = matchingKeys,
+    updates.finishOrderedScanUpdates(
+        matchingKeys, QueryCheckpoint(lastResponseVersion),
         sortingKeys = matchingKeys.map { Bytes(matchingVersions.getValue(it).toByteArray()) },
-    ))
+        stampMembership = scanRequest.orderedKeys != null,
+    )
     storeAction.response.complete(
         UpdatesResponse(
             dataModel = scanRequest.dataModel,

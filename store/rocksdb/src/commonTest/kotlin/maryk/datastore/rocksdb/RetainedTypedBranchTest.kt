@@ -6,13 +6,34 @@ import maryk.datastore.test.assertRetainedTypedBranchFiltering
 import maryk.datastore.test.assertRetainedTypedUniqueClaims
 import maryk.datastore.test.RetainedUniqueRecord
 import maryk.datastore.test.StructuralFilterSource
+import maryk.datastore.test.assertDecodedWildcardTracksReferencedModelChanges
+import maryk.datastore.test.assertReferencedScalarDiscriminatorUsesTheSelectedRevision
 import maryk.datastore.test.assertStructuralFilterEquivalence
+import maryk.datastore.test.referencedWildcardModels
 import maryk.deleteFolder
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.test.models.ComplexModel
 import kotlin.test.Test
 
 class RetainedTypedBranchTest {
+    @Test
+    fun decodedWildcardTracksReferencedModelChanges() = runTest {
+        val folder = createTestDBFolder("referenced-wildcard")
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = referencedWildcardModels)
+            try { assertDecodedWildcardTracksReferencedModelChanges(store) } finally { store.close() }
+        } finally { deleteFolder(folder) }
+    }
+
+    @Test
+    fun referencedScalarDiscriminatorUsesTheSelectedRevision() = runTest {
+        val folder = createTestDBFolder("referenced-wildcard")
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = referencedWildcardModels)
+            try { assertReferencedScalarDiscriminatorUsesTheSelectedRevision(store) } finally { store.close() }
+        } finally { deleteFolder(folder) }
+    }
+
     @Test
     fun filtersIgnoreRowsBelongingToAnInactiveType() = runTest {
         val folder = createTestDBFolder("retained-typed-branch")

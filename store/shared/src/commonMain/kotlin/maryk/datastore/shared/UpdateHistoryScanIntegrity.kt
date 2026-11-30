@@ -21,6 +21,8 @@ import kotlin.uuid.Uuid
 
 /** Changed atomically with the erasure of a record's retained lifetime. */
 val UpdateHistoryErasureRevisionKey = Bytes("maryk.history/erasure-revision".encodeToByteArray())
+/** Changed atomically when replay or repair can add or replace an already paged event. */
+val UpdateHistoryReplayRevisionKey = Bytes("maryk.history/replay-revision".encodeToByteArray())
 
 private val updateHistoryLifetimePrefix = "maryk.history/lifetime/".encodeToByteArray()
 
@@ -82,6 +84,7 @@ class UpdateHistoryScanIntegrity {
         internal val upperVersion: ULong?,
         internal val erasureRevision: Bytes?,
         internal val filterRevision: Bytes?,
+        internal val replayRevision: Bytes?,
         internal val ranges: List<VerifiedRange>,
         internal val bytes: Long,
     ) {
@@ -98,11 +101,12 @@ class UpdateHistoryScanIntegrity {
         paging: UpdateHistoryPaging<DM>,
         erasureRevision: Bytes?,
         filterRevision: Bytes?,
+        replayRevision: Bytes?,
         readIndex: UpdateHistoryIndexRows,
         verifyPrimaryHistory: suspend (UpdateHistoryVerificationScope) -> Boolean,
     ): VerifiedWindow {
         val continuation = paging.continuation
-        if (continuation?.readFence != null) paging.readFence(erasureRevision, filterRevision)
+        if (continuation?.readFence != null) paging.readFence(erasureRevision, filterRevision, replayRevision)
         val id = continuation?.verificationId
         if (id != null) {
             return mutex.withLock {
@@ -111,6 +115,9 @@ class UpdateHistoryScanIntegrity {
                     window.upperVersion != continuation.upperVersion
                 ) {
                     throw RequestException("Update history verification is unavailable for this cursor; restart the scan")
+                }
+                if (window.replayRevision != replayRevision) {
+                    throw StorageException("Update history changed through replay or repair; restart the scan")
                 }
                 window
             }
@@ -156,7 +163,7 @@ class UpdateHistoryScanIntegrity {
         paging.pinUpperVersion(upper)
         return VerifiedWindow(
             Bytes(Uuid.random().toByteArray()), modelId, request.fromVersion, upper,
-            erasureRevision, filterRevision, ranges, bytes,
+            erasureRevision, filterRevision, replayRevision, ranges, bytes,
         )
     }
 
@@ -167,9 +174,13 @@ class UpdateHistoryScanIntegrity {
         updates: List<IsUpdateResponse<DM>>,
         erasureRevision: Bytes?,
         filterRevision: Bytes?,
+        replayRevision: Bytes?,
         readIndex: UpdateHistoryIndexRows,
         publishCursorProof: suspend (suspend () -> Unit) -> Unit = { publish -> publish() },
     ): UpdatesResponse<DM> {
+        if (window.replayRevision != replayRevision) {
+            throw StorageException("Update history changed through replay or repair; restart the scan")
+        }
         val ranges = window.ranges
         fun rangeOf(row: ByteArray): Int {
             val result = ranges.binarySearch { range -> range.start?.let { it compareTo row } ?: -1 }

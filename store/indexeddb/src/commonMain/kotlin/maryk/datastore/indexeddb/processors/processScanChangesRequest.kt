@@ -23,6 +23,7 @@ import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
+import maryk.datastore.shared.ascendingIndexStartKey
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanChangesRequest(
     storeAction: ScanChangesStoreAction<DM>,
@@ -77,7 +78,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanChange
         }
             ?: return@scanTableRanges true
         if (request.filterSoftDeleted && record.isDeleted) return@scanTableRanges true
-        if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion)) return@scanTableRanges true
+        if (!valuesMatchFilter(record.values, request.where, request.toVersion)) return@scanTableRanges true
 
         val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
@@ -165,10 +166,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
 
     val overallStartKey = when (indexScan.direction) {
         ASC -> startIndexValue?.let {
-            indexRanges.ranges.first().getAscendingStartKey(it, keyScanRange.includeStart)
+            indexRanges.ranges.first().ascendingIndexStartKey(it, keyScanRange.includeStart)
         } ?: indexRanges.ranges.first().start
-        DESC -> indexRanges.ranges.last().getDescendingStartKey(startIndexValue, keyScanRange.includeStart)
+        DESC -> indexRanges.ranges.last().getDescendingStartKey(startIndexValue)
     }
+    val startKeyExclusive = indexScan.direction == DESC && startIndexValue != null &&
+        overallStartKey === startIndexValue && !keyScanRange.includeStart
     val overallStopKey = when (indexScan.direction) {
         ASC -> indexRanges.ranges.last().getDescendingStartKey()
         DESC -> indexRanges.ranges.first().getAscendingStartKey()
@@ -225,7 +228,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             }) ?: return true
             if (request.filterSoftDeleted && record.isDeleted) return true
             if (!indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)) return true
-            if (!valuesMatchFilter(request.dataModel, record.values, request.where, request.toVersion, indexScan.index)) return true
+            if (!valuesMatchFilter(record.values, request.where, request.toVersion, indexScan.index)) return true
 
             seenKeys.add(dedupe)
             val versionedChanges = readChangeLog(
@@ -295,6 +298,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             direction = indexScan.direction,
             startKey = overallStartKey,
             stopKey = overallStopKey,
+            startKeyExclusive = startKeyExclusive,
         ),
     )
 }

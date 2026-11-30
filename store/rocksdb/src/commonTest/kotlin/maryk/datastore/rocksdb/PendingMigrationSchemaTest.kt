@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
@@ -14,17 +15,23 @@ import maryk.core.models.migration.MigrationPhase
 import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.MigrationStateStatus
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.SInt64
+import maryk.core.query.filters.Equals
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.model.modelMigrationStateKey
 import maryk.deleteFolder
 import maryk.datastore.test.assertEmbeddedReservationsArePublished
+import maryk.datastore.test.assertReferenceReadsUseRegisteredSchema
 import maryk.datastore.test.assertSchemaReservationPreservesStoredValues
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -45,7 +52,70 @@ private class PendingOtherTarget(version: Version) : RootDataModel<PendingOtherT
     val value by number(index = 1u, type = SInt64)
 }
 
+private object PendingOwner : RootDataModel<PendingOwner>() {
+    val target by reference(1u, dataModel = { PendingSource })
+}
+
 class PendingMigrationSchemaTest {
+    @Test
+    fun referencedReadsUseTheRegisteredSchema() = runTest {
+        val folder = createTestDBFolder("reference-schema")
+        try {
+            assertReferenceReadsUseRegisteredSchema { models ->
+                RocksDBDataStore.open(relativePath = folder, dataModelsById = models)
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun pendingTargetMigrationBlocksReadsThroughItsReferences() = runTest {
+        val path = createTestDBFolder("pending-reference")
+        val release = CompletableDeferred<Unit>()
+        try {
+            val ownerKey = RocksDBDataStore.open(
+                relativePath = path, dataModelsById = mapOf(1u to PendingSource, 2u to PendingOwner),
+            ).let { store ->
+                try {
+                    val targetKey = assertIs<AddSuccess<PendingSource>>(store.execute(
+                        PendingSource.add(PendingSource.create { value with "before migration" }),
+                    ).statuses.single()).key
+                    assertIs<AddSuccess<PendingOwner>>(store.execute(
+                        PendingOwner.add(PendingOwner.create { target with targetKey }),
+                    ).statuses.single()).key
+                } finally {
+                    store.close()
+                }
+            }
+            val target = PendingTarget(Version(2))
+            val store = RocksDBDataStore.open(
+                relativePath = path, dataModelsById = mapOf(1u to target, 2u to PendingOwner),
+                migrationConfiguration = MigrationConfiguration(
+                    migrationAuditEventReporter = {}, migrationStartupBudgetMs = -1L,
+                    continueMigrationsInBackground = true,
+                    migrationHandler = { release.await(); MigrationOutcome.Success },
+                ),
+            )
+            try {
+                assertFailsWith<RequestException> { store.execute(target.scan(allowTableScan = true)) }
+                assertEquals(listOf(ownerKey), store.execute(PendingOwner.get(ownerKey)).values.map { it.key })
+                val predicate = Equals(PendingOwner.ref { this.target { value } } with "before migration")
+                val get = PendingOwner.get(ownerKey, where = predicate)
+                val scan = PendingOwner.scan(where = predicate, allowTableScan = true)
+                assertFailsWith<RequestException> { store.execute(get) }
+                assertFailsWith<RequestException> { store.execute(scan) }
+                assertFailsWith<RequestException> { store.executeFlow(get).first() }
+                assertFailsWith<RequestException> { store.executeTransaction(TransactionRequest("pending-reference", listOf(get))) }
+            } finally {
+                release.complete(Unit)
+                store.close()
+            }
+        } finally {
+            deleteFolder(path)
+        }
+    }
+
     @Test
     fun publishedBundleRetainsEmbeddedReservations() = runTest {
         val folder = createTestDBFolder("embedded-schema-reservations")

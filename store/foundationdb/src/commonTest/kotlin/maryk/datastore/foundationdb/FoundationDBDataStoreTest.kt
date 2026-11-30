@@ -14,10 +14,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDateTime
-import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.core.clock.HLC
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.invoke
 import maryk.core.query.changes.Change
@@ -55,16 +56,16 @@ import maryk.datastore.test.UniqueModel
 import maryk.datastore.test.UniqueOwnershipTest
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
-import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
-import maryk.datastore.foundationdb.model.modelHlcWatermarkPrefix
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Range
+import maryk.foundationdb.tuple.Tuple
 import maryk.test.models.Log
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -75,94 +76,131 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
+private object ClockTargetModel : RootDataModel<ClockTargetModel>() {
+    val value by string(1u)
+}
+
 class FoundationDBDataStoreTest {
     @Test
-    fun legacyClockRecoveryDoesNotAssumeTargetKeyWidth() = runTest(timeout = 3.minutes) {
-        for (source in 0..2) {
-            val directory = listOf("maryk", "test", "legacy-key-width-clock", Uuid.random().toString())
-            var store = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to SimpleMarykModel))
-            val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u)
+    fun reopenWithFewerModelsAdvancesPastStoreClock() = runTest(timeout = 3.minutes) {
+        for (logging in listOf(false, true)) {
+            val path = listOf("maryk", "test", "store-clock-floor", Uuid.random().toString())
+            val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u).timestamp
+            val original = FoundationDBDataStore.open(
+                directoryPath = path,
+                dataModelsById = mapOf(1u to SimpleMarykModel, 2u to ClockTargetModel),
+                clusterUpdateLogConfiguration = clockTestLogConfiguration(logging, "original"),
+            )
             try {
-                val dirs = store.getTableDirs(1u)
-                val prefix = when (source) {
-                    0 -> dirs.keysPrefix
-                    1 -> dirs.tablePrefix
-                    else -> dirs.replicationTombstonePrefix
-                }
-                // Legacy records can still have the old key width before migration finalizes.
-                store.runTransaction { transaction ->
-                    transaction.clear(packKey(store.getTableDirs(1u).modelPrefix, StorageMaintenanceMetadataKey))
-                    transaction.set(packKey(prefix, byteArrayOf(42)), HLC.toStorageBytes(future))
-                    transaction.clear(Range.startsWith(packKey(dirs.modelPrefix, modelHlcWatermarkPrefix)))
+                val key = writeFutureClockVersion(original, future)
+                assertEquals(future, original.execute(SimpleMarykModel.get(key)).values.single().lastVersion)
+                assertEquals(future, original.runTransaction { original.clockWatermarks.readMaximum(it) })
+                original.runTransaction { transaction ->
+                    val clock = original.rootDirectory.open(transaction, listOf("__updates__", "v1", "hlc_max")).awaitResult()
+                    val rows = transaction.getRange(Range.startsWith(clock.pack())).asList().awaitResult()
+                    assertContentEquals(
+                        clock.pack() + Tuple.from(shardForModelKey(1u, key.bytes, 64)).pack(),
+                        rows.single().key,
+                    )
                 }
             } finally {
-                store.close()
+                original.close()
             }
-            store = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to SimpleMarykModel))
+
+            // Changing the logging mode does not change which clock is available on startup.
+            val reopened = FoundationDBDataStore.open(
+                directoryPath = path,
+                dataModelsById = mapOf(2u to ClockTargetModel),
+                clusterUpdateLogConfiguration = clockTestLogConfiguration(!logging, "reopened"),
+            )
             try {
-                val added = assertIs<AddSuccess<SimpleMarykModel>>(
-                    store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha recovered clock" })).statuses.single()
-                )
-                assertTrue(added.version > future.timestamp)
+                assertTrue(addClockTarget(reopened) > future)
             } finally {
-                store.close()
+                reopened.close()
             }
         }
     }
 
     @Test
-    fun reopenAdvancesLocalMutationClockBeyondStoredVersion() = runTest(timeout = 3.minutes) {
-        val directoryPath = listOf("maryk", "test", "reopen-clock-floor", Uuid.random().toString())
-        var store = FoundationDBDataStore.open(
-            directoryPath = directoryPath,
-            dataModelsById = mapOf(1u to SimpleMarykModel),
-        )
-        val key = try {
-            assertIs<AddSuccess<SimpleMarykModel>>(
-                store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha clock floor" })).statuses.single()
-            ).key.also { key ->
-                val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u)
-                store.runTransaction { transaction ->
-                    transaction.clear(packKey(store.getTableDirs(1u).modelPrefix, StorageMaintenanceMetadataKey))
-                    transaction.set(
-                        packKey(store.getTableDirs(SimpleMarykModel).tablePrefix, key.bytes),
-                        HLC.toStorageBytes(future),
+    fun liveStoreClockSyncWorksWithEitherLoggingMode() = runTest(timeout = 3.minutes) {
+        for (writerLogging in listOf(false, true)) {
+            for (readerLogging in listOf(false, true)) {
+                val path = listOf("maryk", "test", "store-clock-sync", Uuid.random().toString())
+                val writer = FoundationDBDataStore.open(
+                    directoryPath = path,
+                    dataModelsById = mapOf(1u to SimpleMarykModel),
+                    clusterUpdateLogConfiguration = clockTestLogConfiguration(writerLogging, "writer"),
+                )
+                try {
+                    val reader = FoundationDBDataStore.open(
+                        directoryPath = path,
+                        dataModelsById = mapOf(2u to ClockTargetModel),
+                        clusterUpdateLogConfiguration = clockTestLogConfiguration(readerLogging, "reader"),
                     )
-                    transaction.clear(
-                        Range.startsWith(
-                            packKey(store.getTableDirs(SimpleMarykModel).modelPrefix, modelHlcWatermarkPrefix)
-                        )
-                    )
+                    try {
+                        val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u).timestamp
+                        assertTrue(reader.observedStoreClock < future)
+                        writeFutureClockVersion(writer, future)
+                        // The reader has no listener and doesn't configure the written model.
+                        withContext(Dispatchers.Default) {
+                            withTimeout(10_000) {
+                                while (reader.observedStoreClock < future) delay(20)
+                            }
+                        }
+                        assertTrue(addClockTarget(reader) > future)
+                    } finally {
+                        reader.close()
+                    }
+                } finally {
+                    writer.close()
                 }
             }
-        } finally {
-            store.close()
         }
+    }
 
-        store = FoundationDBDataStore.open(
-            directoryPath = directoryPath,
-            dataModelsById = mapOf(1u to SimpleMarykModel),
+    private fun clockTestLogConfiguration(logging: Boolean, consumerId: String) =
+        FoundationDBClusterUpdateLogConfiguration(
+            enableClusterUpdateLog = logging,
+            clusterUpdateLogConsumerId = consumerId,
+            clusterUpdateLogShardCount = 3,
         )
-        try {
-            val storedBeforeDelete: ULong = store.runTransaction { transaction ->
-                transaction.get(packKey(store.getTableDirs(SimpleMarykModel).tablePrefix, key.bytes))
-                    .awaitResult()!!
-                    .readHLCTimestampIfExact()!!
-            }
-            val delete = assertIs<DeleteSuccess<SimpleMarykModel>>(
-                store.execute(SimpleMarykModel.delete(key)).statuses.single()
-            )
-            val storedAfterDelete: ULong = store.runTransaction { transaction ->
-                transaction.get(packKey(store.getTableDirs(SimpleMarykModel).tablePrefix, key.bytes))
-                    .awaitResult()!!
-                    .readHLCTimestampIfExact()!!
-            }
 
-            assertTrue(delete.version > storedBeforeDelete)
-            assertTrue(storedAfterDelete > storedBeforeDelete)
+    private suspend fun writeFutureClockVersion(store: FoundationDBDataStore, version: ULong): Key<SimpleMarykModel> {
+        val values = SimpleMarykModel.create { value with "ha future replicated write" }
+        val key = Key<SimpleMarykModel>(ByteArray(16) { 42 })
+        store.processUpdate(
+            UpdateResponse(
+                SimpleMarykModel,
+                AdditionUpdate(
+                    key = key,
+                    version = version,
+                    firstVersion = version,
+                    insertionIndex = 0,
+                    isDeleted = false,
+                    values = values,
+                ),
+            ),
+        )
+        return key
+    }
+
+    private suspend fun addClockTarget(store: FoundationDBDataStore): ULong =
+        assertIs<AddSuccess<ClockTargetModel>>(
+            store.execute(ClockTargetModel.add(ClockTargetModel.create { value with "after clock sync" })).statuses.single(),
+        ).version
+
+    @Test
+    fun existingStoreWithMissingClockLayoutFailsClosed() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "missing-clock-layout", Uuid.random().toString())
+        suspend fun open() = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to SimpleMarykModel))
+        val original = open()
+        try {
+            original.runTransaction { it.clear(original.clockWatermarks.layoutKey) }
         } finally {
-            store.close()
+            original.close()
         }
+        val error = assertFailsWith<StorageException> { open().close() }
+        assertContains(error.message.orEmpty(), "FoundationDB clock layout is unsupported")
     }
 
     @Test

@@ -113,6 +113,15 @@ internal class ProcessUpdateResponseTest {
         )
 
         assertEquals(initialItems, processUpdateResponse(response, emptyList()))
+        for (invalidTail in listOf(initialItems.first(), initialItems.last().copy(key = deleted))) {
+            assertFailsWith<IllegalArgumentException> {
+                processUpdateResponse(
+                    UpdatesResponse(SimpleMarykModel, response.updates, null,
+                        orderedView = InitialValuesUpdate(checkpoint, listOf(initialItems.first(), invalidTail))),
+                    emptyList(),
+                )
+            }
+        }
         for (invalid in listOf(
             listOf(header),
             listOf(header.copy(keys = listOf(key2)), removal),

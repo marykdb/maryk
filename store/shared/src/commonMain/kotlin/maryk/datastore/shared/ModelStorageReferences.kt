@@ -3,6 +3,7 @@ package maryk.datastore.shared
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
+import maryk.core.models.graph
 import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.IsCollectionDefinition
@@ -48,6 +49,9 @@ fun collectUniqueReferences(dataModel: IsRootDataModel): List<ByteArray> = build
 
 /** Unknown or complex definitions retain the full uniqueness scan. */
 fun IsRootDataModel.mayContainUniqueValues(): Boolean = any { it.definition.mayContainUniqueValues() }
+
+/** Keep the complete root of each possible claim so ancestor changes remain visible. */
+internal fun IsRootDataModel.uniqueOwnershipProjection() = graph { filter { it.definition.mayContainUniqueValues() } }
 
 private fun IsPropertyDefinition<*>.mayContainUniqueValues(): Boolean = when (this) {
     is IsDefinitionWrapper<*, *, *, *> -> definition.mayContainUniqueValues()

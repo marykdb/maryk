@@ -76,7 +76,7 @@ internal fun readStoredModelNames(
     metadataPrefix: ByteArray,
 ): Map<UInt, String> = tc.run { it.readStoredModelNames(metadataPrefix) }
 
-private fun Transaction.readStoredModelNames(metadataPrefix: ByteArray): Map<UInt, String> {
+internal fun Transaction.readStoredModelNames(metadataPrefix: ByteArray): Map<UInt, String> {
     val stored = mutableMapOf<UInt, String>()
     val range = Range.startsWith(metadataPrefix)
     val iterator = getRange(range).iterator()

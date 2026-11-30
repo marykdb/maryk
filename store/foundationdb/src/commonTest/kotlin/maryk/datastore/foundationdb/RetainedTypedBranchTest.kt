@@ -7,7 +7,10 @@ import maryk.datastore.test.assertRetainedTypedBranchFiltering
 import maryk.datastore.test.assertRetainedTypedUniqueClaims
 import maryk.datastore.test.RetainedUniqueRecord
 import maryk.datastore.test.StructuralFilterSource
+import maryk.datastore.test.assertDecodedWildcardTracksReferencedModelChanges
+import maryk.datastore.test.assertReferencedScalarDiscriminatorUsesTheSelectedRevision
 import maryk.datastore.test.assertStructuralFilterEquivalence
+import maryk.datastore.test.referencedWildcardModels
 import maryk.foundationdb.Range
 import maryk.test.models.ComplexModel
 import kotlin.random.Random
@@ -15,6 +18,26 @@ import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 
 class RetainedTypedBranchTest {
+    @Test
+    fun decodedWildcardTracksReferencedModelChanges() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "referenced-wildcard-${Random.nextInt()}"),
+            dataModelsById = referencedWildcardModels,
+        )
+        try { assertDecodedWildcardTracksReferencedModelChanges(store) } finally { store.close() }
+    }
+
+    @Test
+    fun referencedScalarDiscriminatorUsesTheSelectedRevision() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "referenced-discriminator-${Random.nextInt()}"),
+            dataModelsById = referencedWildcardModels,
+        )
+        try { assertReferencedScalarDiscriminatorUsesTheSelectedRevision(store) } finally { store.close() }
+    }
+
     @Test
     fun filtersIgnoreRowsBelongingToAnInactiveType() = runTest(timeout = 3.minutes) {
         val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster",

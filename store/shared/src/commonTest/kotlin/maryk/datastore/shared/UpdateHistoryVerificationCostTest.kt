@@ -53,15 +53,15 @@ class UpdateHistoryVerificationCostTest {
         val integrity = UpdateHistoryScanIntegrity()
         suspend fun page(request: ScanUpdateHistoryRequest<Log>, after: Int): UpdatesResponse<Log> {
             val paging = UpdateHistoryPaging(request, requiresIndexVerification = true)
-            val window = integrity.prepare(1u, request, paging, erasureRevision, null, readIndex) { true }
+            val window = integrity.prepare(1u, request, paging, erasureRevision, null, null, readIndex) { true }
             val actual = present.filter { identity(it) > identity(reference[after]) }.take(paging.scanLimit.toInt())
-            return integrity.completePage(request, paging, window, actual, erasureRevision, null, readIndex)
+            return integrity.completePage(request, paging, window, actual, erasureRevision, null, null, readIndex)
         }
 
         val request = Log.scanUpdateHistory(limit = 128u)
         val firstPaging = UpdateHistoryPaging(request, requiresIndexVerification = true)
-        val window = integrity.prepare(1u, request, firstPaging, null, null, readIndex) { true }
-        val first = integrity.completePage(request, firstPaging, window, reference.take(129), null, null, readIndex)
+        val window = integrity.prepare(1u, request, firstPaging, null, null, null, readIndex) { true }
+        val first = integrity.completePage(request, firstPaging, window, reference.take(129), null, null, null, readIndex)
         assertEquals(reference.take(128), first.updates)
         val continuation = request.copy(cursor = assertNotNull(first.nextCursor), limit = 132u)
         assertEquals(reference[127].version, reference[128].version)
@@ -103,12 +103,12 @@ class UpdateHistoryVerificationCostTest {
         val integrity = UpdateHistoryScanIntegrity()
         suspend fun page(request: ScanUpdateHistoryRequest<Log>, startIndex: Int): UpdatesResponse<Log> {
             val paging = UpdateHistoryPaging(request, requiresIndexVerification = true)
-            val window = integrity.prepare(1u, request, paging, null, null, readIndex) {
+            val window = integrity.prepare(1u, request, paging, null, null, null, readIndex) {
                 primaryAudits++
                 true
             }
             val entries = updates.subList(startIndex, startIndex + paging.scanLimit.toInt())
-            return integrity.completePage(request, paging, window, entries, null, null, readIndex)
+            return integrity.completePage(request, paging, window, entries, null, null, null, readIndex)
         }
 
         val request = Log.scanUpdateHistory(limit = 100u)

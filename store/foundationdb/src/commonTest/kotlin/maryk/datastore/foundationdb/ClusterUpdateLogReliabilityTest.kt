@@ -272,8 +272,13 @@ class ClusterUpdateLogReliabilityTest {
             val modelId = 4u
             val key = Bytes(ByteArray(16) { 7 })
             val writerLog = writer.clusterUpdateLog ?: error("Cluster log must be enabled")
+            // Keep the fixture inside retention until this test explicitly prunes it.
+            val baseVersion = HLC().timestamp
+            val legacyVersions = listOf(10uL, 20uL, 30uL).map { baseVersion + it }
+            val commitOrderedVersions = listOf(40uL, 5uL, 6uL).map { baseVersion + it }
+            val cutoff = baseVersion + 15uL
             writer.runTransaction { tr ->
-                for (version in listOf(10uL, 20uL, 30uL)) {
+                for (version in legacyVersions) {
                     val legacyUpdate = ClusterLogDeletion(key, version = version, hardDelete = false)
                     tr.mutate(
                         MutationType.SET_VERSIONSTAMPED_KEY,
@@ -282,7 +287,7 @@ class ClusterUpdateLogReliabilityTest {
                     )
                 }
             }
-            for (version in listOf(40uL, 5uL, 6uL)) {
+            for (version in commitOrderedVersions) {
                 writer.runTransaction { tr ->
                     writerLog.append(tr, modelId, ClusterLogDeletion(key, version = version, hardDelete = false))
                 }
@@ -303,7 +308,7 @@ class ClusterUpdateLogReliabilityTest {
             }
 
             val firstTail = assertNotNull(first)
-            assertEquals(listOf(10uL), firstTail.decoded.map { it.update.version })
+            assertEquals(legacyVersions.take(1), firstTail.decoded.map { it.update.version })
             reader.runTransaction { tr ->
                 readerLog.writeCursorKey(tr, populatedShard, modelId, assertNotNull(firstTail.lastKey))
             }
@@ -319,7 +324,7 @@ class ClusterUpdateLogReliabilityTest {
                     limit = 1,
                 )
             }
-            assertEquals(listOf(20uL), secondTail.decoded.map { it.update.version })
+            assertEquals(listOf(legacyVersions[1]), secondTail.decoded.map { it.update.version })
             val thirdTail = reader.runTransaction { tr ->
                 readerLog.tailOnce(
                     tr,
@@ -329,7 +334,7 @@ class ClusterUpdateLogReliabilityTest {
                     limit = 1,
                 )
             }
-            assertEquals(listOf(30uL), thirdTail.decoded.map { it.update.version })
+            assertEquals(legacyVersions.takeLast(1), thirdTail.decoded.map { it.update.version })
 
             val legacyCursor = assertNotNull(thirdTail.lastKey)
             reader.runTransaction { tr -> readerLog.writeCursorKey(tr, populatedShard, modelId, legacyCursor) }
@@ -372,7 +377,7 @@ class ClusterUpdateLogReliabilityTest {
                     limit = 10,
                 )
             }
-            assertEquals(listOf(40uL, 5uL, 6uL), v2Tail.decoded.map { it.update.version })
+            assertEquals(commitOrderedVersions, v2Tail.decoded.map { it.update.version })
             assertTrue(v2Tail.decoded.zipWithNext().all { (firstUpdate, secondUpdate) ->
                 assertNotNull(firstUpdate.commitVersion) < assertNotNull(secondUpdate.commitVersion)
             })
@@ -387,7 +392,7 @@ class ClusterUpdateLogReliabilityTest {
             }
             assertTrue(noDuplicate.decoded.isEmpty())
 
-            var cutoffCursor = readerLog.initialCursorAtOrAfter(populatedShard, modelId, cutoff = 15uL)
+            var cutoffCursor = readerLog.initialCursorAtOrAfter(populatedShard, modelId, cutoff)
             val retainedLegacy = reader.runTransaction { tr ->
                 readerLog.tailOnce(
                     tr,
@@ -397,7 +402,7 @@ class ClusterUpdateLogReliabilityTest {
                     limit = 10,
                 )
             }
-            assertEquals(listOf(20uL, 30uL), retainedLegacy.decoded.map { it.update.version })
+            assertEquals(legacyVersions.drop(1), retainedLegacy.decoded.map { it.update.version })
             cutoffCursor = assertNotNull(retainedLegacy.lastKey)
             val cutoffActivation = reader.runTransaction { tr ->
                 readerLog.tailOnce(tr, populatedShard, modelId, cutoffCursor, limit = 10)
@@ -406,7 +411,7 @@ class ClusterUpdateLogReliabilityTest {
             val retainedV2 = reader.runTransaction { tr ->
                 readerLog.tailOnce(tr, populatedShard, modelId, cutoffCursor, limit = 10)
             }
-            assertEquals(listOf(40uL), retainedV2.decoded.map { it.update.version })
+            assertEquals(commitOrderedVersions.take(1), retainedV2.decoded.map { it.update.version })
 
             var gcTransactions = 0
             var hasMore: Boolean
@@ -416,7 +421,7 @@ class ClusterUpdateLogReliabilityTest {
                         tr,
                         populatedShard,
                         modelId,
-                        cutoff = 15uL,
+                        cutoff = cutoff,
                         limit = 10,
                         maxAffectedKeyBytes = 1,
                     )
@@ -432,7 +437,7 @@ class ClusterUpdateLogReliabilityTest {
             val afterGcLegacy = reader.runTransaction { tr ->
                 readerLog.tailOnce(tr, populatedShard, modelId, legacyGap.resumeCursor, limit = 10)
             }
-            assertEquals(listOf(20uL, 30uL), afterGcLegacy.decoded.map { it.update.version })
+            assertEquals(legacyVersions.drop(1), afterGcLegacy.decoded.map { it.update.version })
             val afterGcActivation = reader.runTransaction { tr ->
                 readerLog.tailOnce(tr, populatedShard, modelId, assertNotNull(afterGcLegacy.lastKey), limit = 10)
             }

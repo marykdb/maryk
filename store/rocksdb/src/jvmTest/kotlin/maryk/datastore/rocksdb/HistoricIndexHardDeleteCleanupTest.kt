@@ -15,6 +15,8 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.createTestDBFolder
+import maryk.datastore.test.HistoricFallbackCleanupRecord
+import maryk.datastore.test.assertHardDeleteCleansInitiallyAbsentFallback
 import maryk.deleteFolder
 import maryk.test.models.Option
 import maryk.test.models.TestMarykModel
@@ -23,23 +25,46 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 
+private fun RocksDBDataStore.historicIndexRows(): List<Pair<Bytes, Bytes>> {
+    val families = getColumnFamilies(1u) as HistoricTableColumnFamilies
+    return db.newIterator(families.historic.index).use { iterator ->
+        iterator.seekToFirst()
+        buildList {
+            while (iterator.isValid()) {
+                add(Bytes(iterator.key()) to Bytes(iterator.value()))
+                iterator.next()
+            }
+        }
+    }
+}
+
 class HistoricIndexHardDeleteCleanupTest {
+    @Test
+    fun hardDeleteRemovesHistoricalFallbackForAnInitiallyAbsentValue() = runTest {
+        val folder = createTestDBFolder("historic-index-optional-fallback-cleanup")
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to HistoricFallbackCleanupRecord))
+        try {
+            val store = open()
+            val expected = try {
+                assertHardDeleteCleansInitiallyAbsentFallback(store, store::historicIndexRows)
+            } finally {
+                store.close()
+            }
+            val reopened = open()
+            try {
+                assertEquals(expected, reopened.historicIndexRows())
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun hardDeleteRemovesFormerIndexRowsAndTheirReleaseMarkers() = runTest {
         val folder = createTestDBFolder("historic-index-owned-revisions")
         suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to TestMarykModel))
-        fun RocksDBDataStore.rows(): List<Pair<Bytes, Bytes>> {
-            val families = getColumnFamilies(1u) as HistoricTableColumnFamilies
-            return db.newIterator(families.historic.index).use { iterator ->
-                iterator.seekToFirst()
-                buildList {
-                    while (iterator.isValid()) {
-                        add(Bytes(iterator.key()) to Bytes(iterator.value()))
-                        iterator.next()
-                    }
-                }
-            }
-        }
         fun record(sequence: UInt) = TestMarykModel.create {
             int with 5
             uint with sequence
@@ -52,17 +77,17 @@ class HistoricIndexHardDeleteCleanupTest {
         var reopened: RocksDBDataStore? = null
         try {
             assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(1u))).statuses.single())
-            val survivingRows = store.rows()
+            val survivingRows = store.historicIndexRows()
             val added = assertIs<AddSuccess<TestMarykModel>>(store.execute(TestMarykModel.add(record(2u))).statuses.single())
             assertIs<ChangeSuccess<TestMarykModel>>(store.execute(TestMarykModel.change(added.key.change(
                 Change(TestMarykModel.int.ref() with 6),
             ))).statuses.single())
-            assertNotEquals(survivingRows, store.rows())
+            assertNotEquals(survivingRows, store.historicIndexRows())
             assertIs<DeleteSuccess<TestMarykModel>>(store.execute(TestMarykModel.delete(added.key, hardDelete = true)).statuses.single())
-            assertEquals(survivingRows, store.rows())
+            assertEquals(survivingRows, store.historicIndexRows())
             store.close()
             reopened = open()
-            assertEquals(survivingRows, reopened.rows())
+            assertEquals(survivingRows, reopened.historicIndexRows())
         } finally {
             reopened?.close()
             store.close()

@@ -22,7 +22,7 @@ import maryk.datastore.shared.RequestRecordCache
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkToVersion
-import maryk.datastore.shared.helpers.convertToValue
+import maryk.datastore.shared.helpers.convertToAggregationValue
 
 internal typealias GetStoreAction<DM> = StoreAction<DM, GetRequest<DM>, ValuesResponse<DM>>
 internal typealias AnyGetStoreAction = GetStoreAction<IsRootDataModel>
@@ -145,7 +145,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetRequest(
                                 it.toStorageByteArray(key.bytes),
                                 reader
                             ) { valueBytes, offset, length ->
-                                valueBytes.convertToValue(it, offset, length)
+                                valueBytes.convertToAggregationValue(it, offset, length)
                             }
                     }
                 }

@@ -1,14 +1,15 @@
 # Storage format upgrades
 
-The current release opens **storage format 2** directly and can upgrade the
-released unversioned layout from **Maryk 0.13.0** during startup. RocksDB,
-FoundationDB and IndexedDB use a resumable converter for this step. Memory has
-no persisted layout, and Remote inherits its backend's behavior.
+The current release opens **storage format 2** directly. RocksDB and IndexedDB
+can upgrade the released unversioned layout from **Maryk 0.13.0** during
+startup. FoundationDB requires a store created with the current
+[clock layout](../../foundationdb/docs/storage.md#opening-storage-format-2).
+Memory has no persisted layout, and Remote inherits its backend's behavior.
 
-Maryk **0.14.0** also supports the conversion and can be used as an intermediate
-release when needed. For earlier releases, consult their supported upgrade
-paths. Storage format, application model versions, replication cursors and
-portable backup formats have separate compatibility requirements.
+For RocksDB and IndexedDB, Maryk **0.14.0** can be used as an intermediate
+release when needed. For earlier releases, consult their supported upgrade paths.
+Storage format, application model versions, replication cursors and portable
+backup formats have separate compatibility requirements.
 
 ## Upgrade an existing store
 
@@ -67,10 +68,10 @@ the converter cannot recreate missing revisions.
 
 The current runtime still performs application schema migrations and rebuilds
 derived indexes when needed. Existing per-model `maryk.storage/maintenance`
-metadata in RocksDB and FoundationDB records clock, history and tombstone
-maintenance. Current-format stores also require current codec markers on their
-persisted schemas. Transaction receipts and FoundationDB log payloads carried
-forward by the upgrade retain their replay semantics.
+metadata records history and tombstone maintenance in RocksDB and FoundationDB,
+and clock maintenance in RocksDB. Current-format stores also require current
+codec markers on their persisted schemas. Transaction receipts and FoundationDB
+log payloads retain their recorded encodings.
 
 On opening, RocksDB and FoundationDB also recognize coverage written by the
 older reader that missed keys in maps of collections. They treat this coverage

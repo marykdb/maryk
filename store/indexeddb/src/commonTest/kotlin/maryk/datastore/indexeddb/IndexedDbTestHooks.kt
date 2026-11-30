@@ -38,3 +38,9 @@ internal expect fun setLeaseAcquisitionHandoffHookForTests(hook: (() -> Unit)?)
 internal expect fun setOpenResumeHookForTests(hook: (() -> Unit)?)
 
 internal expect fun installCursorContinueHookForTests(hook: () -> Unit): () -> Int
+
+/** Throws from native request queuing. Returns null when the native object-store API is unavailable. */
+internal expect fun installReceiptQueueFailureForTests(databaseName: String, message: String): (() -> Boolean)?
+
+/** Restores native posting and returns which hint channels threw (lease = 1, updates = 2). */
+internal expect fun installBroadcastPostFailureForTests(databaseName: String): (() -> Int)?

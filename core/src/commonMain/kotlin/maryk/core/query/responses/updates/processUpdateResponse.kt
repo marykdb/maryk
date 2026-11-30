@@ -30,8 +30,16 @@ fun <DM : IsRootDataModel> processUpdateResponse(
             val deletionKeys = response.updates.mapNotNullTo(HashSet()) { update ->
                 (update as? RemovalUpdate<DM>)?.takeIf { it.reason == HardDelete && it.key !in orderedKeys }?.key
             }
-            require(missingSlots <= deletionKeys.size) {
-                "Ordered update snapshot has extra rows without retained hard deletes"
+            val extraRows = view.values.drop(order.keys.size)
+            val extraKeys = extraRows.mapTo(HashSet()) { it.key }
+            require(missingSlots <= deletionKeys.size && extraKeys.size == missingSlots && extraKeys.none { it in orderedKeys }) {
+                "Ordered update snapshot has invalid refill rows"
+            }
+            val deletionVersions = response.updates.filterIsInstance<RemovalUpdate<DM>>()
+                .filter { it.reason == HardDelete && it.key in extraKeys }
+                .groupingBy { it.key }.fold(0uL) { version, removal -> maxOf(version, removal.version) }
+            require(extraRows.none { row -> deletionVersions[row.key]?.let { it >= row.firstVersion } == true }) {
+                "Ordered update snapshot includes a deleted lifetime"
             }
         }
         return view.values
@@ -107,7 +115,7 @@ fun <DM: IsRootDataModel> processUpdateResponse(response: IsUpdateResponse<DM>, 
         else -> throw IllegalStateException("Unknown update response type: $response")
     }
 
-private fun <DM : IsRootDataModel> AdditionUpdate<DM>.toRow() =
+internal fun <DM : IsRootDataModel> AdditionUpdate<DM>.toRow() =
     ValuesWithMetaData(key = key, firstVersion = firstVersion, lastVersion = recordVersion ?: version, values = values, isDeleted = isDeleted)
 
 private fun ValuesWithMetaData<*>.isFromLaterLifetime(revision: ULong) = firstVersion > revision

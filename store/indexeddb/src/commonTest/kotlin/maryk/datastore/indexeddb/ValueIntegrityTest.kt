@@ -33,6 +33,7 @@ import maryk.datastore.test.assertMalformedKeyDiagnosticsCanTravel
 import maryk.datastore.test.assertSetItemWriteIntegrity
 import maryk.datastore.test.assertStandaloneSplitIndexMigration
 import maryk.datastore.test.assertSecondaryIndexMigration
+import maryk.datastore.test.assertIndexBackfillAcrossSchemaChanges
 import maryk.datastore.test.assertInterruptedIndexRemoval
 import maryk.datastore.test.assertRetiredIndexRowsAreRemoved
 import maryk.datastore.test.assertSimpleTypedReferenceWriteIntegrity
@@ -168,6 +169,20 @@ class ValueIntegrityTest {
         assertInterruptedIndexRemoval { model, handler ->
             IndexedDbDataStore.open(name, mapOf(1u to model), keepAllVersions = true,
                 versionUpdateHandler = handler?.let { update -> { store, _, _ -> update(store) } })
+        }
+    }
+
+    @Test
+    fun backfillsIndexesAcrossCompatibleSchemaChanges() = runTest {
+        installIndexedDbForTests()
+        val name = "schema-index-backfill-${Random.nextInt()}"
+        assertIndexBackfillAcrossSchemaChanges { scope, model, handler ->
+            IndexedDbDataStore.open(
+                "$name-$scope",
+                mapOf(1u to model),
+                keepAllVersions = true,
+                versionUpdateHandler = handler?.let { update -> { store, _, _ -> update(store) } },
+            )
         }
     }
 

@@ -8,6 +8,7 @@ import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbBatchReadStore
 import maryk.datastore.indexeddb.getBatch
 import maryk.lib.extensions.compare.matchesRangePart
+import maryk.datastore.shared.ascendingIndexStartKey
 
 /** Bound live current snapshot blobs while consuming rows in native index order. */
 internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
@@ -77,7 +78,7 @@ internal fun createIndexScanStart(
     direction: Direction,
 ): ByteArray = when (direction) {
     ASC -> createIndexKeyWithPrefix(indexPrefix,
-        startIndexValue?.let { range.getAscendingStartKey(it, includeStart) } ?: range.start)
+        startIndexValue?.let { range.ascendingIndexStartKey(it, includeStart) } ?: range.start)
     DESC -> createIndexKeyWithPrefix(indexPrefix, range.getAscendingStartKey())
 }
 

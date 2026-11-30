@@ -23,6 +23,7 @@ import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
 import maryk.datastore.test.HistoryPagingErasure
 import maryk.datastore.test.assertHistoryPagingAfterManyHardDeletes
 import maryk.datastore.test.assertHistoryPagingIgnoresUnrelatedErasure
+import maryk.datastore.test.assertHistoryPagingRestartsAfterReplay
 import maryk.datastore.test.assertHistoryPagingPreservesEarlierHardDelete
 import maryk.datastore.test.assertHistoryPagingPreservesOlderRevisionsAfterEdit
 import maryk.datastore.test.assertHistoryPagingRejectsErasedLifetime
@@ -93,6 +94,7 @@ import maryk.datastore.test.assertTombstoneBackfillPreservesLiveReplication
 import maryk.datastore.test.assertTombstoneBackfillKeepsLiveScanOrder
 import maryk.datastore.test.assertStaleDeletionMarkersDoNotRankLiveRecords
 import maryk.datastore.test.assertScanUpdatesRejectsAStaleIndexEntryForTheLiveHead
+import maryk.datastore.test.assertNewestFirstScanKeepsBoundaryTies
 import maryk.core.models.migration.StorageFormat
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.datastore.test.dataModelsForTests
@@ -198,6 +200,11 @@ class UpdateHistoryBackfillTest {
                 writer.runTransaction(1u) { it.set(row, byteArrayOf(1)) }
             }
         }
+    }
+
+    @Test
+    fun newestFirstScanKeepsBoundaryTies() = runTest {
+        withHistoryMutationStore { _, writer -> assertNewestFirstScanKeepsBoundaryTies(writer) }
     }
 
     @Test
@@ -521,6 +528,11 @@ class UpdateHistoryBackfillTest {
     @Test
     fun historyPagingContinuesAfterUnrelatedHardDeleteInSameModel() = runTest {
         withHistoryMutationStore { reader, writer -> assertHistoryPagingIgnoresUnrelatedErasure(reader, writer) }
+    }
+
+    @Test
+    fun historyPagingRestartsAfterReplay() = runTest {
+        withHistoryMutationStore { reader, writer -> assertHistoryPagingRestartsAfterReplay(reader, writer) }
     }
 
     @Test

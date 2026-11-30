@@ -5,13 +5,15 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import maryk.core.clock.HLC
+import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.query.requests.AddRequest
-import maryk.core.query.requests.add
 import maryk.core.query.requests.IsStoreRequest
-import maryk.core.query.responses.statuses.IsAddResponseStatus
+import maryk.core.query.requests.add
 import maryk.core.query.responses.AddResponse
+import maryk.core.query.responses.statuses.IsAddResponseStatus
+import maryk.core.values.copyWithOwnedValues
 import maryk.datastore.foundationdb.processors.processAdd
 import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.requireSafeUpdateVersion
@@ -47,9 +49,11 @@ suspend fun <DM : IsRootDataModel> FoundationDBDataStore.bulkAdd(
 ): AddResponse<DM> {
     require(concurrency in 1..64)
     check(currentTransaction(this) == null) { "Bulk import cannot run inside a transaction scope" }
-    val keys = request.keysForObjects ?: request.objects.map { request.dataModel.key(it) }
+    val values = request.objects.map { it.copyWithOwnedValues() }
+    val keys = request.keysForObjects ?: values.map { request.dataModel.key(it) }
+    if (keys.size != values.size) throw RequestException("Add key count ${keys.size} should equal object count ${values.size}")
     require(keys.toSet().size == keys.size) { "Bulk import requires distinct record keys" }
-    return execute(FoundationDBBulkAddRequest(request.dataModel.add(*keys.zip(request.objects).toTypedArray()), concurrency))
+    return execute(FoundationDBBulkAddRequest(request.dataModel.add(*keys.zip(values).toTypedArray()), concurrency))
 }
 
 internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processBulkAdd(

@@ -26,6 +26,7 @@ import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
+import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
@@ -49,6 +50,7 @@ import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.Update.Addition
 import kotlin.uuid.Uuid
 import maryk.datastore.shared.updateHistoryLifetimeKey
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 
 internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
     dataModel: DM,
@@ -60,6 +62,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
     objectToAdd: Values<DM>,
     isDeleted: Boolean = false,
     ignoreIfVersionNotNewer: Boolean = false,
+    recordAccessor: DBAccessor = transaction,
     updateHandler: ((Update<DM>) -> Unit)? = null,
 ): IsAddResponseStatus<DM> {
     val keyBytes = key.bytes
@@ -75,13 +78,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
         objectToAdd.validate()
         dataModel.validateRecordIdentity(key, objectToAdd)
 
-        val exists = transaction.keyExists(columnFamilies.keys, defaultReadOptions, keyBytes)
+        val exists = recordAccessor.keyExists(columnFamilies.keys, defaultReadOptions, keyBytes)
         val tombstoneVersion = transaction.getForUpdate(
             defaultReadOptions,
             columnFamilies.replicationTombstones,
             keyBytes,
         )?.readReplicationTombstoneVersion()
-        checkRecordDirectory(keyBytes, exists, { hasPrimaryRecordRows(transaction, columnFamilies, keyBytes) }) {
+        checkRecordDirectory(keyBytes, exists, { hasPrimaryRecordRows(recordAccessor, columnFamilies, keyBytes) }) {
             return ServerFail(it)
         }
         if (ignoreIfVersionNotNewer) {
@@ -118,6 +121,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
             setLatestVersion(transaction, columnFamilies, key, versionBytes)
             columnFamilies.updateHistory?.let {
                 transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+                if (ignoreIfVersionNotNewer) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
             }
 
             // Find new index values to write

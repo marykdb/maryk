@@ -84,6 +84,21 @@ For batch responses up to 16 KiB, the server sends one bounded body and the clie
 
 The client accumulates large bodies and frames as bytes arrive, transferring channel buffers without an intermediate staging array. Allocations based only on a declared length remain bounded to 16 KiB. Decoding still requires one complete frame in memory.
 
+Clients can send `X-Maryk-Ordered-View: 1` on execute requests to allow finite
+update responses to share a snapshot row with an identical chronological
+addition. The current client sends this header and expands shared rows in the requested order,
+including repeated point positions, and gives each decoded row its own mutable
+values. Sharing preserves the raw value payload, including floating-point bits.
+Clients that omit the header or send an unrecognized version receive the full
+ordered view in the expanded field. Responses with no shared rows also use the
+expanded representation. Both forms use the same per-frame limit.
+
+The client confirms a commit when every submitted mutation has its corresponding
+success statuses in order, including the submitted add keys and any generated
+incrementing-map keys. An incomplete acknowledgement yields an unknown outcome.
+Retry the same transaction or change-set ID with the same request to recover
+the recorded result.
+
 ## State archive transport
 
 `RemoteStoreInfo.supportsStateBackup` is additive boolean field 13 and defaults
@@ -155,6 +170,18 @@ terminates the response without a successfully validated complete archive.
 - For a request with `X-Maryk-Flow-Gap: 1`, a server can echo that header
   and signal a backend subscription gap with a terminal signed length of
   `-1` and no payload. This frame ends the flow and requires a fresh snapshot.
+- To rebuild a `ScanUpdates` subscription after an interrupted opening or live
+  delivery, the client sends the same query with an explicit empty `orderedKeys`.
+  The opening is an ordered key header followed by complete rows in that order.
+  If the original request omitted `orderedKeys`, the client requires the flow
+  gap header echo on the rebuilt stream before applying its opening.
+- A secondary-index scan can resolve `startKey` to an index entry using the
+  anchor record in its opening snapshot. The wire opening carries result keys
+  and their sorting keys. When the scan relies on the anchor record, the
+  client reports a gap on interruption after the first ordered header and
+  requires a fresh subscription. When a fully equality-bound index derives
+  its start directly from the filter and primary key, the client requires a
+  flow gap header echo on both connections before using that boundary.
 
 ## Remote regular-expression filters
 

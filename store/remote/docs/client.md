@@ -18,11 +18,19 @@ Notes:
 - `baseUrl` must not contain query params, fragments, user info, or leading/trailing whitespace.
 - For direct internet exposure, terminate TLS in a reverse proxy and forward to the loopback server.
 - Flow reconnect is opt-in to preserve legacy completion behavior. `Default` retries
-  five times with bounded exponential backoff. Delivery is at least once.
-- A `ScanUpdates` flow with explicit `orderedKeys` rebuilds the view on
-  automatic reconnect after its first ordered header. Apply the retry's
-  empty `InitialValuesUpdate` before the following snapshot rows. The query
-  checkpoint stays at or above the previous opening's checkpoint.
+  five times with bounded exponential backoff. A retry can repeat opening data.
+- A `ScanUpdates` flow rebuilds the view on automatic reconnect after its first
+  ordered header. Apply the retry's empty `InitialValuesUpdate` before the
+  following snapshot rows. The query checkpoint stays at or above the previous
+  opening's checkpoint. If the original request omitted `orderedKeys`, this
+  rebuild requires a server that advertises flow gap support. An older peer
+  ends the interrupted flow with `UpdateStreamGapException` so the caller can
+  open a fresh subscription. The stream also reports a gap when a secondary
+  index resolves `startKey` from a record. The opening index position is
+  local to that connection and can change if the record moves or disappears.
+  A primary-key start can still be retried. This includes primary-key-ordered
+  scans using a fully equality-bound index when both connections support the
+  key-derived boundary.
 - A `GetUpdates` flow also preserves its previous opening checkpoint on
   automatic reconnect. Its reset and snapshot rows rebuild the point cache
   while retaining each row's record revision. The reconnect count resets
@@ -173,6 +181,9 @@ directory lookup omitted before submitting any version groups. This requires a
 server that advertises restore target verification. An older server can still
 merge an archive whose keys all resolve in the record directory. Verification
 checks `Get` and `ProcessUpdate` with `Add` authorization for the model.
+When the merge introduces or extends unique ownership, the client also reads
+the target's retained ownership history. This uses `Scan`, `Get` and
+`GetChanges` on the affected models before sending any restore groups.
 
 Follow the [history backup guide](../../shared/docs/history-backups.md) for source
 and target settings. A lost response can have a committed outcome; use an isolated,

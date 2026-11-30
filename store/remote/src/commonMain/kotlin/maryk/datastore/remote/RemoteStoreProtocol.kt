@@ -6,6 +6,8 @@ internal object RemoteStoreProtocol {
     const val streamContentType = "application/x-maryk-protobuf-stream"
     const val executeProtocolHeader = "X-Maryk-Execute-Protocol"
     const val batchExecuteProtocol = "2"
+    const val orderedViewHeader = "X-Maryk-Ordered-View"
+    const val sharedOrderedViewVersion = "1"
     const val smallBatchResponseBytes = 16 * 1024
     const val flowProtocolHeader = "X-Maryk-Flow-Protocol"
     const val resumableFlowProtocol = "2"

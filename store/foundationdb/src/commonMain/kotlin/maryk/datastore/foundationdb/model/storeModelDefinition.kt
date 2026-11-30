@@ -7,6 +7,7 @@ import maryk.core.models.migration.StorageFormat
 import maryk.datastore.foundationdb.metadata.ensureModelNameMapping
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.shared.encodeStoredModelDefinition
+import kotlin.uuid.Uuid
 
 fun storeModelDefinition(
     tc: TransactionContext,
@@ -57,4 +58,5 @@ internal fun storeModelDefinition(
         transaction.clear(packKey(model, modelDependentsDefinitionKey))
     }
     transaction.set(packKey(model, sourceSchemaStorageFormatKey), StorageFormat.CURRENT.toString().encodeToByteArray())
+    transaction.set(packKey(model, modelSchemaGenerationKey), Uuid.random().toByteArray())
 }

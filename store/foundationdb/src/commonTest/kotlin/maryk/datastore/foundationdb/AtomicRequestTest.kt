@@ -13,7 +13,10 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.cancelAndJoin
 import maryk.core.clock.HLC
+import maryk.core.exceptions.RequestException
 import maryk.core.models.key
+import maryk.core.query.createRequestContext
+import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.get
 import maryk.core.query.requests.change
 import maryk.core.query.changes.Change
@@ -110,6 +113,69 @@ class AtomicRequestTest {
             )
             assertTrue(primary.all { it.lastVersion < later.version })
         } finally { listener.cancelAndJoin(); store.beforeBulkUpdatePublication.value = null; store.close() }
+    }
+
+    @Test
+    fun bulkAddOwnsValuesBeforeProcessingLaterWindows() = runTest {
+        val model = LaggedSnapshotRecord
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "bulk-input-ownership", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to model),
+        )
+        try {
+            val firstKey = model.key(ByteArray(model.Meta.keyByteSize) { 1 })
+            val secondKey = model.key(ByteArray(model.Meta.keyByteSize) { 2 })
+            val submittedItems = mutableListOf("submitted")
+            val first = model.create {
+                enabled with "yes"
+                items with listOf("first")
+                rank with "first"
+            }
+            val second = model.create {
+                enabled with "yes"
+                items with submittedItems
+                rank with "second"
+            }
+            store.beforeBulkUpdatePublication.value = {
+                submittedItems[0] = "mutated"
+                store.beforeBulkUpdatePublication.value = null
+            }
+
+            val result = store.bulkAdd(model.add(firstKey to first, secondKey to second), concurrency = 1)
+
+            assertEquals(listOf(firstKey, secondKey), result.statuses.map { assertIs<AddSuccess<LaggedSnapshotRecord>>(it).key })
+            assertEquals(listOf("mutated"), submittedItems)
+            assertEquals(listOf("submitted"), store.execute(model.get(secondKey)).values.single().values { items })
+        } finally {
+            store.beforeBulkUpdatePublication.value = null
+            store.close()
+        }
+    }
+
+    @Test
+    fun bulkAddRejectsMismatchedExplicitKeysBeforeCommitting() = runTest {
+        val model = SimpleMarykModel
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "bulk-input-shape", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to model),
+        )
+        try {
+            val rows = listOf("haha first", "haha second").map { text -> model.create { value with text } }
+            val keys = rows.mapTo(mutableListOf()) { model.key(it) }
+            val request = AddRequest(AddRequest.create(context = model.createRequestContext()) {
+                to with model
+                objects with rows
+                keysForObjects with keys
+            })
+            keys.removeAt(keys.lastIndex)
+
+            assertFailsWith<RequestException> { store.bulkAdd(request, concurrency = 1) }
+            assertTrue(store.execute(model.get(keys.single())).values.isEmpty())
+        } finally {
+            store.close()
+        }
     }
 
     @Test

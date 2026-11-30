@@ -15,6 +15,13 @@ import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.test.assertTransactionReceiptArbitratesCompetingAppends
 import maryk.datastore.test.GeoLocation
+import maryk.datastore.test.OrderedSingletonRecord
+import maryk.datastore.test.ReversedSearchDocument
+import maryk.datastore.test.NestedSearchDocument
+import maryk.datastore.test.assertGeoPolygonCandidateCoverage
+import maryk.datastore.test.assertOrderedSingletonScan
+import maryk.datastore.test.assertReversedNamedSearch
+import maryk.datastore.test.assertNestedNamedSearch
 import maryk.datastore.test.assertGeoRadiusCandidateCoverage
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
@@ -156,6 +163,62 @@ class HistoryBoundsRegressionTest {
         )
         try {
             assertGeoRadiusCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "geo-polygon-cover", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to GeoLocation),
+        )
+        try {
+            assertGeoPolygonCandidateCoverage(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun orderedSingletonScanPreservesPhysicalMembershipAndCursor() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "ordered-singleton", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to OrderedSingletonRecord),
+        )
+        try {
+            assertOrderedSingletonScan(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun nestedNamedSearchPreservesMembershipAcrossPagesAndChanges() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "nested-named-search", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to NestedSearchDocument),
+        )
+        try {
+            assertNestedNamedSearch(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun reversedNamedSearchMatchesPrimaryValues() = runTest(timeout = 3.minutes) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "test", "reversed-named-search", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to ReversedSearchDocument),
+        )
+        try {
+            assertReversedNamedSearch(store)
         } finally {
             store.close()
         }

@@ -26,6 +26,28 @@ import kotlin.test.assertTrue
 
 class IndexedDbByteStoreTest {
     @Test
+    fun pairedPointReadPreservesPositionsAndEmptyValues() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("maryk-indexeddb-pair-${Random.nextInt()}", setOf("first", "second"))
+        val firstKey = byteArrayOf(1)
+        val secondKey = byteArrayOf(2)
+        try {
+            store.put("first", firstKey, byteArrayOf())
+            store.put("second", secondKey, byteArrayOf(3))
+
+            val (first, second) = store.getPair("first", firstKey, "second", secondKey)
+            assertContentEquals(byteArrayOf(), first)
+            assertContentEquals(byteArrayOf(3), second)
+
+            val (missing, present) = store.getPair("second", firstKey, "first", firstKey)
+            assertNull(missing)
+            assertContentEquals(byteArrayOf(), present)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun roundTripsValuesAndScansInOrder() = runTest {
         installIndexedDbForTests()
 
@@ -354,6 +376,35 @@ class IndexedDbByteStoreTest {
     }
 
     @Test
+    fun boundedCursorScanStopsOnTheLastRequestedRow() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("maryk-indexeddb-bounded-cursor-${Random.nextInt()}", setOf("rows"))
+        try {
+            store.writeBatch((1..5).map { index ->
+                IndexedDbWriteOperation.Put("rows", byteArrayOf(index.toByte()), byteArrayOf(index.toByte()))
+            })
+
+            suspend fun assertPage(reverse: Boolean, limit: UInt, expected: List<Int>) {
+                val restore = installCursorContinueHookForTests {}
+                val calls: Int
+                val rows = try {
+                    store.scan("rows", reverse = reverse, limit = limit)
+                } finally {
+                    calls = restore()
+                }
+                assertEquals(expected, rows.map { (key, _) -> key.single().toInt() })
+                assertEquals(maxOf(0, expected.size - 1), calls)
+            }
+
+            assertPage(reverse = false, limit = 1u, expected = listOf(1))
+            assertPage(reverse = true, limit = 3u, expected = listOf(5, 4, 3))
+            assertPage(reverse = true, limit = 0u, expected = emptyList())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun cancellingScanAbortsCursorBeforeNextContinuation() = runTest {
         installIndexedDbForTests()
 
@@ -557,22 +608,29 @@ class IndexedDbByteStoreTest {
             val databaseName = "maryk-indexeddb-cancelled-handoff-test-${Random.nextInt()}"
             val first = openIndexedDbByteStore(databaseName, setOf("rows"))
             val second = openIndexedDbByteStore(databaseName, setOf("rows"))
+            val reachedHandoff = CompletableDeferred<Unit>()
             lateinit var cancelledJob: Job
 
             try {
-                setLeaseAcquisitionHandoffHookForTests { cancelledJob.cancel() }
+                setLeaseAcquisitionHandoffHookForTests {
+                    cancelledJob.cancel()
+                    reachedHandoff.complete(Unit)
+                }
                 cancelledJob = async(start = CoroutineStart.LAZY) {
                     second.transaction(setOf("rows"), IndexedDbTransactionMode.READWRITE) { transactionStore ->
                         transactionStore.put("rows", byteArrayOf(2), byteArrayOf(20))
                     }
                 }
                 cancelledJob.start()
-                cancelledJob.cancelAndJoin()
+                reachedHandoff.await()
+                cancelledJob.join()
+                assertTrue(cancelledJob.isCancelled)
                 setLeaseAcquisitionHandoffHookForTests(null)
 
                 first.transaction(setOf("rows"), IndexedDbTransactionMode.READWRITE) { transactionStore ->
                     transactionStore.put("rows", byteArrayOf(3), byteArrayOf(30))
                 }
+                assertNull(first.get("rows", byteArrayOf(2)))
                 assertContentEquals(byteArrayOf(30), first.get("rows", byteArrayOf(3)))
                 assertTrue(first.scan("__maryk_write_lease").isEmpty())
             } finally {

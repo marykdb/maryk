@@ -12,9 +12,20 @@ handled automatically; incompatible changes require the migration hooks below.
 Startup rejects incomplete model metadata, duplicate IDs, and model names bound
 to more than one ID before using the inventory.
 
+An interrupted first-time seed reserves its model name under the original ID
+before the callback writes any records. Resume with that ID, schema and
+callback. If an older interrupted seed recorded only its schema digest, finish
+that seed before registering another new model.
+
 Opening can upgrade the supported released layout before application schema
 migrations. Stop old writers, retain a recoverable source copy, and follow the
 [storage upgrade guide](../../shared/docs/storage-format-upgrades.md).
+
+If a historical index query misses rows after rebuilding or retiring another
+index, reopen the store with history enabled and run `verifySecondaryIndexes`
+for that model. Older index cleanup could remove historical entries from a
+neighboring index. When the primary history is intact, `repairSecondaryIndexes`
+can reconstruct those entries. Run verification again to confirm the repair.
 
 Older stores receive a one-time version-watermark repair by scanning current
 rows and replication tombstones per model. The scan uses constant memory, but
@@ -92,7 +103,9 @@ Use:
 
 Behavior:
 - If budget is exceeded, migration continues in background.
-- Requests to pending models are blocked until completion.
+- Requests to pending models are rejected until completion. This includes queries
+  that follow record references into a pending model. Queries that only read
+  ready models can continue during migration.
 
 ## Operator control API
 

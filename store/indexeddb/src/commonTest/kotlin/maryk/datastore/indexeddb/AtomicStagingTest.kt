@@ -4,11 +4,31 @@ import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AtomicStagingTest {
+    @Test
+    fun pairedPointReadHonorsStagedWritesAndDeletes() = runTest {
+        val native = RowsByteStore(0)
+        val staged = StagedIndexedDbByteStore(native)
+        staged.put("records", key(1), byteArrayOf())
+        staged.delete("tombstones", key(2))
+
+        val (record, tombstone) = staged.getPair("records", key(1), "tombstones", key(2))
+        assertContentEquals(byteArrayOf(), record)
+        assertNull(tombstone)
+        assertEquals(0, native.pointReads)
+
+        val (storedRecord, deletedTombstone) = staged.getPair("records", key(3), "tombstones", key(2))
+        assertContentEquals(byteArrayOf(1), storedRecord)
+        assertNull(deletedTombstone)
+        assertEquals(1, native.pointReads)
+    }
+
     @Test
     fun smallScanDoesNotLoadOrRejectALargeRange() = runTest {
         val native = RowsByteStore(100_001)
@@ -54,8 +74,12 @@ class AtomicStagingTest {
 
     private class RowsByteStore(private val rows: Int) : IndexedDbByteStore {
         var fetched = 0
+        var pointReads = 0
         override suspend fun close() {}
-        override suspend fun get(storeName: String, key: ByteArray): ByteArray? = byteArrayOf(1)
+        override suspend fun get(storeName: String, key: ByteArray): ByteArray {
+            pointReads++
+            return byteArrayOf(1)
+        }
         override suspend fun put(storeName: String, key: ByteArray, value: ByteArray) = error("Unexpected native write")
         override suspend fun delete(storeName: String, key: ByteArray) = error("Unexpected native delete")
         override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt): List<Pair<ByteArray, ByteArray>> {

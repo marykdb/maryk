@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.createCursor
 import maryk.core.query.responses.ValuesResponse
@@ -44,12 +45,14 @@ internal fun <DM : IsRootDataModel> processScanRequest(
 
     var lastEmittedKey: Key<DM>? = null
     var lastEmittedOrderKey: ByteArray? = null
+    var originalIndexWindow: IndexScanWindow? = null
 
     val dataFetchType = processScan(
         scanRequest = scanRequest,
         dataStore = dataStore,
         recordFetcher = recordFetcher,
-        allowTableScanOverride = scanRequest.toVersion != null
+        allowTableScanOverride = scanRequest.toVersion != null,
+        onIndexWindow = { originalIndexWindow = it },
     ) { record, orderKey ->
         val valuesWithMetaData = scanRequest.dataModel.recordToValueWithMeta(
             scanRequest.select,
@@ -80,7 +83,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
             dataFetchType = dataFetchType,
             nextCursor = lastEmittedKey
                 ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
-                ?.let { scanRequest.createCursor(it, lastEmittedOrderKey) },
+                ?.let { scanRequest.createCursor(it, lastEmittedOrderKey, originalIndexWindow) },
         )
     )
 }

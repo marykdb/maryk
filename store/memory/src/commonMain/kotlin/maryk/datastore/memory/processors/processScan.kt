@@ -7,6 +7,7 @@ import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.types.Key
 import maryk.core.query.requests.IsScanRequest
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.resolveCursor
 import maryk.core.query.responses.DataFetchType
@@ -33,6 +34,7 @@ internal fun <DM : IsRootDataModel> processScan(
     recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?,
     scanSetup: ((ScanType) -> Unit)? = null,
     allowTableScanOverride: Boolean = false,
+    onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     processRecord: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val continuation = (scanRequest as? ScanRequest<*>)?.resolveCursor()
@@ -114,6 +116,7 @@ internal fun <DM : IsRootDataModel> processScan(
                         processedScanIndex,
                         keyScanRange,
                         continuation,
+                        onIndexWindow,
                         processRecord
                     )
                 }

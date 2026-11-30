@@ -158,7 +158,7 @@ private fun FoundationDBDataStore.deleteCurrentUniqueIndexEntryForKey(
             val owner = tr.get(uniqueKey).awaitResult() ?: continue
             if (owner.size == VERSION_BYTE_SIZE + key.size && owner.matchesRangePart(VERSION_BYTE_SIZE, key)) {
                 tr.clear(uniqueKey)
-                writeHistoricUnique(tr, tableDirs, key, uniqueRef, versionBytes)
+                writeHistoricUniqueRelease(tr, tableDirs, uniqueRef, versionBytes)
                 found = true
             }
         }
@@ -194,7 +194,7 @@ private fun FoundationDBDataStore.deleteCurrentUniqueIndexEntryForKey(
             val row = iterator.nextBlocking()
             if (row.value.size == VERSION_BYTE_SIZE + key.size && row.value.matchesRangePart(VERSION_BYTE_SIZE, key)) {
                 tr.clear(row.key)
-                writeHistoricUnique(tr, tableDirs, key, row.key.copyOfRange(tableDirs.uniquePrefix.size, row.key.size), versionBytes)
+                writeHistoricUniqueRelease(tr, tableDirs, row.key.copyOfRange(tableDirs.uniquePrefix.size, row.key.size), versionBytes)
                 return
             }
         }

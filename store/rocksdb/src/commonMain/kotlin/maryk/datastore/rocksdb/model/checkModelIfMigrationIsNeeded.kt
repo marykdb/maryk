@@ -9,7 +9,7 @@ import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.types.Version
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.rocksdb.metadata.ModelMeta
-import maryk.datastore.shared.hasSameStorageDescriptors
+import maryk.datastore.shared.canUseVersionOnlySchemaCheck
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.RocksDB
@@ -72,7 +72,7 @@ fun checkModelIfMigrationIsNeeded(
     val storedDataModel = readStoredModelDefinition(rocksDB, modelColumnFamily, conversionContext)
         ?: throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
 
-    if (onlyCheckVersion && dataModel.Meta.version == storedVersion && dataModel.hasSameStorageDescriptors(storedDataModel)) return UpToDate
+    if (onlyCheckVersion && dataModel.Meta.version == storedVersion && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) return UpToDate
 
     conversionContext.dataModels[dataModel.Meta.name] =
         conversionContext.dataModels[dataModel.Meta.name] ?: DataModelReference(storedDataModel)

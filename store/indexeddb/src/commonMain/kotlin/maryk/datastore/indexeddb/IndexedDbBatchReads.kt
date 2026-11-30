@@ -21,3 +21,15 @@ internal suspend fun IndexedDbByteStore.getBatch(storeName: String, keys: List<B
         }
     }
     else keys.map { get(storeName, it) }
+
+/** Native adapters can read two points from named stores in a single transaction. */
+internal interface IndexedDbPairReadStore {
+    suspend fun getPair(
+        firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray,
+    ): Pair<ByteArray?, ByteArray?>
+}
+
+internal suspend fun IndexedDbByteStore.getPair(
+    firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray,
+): Pair<ByteArray?, ByteArray?> = if (this is IndexedDbPairReadStore) getPair(firstStore, firstKey, secondStore, secondKey)
+else get(firstStore, firstKey) to get(secondStore, secondKey)

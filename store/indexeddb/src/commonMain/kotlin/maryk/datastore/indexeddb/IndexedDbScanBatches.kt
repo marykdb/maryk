@@ -16,6 +16,7 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
     reverse: Boolean = false,
     targetLimit: UInt,
     batchSize: UInt = ScanBatchSize,
+    firstBatchSize: UInt = batchSize,
     process: suspend (key: ByteArray, value: ByteArray) -> Boolean,
 ) {
     if (targetLimit == 0u) return
@@ -25,6 +26,7 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
     var nextEndKey = endKey
     var nextIncludeEnd = includeEnd
     val pageLimit = minOf(targetLimit, batchSize)
+    var requestedRows = minOf(pageLimit, firstBatchSize)
     var processed = 0u
 
     while (true) {
@@ -35,7 +37,7 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
             endKey = nextEndKey,
             includeEnd = nextIncludeEnd,
             reverse = reverse,
-            limit = pageLimit,
+            limit = requestedRows,
         )
         if (rows.isEmpty()) return
 
@@ -45,7 +47,8 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
             if (processed >= targetLimit) return
         }
 
-        if (rows.size.toUInt() < pageLimit) return
+        if (rows.size.toUInt() < requestedRows) return
+        requestedRows = pageLimit
         val lastKey = rows.last().first
         if (reverse) {
             nextEndKey = lastKey
@@ -62,6 +65,7 @@ internal suspend fun IndexedDbByteStore.scanTableRanges(
     storeName: String,
     scan: KeyScanRanges,
     direction: Direction,
+    firstBatchSize: UInt = ScanBatchSize,
     process: suspend (ByteArray, ByteArray) -> Boolean,
 ) {
     val reverse = direction == DESC
@@ -82,7 +86,10 @@ internal suspend fun IndexedDbByteStore.scanTableRanges(
         }
         if (upper != null && (lower > upper || (lower.contentEquals(upper) && !(includeLower && includeUpper)))) continue
         var keepScanning = true
-        scanInBatches(storeName, lower, includeLower, upper, includeUpper, reverse, UInt.MAX_VALUE) { key, value ->
+        scanInBatches(
+            storeName, lower, includeLower, upper, includeUpper, reverse, UInt.MAX_VALUE,
+            firstBatchSize = firstBatchSize,
+        ) { key, value ->
             if (key.size == scan.keySize && scan.matchesPartials(key)) keepScanning = process(key, value)
             keepScanning
         }

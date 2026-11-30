@@ -8,11 +8,8 @@ import maryk.core.processors.datastore.matchers.QualifierExactMatcher
 import maryk.core.processors.datastore.matchers.QualifierFuzzyMatcher
 import maryk.core.processors.datastore.matchers.ReferencedQualifierMatcher
 import maryk.core.properties.definitions.IsComparableDefinition
-import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.definitions.IsSerializablePropertyDefinition
 import maryk.core.properties.definitions.index.IsIndexable
-import maryk.core.properties.definitions.index.matchesNamedSearchIndex
-import maryk.core.properties.definitions.index.matchesNamedSearchIndexPrefix
-import maryk.core.properties.definitions.index.matchesNamedSearchIndexRegex
 import maryk.core.properties.definitions.index.stringIndexTransform
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.AnyPropertyReference
@@ -27,7 +24,6 @@ import maryk.core.properties.references.TypedValueReference
 import maryk.core.properties.references.TypeReference
 import maryk.core.properties.references.getRetainedPropertyReference
 import maryk.core.properties.types.Key
-import maryk.core.query.ValueRange
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
@@ -47,12 +43,7 @@ import maryk.core.query.filters.Prefix
 import maryk.core.query.filters.Range
 import maryk.core.query.filters.RegEx
 import maryk.core.query.filters.ValueIn
-import maryk.core.properties.types.GeoPoint
-import maryk.core.properties.types.distanceTo
-import maryk.core.properties.types.isWithinBox
-import maryk.core.properties.types.isWithinPolygon
 import maryk.core.query.filters.matchesFilter
-import maryk.core.query.filters.matchesFilterWithPresence
 import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
@@ -246,190 +237,97 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readHistoricRecor
     sensitiveFields.decryptValueIfNeeded(getDataModelId(dataModel), keyBytes, qualifier, value)
 }
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.valuesMatchFilter(
-    dataModel: DM,
     values: Values<DM>,
     filter: IsFilter?,
     toVersion: ULong?,
     normalizingIndex: IsIndexable? = null,
 ): Boolean {
     if (filter == null) return true
-    if (!filter.hasReferencedQualifier()) {
-        return matchesFilterWithPresence(
-            filter,
-            valueMatcher = { propertyReference, valueMatcher ->
-                @Suppress("UNCHECKED_CAST")
-                val value = values[propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>]
-
-                if (value is List<*> && propertyReference.toQualifierMatcher() is QualifierFuzzyMatcher) {
-                    value.any { valueMatcher(it) }
-                } else {
-                    valueMatcher(value)
-                }
-            },
-            presenceMatcher = { propertyReference ->
-                @Suppress("UNCHECKED_CAST")
-                val value = values[propertyReference as IsPropertyReference<Any, *, *>]
-                if (value is List<*> && propertyReference.toQualifierMatcher() is QualifierFuzzyMatcher) {
-                    value.any { it != null }
-                } else value != null
-            },
-            normalizer = { propertyReference, value ->
-                val transform = normalizingIndex?.stringIndexTransform(propertyReference) ?: return@matchesFilterWithPresence value
-                when (value) {
-                    is String -> transform.apply(value)
-                    else -> value
-                }
-            },
-            searchMatcher = { name, value ->
-                dataModel.matchesNamedSearchIndex(name, value) { propertyReference, valueMatcher ->
-                    @Suppress("UNCHECKED_CAST")
-                    val actualValue = values[propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>]
-                    valueMatcher(actualValue)
-                }
-            },
-            searchPrefixMatcher = { name, value ->
-                dataModel.matchesNamedSearchIndexPrefix(name, value) { propertyReference, valueMatcher ->
-                    @Suppress("UNCHECKED_CAST")
-                    val actualValue = values[propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>]
-                    valueMatcher(actualValue)
-                }
-            },
-            searchRegexMatcher = { name, regex ->
-                dataModel.matchesNamedSearchIndexRegex(name, regex) { propertyReference, valueMatcher ->
-                    @Suppress("UNCHECKED_CAST")
-                    val actualValue = values[propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>]
-                    valueMatcher(actualValue)
-                }
-            },
-        )
+    return if (filter.hasReferencedQualifier()) {
+        valuesMatchReferencedFilter(values, filter, toVersion, normalizingIndex)
+    } else {
+        values.matchesLocalFilter(filter, normalizingIndex)
     }
-    return valuesMatchReferencedFilter(dataModel, values, filter, toVersion)
 }
 
-internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.valuesMatchReferencedFilter(
-    dataModel: DM,
+private fun Values<*>.matchesLocalFilter(filter: IsFilter, normalizingIndex: IsIndexable?): Boolean =
+    matches(filter) { reference, value -> normalizingIndex.normalizeFilterValue(reference, value) }
+
+private fun IsIndexable?.normalizeFilterValue(reference: AnyPropertyReference, value: Any?): Any? =
+    if (value is String) this?.stringIndexTransform(reference)?.apply(value) ?: value else value
+
+private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.valuesMatchReferencedFilter(
     values: Values<DM>,
     filter: IsFilter,
     toVersion: ULong?,
-): Boolean = when (filter.filterType) {
-    FilterType.And -> (filter as And).filters.all {
-        valuesMatchReferencedFilter(dataModel, values, it, toVersion)
-    }
-    FilterType.Or -> (filter as Or).filters.any {
-        valuesMatchReferencedFilter(dataModel, values, it, toVersion)
-    }
-    FilterType.Not -> (filter as Not).filters.none {
-        valuesMatchReferencedFilter(dataModel, values, it, toVersion)
-    }
-    FilterType.Exists -> (filter as Exists).references.all { reference ->
-        matchPropertyReference(dataModel, values, reference, toVersion) { it != null }
-    }
-    FilterType.Equals -> (filter as Equals).referenceValuePairs.all { pair ->
-        matchPropertyReference(dataModel, values, pair.reference, toVersion) { actual ->
-            matchesFilter(Equals(pair), valueMatcher = { _, matcher -> matcher(actual) })
-        }
-    }
-    FilterType.LessThan -> (filter as LessThan).referenceValuePairs.all { (reference, value) ->
-        @Suppress("UNCHECKED_CAST")
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            actual != null && (value as Comparable<Any>) > actual
-        }
-    }
-    FilterType.LessThanEquals -> (filter as LessThanEquals).referenceValuePairs.all { (reference, value) ->
-        @Suppress("UNCHECKED_CAST")
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            actual != null && (value as Comparable<Any>) >= actual
-        }
-    }
-    FilterType.GreaterThan -> (filter as GreaterThan).referenceValuePairs.all { (reference, value) ->
-        @Suppress("UNCHECKED_CAST")
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            actual != null && (value as Comparable<Any>) < actual
-        }
-    }
-    FilterType.GreaterThanEquals -> (filter as GreaterThanEquals).referenceValuePairs.all { (reference, value) ->
-        @Suppress("UNCHECKED_CAST")
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            actual != null && (value as Comparable<Any>) <= actual
-        }
-    }
-    FilterType.Prefix -> (filter as Prefix).referenceValuePairs.all { (reference, prefix) ->
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            when (actual) {
-                is Collection<*> -> actual.any { it is String && it.startsWith(prefix) }
-                is String -> actual.startsWith(prefix)
-                else -> false
-            }
-        }
-    }
-    FilterType.Range -> (filter as Range).referenceValuePairs.all { (reference, range) ->
-        @Suppress("UNCHECKED_CAST")
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            val comparable = actual as? Comparable<Any>
-            comparable != null && comparable in range as ValueRange<Comparable<Any>>
-        }
-    }
-    FilterType.RegEx -> (filter as RegEx).referenceValuePairs.all { (reference, regex) ->
-        matchPropertyReference(dataModel, values, reference, toVersion) { actual ->
-            when (actual) {
-                is Collection<*> -> actual.any { it is String && regex.matches(it) }
-                is String -> regex.matches(actual)
-                else -> false
-            }
-        }
-    }
-    FilterType.ValueIn -> (filter as ValueIn).referenceValuePairs.all { pair ->
-        matchPropertyReference(dataModel, values, pair.reference, toVersion) { actual ->
-            matchesFilter(ValueIn(pair), valueMatcher = { _, matcher -> matcher(actual) })
-        }
-    }
-    FilterType.GeoWithinBox -> (filter as GeoWithinBox).let { geoFilter ->
-        matchPropertyReference(dataModel, values, geoFilter.reference, toVersion) { actual ->
-            actual is GeoPoint && actual.isWithinBox(
-                geoFilter.southWest.latitude,
-                geoFilter.southWest.longitude,
-                geoFilter.northEast.latitude,
-                geoFilter.northEast.longitude,
+    normalizingIndex: IsIndexable?,
+): Boolean {
+    suspend fun match(reference: AnyPropertyReference, predicate: IsFilter): Boolean {
+        val referenced = reference.toQualifierMatcher().referencedMatcher()
+            ?: return values.matchesLocalFilter(predicate, normalizingIndex)
+        return matchReferencedProperty(values, referenced, toVersion) { actual ->
+            val operand = if (reference is MapKeyReference<*, *, *> && actual != null) reference.key else actual
+            matchesFilter(
+                predicate,
+                valueMatcher = { _, matcher -> matcher(operand) },
+                normalizer = { propertyReference, value -> normalizingIndex.normalizeFilterValue(propertyReference, value) },
             )
         }
     }
-    FilterType.GeoWithinRadius -> (filter as GeoWithinRadius).let { geoFilter ->
-        matchPropertyReference(dataModel, values, geoFilter.reference, toVersion) { actual ->
-            actual is GeoPoint && geoFilter.center.distanceTo(actual) <= geoFilter.radiusMeters
-        }
-    }
-    FilterType.GeoWithinPolygon -> (filter as GeoWithinPolygon).let { geoFilter ->
-        matchPropertyReference(dataModel, values, geoFilter.reference, toVersion) { actual ->
-            actual is GeoPoint && actual.isWithinPolygon(geoFilter.vertices)
-        }
-    }
-    FilterType.Matches,
-    FilterType.MatchesPrefix,
-    FilterType.MatchesRegEx -> values.matches(filter)
-}
 
-internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.matchPropertyReference(
-    dataModel: DM,
-    values: Values<DM>,
-    propertyReference: AnyPropertyReference,
-    toVersion: ULong?,
-    valueMatcher: (Any?) -> Boolean,
-): Boolean {
-    val qualifierMatcher = propertyReference.toQualifierMatcher()
-    val referencedMatcher = qualifierMatcher.referencedMatcher()
-    if (referencedMatcher != null) {
-        return matchReferencedProperty(values, referencedMatcher, toVersion) { value ->
-            valueMatcher(if (propertyReference is MapKeyReference<*, *, *> && value != null) propertyReference.key else value)
+    return when (filter.filterType) {
+        FilterType.And -> (filter as And).filters.all {
+            valuesMatchReferencedFilter(values, it, toVersion, normalizingIndex)
         }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    val value = values[propertyReference as IsPropertyReference<Any, *, *>]
-
-    return if (value is List<*> && qualifierMatcher is QualifierFuzzyMatcher) {
-        value.any { valueMatcher(it) }
-    } else {
-        valueMatcher(value)
+        FilterType.Or -> (filter as Or).filters.any {
+            valuesMatchReferencedFilter(values, it, toVersion, normalizingIndex)
+        }
+        FilterType.Not -> (filter as Not).filters.none {
+            valuesMatchReferencedFilter(values, it, toVersion, normalizingIndex)
+        }
+        FilterType.Exists -> (filter as Exists).references.all { reference ->
+            val referenced = reference.toQualifierMatcher().referencedMatcher()
+            if (referenced != null) {
+                matchReferencedProperty(values, referenced, toVersion) { it != null }
+            } else {
+                @Suppress("UNCHECKED_CAST")
+                val local = reference as IsPropertyReference<*, IsSerializablePropertyDefinition<*, *>, *>
+                values.matchesLocalFilter(Exists(local), normalizingIndex)
+            }
+        }
+        FilterType.Equals -> (filter as Equals).referenceValuePairs.all {
+            match(it.reference, Equals(it))
+        }
+        FilterType.LessThan -> (filter as LessThan).referenceValuePairs.all {
+            match(it.reference, LessThan(it))
+        }
+        FilterType.LessThanEquals -> (filter as LessThanEquals).referenceValuePairs.all {
+            match(it.reference, LessThanEquals(it))
+        }
+        FilterType.GreaterThan -> (filter as GreaterThan).referenceValuePairs.all {
+            match(it.reference, GreaterThan(it))
+        }
+        FilterType.GreaterThanEquals -> (filter as GreaterThanEquals).referenceValuePairs.all {
+            match(it.reference, GreaterThanEquals(it))
+        }
+        FilterType.Prefix -> (filter as Prefix).referenceValuePairs.all {
+            match(it.reference, Prefix(it))
+        }
+        FilterType.Range -> (filter as Range).referenceValuePairs.all {
+            match(it.reference, Range(it))
+        }
+        FilterType.RegEx -> (filter as RegEx).referenceValuePairs.all {
+            match(it.reference, RegEx(it))
+        }
+        FilterType.ValueIn -> (filter as ValueIn).referenceValuePairs.all {
+            match(it.reference, ValueIn(it))
+        }
+        FilterType.GeoWithinBox -> match((filter as GeoWithinBox).reference, filter)
+        FilterType.GeoWithinRadius -> match((filter as GeoWithinRadius).reference, filter)
+        FilterType.GeoWithinPolygon -> match((filter as GeoWithinPolygon).reference, filter)
+        FilterType.Matches,
+        FilterType.MatchesPrefix,
+        FilterType.MatchesRegEx -> values.matchesLocalFilter(filter, normalizingIndex)
     }
 }
 

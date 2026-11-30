@@ -46,3 +46,37 @@ expectation preserves Memory's archived values and persistent stores' hard erasu
 Keep regressions with the implementation commit that fixes them. Native RocksDB
 iterator-loop regressions also use an iterator budget because a coroutine
 timeout cannot interrupt a runnable native scanner.
+
+## Reproducing ordered replay failures
+
+The `seededOrderedReplayChecksEveryEvent` tests run the same bounded schedules on
+Memory, RocksDB, FoundationDB, IndexedDB, and Remote, with history enabled and
+disabled. Each schedule applies writes before the opening, interrupts delivery
+at a chosen snapshot prefix, applies writes independently while delivery is
+paused, then resumes and checks subsequent live events. The paused subscription
+can report a gap during these writes. The next opening must rebuild the view. The model computes expected rows by filtering
+and sorting its own primary records. It compares the client view after each
+delivered event. The datastore supplies the actual committed revision numbers.
+
+The test reports the seed, history mode, failing phase and event ordinal, and
+original and minimized replay tokens. The reducer repeats a candidate on a
+fresh store and keeps it only when the phase and failed invariant match. It
+tries removing commands from either side of the interruption and moving the
+cut earlier. A failure message says whether minimization reached its limit.
+
+To reproduce one seed or replay the exact minimized commands, use the
+corresponding call inside the backend's existing test fixture, then run
+`seededOrderedReplayChecksEveryEvent` for that backend.
+
+```kotlin
+assertOrderedReplayStateMachine(seeds = listOf(17)) { attempt ->
+    withStore(history, attempt)
+}
+assertOrderedReplayStateMachine(replay = "17/1/d1:2/r2:3") { attempt ->
+    withStore(history, attempt)
+}
+```
+
+The test controls write and subscription boundaries through the public
+datastore API. Keep the fixed Lean traces, native journal and snapshot race
+tests, and Remote transport fault tests to cover their respective boundaries.

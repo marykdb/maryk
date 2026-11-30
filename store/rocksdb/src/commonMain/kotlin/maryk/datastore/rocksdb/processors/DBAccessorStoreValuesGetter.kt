@@ -15,11 +15,12 @@ import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.getValue
+import maryk.datastore.rocksdb.processors.helpers.readFilterStructure
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.requireVersionedValue
 import maryk.datastore.shared.isSkippableDataError
 import maryk.datastore.shared.hasStoredValuePayload
-import maryk.datastore.rocksdb.processors.helpers.readFilterStructure
+import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.datastore.shared.requiresStoredStructure
 import maryk.datastore.shared.readValue
 import maryk.datastore.shared.rethrowIfFatal
@@ -71,17 +72,19 @@ internal class DBAccessorStoreValuesGetter(
             (toVersion != null || propertyReference.propertyDefinition.definition.valueDefinition.requiresStoredStructure())
         ) {
             dbAccessor.readFilterStructure(columnFamilies, readOptions, key, propertyReference, toVersion, historicalReader)
-        } else when (toVersion) {
-            null if propertyReference is IsMapReference<*, *, *, *> -> {
+        } else when {
+            toVersion == null && propertyReference is IsMapReference<*, *, *, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 readMapValue(propertyReference as IsMapReference<Any, Any, IsPropertyContext, *>?) as T?
             }
-            null if propertyReference is SetReference<*, *> -> {
+            toVersion == null && propertyReference is SetReference<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 dbAccessor.getIterator(readOptions, columnFamilies.table).use { iterator ->
                     iterator.readCurrentSet(key, propertyReference as SetReference<Any, IsPropertyContext>)
                 } as T?
             }
+            requiresStoredReferenceStructure(propertyReference) ->
+                dbAccessor.readFilterStructure(columnFamilies, readOptions, key, propertyReference, toVersion, historicalReader)
             else -> {
                 dbAccessor.getValue(
                     columnFamilies,

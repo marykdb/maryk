@@ -203,11 +203,12 @@ internal fun RocksDBDataStore.incrementMigrationMetricInternal(modelId: UInt, ty
     migrationMetricsByModelId.update { current -> updatedMigrationMetrics(current, modelId, type, nowMs) }
 }
 
+/** A dependent model enters the pending set before leaving the waiting set. Read in handoff order. */
+internal inline fun RocksDBDataStore.anyPendingMigration(matches: (Set<UInt>) -> Boolean): Boolean =
+    matches(dependencyWaitingMigrationModelIds.value) || matches(pendingMigrationModelIds.value)
+
 internal fun RocksDBDataStore.assertModelReadyForMigrations(dataModelId: UInt) {
-    if (
-        pendingMigrationModelIds.value.contains(dataModelId) ||
-        dependencyWaitingMigrationModelIds.value.contains(dataModelId)
-    ) {
+    if (anyPendingMigration { dataModelId in it }) {
         val modelName = dataModelsById[dataModelId]?.Meta?.name ?: dataModelId.toString()
         val reason = pendingMigrationReasons.value[dataModelId] ?: "Migration in progress"
         throw RequestException("Model $modelName is unavailable while migration is running: $reason")

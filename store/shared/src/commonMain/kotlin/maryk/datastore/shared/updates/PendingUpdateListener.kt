@@ -3,7 +3,7 @@ package maryk.datastore.shared.updates
 import kotlinx.atomicfu.atomic
 
 /** Bounded update buffer used while a flow's initial response is read. */
-internal class PendingUpdateListener {
+internal class PendingUpdateListener(val referencedModelIds: Set<UInt> = emptySet()) {
     private val updates = ArrayDeque<FlowUpdate>()
     private var failure: Throwable? = null
     private var snapshotBoundary: FlowSnapshotBoundary? = null

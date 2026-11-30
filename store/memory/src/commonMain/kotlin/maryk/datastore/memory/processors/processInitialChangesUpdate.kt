@@ -27,6 +27,7 @@ internal suspend fun <DM : IsRootDataModel> processInitialChangesUpdate(
 ) {
     val dataModel = storeAction.request.dataModel
     val dataStore = dataStoreFetcher.invoke(dataModel)
+    val emitReplay = dataStore.onHistoryReplay(updateSharedFlow)
 
     val update = storeAction.request.update as InitialChangesUpdate<DM>
 
@@ -51,7 +52,7 @@ internal suspend fun <DM : IsRootDataModel> processInitialChangesUpdate(
                 version = version,
                 objectToAdd = addedValues,
                 isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
-                updateSharedFlow = updateSharedFlow
+                updateSharedFlow = emitReplay
             )
         } else {
             processChange(
@@ -61,7 +62,7 @@ internal suspend fun <DM : IsRootDataModel> processInitialChangesUpdate(
                 null,
                 changes,
                 version,
-                updateSharedFlow,
+                emitReplay,
                 advanceVersionOnNoOp = true,
             )
         }

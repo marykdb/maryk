@@ -19,7 +19,8 @@ history returns one event for that key and revision. Replaying that event
 reproduces the record after all writes at that revision. An engine that
 assigns separate revisions returns the corresponding events in version order.
 A live `GetUpdates` request follows the same key membership as a finite
-`GetUpdates` request. Repeated requested keys occupy one result position.
+`GetUpdates` request. Repeated keys keep their requested result positions.
+Finite responses carry each key's chronological revisions once.
 At every `fromVersion`, a point subscription opens with its ordered keys and
 checkpoint, followed by any retained hard-delete notices, an empty
 `InitialValuesUpdate` that clears the cache, and one projected snapshot per
@@ -133,15 +134,34 @@ A live view may fetch a complete current row when a record enters its filter or
 refills its window. If that read includes newer queued commits, the addition uses
 the row's actual last version and already-included deltas are suppressed. This
 keeps list operations and other non-idempotent changes from being applied twice.
+
+When a live value filter follows a record reference, a write to the referenced
+model can change membership without editing the requested record. The
+subscription refreshes the same query after writes to its owner or referenced
+models, including an intermediate reference. It can coalesce commits into one
+consistent view and skips identical results. The view checkpoint covers the
+revisions included in that refresh. A confirmed owner deletion keeps its own
+source revision. If the store cannot establish the departing owner's lifetime
+or deletion reason, the subscription reports a gap and must be reopened.
+A window opened newest-first keeps its descending revision and key order.
+Apply a later `InitialValuesUpdate` as a complete replacement when the refresh
+changes existing rows or their order.
+Changes-only subscriptions continue to describe revisions of the requested
+records.
+
 For a live `ScanUpdates` refill, a retained tombstone does not occupy a slot
 in the primary result window.
 If the removed key already matches again at a newer revision when the refill
 reads it, the listener emits a removal followed by that complete addition,
 preserving intervening edits. A refill at the change's exact revision retains
 the usual delta response.
-If a filter or index read discovers that a queued change's key has already
-been reused, the listener retires the old row and inserts a complete snapshot
-for the open slot. A full ordered window can refill with another matching key.
+If a filter or index read sees a newer lifetime while processing an older
+edit, the listener waits for the original deletion notice when the store
+guarantees ordered delivery for that key. The removal carries the deletion's
+revision. This also applies when an edit and a soft delete share a revision.
+If the listener cannot establish how the cached lifetime ended, it reports a
+gap so the caller can reopen. A full ordered window can refill with another
+matching key.
 Ordering is derived from the same fetched values. Use finite history queries when
 every retained revision is needed instead of a current live view.
 
@@ -184,6 +204,11 @@ delete or index repair for its model. Reference filters also require a restart
 after the datastore revision changes. Unreferenced history scans are unaffected
 by writes to other models.
 
+Replaying history or repairing an index entry for the queried model requires a
+fresh scan in either mode. These operations can restore an event in a page
+already returned, including when key reuse or tombstone compaction repairs a
+deletion entry.
+
 Use `store.readVerifiedUpdateHistory(request)` on a local store with index maintenance when
 missing events must be detected.
 The opening page audits the requested revision and key range against independently
@@ -201,7 +226,8 @@ also check snapshot keys within the history window they need to detect missing
 intermediate changes. IndexedDB reads recent change-log candidates newest first
 until it can satisfy `maxVersions` and its lookahead. A projection can require
 more candidates, and the creation event can be read separately. Use the
-maintenance audit to check older index entries outside that window.
+full maintenance audit to check older index entries and replay matching
+IndexedDB index and change-log payloads against retained snapshots.
 
 Verified ranges are held in a bounded cache on the store instance. Resume
 a verified cursor on the same instance. If its verification has been evicted, or the
@@ -249,8 +275,10 @@ Use the opening `OrderedKeysUpdate` as the authority for the order of the
 initial result when reconciling several rows.
 An absent key gets a `HardDelete` or `SoftDelete` removal only when the store
 can identify its deletion revision within the requested window. Otherwise it
-gets a `NotInRange` removal at the final query checkpoint, which only changes
-the client's view. `getUpdates`
+gets a `NotInRange` removal at the final query checkpoint. An ordered
+subscription opening sends that membership removal for every cached key,
+including when it reports a deletion. This lets a restored store clear a cached
+lifetime created after the reported deletion. `getUpdates`
 and ordered reconciliation can read a retained replication tombstone by key
 even when the update-history index is disabled. `getUpdates` reads each requested
 key once, in the order of its first occurrence.

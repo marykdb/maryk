@@ -66,6 +66,7 @@ import maryk.lib.extensions.compare.nextByteInSameLength
 import maryk.datastore.test.assertHistoricalIndexRepairAfterHiddenMove
 import maryk.datastore.test.assertMalformedHistoryMarkersDoNotSettleIndexMembership
 import maryk.datastore.test.assertSecondaryIndexMigration
+import maryk.datastore.test.assertIndexBackfillAcrossSchemaChanges
 import maryk.datastore.test.assertInterruptedIndexRemoval
 import maryk.datastore.test.assertSecondaryIndexAddedWithoutHistoryMode
 import maryk.datastore.test.assertRetiredIndexRowsAreRemoved
@@ -569,6 +570,19 @@ class IndexDescriptorStorageUpgradeTest {
         assertInterruptedIndexRemoval { model, handler ->
             FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to model),
                 versionUpdateHandler = handler?.let { update -> { store, _, _ -> update(store) } })
+        }
+    }
+
+    @Test
+    fun backfillsIndexesAcrossCompatibleSchemaChanges() = runTest {
+        val directory = listOf("maryk", "schema-index-backfill-${Random.nextInt()}")
+        assertIndexBackfillAcrossSchemaChanges { scope, model, handler ->
+            FoundationDBDataStore.open(
+                directoryPath = directory + scope,
+                dataModelsById = mapOf(1u to model),
+                keepAllVersions = true,
+                versionUpdateHandler = handler?.let { update -> { store, _, _ -> update(store) } },
+            )
         }
     }
 

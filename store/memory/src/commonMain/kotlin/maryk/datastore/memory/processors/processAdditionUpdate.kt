@@ -26,6 +26,7 @@ internal suspend fun <DM : IsRootDataModel> processAdditionUpdate(
 ) {
     val dataModel = storeAction.request.dataModel
     val dataStore = dataStoreFetcher(dataModel)
+    val emitReplay = dataStore.onHistoryReplay(updateSharedFlow)
 
     val update = storeAction.request.update as AdditionUpdate<DM>
 
@@ -44,7 +45,7 @@ internal suspend fun <DM : IsRootDataModel> processAdditionUpdate(
             version = version,
             objectToAdd = update.values,
             isDeleted = update.isDeleted,
-            updateSharedFlow = updateSharedFlow
+            updateSharedFlow = emitReplay
         )
     }
 

@@ -43,6 +43,8 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
 
     internal open fun containsKey(key: Key<DM>): Boolean = key in matchingKeys.value
 
+    internal suspend fun publish(update: IsUpdateResponse<DM>) = sendFlow.send(update)
+
     private val creationVersions = mutableMapOf<Key<DM>, ULong>()
     // A delayed creation payload cannot establish membership after a departure.
     private var departedKeys: MutableSet<Key<DM>>? = mutableSetOf()
@@ -65,6 +67,15 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     internal fun hasCreationAtOrAfter(key: Key<DM>, revision: ULong): Boolean =
         creationVersions[key]?.let { revision <= it } == true
 
+    internal fun hasDifferentKnownCreation(key: Key<DM>, firstVersion: ULong): Boolean =
+        creationVersions[key]?.let { it != firstVersion } == true
+
+    internal fun cachesSameLifetime(key: Key<DM>, firstVersion: ULong): Boolean =
+        creationVersions[key] == firstVersion
+
+    internal fun cachesEarlierLifetime(key: Key<DM>, firstVersion: ULong): Boolean =
+        creationVersions[key]?.let { it < firstVersion } == true
+
     internal fun rememberCreation(key: Key<DM>, firstVersion: ULong) {
         creationVersions[key] = firstVersion
         departedKeys?.remove(key)
@@ -73,6 +84,15 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     // Later notifications do not prove that every covered delta has arrived.
     // Retain the highest complete snapshot revision while the key is cached.
     private val snapshotVersions = mutableMapOf<Key<DM>, ULong>()
+    // Only cached keys can defer a change. A complete rebase or removal clears it.
+    private var deferredChanges: MutableSet<Key<DM>>? = null
+
+    internal fun deferChange(key: Key<DM>) {
+        val pending = deferredChanges ?: mutableSetOf<Key<DM>>().also { deferredChanges = it }
+        pending.add(key)
+    }
+
+    internal fun hasDeferredChange(key: Key<DM>): Boolean = deferredChanges?.contains(key) == true
 
     internal fun includesInSnapshot(update: Update<DM>): Boolean =
         snapshotVersions[update.key]?.let { update.version <= it } == true
@@ -143,6 +163,10 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
         val index = matchingKeys.value.indexOf(key)
         creationVersions.remove(key)
         snapshotVersions.remove(key)
+        deferredChanges?.let { pending ->
+            pending.remove(key)
+            if (pending.isEmpty()) deferredChanges = null
+        }
         rememberDeparture(key)
 
         if (index >= 0) {

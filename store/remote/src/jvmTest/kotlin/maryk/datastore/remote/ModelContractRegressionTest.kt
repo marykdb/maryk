@@ -6,10 +6,29 @@ import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.AtomicDataStore
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.test.ModelContractRegressionCases
+import maryk.datastore.test.FixedKeyIntegrityRecord
+import maryk.datastore.test.ReferenceKeyIntegrityRecord
+import maryk.datastore.test.assertReferenceKeyIntegrity
 import maryk.datastore.test.modelContractModels
 import kotlin.test.Test
+import kotlin.test.assertEquals
 
 class ModelContractRegressionTest {
+    @Test
+    fun referenceKeySurvivesOrdinaryAndReplayedChanges() = runBoundedIntegrationTest {
+        val models = mapOf(1u to FixedKeyIntegrityRecord, 2u to ReferenceKeyIntegrityRecord)
+        val store = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
+        try {
+            withRemoteStateStore(store) { remote, _, _ ->
+                val discovered = remote.dataModelsById.getValue(2u)
+                assertEquals("owner.id", discovered.getPropertyReferenceByName("owner.id").completeName)
+                assertReferenceKeyIntegrity(remote)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     private val cases = ModelContractRegressionCases {
         val store = InMemoryDataStore.open(
             keepAllVersions = true, keepUpdateHistoryIndex = true, dataModelsById = modelContractModels,
@@ -25,6 +44,11 @@ class ModelContractRegressionTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun requestFieldsBelongToTheirModel() = runBoundedIntegrationTest {
+        cases.requestFieldsBelongToTheirModel()
     }
 
     @Test

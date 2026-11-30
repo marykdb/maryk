@@ -38,6 +38,9 @@ class RequestContext(
     /** Reject unknown and duplicate fields in JSON or YAML data imports. */
     var requireKnownJsonFields: Boolean = false
 
+    /** Whether update responses may encode ordered rows by reference to their addition events. */
+    var allowSharedOrderedView: Boolean = true
+
     internal var filterNestingDepth = 0
     internal var legacyValueStorage = false
     internal var legacyNanosDateTime = false

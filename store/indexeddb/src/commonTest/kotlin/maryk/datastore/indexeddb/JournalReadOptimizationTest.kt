@@ -36,6 +36,7 @@ import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.indexeddb.processors.encodeVersionedChange
 import maryk.datastore.shared.updates.Update
+import maryk.datastore.shared.updates.UpdateStreamGapException
 import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
 import maryk.test.models.SimpleMarykModel
@@ -43,11 +44,76 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class JournalReadOptimizationTest {
+    @Test
+    fun journalPollingContinuesAfterItsWriteLeaseIsTakenOver() = runTest {
+        installIndexedDbForTests()
+        withoutWebLocks {
+            withoutBroadcastChannelForTests {
+                val database = "journal-lease-takeover-${Random.nextInt()}"
+                val model = LaggedSnapshotRecord
+                val writer = IndexedDbDataStore.open(database, mapOf(1u to model))
+                val reader = IndexedDbDataStore.open(database, mapOf(1u to model))
+                val key = model.key(ByteArray(model.Meta.keyByteSize))
+                val items = model.ref { items }
+                val request = model.get(key)
+                val replies = Channel<IsUpdateResponse<LaggedSnapshotRecord>>(Channel.UNLIMITED)
+                val beforeAcknowledgment = CompletableDeferred<Unit>()
+                val finishPoll = CompletableDeferred<Unit>()
+                var listener: Job? = null
+                try {
+                    assertIs<AddSuccess<LaggedSnapshotRecord>>(writer.execute(model.add(key to model.create {
+                        enabled with "yes"
+                        rank with "one"
+                        this.items with listOf("seed")
+                    })).statuses.single())
+                    listener = launch(journalListenerDispatcher) { reader.executeFlow(request).collect(replies::send) }
+                    withContext(journalListenerDispatcher) {
+                        withTimeout(10_000) {
+                            var cache = assertIs<InitialValuesUpdate<LaggedSnapshotRecord>>(replies.receive()).values
+                            reader.beforeJournalUpdateEmission = {
+                                reader.beforeJournalUpdateEmission = null
+                                beforeAcknowledgment.complete(Unit)
+                                finishPoll.await()
+                            }
+                            suspend fun append(value: String): ULong =
+                                assertIs<ChangeSuccess<LaggedSnapshotRecord>>(writer.execute(model.change(key.change(
+                                    ListChange(items.change(addValuesToEnd = listOf(value))),
+                                ))).statuses.single()).version
+
+                            val first = append("before takeover")
+                            beforeAcknowledgment.await()
+                            val second = withFixedWallClockForTests(writer.byteStore.currentEpochMillis().toDouble() + 31_000) {
+                                append("after takeover")
+                            }
+                            finishPoll.complete(Unit)
+
+                            for (revision in listOf(first, second)) {
+                                val update = assertIs<ChangeUpdate<LaggedSnapshotRecord>>(replies.receive())
+                                assertEquals(revision, update.version)
+                                cache = processUpdateResponse(update, cache)
+                            }
+                            assertEquals(writer.execute(request).values, cache)
+                            assertEquals(listOf("seed", "before takeover", "after takeover"), cache.single().values[items])
+                        }
+                    }
+                } finally {
+                    finishPoll.complete(Unit)
+                    listener?.cancelAndJoin()
+                    replies.cancel()
+                    reader.close()
+                    writer.close()
+                }
+            }
+        }
+    }
+
     @Test
     fun activeConsumerWithoutAcknowledgementPreventsOrdinaryPruning() = runTest {
         installIndexedDbForTests()
@@ -300,6 +366,91 @@ class JournalReadOptimizationTest {
         }
     }
     @Test
+    fun bulkPruningAdvancesTheExactFloorAndGapsALaggingPeer() = runTest {
+        installIndexedDbForTests()
+        withoutBroadcastChannelForTests {
+            val originalLimit = indexedDbMaxRetainedJournalEntries
+            val wasPaused = indexedDbJournalPollingPausedForTests
+            indexedDbMaxRetainedJournalEntries = 2
+            indexedDbJournalPollingPausedForTests = true
+            val database = "bulk-journal-gap-${Random.nextInt()}"
+            val model = SimpleMarykModel
+            val writer = IndexedDbDataStore.open(database, mapOf(1u to model))
+            val reader = IndexedDbDataStore.open(database, mapOf(1u to model))
+            val keys = Array(6) { index ->
+                model.key(ByteArray(model.Meta.keyByteSize).also { it[it.lastIndex] = index.toByte() })
+            }
+            val query = model.get(*keys)
+            val responses = Channel<Any>(2)
+            fun listen() = launch(journalListenerDispatcher) {
+                try {
+                    reader.executeFlow(query).collect(responses::send)
+                } catch (gap: UpdateStreamGapException) {
+                    responses.send(gap)
+                }
+            }
+            var listener = listen()
+            try {
+                withContext(journalListenerDispatcher) {
+                    withTimeout(10_000) {
+                        assertEquals(emptyList(), assertIs<InitialValuesUpdate<SimpleMarykModel>>(responses.receive()).values)
+                    }
+                }
+                writer.beforeJournalUpdateEmission = {
+                    // One durable record can be awaiting pruning at every emission boundary.
+                    assertTrue(writer.byteStore.getAllKeys(CommitJournalStoreName).size <= 3)
+                }
+                val entries = keys.mapIndexed { index, key -> key to model.create { value with "ha-$index" } }
+                val statuses = writer.execute(model.add(*entries.toTypedArray())).statuses
+                    .map { assertIs<AddSuccess<SimpleMarykModel>>(it) }
+                val committedKeys = statuses.mapIndexed { index, status -> createCommitJournalKey(status.version, index.toUInt()) }
+                assertContentEquals(committedKeys[3], writer.byteStore.get("meta", CommitJournalFloorMetadataKey))
+                val actual = writer.byteStore.getAllKeys(CommitJournalStoreName)
+                assertEquals(2, actual.size)
+                assertContentEquals(committedKeys[4], actual[0])
+                assertContentEquals(committedKeys[5], actual[1])
+
+                assertFailsWith<UpdateStreamGapException> { reader.execute(query) }
+                withContext(journalListenerDispatcher) {
+                    withTimeout(10_000) { assertIs<UpdateStreamGapException>(responses.receive()) }
+                }
+                listener.join()
+                listener = listen()
+                var reopened = withContext(journalListenerDispatcher) {
+                    withTimeout(10_000) { assertIs<InitialValuesUpdate<SimpleMarykModel>>(responses.receive()).values }
+                }
+                assertEquals(writer.execute(query).values, reopened)
+
+                val revisions = keys.take(2).mapIndexed { index, key ->
+                    assertIs<ChangeSuccess<SimpleMarykModel>>(writer.execute(model.change(key.change(
+                        Change(model.ref { value } with "ha-after-gap-$index"),
+                    ))).statuses.single()).version
+                }
+                val primary = reader.execute(query).values
+                withContext(journalListenerDispatcher) {
+                    withTimeout(10_000) {
+                        for ((index, revision) in revisions.withIndex()) {
+                            val update = assertIs<ChangeUpdate<SimpleMarykModel>>(responses.receive())
+                            assertEquals(keys[index], update.key)
+                            assertEquals(revision, update.version)
+                            reopened = processUpdateResponse(update, reopened)
+                        }
+                    }
+                }
+                assertEquals(primary, reopened)
+                assertTrue(responses.tryReceive().isFailure)
+            } finally {
+                listener.cancelAndJoin()
+                reader.close()
+                writer.close()
+                responses.cancel()
+                indexedDbJournalPollingPausedForTests = wasPaused
+                indexedDbMaxRetainedJournalEntries = originalLimit
+            }
+        }
+    }
+
+    @Test
     fun ordinaryReadsAvoidJournalAcknowledgementsButFlowSnapshotsCatchUp() = runTest {
         installIndexedDbForTests()
         withoutBroadcastChannelForTests {
@@ -341,8 +492,8 @@ class JournalReadOptimizationTest {
             native.put("rows", byteArrayOf(255.toByte()), byteArrayOf(3))
             val expected = listOf(byteArrayOf(1), byteArrayOf(1, 0), byteArrayOf(255.toByte()))
             val keyOnly = object : IndexedDbByteStore by native, IndexedDbKeyReadStore {
-                override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?) =
-                    (native as IndexedDbKeyReadStore).getAllKeys(storeName, startKey, endKey)
+                override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?, includeStart: Boolean, limit: Int?) =
+                    (native as IndexedDbKeyReadStore).getAllKeys(storeName, startKey, endKey, includeStart, limit)
                 override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean,
                     endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt): List<Pair<ByteArray, ByteArray>> =
                     error("Key enumeration must not read journal payloads")
@@ -361,6 +512,36 @@ class JournalReadOptimizationTest {
             assertEquals(3, stagedKeys.size)
             assertContentEquals(expected.last(), stagedKeys.last())
         } finally { native.close() }
+    }
+
+    @Test
+    fun nativePruneReadReturnsOnlyTheExactDeletablePrefix() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore(
+            "journal-prune-prefix-${Random.nextInt()}", setOf(CommitJournalStoreName),
+        )
+        try {
+            val native = assertIs<IndexedDbJournalPruneReadStore>(store)
+            val keys = listOf(byteArrayOf(1), byteArrayOf(2, 5), byteArrayOf(8), byteArrayOf(17), byteArrayOf(-1))
+            for (key in keys) store.put(CommitJournalStoreName, key, byteArrayOf(0))
+
+            suspend fun checkPrefix(ack: ByteArray?, limit: Int, deleted: Int) {
+                val plan = native.readJournalPrunePrefix(ack, limit)
+                assertEquals(keys.size - deleted, plan.remaining)
+                assertEquals(deleted, plan.keys.size)
+                for (index in 0 until deleted) assertContentEquals(keys[index], plan.keys[index])
+            }
+            checkPrefix(byteArrayOf(0), 5, 0)
+            checkPrefix(byteArrayOf(2, 4), 5, 1)
+            checkPrefix(keys[1], 5, 2)
+            checkPrefix(byteArrayOf(2, 6), 5, 2)
+            checkPrefix(keys.first(), 2, 3)
+            checkPrefix(null, 1, 4)
+            checkPrefix(keys.last(), 5, 5)
+            checkPrefix(null, 0, 5)
+            assertFailsWith<IllegalArgumentException> { native.readJournalPrunePrefix(null, -1) }
+            assertEquals(keys.size, store.getAllKeys(CommitJournalStoreName).size)
+        } finally { store.close() }
     }
 
     @Test

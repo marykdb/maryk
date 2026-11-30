@@ -14,6 +14,9 @@ internal class FoundationDBReadBudget(
 ) {
     private val used = atomic(0L)
 
+    val consumedBytes: Long get() = used.value
+    val remainingBytes: Long get() = minOf((limit - used.value).coerceAtLeast(0L), parent?.remainingBytes ?: Long.MAX_VALUE)
+
     fun consume(row: KeyValue) {
         val bytes = row.key.size.toLong() + row.value.size
         val total = used.addAndGet(bytes)

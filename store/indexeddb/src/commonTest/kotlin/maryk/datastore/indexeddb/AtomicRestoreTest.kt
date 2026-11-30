@@ -14,6 +14,11 @@ import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
 import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
 import maryk.datastore.test.checkAtomicRestoreSwap
+import maryk.datastore.test.checkGroupedUniqueSwapHistory
+import maryk.datastore.test.checkHistoryMergeContinuesExistingUniqueOwner
+import maryk.datastore.test.checkHistoryMergeUniqueOwnership
+import maryk.datastore.test.checkHistoryMergeRejectsTemporaryUniqueDuplicate
+import maryk.datastore.test.historyMergeUniqueBoundaries
 import maryk.datastore.test.checkInvalidAtomicRestore
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
@@ -40,6 +45,25 @@ class AtomicRestoreTest {
     @Test
     fun restoresCyclicUniqueTransfer() = runTest(timeout = 3.minutes) {
         runCase("swap", check = ::checkAtomicRestoreSwap)
+    }
+    @Test
+    fun populatedHistoryMergeChecksEveryHistoricalUniqueInterval() = runTest(timeout = 3.minutes) {
+        for ((start, end) in historyMergeUniqueBoundaries) {
+            runCase("merge-unique-$start-$end") { source, target -> checkHistoryMergeUniqueOwnership(source, target, start, end) }
+        }
+        runCase("merge-current-unique", check = ::checkHistoryMergeRejectsTemporaryUniqueDuplicate)
+    }
+
+    @Test
+    fun populatedHistoryMergeContinuesAUniqueOwnerLifetime() = runTest(timeout = 3.minutes) {
+        runCase("merge-unique-continuation", check = ::checkHistoryMergeContinuesExistingUniqueOwner)
+    }
+
+    @Test
+    fun groupedUniqueSwapPreservesHistoricalOwnersAcrossRetry() = runTest(timeout = 3.minutes) {
+        for (reverse in listOf(false, true)) {
+            runCase("grouped-swap-$reverse") { _, target -> checkGroupedUniqueSwapHistory(target, reverse) }
+        }
     }
     @Test
     fun equivalentScalarDoesNotAdvanceArchivedHead() = runTest(timeout = 3.minutes) {

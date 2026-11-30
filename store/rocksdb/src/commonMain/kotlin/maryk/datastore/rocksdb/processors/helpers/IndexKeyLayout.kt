@@ -23,5 +23,8 @@ internal fun createIndexKeyWithPrefix(indexKeyPrefix: ByteArray, valueAndKey: By
 internal fun createHistoricIndexKey(indexReference: ByteArray, valueAndKey: ByteArray, version: ByteArray) =
     combineToByteArray(createIndexKeyPrefix(indexReference), valueAndKey, version)
 
+/** Keep the entire prefix in the comparator's qualifier, before every version of that qualifier. */
+internal fun historicIndexPrefixBound(prefix: ByteArray) = prefix.copyOf(prefix.size + VERSION_BYTE_SIZE)
+
 internal fun createIndexRangeEnd(indexReference: ByteArray) =
     createIndexKeyPrefix(indexReference).nextByteInSameLength()

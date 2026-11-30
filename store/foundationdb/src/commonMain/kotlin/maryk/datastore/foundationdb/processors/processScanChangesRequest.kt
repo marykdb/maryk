@@ -35,7 +35,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanChangesRequ
     val pending = ArrayList<PendingScanRecord<DM>>(8)
     val changeReadVersion = tableDirs.changeReadVersion(scanRequest.fromVersion, scanRequest.toVersion)
     val selection = if (scanRequest.maxVersions == 1u) {
-        scanRequest.dataModel.prepareChangeSelection(scanRequest.select, changeReadVersion)
+        scanRequest.dataModel.prepareChangeSelection(scanRequest.select, changeReadVersion, scanRequest.fromVersion)
     } else null
 
     fun materialize(tr: Transaction, record: PendingScanRecord<DM>): Boolean {

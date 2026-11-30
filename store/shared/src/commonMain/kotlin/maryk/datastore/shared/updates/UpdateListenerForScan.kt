@@ -10,6 +10,7 @@ import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.properties.definitions.index.stringIndexTransform
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.IndexChange
 import maryk.core.query.changes.IndexDelete
@@ -32,10 +33,12 @@ import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.accepts
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.ScanType.UpdateHistoryScan
 import maryk.datastore.shared.orderToScanType
+import maryk.datastore.shared.referencedFilterModels
 import maryk.datastore.shared.updates.Update.Change
 import maryk.lib.extensions.compare.compareTo
 
@@ -115,6 +118,22 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
     internal val usesTableScan get() = scanType is TableScan
     internal val usesIndexScan get() = scanType is IndexScan
     private val continuation = (request as? ScanRequest<DM>)?.resolveCursor()
+
+    private val localFilterIndex = (scanType as? IndexScan)?.index?.takeIf { index ->
+        responseDataFetchType is FetchByIndexScan &&
+            request.where?.singleReference { ref ->
+                index.stringIndexTransform(ref)?.let { it.normalize || it.splitOn != null } == true
+            } != null && request.referencedFilterModels().isEmpty()
+    }
+
+    internal val filtersPointReadByIndex get() = localFilterIndex != null
+
+    internal fun matchesIndexFilter(values: Values<DM>): Boolean {
+        val index = checkNotNull(localFilterIndex)
+        return values.matches(request.where) { reference, value ->
+            if (value is String) index.stringIndexTransform(reference)?.apply(value) ?: value else value
+        }
+    }
 
     internal val indexScanRange = (scanType as? IndexScan)?.index?.createScanRange(request.where, scanRange)
     private val indexFetch = when (response) {
@@ -319,7 +338,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
         val indexScan = scanType as? IndexScan ?: return null
         if (continuation?.key?.bytes?.contentEquals(keyBytes) == true) return null
 
-        // A cursor page uses each row's canonical entry across the query range.
+        // A cursor page uses each row's canonical entry within the original query window.
         // Choosing an entry after applying the cursor can repeat a straddling row
         // whose canonical entry belonged to an earlier page.
         val matchingIndexKeys = visibleIndexKeys(
@@ -510,8 +529,9 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
             }
         } ?: true
 
-    private fun visibleIndexKeys(indexKeys: List<ByteArray>, applyStartBoundary: Boolean = true): List<ByteArray> =
-        indexKeys.filter { indexKey ->
+    private fun visibleIndexKeys(indexKeys: List<ByteArray>, applyStartBoundary: Boolean = true): List<ByteArray> {
+        val originalWindow = continuation?.originalWindow
+        return indexKeys.filter { indexKey ->
             val matchesRange = indexScanRange?.let { range ->
                 resolveIndexValueSize(indexKey)?.let { valueSize ->
                     range.matchesPartials(indexKey, length = valueSize) &&
@@ -521,8 +541,10 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                 } == true
             } ?: true
 
-            matchesRange && (!applyStartBoundary || isWithinIndexStartBoundary(indexKey))
+            matchesRange && (originalWindow == null || originalWindow.accepts(indexKey, scanType.direction)) &&
+                (!applyStartBoundary || isWithinIndexStartBoundary(indexKey))
         }
+    }
 
     private fun resolveIndexValueSize(indexKey: ByteArray): Int? {
         val indexScan = scanType as? IndexScan ?: return null

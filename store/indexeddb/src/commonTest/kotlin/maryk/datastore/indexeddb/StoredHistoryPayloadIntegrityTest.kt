@@ -82,6 +82,25 @@ private object FieldlessBackupRecord : RootDataModel<FieldlessBackupRecord>()
 
 class StoredHistoryPayloadIntegrityTest {
     @Test
+    fun historicReadsRejectUnaccountedSnapshotBytes() = runTest {
+        installIndexedDbForTests()
+        val model = SimpleMarykModel
+        val store = IndexedDbDataStore.open("snapshot-extra-bytes-${Random.nextInt()}", mapOf(1u to model), keepAllVersions = true)
+        try {
+            val values = model.create { value with "haha exact snapshot" }
+            val added = assertIs<AddSuccess<SimpleMarykModel>>(store.execute(model.add(values)).statuses.single())
+            val key = createHistoricSnapshotRowKey(added.key.bytes, added.version)
+            val bytes = assertNotNull(store.byteStore.get("ht:1", key))
+            val query = model.get(added.key, toVersion = added.version)
+            assertEquals(values, store.execute(query).values.single().values)
+
+            store.byteStore.put("ht:1", key, bytes + byteArrayOf(1, 0, 1, 0))
+            val failure = assertFailsWith<IllegalArgumentException> { store.execute(query) }
+            assertTrue(failure.message.orEmpty().contains("snapshot"))
+        } finally { store.close() }
+    }
+
+    @Test
     fun remoteMergeRejectsHiddenRecordBeforeReplayingAnyGroup() = checkRemoteRestoreDirectory(history = true, merge = true)
 
     @Test
@@ -222,7 +241,7 @@ class StoredHistoryPayloadIntegrityTest {
     }
 
     @Test
-    fun filteredUpdateHistoryRejectsAChangeWhoseExactSnapshotIsMissing() = runTest(timeout = 3.minutes) {
+    fun updateHistoryRejectsAChangeWhoseExactSnapshotIsMissing() = runTest(timeout = 3.minutes) {
         installIndexedDbForTests()
         val model = SimpleMarykModel
         val ref = model.ref { value }
@@ -235,11 +254,14 @@ class StoredHistoryPayloadIntegrityTest {
             val changed = assertIs<ChangeSuccess<SimpleMarykModel>>(store.execute(
                 model.change(added.key.change(Change(ref with "haha changed"))),
             ).statuses.single()).version
-            val request = model.scanUpdateHistory(where = Equals(ref with "haha changed"), fromVersion = changed, toVersion = changed)
-            assertIs<ChangeUpdate<SimpleMarykModel>>(store.execute(request).updates.single())
+            val requests = listOf(
+                model.scanUpdateHistory(fromVersion = changed, toVersion = changed),
+                model.scanUpdateHistory(where = Equals(ref with "haha changed"), fromVersion = changed, toVersion = changed),
+            )
+            for (request in requests) assertIs<ChangeUpdate<SimpleMarykModel>>(store.execute(request).updates.single())
             store.byteStore.delete("ht:1", createHistoricSnapshotRowKey(added.key.bytes, changed))
             assertEquals("haha original", store.execute(model.get(added.key, toVersion = changed)).values.single().values[ref])
-            assertFailsWith<StorageException> { store.execute(request) }
+            for (request in requests) assertFailsWith<StorageException> { store.execute(request) }
         } finally {
             store.close()
         }
@@ -556,9 +578,18 @@ class StoredHistoryPayloadIntegrityTest {
             val changeRow = createChangeLogRowKey(added.key.bytes, changed)
             val indexRow = createUpdateHistoryRowKey(changed, added.key.bytes)
             val history = model.getUpdateHistory(added.key, fromVersion = changed, toVersion = changed)
+            val scan = model.scanUpdateHistory(fromVersion = changed, toVersion = changed)
             store.byteStore.delete("c:1", changeRow)
-            assertEquals(listOf(Change(reference with "haha after")), assertIs<ChangeUpdate<SimpleMarykModel>>(store.execute(history).updates.single()).changes)
+            for (response in listOf(store.execute(history), store.execute(scan))) {
+                val update = assertIs<ChangeUpdate<SimpleMarykModel>>(response.updates.single())
+                assertEquals(listOf(Change(reference with "haha after")), update.changes)
+            }
             assertTrue(store.verifyUpdateHistoryIndex(1u))
+            store.byteStore.put("c:1", changeRow, byteArrayOf())
+            assertFailsWith<StorageException> { store.execute(scan) }
+            val excluded = model.scanUpdateHistory(where = Equals(reference with "haha before"), fromVersion = changed, toVersion = changed)
+            assertTrue(store.execute(excluded).updates.isEmpty())
+            store.byteStore.delete("c:1", changeRow)
 
             val wrong = DataObjectVersionedChange(added.key, changes = listOf(
                 VersionedChanges(changed, listOf(Change(reference with "haha wrong"))),

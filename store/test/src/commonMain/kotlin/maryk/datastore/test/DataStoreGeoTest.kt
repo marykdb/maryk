@@ -8,6 +8,7 @@ import maryk.core.properties.types.GeoPoint
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.distanceTo
 import maryk.core.query.filters.And
+import maryk.core.query.filters.Equals
 import maryk.core.query.filters.GeoWithinBox
 import maryk.core.query.filters.GeoWithinPolygon
 import maryk.core.query.filters.GeoWithinRadius
@@ -39,6 +40,8 @@ suspend fun assertGeoRadiusCandidateCoverage(store: IsDataStore) {
         split, GeoPoint(split.latitude - 0.0000001, 0.0),
         crossing, GeoPoint(10.0, -179.9999), GeoPoint(10.0, 179.9),
         polar, GeoPoint(90.0, 0.0), GeoPoint(89.999, 0.0), GeoPoint(89.0, 0.0),
+        GeoPoint(0.0, 180.0), GeoPoint(0.0, -180.0), GeoPoint(90.0, -135.0),
+        GeoPoint(-90.0, 35.0), GeoPoint(-90.0, -42.0),
     )
     val rowKeys = store.execute(GeoLocation.add(*points.mapIndexed { index, point ->
         GeoLocation.create {
@@ -54,6 +57,50 @@ suspend fun assertGeoRadiusCandidateCoverage(store: IsDataStore) {
         assertIs<FetchByIndexScan>(response.dataFetchType)
         assertEquals(reference, response.values.map { it.key }.toSet(), "radius $radius at $center")
     }
+    for ((center, matches) in listOf(
+        points[9] to listOf(9, 10), points[10] to listOf(9, 10),
+        points[11] to listOf(6, 11), points[12] to listOf(12, 13),
+    )) {
+        val expected = matches.map { rowKeys[it] }.toSet()
+        val filter = GeoWithinRadius(GeoLocation.location.ref(), center, 0.0)
+        val indexed = store.execute(GeoLocation.scan(where = filter))
+        assertIs<FetchByIndexScan>(indexed.dataFetchType)
+        assertEquals(expected, indexed.values.map { it.key }.toSet(), "indexed radius zero at $center")
+        val direct = store.execute(GeoLocation.get(*rowKeys.toTypedArray(), where = filter))
+        assertEquals(expected, direct.values.map { it.key }.toSet(), "direct radius zero at $center")
+    }
+}
+
+suspend fun assertGeoPolygonCandidateCoverage(store: IsDataStore) {
+    val samples = listOf(
+        GeoPoint(0.0, -135.0), GeoPoint(0.0, 0.0), GeoPoint(0.0, 70.0), GeoPoint(8.0, 135.0),
+        GeoPoint(0.0, -150.0), GeoPoint(0.0, 150.0),
+        GeoPoint(15.0, 175.0), GeoPoint(15.0, 180.0), GeoPoint(15.0, -180.0), GeoPoint(15.0, -179.9),
+    )
+    val keys = store.execute(GeoLocation.add(*samples.mapIndexed { index, point ->
+        GeoLocation.create { name with "sample-$index"; location with point }
+    }.toTypedArray())).statuses.map { assertIs<AddSuccess<GeoLocation>>(it).key }
+
+    val wide = listOf(
+        GeoPoint(-8.0, -135.0), GeoPoint(-8.0, -5.0), GeoPoint(-8.0, 135.0),
+        GeoPoint(8.0, 135.0), GeoPoint(8.0, -5.0), GeoPoint(8.0, -135.0),
+    )
+    val meridianEdge = listOf(
+        GeoPoint(11.0, 170.0), GeoPoint(11.0, 180.0),
+        GeoPoint(19.0, 180.0), GeoPoint(19.0, 170.0),
+    )
+    for ((vertices, expected) in listOf(
+        wide to keys.slice(0..3).toSet(),
+        wide.reversed() to keys.slice(0..3).toSet(),
+        meridianEdge to keys.slice(6..8).toSet(),
+    )) {
+        val filter = GeoWithinPolygon(GeoLocation.location.ref(), vertices)
+        val direct = store.execute(GeoLocation.get(*keys.toTypedArray(), where = filter))
+        assertEquals(expected, direct.values.map { it.key }.toSet(), "direct polygon $vertices")
+        val indexed = store.execute(GeoLocation.scan(where = filter))
+        assertIs<FetchByIndexScan>(indexed.dataFetchType)
+        assertEquals(expected, indexed.values.map { it.key }.toSet(), "indexed polygon $vertices")
+    }
 }
 
 class DataStoreGeoTest(
@@ -66,6 +113,7 @@ class DataStoreGeoTest(
         "executesGeoBoxIndexScanAcrossAntimeridian" to ::executesGeoBoxIndexScanAcrossAntimeridian,
         "executesGeoPolygonIndexScanAcrossAntimeridian" to ::executesGeoPolygonIndexScanAcrossAntimeridian,
         "combinesGeoFiltersOnOneIndex" to ::combinesGeoFiltersOnOneIndex,
+        "combinesGeoIndexWithOrdinaryFilter" to ::combinesGeoIndexWithOrdinaryFilter,
     )
 
     override suspend fun initData() {
@@ -131,6 +179,15 @@ class DataStoreGeoTest(
             ),
             "Utrecht",
         )
+    }
+
+    private suspend fun combinesGeoIndexWithOrdinaryFilter() {
+        val box = GeoWithinBox(GeoLocation.location.ref(), 52.0, 4.0, 53.0, 6.0)
+        val namedUtrecht = Equals(GeoLocation.name.ref() with "Utrecht")
+
+        assertMatches(box, "Utrecht", "Amsterdam")
+        assertMatches(And(box, namedUtrecht), "Utrecht")
+        assertMatches(And(namedUtrecht, box), "Utrecht")
     }
 
     private suspend fun assertMatches(filter: IsFilter, vararg names: String) {

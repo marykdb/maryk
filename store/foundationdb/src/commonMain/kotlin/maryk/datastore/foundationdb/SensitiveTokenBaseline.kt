@@ -4,7 +4,7 @@ import maryk.core.exceptions.StorageException
 import maryk.core.properties.types.Bytes
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
-import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01
+import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01OrNull
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.firstHistoricEntry
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
@@ -71,14 +71,18 @@ internal fun FoundationDBDataStore.verifyLegacySensitiveTokenClaims(
         val prefix = packKey(historicUniquePrefix, encodedReference)
         visit(prefix) { claim ->
             val versionOffset = claim.key.size - VERSION_BYTE_SIZE
-            if (claim.value.size != keySize || versionOffset <= prefix.size || claim.key[versionOffset - 1] != 0.toByte()) incompatible()
-            val token = decodeZeroFreeUsing01(claim.key, prefix.size, versionOffset - 1 - prefix.size)
+            if (versionOffset <= prefix.size || claim.key[versionOffset - 1] != 0.toByte()) incompatible()
+            val token = decodeZeroFreeUsing01OrNull(claim.key, prefix.size, versionOffset - 1 - prefix.size)
+                ?: incompatible()
+            // A release closes the interval without naming an owner. Retained claims still need verification.
+            if (claim.value.isEmpty()) return@visit
+            if (claim.value.size != keySize) incompatible()
             val revision = claim.key.readReversedVersionBytes(versionOffset)
             val property = packKey(historicTablePrefix ?: incompatible(), claim.value, encodedReference)
             fun matches(at: ULong): Boolean = transaction.firstHistoricEntry(property, at)?.let {
                 tokens(claim.value, it.value, 0).any(token::contentEquals)
             } == true
-            // A release row can refer to the value immediately before this revision.
+            // A legacy release row with an owner can refer to the value immediately before this revision.
             if (!matches(revision) && (revision == 0uL || !matches(revision - 1uL))) incompatible()
         }
     }

@@ -8,12 +8,14 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.matchers.IndexPartialSizeToMatch
 import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.properties.types.Bytes
 import maryk.core.query.filters.And
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.GeoWithinBox
@@ -26,9 +28,42 @@ import maryk.core.query.filters.Or
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.IsScanRequest
+import maryk.core.query.requests.ScanContinuation
+import maryk.core.query.requests.ScanRequest
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
+
+/** The first byte key above an exact variable-width index entry appends the minimum byte. */
+fun ScanRange.ascendingIndexStartKey(entry: ByteArray, includeStart: Boolean): ByteArray =
+    getAscendingStartKey(if (includeStart) entry else entry + 0.toByte())
+
+/** A frozen start skips anchor resolution, even if the opening scan found no index entry. */
+val IsScanRequest<*, *>.frozenIndexStart
+    get() = (this as? ScanRequest<*>)?.frozenIndexStart
+
+fun indexScanWindow(
+    continuation: ScanContinuation?,
+    request: IsScanRequest<*, *>,
+    resolvedStart: ByteArray?,
+): IndexScanWindow? = continuation?.originalWindow ?: resolvedStart
+    ?.takeIf { continuation == null && request.startKey != null }
+    ?.let { IndexScanWindow(Bytes(it), request.includeStart) }
+
+/** Restrict candidate entries without allocating a copy of the recorded boundary. */
+fun IndexScanWindow.accepts(sort: ByteArray, direction: Direction): Boolean =
+    accepts(sort, direction, 0, sort.size)
+
+fun IndexScanWindow.accepts(sort: ByteArray, direction: Direction, offset: Int, length: Int): Boolean {
+    for (index in 0 until minOf(length, orderKey.size)) {
+        val row = sort[offset + index].toUByte()
+        val boundary = orderKey[index].toUByte()
+        if (row != boundary) return if (direction == ASC) row > boundary else row < boundary
+    }
+    if (length == orderKey.size) return includeStart
+    return if (direction == ASC) length > orderKey.size else length < orderKey.size
+}
 
 /** Report the outer bounds in traversal order for all the disjoint primary-key ranges. */
 fun KeyScanRanges.tableScanFetchType(direction: Direction) = if (direction == ASC) {

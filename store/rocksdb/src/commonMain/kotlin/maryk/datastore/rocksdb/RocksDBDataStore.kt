@@ -1,5 +1,8 @@
 package maryk.datastore.rocksdb
 
+import maryk.core.query.requests.IsFetchRequest
+import maryk.datastore.shared.referencedFilterModels
+
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.hasSecondaryIndexCoverage
 import maryk.datastore.shared.secondaryIndexCoverageStamp
@@ -67,7 +70,7 @@ import maryk.datastore.shared.SecondaryIndexMaintenance
 import maryk.datastore.shared.UpdateHistoryIndexMaintenance
 import maryk.datastore.shared.UpdateHistoryScanIntegrity
 import maryk.datastore.shared.VerifiedUpdateHistoryRequest
-import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
+import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import kotlin.uuid.Uuid
 import maryk.datastore.shared.UpdateHistoryVerificationScope
 import kotlinx.coroutines.launch
@@ -171,6 +174,7 @@ import maryk.datastore.rocksdb.model.readStoredModelDefinition
 import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
 import maryk.datastore.rocksdb.model.modelHistoryGapKey
 import maryk.datastore.rocksdb.model.modelInitializationSchemaKey
+import maryk.datastore.rocksdb.model.modelInitializationNameKey
 import maryk.datastore.rocksdb.model.modelIndexTransitionKey
 import maryk.datastore.rocksdb.model.modelSecondaryIndexCoverageKey
 import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
@@ -304,6 +308,7 @@ class RocksDBDataStore private constructor(
         dataModelsById.mapValues { (_, model) -> collectUniqueReferences(model) }
 
     override val supportsFuzzyQualifierFiltering: Boolean = true
+    override val hasAuthoritativeLiveNotices: Boolean get() = true
     override val supportsSubReferenceFiltering: Boolean = true
 
     override suspend fun captureSnapshotVersion(): ULong = withContext(Dispatchers.IO) {
@@ -671,8 +676,7 @@ class RocksDBDataStore private constructor(
 
         for (index in orderMigrationModelIds(dataModelsById)) {
             val pendingDependencies = dependencyIdsByModelId[index].orEmpty().filter { dependencyId ->
-                dependencyId in pendingMigrationModelIds.value ||
-                    dependencyId in dependencyWaitingMigrationModelIds.value
+                anyPendingMigration { dependencyId in it }
             }
             if (pendingDependencies.isEmpty()) {
                 // Publish dependency indexes, version-hook writes, and schema metadata before
@@ -730,10 +734,7 @@ class RocksDBDataStore private constructor(
 
         if (keepUpdateHistoryIndex) {
             for ((index, _) in dataModelsById) {
-                if (
-                    index !in pendingMigrationModelIds.value &&
-                    index !in dependencyWaitingMigrationModelIds.value
-                ) {
+                if (!anyPendingMigration { index in it }) {
                     ensureOpeningHistoryReady(index, getColumnFamilies(index))
                 }
             }
@@ -790,6 +791,7 @@ class RocksDBDataStore private constructor(
                 val identity = migrationTargetIdentity(dataModel)
                 WriteBatch().use { batch ->
                     batch.put(families.model, modelInitializationSchemaKey, identity)
+                    batch.put(families.model, modelInitializationNameKey, dataModel.Meta.name.encodeToByteArray())
                     WriteOptions().setSync(true).use { options -> db.write(options, batch) }
                 }
             }
@@ -843,14 +845,7 @@ class RocksDBDataStore private constructor(
             }
             if (!storeInitializationComplete.value) return@withLock
 
-            val modelMigrationsStillPending = pendingMigrationModelIds.value.let { pending ->
-                if (completingModelId == null) pending else pending - completingModelId
-            }
-            val dependencyWaitsStillPending = dependencyWaitingMigrationModelIds.value.let { pending ->
-                if (completingModelId == null) pending else pending - completingModelId
-            }
-            val migrationsStillPending = modelMigrationsStillPending + dependencyWaitsStillPending
-            if (migrationsStillPending.isNotEmpty()) {
+            if (anyPendingMigration { models -> models.any { it != completingModelId } }) {
                 if (completingModelId != null) {
                     pendingMigrationModelIds.update { it - completingModelId }
                 }
@@ -866,11 +861,18 @@ class RocksDBDataStore private constructor(
     }
 
     private fun validateStoredModelsBeforeMigration() {
+        val modelFamilies = columnFamilyHandles.mapNotNull { handle ->
+            val name = handle.getName()
+            if (name.firstOrNull() != TableType.Model.byte) return@mapNotNull null
+            val id = name.decodeVarUInt(startIndex = 1) ?: throw StorageException("Invalid RocksDB model column family identity")
+            id to handle
+        }.toMap()
         // Reference protobuf metadata names its target without repeating its schema.
         // Load every persisted source root before asking a reference for its width.
-        loadStoredModelDefinitions(columnFamilyHandles.filter { it.getName().firstOrNull() == TableType.Model.byte }) { handle ->
-            readStoredModelDefinition(db, handle, storedDefinitionsContext)
+        val sourceModels = loadStoredModelDefinitions(modelFamilies.keys) { id ->
+            readStoredModelDefinition(db, modelFamilies.getValue(id), storedDefinitionsContext)
         }
+        validateRetainedModelNames(modelFamilies, sourceModels)
         for (index in orderMigrationModelIds(dataModelsById)) {
             val dataModel = dataModelsById.getValue(index)
             val columnFamilies = columnFamilyHandlesByDataModelIndex[index] ?: continue
@@ -892,6 +894,54 @@ class RocksDBDataStore private constructor(
                 migrationConfiguration.migrationContractHandler == null
             ) {
                 throw MigrationException("Migration needed: No migration handler present. \n$migrationStatus")
+            }
+        }
+    }
+
+    private fun validateRetainedModelNames(
+        modelFamilies: Map<UInt, ColumnFamilyHandle>,
+        sourceModels: Map<UInt, IsRootDataModel>,
+    ) {
+        val namesById = modelMetas.mapValuesTo(mutableMapOf()) { (_, model) -> model.name }
+        val idsByName = namesById.entries.associateTo(mutableMapOf()) { (id, name) -> name to id }
+        for ((id, model) in sourceModels) {
+            val name = model.Meta.name
+            val storedName = namesById.put(id, name)
+            val storedId = idsByName.put(name, id)
+            if (storedName != null && storedName != name) {
+                throw StorageException("Model id $id is stored as $name in RocksDB but as $storedName in the meta file")
+            }
+            if (storedId != null && storedId != id) {
+                throw StorageException("Model $name is stored with ids $storedId and $id")
+            }
+        }
+
+        val configuredIdsByName = dataModelsById.entries.associate { (id, model) -> model.Meta.name to id }
+        for ((id, handle) in modelFamilies) {
+            if (id in sourceModels || !db.keyExists(handle, modelInitializationSchemaKey)) continue
+            val name = db.get(handle, modelInitializationNameKey)?.decodeToString() ?: namesById[id]
+            if (name == null) {
+                // Earlier builds retained a schema digest but no recoverable name.
+                if (dataModelsById.keys.any { it != id && it !in namesById }) {
+                    throw MigrationException("Resume the unfinished initialization of model id $id before registering another new model")
+                }
+                continue
+            }
+            val configuredId = configuredIdsByName[name]
+            val storedId = idsByName.put(name, id)
+            val previousName = namesById.put(id, name)
+            val configuredName = dataModelsById[id]?.Meta?.name
+            if ((storedId != null && storedId != id) || (configuredId != null && configuredId != id) ||
+                (previousName != null && previousName != name) || (configuredName != null && configuredName != name)) {
+                throw MigrationException("Pending initialization for $name must resume under its original model id $id")
+            }
+        }
+
+        for ((id, model) in dataModelsById) {
+            val name = model.Meta.name
+            val storedId = idsByName[name]
+            if (storedId != null && storedId != id) {
+                throw StorageException("Model $name is stored with id $storedId but configured with id $id")
             }
         }
     }
@@ -1445,7 +1495,7 @@ class RocksDBDataStore private constructor(
                 if (repair) {
                     WriteBatch().use { batch ->
                         batch.put(history, row, value)
-                        batch.put(families.model, UpdateHistoryErasureRevisionKey.bytes, Uuid.random().toByteArray())
+                        batch.put(families.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                         db.write(defaultWriteOptions, batch)
                     }
                 }
@@ -1778,18 +1828,7 @@ class RocksDBDataStore private constructor(
     private fun addRetainedColumnFamilyDescriptors(descriptors: MutableList<ColumnFamilyDescriptor>) {
         if (storeMeta.models.isEmpty()) return
 
-        val configuredNames = buildList {
-            add(defaultColumnFamily)
-            dataModelsById.keys.forEach { modelId ->
-                TableType.entries.forEach { tableType ->
-                    if (tableType != HistoricUnique && (tableType != UpdateHistory || keepUpdateHistoryIndex)) {
-                        if (tableType !in setOf(HistoricTable, HistoricIndex, FramedHistoricUnique) || keepAllVersions) {
-                            add(tableType.getName(modelId))
-                        }
-                    }
-                }
-            }
-        }
+        val configuredNames = descriptors.mapTo(HashSet(descriptors.size)) { Bytes(it.getName()) }
         val options = Options()
         val persistedNames = try {
             listColumnFamilies(options, storePath)
@@ -1798,7 +1837,7 @@ class RocksDBDataStore private constructor(
         }
 
         persistedNames
-            .filter { persistedName -> configuredNames.none { it.contentEquals(persistedName) } }
+            .filter { Bytes(it) !in configuredNames }
             .forEach { name ->
                 val tableType = name.firstOrNull()?.let { TableType.entries.firstOrNull { type -> type.byte == it } }
                 val modelId = name.decodeVarUInt(startIndex = 1)
@@ -1929,8 +1968,7 @@ class RocksDBDataStore private constructor(
             ?: throw DefNotFoundException("DataModel definition not found for $dbIndex")
 
     internal fun getColumnFamilies(dataModel: IsRootDataModel) =
-        columnFamilyHandlesByDataModelIndex[dataModelIdsByString[dataModel.Meta.name]]
-            ?: throw DefNotFoundException("DataModel definition not found for ${dataModel.Meta.name}")
+        getColumnFamilies(getDataModelId(dataModel))
 
     internal fun readStoredModelNamesById(): Map<UInt, String> =
         modelMetas.mapValues { it.value.name }
@@ -2381,7 +2419,7 @@ class RocksDBDataStore private constructor(
         withOpenNativeResources {
             storeMetaMutex.withLock {
                 check(storeInitializationReady.isCompleted && !resourcesClosed.value) { "Datastore is not ready" }
-                check(pendingMigrationModelIds.value.isEmpty() && pendingMigrationsInternal().isEmpty() && dependencyWaitingMigrationModelIds.value.isEmpty() && indexKeyFormatReady.value) {
+                check(!anyPendingMigration { it.isNotEmpty() } && pendingMigrationsInternal().isEmpty() && indexKeyFormatReady.value) {
                     "Finish schema and index migrations before creating a physical backup"
                 }
                 val metadata = requireNotNull(File.readText("$storePath/MARYK_META.yml", 4 * 1024 * 1024)) {
@@ -2505,6 +2543,14 @@ class RocksDBDataStore private constructor(
             return
         }
         assertModelReady(dataModelId)
+    }
+
+    override suspend fun assertReferencedModelsReady(request: IsFetchRequest<*, *>) {
+        if (!anyPendingMigration { it.isNotEmpty() }) return
+        for (model in request.referencedFilterModels()) {
+            val id = dataModelIdsByString[model.Meta.name] ?: continue
+            assertRequestModelReady(id)
+        }
     }
 
     companion object {

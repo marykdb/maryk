@@ -44,6 +44,13 @@ queries, soft deletes and unique constraints before switching to it.
 Start fresh update-history scans on the restored store. A cursor depends on a
 verified history window held by the store instance that issued it.
 
+To recover stale historical unique ownership in an affected FoundationDB or
+IndexedDB store, export a portable history backup at an authoritative snapshot
+and restore it into a fresh store with `keepAllVersions = true`. Replay rebuilds
+ownership from the retained record revisions. Byte-for-byte recovery preserves
+existing index rows. Revisions already erased, pruned or never captured remain
+unavailable.
+
 FoundationDB, RocksDB and IndexedDB cross-check the record directory against
 retained primary evidence before scanning. A detected gap stops publication
 even when the historical scan would return no record at all.
@@ -73,8 +80,16 @@ contain every overlapping archive revision with matching values, deletion state,
 and any archived allocation metadata. Restore rejects a conflict before it
 replays any records. An older record lifetime already superseded by the target
 is skipped. An archive with a newer creation revision for an existing key is
-rejected even if the target has a later edit. A Remote merge needs Get permission
-and, for archived allocation history, GetChanges permission for the archived models.
+rejected even if the target has a later edit. Before replaying a merge that
+introduces or extends unique ownership, the restore compares the affected
+models' retained histories. Overlapping ownership is rejected before any
+version group is written. A release and acquisition at the same revision
+form a single boundary and can be merged. The preflight also rejects a backdated
+interval if replaying it would temporarily duplicate a current owner.
+
+A Remote merge needs Get permission for the archived models. It also needs
+GetChanges for archived allocation history, and Scan and GetChanges on models
+where the merge introduces or extends unique ownership.
 RocksDB, FoundationDB and IndexedDB check archived keys missing from the record
 directory against primary data and retained history before replay begins. Every
 atomic restore group checks again before creating a record at an apparently

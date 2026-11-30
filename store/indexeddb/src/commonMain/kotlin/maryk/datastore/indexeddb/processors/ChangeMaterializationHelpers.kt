@@ -54,6 +54,7 @@ import maryk.datastore.shared.storageReferenceParents
 import maryk.datastore.shared.IncrementingMapMaximum
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.areSameStoredScalarValues
+import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 
 internal fun <DM : IsRootDataModel> materializeChanges(
     changes: List<IsChange>,
@@ -66,8 +67,10 @@ internal fun <DM : IsRootDataModel> materializeChanges(
     val latestGeneratedKeyByReference = mutableMapOf<Any, Comparable<Any>>()
     var stagedValues = currentValues
     val observedMaxima = mutableMapOf<Bytes, IncrementingMapMaximum>()
+    val tracksAllocations = currentValues.dataModel.hasLegacyIncrementingMapStorage()
 
     fun observe(values: Values<DM>) {
+        if (!tracksAllocations) return
         val maxima = try {
             collectIncrementingMapMaxima(values)
         } catch (error: IllegalArgumentException) {
@@ -96,7 +99,9 @@ internal fun <DM : IsRootDataModel> materializeChanges(
         if (change !is IncMapChange) {
             appliedChanges += change
             if (change !is Check) {
-                val next = applyMaterializedChanges(stagedValues, listOf(change), allowMissingAllocationMap)
+                val observeIntermediate = if (tracksAllocations && change is Change &&
+                    change.referenceValuePairs.size > 1) ::observe else null
+                val next = applyMaterializedChanges(stagedValues, listOf(change), allowMissingAllocationMap, observeIntermediate)
                 validateStagedChange(change, stagedValues, next, allowMissingAllocationMap)
                 stagedValues = next
                 observe(stagedValues)
@@ -282,6 +287,7 @@ internal fun <DM : IsRootDataModel> applyMaterializedChanges(
     currentValues: Values<DM>,
     changes: List<IsChange>,
     allowMissingAllocationMap: Boolean = false,
+    observeBeforeRepeatedRoot: ((Values<DM>) -> Unit)? = null,
 ): Values<DM> {
     var staged = currentValues
     for (change in changes) {
@@ -289,11 +295,17 @@ internal fun <DM : IsRootDataModel> applyMaterializedChanges(
             staged = staged.change(change)
             continue
         }
+        val assignedRoots = observeBeforeRepeatedRoot?.let { mutableSetOf<AnyPropertyReference>() }
         for (pair in change.referenceValuePairs) {
             // Deleting an inactive case is an idempotent no-op, including during history replay.
             if (pair.value == null &&
                 (pair.reference is TypedValueReference<*, *, *> || pair.reference is SimpleTypedValueReference<*, *, *>) &&
                 staged[pair.reference as TypedPropertyReference<Any>] == null) continue
+            if (assignedRoots != null) {
+                val root = storageReferenceParents(pair.reference).lastOrNull() ?: pair.reference
+                // A later assignment in this root can erase allocation evidence from an earlier pair.
+                if (!assignedRoots.add(root)) observeBeforeRepeatedRoot(staged)
+            }
             requireWritableValueReference(pair.reference, pair.value) { staged[it] != null }
             if (pair.value != null) {
                 val reference = pair.reference

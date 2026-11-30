@@ -8,13 +8,10 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.requests.GetUpdatesRequest
-import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.UpdatesResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
-import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
-import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.toAdditionUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
@@ -27,9 +24,7 @@ import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.findHardDeleteRevisions
-import maryk.datastore.shared.responseCheckpoint
-import maryk.datastore.shared.sortChronologicalUpdates
-import maryk.datastore.shared.updates.appendPointOpening
+import maryk.datastore.shared.updates.buildPointUpdates
 import maryk.datastore.shared.checkToVersion
 import maryk.foundationdb.Transaction
 
@@ -191,10 +186,16 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
                 hardDeleteCandidates, getRequest.fromVersion, getRequest.toVersion,
                 readLatest = { key -> tr.readPointHardDelete(tableDirs, key.bytes) },
                 visitHistory = { visit ->
-                    visitHardDeleteHistory(getRequest, tableDirs, readContext, visit = visit)
+                    visitHardDeleteHistory(
+                        getRequest, tableDirs, readContext,
+                        candidates = hardDeleteCandidates, visit = visit,
+                    )
                 },
                 visitRetainedHistory = if (tableDirs.updateHistoryPrefix == null) { visit ->
-                    visitHardDeleteHistory(getRequest, tableDirs, readContext, retainedIndex = true, visit = visit)
+                    visitHardDeleteHistory(
+                        getRequest, tableDirs, readContext, retainedIndex = true,
+                        candidates = hardDeleteCandidates, visit = visit,
+                    )
                 } else null,
             )
         }
@@ -204,21 +205,8 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
         }
     }
 
-    updates.sortChronologicalUpdates()
-    lastResponseVersion = getRequest.responseCheckpoint(lastResponseVersion)
-    if (storeAction.isFlowSnapshotRead) updates.appendPointOpening(viewRows, lastResponseVersion)
-    updates.add(0, OrderedKeysUpdate(
-        version = lastResponseVersion,
-        keys = matchingKeys,
-    ))
-
     storeAction.response.complete(
-        UpdatesResponse(
-            dataModel = getRequest.dataModel,
-            updates = updates,
-            dataFetchType = FetchByKey,
-            orderedView = if (storeAction.isFlowSnapshotRead) null else InitialValuesUpdate(lastResponseVersion, viewRows),
-        )
+        getRequest.buildPointUpdates(viewRows, updates, lastResponseVersion, liveOpening = storeAction.isFlowSnapshotRead)
     )
 }
 

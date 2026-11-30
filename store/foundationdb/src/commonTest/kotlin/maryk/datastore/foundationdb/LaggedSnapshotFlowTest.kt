@@ -3,10 +3,16 @@ package maryk.datastore.foundationdb
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.test.LaggedSnapshotRecord
+import maryk.datastore.test.LocalDeparture
+import maryk.datastore.test.assertLaggedLocalDeparture
 import maryk.datastore.test.assertLiveReplayWatermark
 import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
+import maryk.datastore.test.assertOrderedReconnectAfterOlderRestore
 import maryk.datastore.test.assertOrderedReconnectMatchesPrimary
-import maryk.datastore.test.assertGetUpdatesKeepsDistinctPositions
+import maryk.datastore.test.assertOrderedReconnectSchedules
+import maryk.datastore.test.assertOrderedReplayStateMachine
+import maryk.datastore.test.assertHistoryWindowSoftDelete
+import maryk.datastore.test.assertGetUpdatesKeepsRepeatedPositions
 import maryk.datastore.test.assertLaggedRefillPosition
 import maryk.datastore.test.assertSameKeyRefillPreservesChanges
 import maryk.datastore.test.assertRepeatedGetOccurrences
@@ -30,13 +36,39 @@ class LaggedSnapshotFlowTest {
     }
 
     @Test
-    fun getUpdatesKeepsDistinctPositionsAfterMissingKeyEnters() = runTest(timeout = 3.minutes) {
-        for (history in listOf(false, true)) withStore(history, ::assertGetUpdatesKeepsDistinctPositions)
+    fun reconnectRemovesNewerCacheLifetimeAfterRestoringAnOlderBackup() = runTest(timeout = 3.minutes) {
+        withStore(false) { source ->
+            withStore(false) { recovered -> assertOrderedReconnectAfterOlderRestore(source, recovered) }
+        }
+    }
+
+    @Test
+    fun getUpdatesKeepsRepeatedPositionsAfterMissingKeyEnters() = runTest(timeout = 3.minutes) {
+        for (history in listOf(false, true)) withStore(history, ::assertGetUpdatesKeepsRepeatedPositions)
     }
 
     @Test
     fun orderedReconnectAppliesEachEventAndMatchesThePrimaryView() = runTest(timeout = 3.minutes) {
         for (history in listOf(false, true)) withStore(history, ::assertOrderedReconnectMatchesPrimary)
+    }
+
+    @Test
+    fun generatedEditOrdersResumeAfterAnInterruptedOpening() = runTest(timeout = 3.minutes) {
+        for (history in listOf(false, true)) withStore(history, ::assertOrderedReconnectSchedules)
+    }
+
+    @Test
+    fun seededOrderedReplayChecksEveryEvent() = runTest(timeout = 3.minutes) {
+        for (history in listOf(false, true)) {
+            assertOrderedReplayStateMachine { attempt -> withStore(history, attempt) }
+        }
+    }
+
+    @Test
+    fun softDeleteRespectsNewestFirstWindowMembership() = runTest(timeout = 3.minutes) {
+        for (filterSoftDeleted in listOf(false, true)) {
+            withStore(true) { assertHistoryWindowSoftDelete(it, filterSoftDeleted) }
+        }
     }
 
     @Test
@@ -46,11 +78,18 @@ class LaggedSnapshotFlowTest {
         }
     }
 
-    private suspend fun withStore(history: Boolean, block: suspend (IsDataStore) -> Unit) {
+    private suspend fun withStore(history: Boolean, block: suspend (IsDataStore) -> Unit) =
+        withStore(history, clusterNotices = false, block = block)
+
+    private suspend fun withStore(history: Boolean, clusterNotices: Boolean, block: suspend (IsDataStore) -> Unit) {
         val store = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",
             directoryPath = listOf("maryk", "lagged-snapshot-$history-${Random.nextInt()}"),
             dataModelsById = mapOf(1u to LaggedSnapshotRecord), keepAllVersions = history, keepUpdateHistoryIndex = history,
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = clusterNotices,
+                clusterUpdateLogConsumerId = "lagged-snapshot",
+            ),
         )
         try {
             block(store)
@@ -61,7 +100,33 @@ class LaggedSnapshotFlowTest {
 
     @Test
     fun snapshotsDoNotReplayAlreadyIncludedDeltas() = runTest(timeout = 3.minutes) {
-        for (history in listOf(false, true)) withStore(history, ::assertLaggedSnapshotFlowMatrix)
+        for (history in listOf(false, true)) withStore(history) { localStore ->
+            withStore(history, clusterNotices = true) { clusterStore ->
+                // The raw notification collector has no registered query to start the cluster tail.
+                assertLaggedSnapshotFlowMatrix(clusterStore, indexDeltaStore = localStore)
+            }
+        }
+    }
+
+    @Test
+    fun overtakingPeerDeletionWithoutClusterLogSignalsGap() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "lagged-peer-${Random.nextInt()}")
+        suspend fun open() = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = directory,
+            dataModelsById = mapOf(1u to LaggedSnapshotRecord),
+        )
+        val first = open()
+        try {
+            val peer = open()
+            try {
+                assertLaggedLocalDeparture(first, LocalDeparture.HardDelete, overtakingStore = peer, expectGap = true)
+            } finally {
+                peer.close()
+            }
+        } finally {
+            first.close()
+        }
     }
 
     @Test

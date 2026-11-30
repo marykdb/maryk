@@ -25,6 +25,30 @@ private object RepeatedDeleteRecord : RootDataModel<RepeatedDeleteRecord>() {
 
 class RepeatedSoftDeleteHistoryTest {
     @Test
+    fun consecutiveSoftDeletesRetainTheAcknowledgedRevisions() = runTest {
+        val model = RepeatedDeleteRecord
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val added = assertIs<AddSuccess<RepeatedDeleteRecord>>(store.execute(
+                model.add(model.create { value with "retained" }),
+            ).statuses.single())
+            val revisions = List(3) {
+                assertIs<DeleteSuccess<RepeatedDeleteRecord>>(store.execute(model.delete(added.key)).statuses.single()).version
+            }
+            for (revision in revisions) {
+                val row = store.execute(model.get(added.key, toVersion = revision, filterSoftDeleted = false)).values.single()
+                assertEquals(revision, row.lastVersion)
+                assertTrue(row.isDeleted)
+                val history = store.execute(model.getChanges(added.key, fromVersion = revision,
+                    toVersion = revision, filterSoftDeleted = false)).changes.single()
+                assertEquals(listOf(ObjectSoftDeleteChange(true)), history.changes.single().changes)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun laterSoftDeletesAreCommittedBeforeHistoricalReadsAndUndelete() = runTest {
         val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to RepeatedDeleteRecord))
         try {

@@ -8,6 +8,7 @@ import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.types.Key
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.resolveCursor
@@ -23,14 +24,17 @@ import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
+import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
 import maryk.datastore.rocksdb.processors.helpers.getKeyByUniqueValue
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
+import maryk.datastore.shared.OrderedIndexLookup
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.ScanType.UpdateHistoryScan
 import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.matchesScanKey
 import maryk.datastore.shared.planTableScan
@@ -48,6 +52,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
     softDeleteCache: RequestKeySoftDeleteCache? = null,
     historicalReader: HistoricalTableReader? = null,
     scanSetup: ((ScanType) -> Unit)? = null,
+    onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     processRecord: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -89,8 +94,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
         }
         else -> {
             var uniqueLookupMissed = false
+            val exactKey = keyScanRange.isSingleKey()
+            var orderedLookup = if (scanRequest.canSeekOrderedSingleton(scanIndex, keyScanRange, continuation)) {
+                OrderedIndexLookup(keyScanRange.ranges.first().start.takeIf { exactKey }?.let(scanRequest.dataModel::key))
+            } else null
+            val orderedUnique = orderedLookup != null && !exactKey
             // Process uniques as a fast path
-            keyScanRange.uniques?.takeIf { scanIndex is ScanType.TableScan && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
+            keyScanRange.uniques?.takeIf { (scanIndex is TableScan || orderedUnique) && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
                 // Only process the first unique since it has to match every found unique matcher
                 // and if first is set it can go to direct key to match further
                 val firstMatcher = uniqueMatchers.first()
@@ -106,6 +116,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                     firstMatcher.reference,
                     rawUniqueValue,
                 )
+                if (orderedUnique && uniqueValues.size != 1) {
+                    orderedLookup = null
+                    return@let
+                }
 
                 var foundOwner = false
                 for (uniqueValue in uniqueValues) {
@@ -126,6 +140,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                     ) { keyReader, setAtVersion ->
                         val key = scanRequest.dataModel.key(keyReader)
 
+                        if (orderedUnique) {
+                            orderedLookup = OrderedIndexLookup(key)
+                            return@getKeyByUniqueValue
+                        }
                         if (shouldProcessRecord(dbAccessor, columnFamilies, readOptions, key, setAtVersion, scanRequest, keyScanRange, scanIndex.direction, softDeleteCache, historicalReader)) {
                             (softDeleteCache?.getCreationVersion(key.bytes)
                                 ?: readCreationVersion(
@@ -143,6 +161,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                     foundOwner = foundOwner || hasOwner
                     if (matched) break
                 }
+                if (orderedUnique) return@let
                 if (foundOwner || !scanRequest.allowTableScan) return FetchByUniqueKey(firstMatcher.reference)
                 uniqueLookupMissed = true
             }
@@ -196,7 +215,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         includeSortingKey,
                         readOptions,
                         softDeleteCache,
-                        historicalReader
+                        historicalReader,
+                        onIndexWindow,
+                        orderedLookup,
                     ) { key, createdVersion, sortingKey ->
                         processedRecords++
                         processRecord(key, createdVersion, sortingKey)
@@ -282,7 +303,7 @@ private fun isIndexUnavailableForReference(
     val indexKeyPrefix = createIndexKeyPrefix(indexReference)
 
     dbAccessor.getIterator(readOptions, columnFamily).use { iterator ->
-        iterator.seek(indexKeyPrefix)
+        iterator.seek(if (toVersion == null) indexKeyPrefix else historicIndexPrefixBound(indexKeyPrefix))
         return !iterator.isValid() || !iterator.key().matchesRangePart(0, indexKeyPrefix, length = indexKeyPrefix.size)
     }
 }

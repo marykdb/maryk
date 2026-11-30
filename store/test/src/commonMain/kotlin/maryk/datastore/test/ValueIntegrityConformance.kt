@@ -157,8 +157,15 @@ object NestedKeyIntegrityRecord : RootDataModel<NestedKeyIntegrityRecord>(
     val detail by embed(1u, dataModel = { NestedKeyIntegrityFields })
 }
 
+object ReferenceKeyIntegrityRecord : RootDataModel<ReferenceKeyIntegrityRecord>(
+    keyDefinition = { ReferenceKeyIntegrityRecord.owner.ref() },
+) {
+    val owner by reference(1u, dataModel = { FixedKeyIntegrityRecord }, required = false)
+    val label by string(2u)
+}
+
 val validatedIntegrityModels = mapOf(1u to ValueIntegrityRecord, 2u to FixedKeyIntegrityRecord,
-    3u to AnonymousCollectionRecord, 4u to NestedKeyIntegrityRecord)
+    3u to AnonymousCollectionRecord, 4u to NestedKeyIntegrityRecord, 5u to ReferenceKeyIntegrityRecord)
 
 suspend fun assertErasedTypeWriteIntegrity(store: IsDataStore) {
     val model = ValueIntegrityRecord
@@ -404,6 +411,31 @@ suspend fun assertTypedValuesRespectDefinitions(store: IsDataStore) {
     assertEquals(T2(2000), store.execute(model.get(added.key)).values.single().values { typed })
 }
 
+suspend fun assertReferenceKeyIntegrity(store: IsDataStore) {
+    val referenced = ReferenceKeyIntegrityRecord
+    val parent = FixedKeyIntegrityRecord
+    val owners = store.execute(parent.add(parent.create { id with 21u }, parent.create { id with 22u }))
+        .statuses.map { assertIs<AddSuccess<FixedKeyIntegrityRecord>>(it).key }
+    val initial = referenced.create { owner with owners.first(); label with "initial" }
+    val child = assertIs<AddSuccess<ReferenceKeyIntegrityRecord>>(store.execute(referenced.add(initial)).statuses.single())
+    val ownerRef = referenced.ref { owner }
+    val labelRef = referenced.ref { label }
+    for (other in listOf(owners.last(), null)) {
+        val edits = Change(labelRef with "discarded", ownerRef with other)
+        val attempted = store.execute(referenced.change(child.key.change(edits)))
+        assertIs<ValidationFail<ReferenceKeyIntegrityRecord>>(attempted.statuses.single())
+        val replayed = store.processUpdate(UpdateResponse(referenced, ChangeUpdate(child.key, child.version + 1uL, 0, listOf(edits))))
+        assertIs<ValidationFail<*>>(assertIs<ChangeResponse<*>>(replayed.result).statuses.single())
+        val retained = store.execute(referenced.get(child.key)).values.single()
+        assertEquals(child.version, retained.lastVersion)
+        assertEquals(initial, retained.values)
+        assertEquals(child.key, referenced.key(retained.values))
+    }
+    val validEdit = Change(labelRef with "updated", ownerRef with owners.first())
+    assertIs<ChangeSuccess<*>>(store.execute(referenced.change(child.key.change(validEdit))).statuses.single())
+    assertEquals("updated", store.execute(referenced.get(child.key)).values.single().values { label })
+}
+
 @Suppress("UNCHECKED_CAST")
 suspend fun assertImmutableWriteIntegrity(store: IsDataStore) {
     val model = ValueIntegrityRecord
@@ -509,6 +541,8 @@ suspend fun assertImmutableWriteIntegrity(store: IsDataStore) {
         Change(keyed.ref { id } with 1u),
     ))).statuses.single())
     assertEquals(keyAdded.version, sameKey.version)
+
+    assertReferenceKeyIntegrity(store)
 
     val nested = NestedKeyIntegrityRecord
     val detailRef = nested.detail.ref()

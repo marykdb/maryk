@@ -34,6 +34,8 @@ Pass the same layer to the stored-model inspection helpers; opening does not
 copy data from another layer.
 Version-only mode still compares persisted primary-key and secondary-index descriptors.
 A physical layout change can require a rebuild even at the same model version.
+Models with canonical unique set members use the full schema check so a change
+in member storage identity can require migration at the same model version.
 
 Example: set database-level retry options
 
@@ -128,6 +130,11 @@ value decoding. Use a projection or smaller page, or explicitly raise the
 budgets. Record budgets include keys and stored payloads; they are not an exact
 measurement of decoded heap usage. Aggregate/filter helper work and custom
 codec/provider allocations are not covered by this accounting.
+
+For an unprojected historical snapshot, FoundationDB first attempts a bounded
+bulk read. When the retained history cannot fit, the reader releases that batch
+and reads the visible qualifiers at the requested revision in the same native
+transaction. Only a completed bulk attempt or the fallback charges the request.
 
 For example, raise the read budgets for an intentionally larger bounded request:
 

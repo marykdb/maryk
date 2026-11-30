@@ -4,6 +4,15 @@ Use the [query guide](../../../core/docs/query.md) for request syntax and the
 transaction contract. This reference explains behavior that matters when changing
 or synchronizing records.
 
+## Filters that follow record references
+
+A reference field stores the target's key. A filter that reads properties of the
+referenced record uses the target model definition registered with the store.
+The target model instance supplied by the reference must match that registration.
+This keeps filters from decoding current data with an incompatible definition
+that happens to have the same name. Reading the key itself requires no target
+read.
+
 ## Decoded-value cache
 
 FoundationDB and RocksDB can reuse decoded values within one request when the
@@ -203,6 +212,13 @@ values needed for ordering.
   ordinary queries. Named search predicates, including nested logical filters,
   re-evaluate membership when records change. Snapshot revisions prevent queued
   deltas from replaying changes already included in a fetched addition.
+- An overtaken filtered edit only removes a cached record once the source of
+  the departure is established. The notice carries that source revision and
+  reason. If the datastore cannot deliver the causative notice, the flow reports a
+  gap and requires a fresh snapshot.
+- A value subscription that sees a new creation before its cached lifetime was
+  retired reports a gap. Reopen the subscription to get the complete new
+  lifetime and resume incremental updates.
 - Geographic predicates track mutable enclosing properties as well as their
   location field, so removing or restoring an optional embedded object updates
   the live result even when its location is final.

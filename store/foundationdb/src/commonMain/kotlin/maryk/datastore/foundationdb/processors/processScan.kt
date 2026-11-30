@@ -9,6 +9,7 @@ import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.types.Key
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.resolveCursor
@@ -25,8 +26,10 @@ import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.datastore.foundationdb.processors.helpers.getKeyByUniqueValue
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.foundationdb.processors.helpers.TransactionRunner
+import maryk.datastore.shared.OrderedIndexLookup
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.matchesScanKey
 import maryk.datastore.shared.planTableScan
@@ -38,9 +41,10 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
     readContext: FoundationDBReadContext,
     scanSetup: ((ScanType) -> Unit)? = null,
     scanComplete: ((Transaction) -> Unit)? = null,
+    onIndexWindow: ((IndexScanWindow?) -> Unit)? = null,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType = runReadTransaction(readContext, getDataModelId(scanRequest.dataModel)) { transaction ->
-    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, processRecord).also {
+    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, onIndexWindow, processRecord).also {
         scanComplete?.invoke(transaction)
     }
 }
@@ -51,6 +55,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     readContext: FoundationDBReadContext,
     transaction: Transaction,
     scanSetup: ((ScanType) -> Unit)?,
+    onIndexWindow: ((IndexScanWindow?) -> Unit)?,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean,
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -95,8 +100,13 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     }
 
     var uniqueLookupMissed = false
+    val exactKey = keyScanRange.isSingleKey()
+    var orderedLookup = if (scanRequest.canSeekOrderedSingleton(scanIndex, keyScanRange, continuation)) {
+        OrderedIndexLookup(keyScanRange.ranges.first().start.takeIf { exactKey }?.let { scanRequest.dataModel.key(it) })
+    } else null
+    val orderedUnique = orderedLookup != null && !exactKey
     // Fast path for unique lookups: resolve unique -> key directly (supports toVersion).
-    keyScanRange.uniques?.takeIf { scanIndex is ScanType.TableScan && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
+    keyScanRange.uniques?.takeIf { (scanIndex is ScanType.TableScan || orderedUnique) && scanRequest.filterSoftDeleted && it.isNotEmpty() }?.let { uniqueMatchers ->
         val firstMatcher = uniqueMatchers.first()
         @Suppress("UNCHECKED_CAST")
         val valueBytes = (firstMatcher.definition as IsComparableDefinition<Comparable<Any>, IsPropertyContext>)
@@ -110,6 +120,10 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
             firstMatcher.reference,
             rawUniqueValue,
         )
+        if (orderedUnique && uniqueValues.size != 1) {
+            orderedLookup = null
+            return@let
+        }
 
         val foundOwner = transactionRunner.run { tr ->
             var found = false
@@ -130,6 +144,10 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
                     val key = scanRequest.dataModel.key {
                         keyBytes[keyReadIndex++]
                     }
+                    if (orderedUnique) {
+                        orderedLookup = OrderedIndexLookup(key)
+                        return@getKeyByUniqueValue
+                    }
                     if (shouldProcessRecord(tr, tableDirs, key, setAtVersion, scanRequest, keyScanRange, scanIndex.direction, valueDecryptor)) {
                         val createdVersion = tr.readCreationVersion(tableDirs, key.bytes, scanRequest.toVersion)
                         if (createdVersion != null) {
@@ -144,6 +162,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
             found
         }
 
+        if (orderedUnique) return@let
         if (foundOwner || !scanRequest.allowTableScan) return FetchByUniqueKey(firstMatcher.reference)
         uniqueLookupMissed = true
     }
@@ -174,6 +193,8 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
                 keyScanRange = keyScanRange,
                 continuation = continuation,
                 decryptValue = valueDecryptor,
+                onIndexWindow = onIndexWindow,
+                orderedLookup = orderedLookup,
                 processStoreValue = processRecord
             )
         is ScanType.UpdateHistoryScan -> throw IllegalStateException("UpdateHistoryScan is only supported by scanUpdates")

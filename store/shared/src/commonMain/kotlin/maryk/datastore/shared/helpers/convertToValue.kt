@@ -1,5 +1,8 @@
 package maryk.datastore.shared.helpers
 
+import maryk.core.exceptions.StorageException
+import maryk.core.properties.definitions.IsSimpleValueDefinition
+import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.types.TypedValue
@@ -11,7 +14,7 @@ fun <T : Any> ByteArray.convertToValue(
     offset: Int = 0,
     length: Int = this.size - offset
 ): T = convertToValueOrNull(reference, offset, length)
-    ?: throw NullPointerException("Could not decode non-null value for ${reference.completeName}")
+    ?: missingStoredValue(reference)
 
 /** Convert a byte array from [offset] until [length] with [reference] to a nullable value of [T] */
 fun <T : Any> ByteArray.convertToValueOrNull(
@@ -25,16 +28,10 @@ fun <T : Any> ByteArray.convertToValueOrNull(
     }
 
     if (reference is SimpleTypedValueReference<*, *, *>) {
-        val typedValue = readValue(reference.parentReference!!.propertyDefinition, reader) {
+        val storedValue = readValue(reference.parentReference!!.propertyDefinition, reader) {
             length - readIndex + offset
-        } as TypedValue<*, *>
-
-        @Suppress("UNCHECKED_CAST")
-        return if (typedValue.type != reference.type) {
-            null
-        } else {
-            typedValue.value as T?
         }
+        return readStoredSimpleTypeValue(reference, storedValue)
     }
 
     val value = readValue(reference.comparablePropertyDefinition, reader) {
@@ -44,3 +41,33 @@ fun <T : Any> ByteArray.convertToValueOrNull(
     @Suppress("UNCHECKED_CAST")
     return if (value == Unit) null else value as T?
 }
+
+/** Resolve a scalar branch from a stored typed payload or a complex sibling's type marker. */
+fun <T : Any> readStoredSimpleTypeValue(reference: SimpleTypedValueReference<*, *, *>, storedValue: Any?): T? {
+    if (storedValue is TypedValue<*, *> && storedValue.value != Unit) {
+        @Suppress("UNCHECKED_CAST")
+        return if (storedValue.type == reference.type) storedValue.value as T else null
+    }
+    if (storedValue is MultiTypeEnum<*> && storedValue.index != reference.type.index) {
+        val definition = storedValue.definition
+        if (definition != null && definition !is IsSimpleValueDefinition<*, *>) return null
+    }
+    throw StorageException("Invalid stored simple type payload for ${reference.completeName}")
+}
+
+/** Read a stored aggregation value, treating an inactive simple type branch as absent. */
+fun <T : Any> ByteArray.convertToAggregationValue(
+    reference: IsPropertyReference<T, *, *>,
+    offset: Int,
+    length: Int,
+): T? {
+    val value = convertToValueOrNull(reference, offset, length)
+    return if (value == null && reference !is SimpleTypedValueReference<*, *, *>) {
+        missingStoredValue(reference)
+    } else {
+        value
+    }
+}
+
+private fun missingStoredValue(reference: IsPropertyReference<*, *, *>): Nothing =
+    throw NullPointerException("Could not decode non-null value for ${reference.completeName}")

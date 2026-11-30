@@ -7,10 +7,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
 import maryk.core.properties.definitions.string
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Version
 import maryk.core.query.changes.Change
@@ -32,10 +34,13 @@ import maryk.datastore.indexeddb.processors.createHistoricCleanupRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
 import maryk.datastore.indexeddb.processors.createIndexKeyPrefix
 import maryk.datastore.indexeddb.processors.createIndexRowKey
+import maryk.datastore.indexeddb.processors.forEachHistoricIndexRowOfSize
 import maryk.datastore.indexeddb.processors.historicCleanupRowsForKey
 import maryk.datastore.indexeddb.processors.readTrailingInvertedVersion
 import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.test.UniqueModel
+import maryk.datastore.test.assertBoundedHistoricIndexPages
+import maryk.datastore.test.historicBoundedIndexModels
 import maryk.datastore.test.assertSetMemberDeletionInterval
 import maryk.datastore.test.assertPaginatedMultiEntryPlanMatchesPrimary
 import maryk.datastore.test.assertSecondaryIndexMutationAgreement
@@ -44,6 +49,72 @@ import maryk.lib.extensions.compare.matchesRangePart
 import maryk.test.models.AnyValueSetIndexModel
 
 class HistoricIndexIntegrityTest {
+    @Test
+    fun boundedAscendingPagesMatchTheRetainedPrimaryView() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            "historic-bounded-window-${Random.nextInt()}", historicBoundedIndexModels, keepAllVersions = true,
+        )
+        try {
+            assertBoundedHistoricIndexPages(store)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun fixedWidthMarkerGroupsSurviveNativePageSplitsAndMalformedNeighbors() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            "historic-marker-groups-${Random.nextInt()}", historicBoundedIndexModels, keepAllVersions = true,
+        )
+        try {
+            val removed = byteArrayOf(0x20, 0x10)
+            val visible = byteArrayOf(0x20, 0x20)
+            val later = byteArrayOf(0x20, 0x30)
+            val markers = buildList {
+                for (revision in 1uL..340uL) {
+                    val marker = if (revision == 70uL) 0 else 1
+                    add(IndexedDbWriteOperation.Put(
+                        "hi:1", createHistoricVersionedRowKey(removed, revision), byteArrayOf(marker.toByte()),
+                    ))
+                }
+                add(IndexedDbWriteOperation.Put(
+                    "hi:1", createHistoricVersionedRowKey(removed, 69uL) + byteArrayOf(1), byteArrayOf(1),
+                ))
+                add(IndexedDbWriteOperation.Put("hi:1", createHistoricVersionedRowKey(visible, 80uL), byteArrayOf(1)))
+                add(IndexedDbWriteOperation.Put("hi:1", createHistoricVersionedRowKey(visible, 70uL), byteArrayOf(2)))
+                add(IndexedDbWriteOperation.Put("hi:1", createHistoricVersionedRowKey(visible, 69uL), byteArrayOf(1)))
+                for (revision in 1uL..400uL) {
+                    add(IndexedDbWriteOperation.Put("hi:1", createHistoricVersionedRowKey(later, revision), byteArrayOf(1)))
+                }
+            }
+            store.byteStore.writeBatch(markers)
+            val delegate = store.byteStore
+            var rowsRead = 0
+            val counted = object : IndexedDbByteStore by delegate {
+                override suspend fun scan(
+                    storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+                    includeEnd: Boolean, reverse: Boolean, limit: UInt,
+                ): List<Pair<ByteArray, ByteArray>> =
+                    delegate.scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
+                        .also { rowsRead += it.size }
+            }
+            val seen = mutableListOf<Bytes>()
+            counted.forEachHistoricIndexRowOfSize(
+                "hi:1", byteArrayOf(0x20), byteArrayOf(0x21), baseKeySize = visible.size,
+                toVersion = 70uL, firstBatchSize = 1u,
+            ) {
+                seen += Bytes(it)
+                false
+            }
+            assertEquals(listOf(Bytes(visible)), seen)
+            assertTrue(rowsRead < markers.size)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun paginatedMultiEntryPlanMatchesPrimary() = runTest {
         installIndexedDbForTests()

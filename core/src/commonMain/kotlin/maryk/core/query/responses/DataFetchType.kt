@@ -15,6 +15,7 @@ import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.MultiTypeEnumDefinition
 import maryk.core.properties.types.Bytes
 import maryk.core.query.orders.Direction
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.RequestContext
 import maryk.core.values.SimpleObjectValues
@@ -86,6 +87,13 @@ class FetchByIndexScan(
 ): DataFetchType() {
     constructor(index: ByteArray?, direction: Direction, startKey: ByteArray?, stopKey: ByteArray?) :
         this(index, direction, startKey, stopKey, startKeyExclusive = false)
+
+    /** Process-local resolved start for a live window. The public fetch metadata carries seek bounds. */
+    var openingIndexWindow: IndexScanWindow? = null
+        private set
+
+    fun withOpeningIndexWindow(window: IndexScanWindow?): FetchByIndexScan =
+        apply { openingIndexWindow = window }
 
     private val indexBytes = index?.copyOf()
     private val startKeyBytes = startKey?.copyOf()

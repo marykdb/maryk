@@ -27,6 +27,7 @@ import maryk.core.properties.definitions.index.ReferenceToMax
 import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.MapAnyKeyReference
 import maryk.core.properties.references.SetAnyValueReference
@@ -63,8 +64,9 @@ class ScanCursor private constructor(
             schemaFingerprint: ULong,
             key: ByteArray,
             orderKey: ByteArray?,
+            originalWindow: IndexScanWindow?,
         ) = ScanCursor(
-            Bytes(encodeCursor(modelName, queryFingerprint, schemaFingerprint, key, orderKey))
+            Bytes(encodeCursor(modelName, queryFingerprint, schemaFingerprint, key, orderKey, originalWindow))
         )
     }
 }
@@ -77,18 +79,30 @@ class ScanCursor private constructor(
 class ScanContinuation internal constructor(
     val key: Bytes,
     val orderKey: Bytes?,
+    val originalWindow: IndexScanWindow?,
 )
+
+/** An explicit start resolved to an index entry in the opening snapshot. */
+data class IndexScanWindow(val orderKey: Bytes, val includeStart: Boolean)
 
 /** Creates the next-page cursor after a datastore emitted [key]. */
 fun <DM : IsRootDataModel> ScanRequest<DM>.createCursor(
     key: Key<DM>,
     orderKey: ByteArray?,
+): ScanCursor = createCursor(key, orderKey, null)
+
+/** Creates an index cursor that retains the original window for every subsequent page. */
+fun <DM : IsRootDataModel> ScanRequest<DM>.createCursor(
+    key: Key<DM>,
+    orderKey: ByteArray?,
+    originalWindow: IndexScanWindow?,
 ): ScanCursor = ScanCursor.create(
     modelName = dataModel.Meta.name,
     queryFingerprint = queryFingerprint(),
     schemaFingerprint = dataModel.schemaFingerprint(bindIndexOrder = orderKey != null),
     key = key.bytes,
     orderKey = orderKey,
+    originalWindow = originalWindow,
 )
 
 /** Decodes and validates the cursor for use by a datastore implementation. */
@@ -114,6 +128,7 @@ fun ScanRequest<*>.resolveCursor(): ScanContinuation? {
     return ScanContinuation(
         key = Bytes(payload.key),
         orderKey = payload.orderKey?.let(::Bytes),
+        originalWindow = payload.originalWindow,
     )
 }
 
@@ -123,6 +138,7 @@ private data class CursorPayload(
     val schemaFingerprint: ULong,
     val key: ByteArray,
     val orderKey: ByteArray?,
+    val originalWindow: IndexScanWindow?,
 )
 
 private fun ScanRequest<*>.queryFingerprint(): ULong {
@@ -199,8 +215,11 @@ private fun ScanLayoutEncoder.writeIndexLayout(
         is Split -> writeIndexLayout(indexable.reference, traversal)
         is Reversed<*> -> writePropertyLayout(indexable.reference, traversal)
         is ReferenceToMax<*> -> {
-            writePropertyLayout(indexable.reference, traversal)
-            writeExplicitMaximum(indexable.reference.comparablePropertyDefinition)
+            // The comparable definition is unwrapped and can have a different type from the wrapper.
+            val reference: AnyPropertyReference = indexable.reference
+            val definition = reference.comparablePropertyDefinition
+            writeStorageDefinition(definition, traversal)
+            writeExplicitMaximum(definition)
         }
         is GeoHash -> writeIndexLayout(indexable.reference, traversal)
         is SetAnyValueReference<*, *> -> writeStorageDefinition(
@@ -361,18 +380,22 @@ private fun encodeCursor(
     schemaFingerprint: ULong,
     key: ByteArray,
     orderKey: ByteArray?,
+    originalWindow: IndexScanWindow?,
 ): ByteArray {
     val modelBytes = modelName.encodeToByteArray()
     require(modelBytes.size <= UShort.MAX_VALUE.toInt()) { "Scan cursor model name is too long" }
     require(key.size <= UShort.MAX_VALUE.toInt()) { "Scan cursor key is too long" }
     val orderSize = orderKey?.size ?: -1
-    val result = ByteArray(
-        CURSOR_HEADER_SIZE + modelBytes.size + key.size + if (orderSize < 0) 0 else orderSize
-    )
+    val window = originalWindow?.orderKey?.bytes
+    require(window == null || orderSize >= 0 && window.isNotEmpty()) { "Scan cursor has an invalid index window" }
+    val tokenSize = CURSOR_HEADER_SIZE.toLong() + modelBytes.size + key.size + (orderKey?.size ?: 0) +
+        (window?.let { INDEX_WINDOW_HEADER_SIZE.toLong() + it.size } ?: 0L)
+    require(tokenSize <= Int.MAX_VALUE) { "Scan cursor is too long" }
+    val result = ByteArray(tokenSize.toInt())
     var offset = 0
     CURSOR_MAGIC.copyInto(result, offset)
     offset += CURSOR_MAGIC.size
-    result[offset++] = CURSOR_FORMAT_VERSION
+    result[offset++] = if (window == null) CURSOR_FORMAT_VERSION else INDEX_WINDOW_CURSOR_FORMAT_VERSION
     writeUShort(result, offset, modelBytes.size)
     offset += 2
     modelBytes.copyInto(result, offset)
@@ -388,6 +411,12 @@ private fun encodeCursor(
     writeInt(result, offset, orderSize)
     offset += Int.SIZE_BYTES
     orderKey?.copyInto(result, offset)
+    if (window != null) {
+        offset += orderSize
+        result[offset++] = if (originalWindow.includeStart) 1 else 0
+        writeInt(result, offset, window.size)
+        window.copyInto(result, offset + Int.SIZE_BYTES)
+    }
     return result
 }
 
@@ -399,7 +428,9 @@ private fun decodeCursor(bytes: ByteArray): CursorPayload {
     }
     var offset = CURSOR_MAGIC.size
     val version = bytes[offset++]
-    if (version != CURSOR_FORMAT_VERSION) invalid("unsupported format version ${version.toUByte()}")
+    if (version != CURSOR_FORMAT_VERSION && version != INDEX_WINDOW_CURSOR_FORMAT_VERSION) {
+        invalid("unsupported format version ${version.toUByte()}")
+    }
     val modelSize = readUShort(bytes, offset)
     offset += 2
     if (offset > bytes.size - modelSize - ULong.SIZE_BYTES * 2 - 2 - Int.SIZE_BYTES) {
@@ -419,10 +450,24 @@ private fun decodeCursor(bytes: ByteArray): CursorPayload {
     val orderSize = readInt(bytes, offset)
     offset += Int.SIZE_BYTES
     if (orderSize < -1 || orderSize > bytes.size - offset) invalid("invalid ordering payload size")
-    if (orderSize >= 0 && offset + orderSize != bytes.size) invalid("trailing token bytes")
-    if (orderSize == -1 && offset != bytes.size) invalid("trailing token bytes")
     val orderKey = if (orderSize < 0) null else bytes.copyOfRange(offset, offset + orderSize)
-    return CursorPayload(modelName, queryFingerprint, schemaFingerprint, key, orderKey)
+    offset += maxOf(0, orderSize)
+    val originalWindow = if (version == INDEX_WINDOW_CURSOR_FORMAT_VERSION) {
+        if (orderKey == null || offset > bytes.size - INDEX_WINDOW_HEADER_SIZE) invalid("missing index window")
+        val includeStart = when (bytes[offset++].toInt()) {
+            0 -> false
+            1 -> true
+            else -> invalid("invalid index window inclusion flag")
+        }
+        val size = readInt(bytes, offset)
+        offset += Int.SIZE_BYTES
+        if (size <= 0 || size != bytes.size - offset) invalid("invalid index window size")
+        IndexScanWindow(Bytes(bytes.copyOfRange(offset, bytes.size)), includeStart)
+    } else {
+        if (offset != bytes.size) invalid("trailing token bytes")
+        null
+    }
+    return CursorPayload(modelName, queryFingerprint, schemaFingerprint, key, orderKey, originalWindow)
 }
 
 private fun writeUShort(target: ByteArray, offset: Int, value: Int) {
@@ -463,6 +508,8 @@ private fun readULong(source: ByteArray, offset: Int): ULong {
 
 private val CURSOR_MAGIC = byteArrayOf(0x4d, 0x4b, 0x53, 0x43)
 private const val CURSOR_FORMAT_VERSION: Byte = 2
+private const val INDEX_WINDOW_CURSOR_FORMAT_VERSION: Byte = 3
+private const val INDEX_WINDOW_HEADER_SIZE = 1 + Int.SIZE_BYTES
 private const val CURSOR_HEADER_SIZE = 4 + 1 + 2 + ULong.SIZE_BYTES * 2 + 2 + Int.SIZE_BYTES
 // Version 2 includes ordered index components and the unified floating-point codec.
 private const val SCAN_LAYOUT_FINGERPRINT_VERSION: Byte = 2

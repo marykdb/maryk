@@ -32,22 +32,20 @@ interface IsStorableDataModel<DO: Any>: IsTypedDataModel<DO> {
                 MigrationStatus.NeedsMigration(storedDataModel, migrationReasons, null)
             }
         }
-        val checks = when (checkedDataModelNames) {
-            null -> null
-            is MigrationModelChecks -> checkedDataModelNames
-            else -> MigrationModelChecks(checkedDataModelNames)
-        }
-        checks?.add(this.Meta.name)
+        // A direct property compatibility check can reach a recursive model without a traversal.
+        val checks = if (checkedDataModelNames is MigrationModelChecks) checkedDataModelNames
+        else MigrationModelChecks(checkedDataModelNames ?: mutableListOf())
+        checks.add(this.Meta.name)
 
-        val publicationCount = checks?.publicationCount
+        val publicationCount = checks.publicationCount
         val changedLocally = this.checkProperties(storedDataModel, checks) {
             migrationReasons += it
         }
-        if (changedLocally && checks != null) checks.publicationCount++
+        if (changedLocally) checks.publicationCount++
 
         return when {
             migrationReasons.isNotEmpty() -> MigrationStatus.NeedsMigration(storedDataModel, migrationReasons, null)
-            changedLocally || checks?.publicationCount != publicationCount -> MigrationStatus.OnlySafeAdds(storedDataModel)
+            changedLocally || checks.publicationCount != publicationCount -> MigrationStatus.OnlySafeAdds(storedDataModel)
             else -> MigrationStatus.UpToDate
         }
     }

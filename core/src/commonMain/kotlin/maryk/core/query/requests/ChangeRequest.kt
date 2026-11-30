@@ -28,6 +28,7 @@ data class ChangeRequest<DM : IsRootDataModel> internal constructor(
         if (objects.size.toUInt() > MAX_REQUEST_BATCH_SIZE) {
             throw RequestException("Change object count ${objects.size} exceeds maximum $MAX_REQUEST_BATCH_SIZE")
         }
+        validateRequestReferences()
     }
 
     companion object : QueryModel<ChangeRequest<*>, Companion>() {

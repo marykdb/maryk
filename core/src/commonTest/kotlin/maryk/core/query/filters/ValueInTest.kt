@@ -32,6 +32,15 @@ class ValueInTest {
     }
 
     @Test
+    fun wildcardAlternativesRoundTripAsScalarMembers() {
+        val member = (TestMarykModel.ref { list.any() } with 1).reference
+        val filter = ValueIn(member with setOf(1, 2))
+        checkProtoBufConversion(filter, ValueIn, { context })
+        checkJsonConversion(filter, ValueIn, { context })
+        checkYamlConversion(filter, ValueIn, { context })
+    }
+
+    @Test
     fun convertToProtoBufAndBack() {
         checkProtoBufConversion(this.valueIn, ValueIn, { this.context })
     }

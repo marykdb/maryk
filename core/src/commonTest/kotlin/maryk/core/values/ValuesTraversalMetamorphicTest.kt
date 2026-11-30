@@ -10,6 +10,7 @@ import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
+import maryk.core.properties.references.AnyOutPropertyReference
 import maryk.core.properties.types.invoke
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt32
@@ -21,6 +22,9 @@ import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.SubObjectChangeException
 import maryk.core.query.changes.change
+import maryk.core.query.filters.Equals
+import maryk.core.query.filters.Exists
+import maryk.core.query.filters.IsFilter
 import maryk.core.query.pairs.with
 import maryk.test.models.ComplexModel
 import maryk.test.models.EmbeddedMarykModel
@@ -31,6 +35,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 private object TraversalItem : DataModel<TraversalItem>() {
     val label by string(1u, required = false)
@@ -128,6 +133,116 @@ class ValuesTraversalMetamorphicTest {
             assertEquals(setOf("kept"), value { tags })
             assertEquals(mapOf(1u to "old"), value { allocated })
         }
+    }
+
+    @Test
+    fun mapWildcardFilterStopsAfterFirstMatchingChild() {
+        val children = linkedMapOf(1u to item("first"), 2u to item("later"))
+        var inspected = 0
+        val counted = object : Map<UInt, Values<TraversalItem>> by children {
+            override val values = object : AbstractCollection<Values<TraversalItem>>() {
+                override val size get() = children.size
+
+                override fun iterator() = object : Iterator<Values<TraversalItem>> {
+                    private val childrenIterator = children.values.iterator()
+                    override fun hasNext() = childrenIterator.hasNext()
+                    override fun next() = childrenIterator.next().also { inspected++ }
+                }
+            }
+        }
+        val record = TraversalRecord.create(setDefaults = false) {}
+            .copyWithValue(TraversalRecord.entries.index, counted)
+        val label = TraversalItem.ref(TraversalRecord.ref { entries.anyValue() }) { label }
+
+        assertTrue(record.matches(Equals(label with "first")))
+        assertEquals(1, inspected)
+    }
+
+    @Test
+    fun wildcardNamedListPresenceMatchesConcreteChildren() {
+        val absent = TraversalItem.create(setDefaults = false) {}
+        val empty = TraversalItem.create(setDefaults = false) { numbers with emptyList() }
+
+        for ((items, expected) in listOf(
+            emptyList<Values<TraversalItem>>() to false,
+            listOf(absent) to false,
+            listOf(absent, empty) to true,
+        )) {
+            assertWildcardMatchesConcrete(items, expected) { parent ->
+                Exists(TraversalItem.ref(parent) { numbers })
+            }
+        }
+    }
+
+    @Test
+    fun wildcardNamedListComparisonUsesOneCompleteChild() {
+        val empty = TraversalItem.create(setDefaults = false) { numbers with emptyList() }
+        val one = TraversalItem.create(setDefaults = false) { numbers with listOf(1) }
+        val two = TraversalItem.create(setDefaults = false) { numbers with listOf(2) }
+        val both = TraversalItem.create(setDefaults = false) { numbers with listOf(1, 2) }
+
+        for ((items, expected) in listOf(listOf(one, two) to false, listOf(one, both) to true)) {
+            assertWildcardMatchesConcrete(items, expected) { parent ->
+                Equals(TraversalItem.ref(parent) { numbers } with listOf(1, 2))
+            }
+        }
+        assertWildcardMatchesConcrete(listOf(empty), true) { parent ->
+            Equals(TraversalItem.ref(parent) { numbers } with emptyList())
+        }
+        val record = recordWithItems(listOf(one, two))
+        assertEquals(listOf(1, 2), record[TraversalItem.ref(TraversalRecord.ref { boxes.any() }) { numbers }])
+    }
+
+    @Test
+    fun wildcardExplicitMembersAndNamedSetAndMapKeepTheirContracts() {
+        val empty = TraversalItem.create(setDefaults = false) {
+            numbers with emptyList()
+            tags with emptySet()
+            allocated with emptyMap()
+        }
+        val full = item("full")
+
+        assertWildcardMatchesConcrete(listOf(empty), false) { parent ->
+            Exists(TraversalItem.ref(parent) { numbers.any() })
+        }
+        assertWildcardMatchesConcrete(listOf(empty, full), true) { parent ->
+            Equals(TraversalItem.ref(parent) { numbers.any() } with 2)
+        }
+        assertWildcardMatchesConcrete(listOf(empty), true) { parent ->
+            Exists(TraversalItem.ref(parent) { tags })
+        }
+        assertWildcardMatchesConcrete(listOf(empty), true) { parent ->
+            Equals(TraversalItem.ref(parent) { allocated } with emptyMap())
+        }
+        assertWildcardMatchesConcrete(listOf(empty, full), true) { parent ->
+            Equals(TraversalItem.ref(parent) { tags } with setOf("kept"))
+        }
+        assertWildcardMatchesConcrete(listOf(empty, full), false) { parent ->
+            Equals(TraversalItem.ref(parent) { allocated } with mapOf(1u to "missing"))
+        }
+    }
+
+    private fun assertWildcardMatchesConcrete(
+        items: List<Values<TraversalItem>>,
+        expected: Boolean,
+        filter: (AnyOutPropertyReference) -> IsFilter,
+    ) {
+        val record = recordWithItems(items)
+        val mapKeys = items.indices.map { it.toUInt() + 1u }
+        val mapMatches = mapKeys.any { key -> record.matches(filter(TraversalRecord.ref { entries at key })) }
+        val listMatches = items.indices.any { index -> record.matches(filter(TraversalRecord.ref { boxes at index.toUInt() })) }
+        val mapWildcard = filter(TraversalRecord.ref { entries.anyValue() })
+        val listWildcard = filter(TraversalRecord.ref { boxes.any() })
+
+        assertEquals(expected, mapMatches, "Concrete map slots for $mapWildcard")
+        assertEquals(expected, listMatches, "Concrete list slots for $listWildcard")
+        assertEquals(mapMatches, record.matches(mapWildcard), "Wildcard $mapWildcard")
+        assertEquals(listMatches, record.matches(listWildcard), "Wildcard $listWildcard")
+    }
+
+    private fun recordWithItems(items: List<Values<TraversalItem>>) = TraversalRecord.create(setDefaults = false) {
+        entries with items.mapIndexed { index, item -> index.toUInt() + 1u to item }.toMap()
+        boxes with items
     }
 
     @Test

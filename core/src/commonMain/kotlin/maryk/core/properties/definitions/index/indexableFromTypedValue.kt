@@ -16,6 +16,7 @@ internal fun TypedValue<IndexKeyPartType<*>, *>.toIndexable(): IsIndexable = whe
         IndexKeyPartType.NormalizeV2 -> Normalize.Model.invoke(typedValue as ObjectValues<Normalize, Normalize.Model>)
         IndexKeyPartType.Split -> Split.Model.invoke(typedValue as ObjectValues<Split, Split.Model>)
         IndexKeyPartType.AnyOf -> AnyOf.Model.invoke(typedValue as ObjectValues<AnyOf, AnyOf.Model>)
+        IndexKeyPartType.Reversed -> Reversed.Model.invoke(typedValue as ObjectValues<Reversed<out Any>, Reversed.Model>)
         IndexKeyPartType.ReferenceToMax -> ReferenceToMax.Model.invoke(
             typedValue as ObjectValues<ReferenceToMax<out Any>, ReferenceToMax.Model>
         )

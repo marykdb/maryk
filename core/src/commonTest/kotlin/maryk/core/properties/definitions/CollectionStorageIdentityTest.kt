@@ -42,14 +42,28 @@ class CollectionStorageIdentityTest {
     @Test
     fun stringIdentityPreflightPreservesUnicodeAndRejectsMalformedKeysBeforeWriting() {
         val definition = MapDefinition(keyDefinition = StringDefinition(), valueDefinition = StringDefinition())
-        val valid = mapOf("ascii" to "one", "é" to "two", "e\u0301" to "three", "😀" to "four", "\u0000" to "five")
+        val valid = mapOf(
+            "ascii" to "one", "é" to "two", "e\u0301" to "three", "😀" to "four", "\u0000" to "five",
+            "?" to "six", "\uFFFD" to "seven",
+        )
         var written = 0
-        writeMapToStorage<IsPropertyDefinition<*>, String, String>(0, null, { _, _, _, _ -> written++ }, definition, valid)
+        val qualifiers = mutableSetOf<List<Byte>>()
+        writeMapToStorage<IsPropertyDefinition<*>, String, String>(0, null, { _, qualifier, _, _ ->
+            written++
+            qualifiers.add(qualifier.toList())
+        }, definition, valid)
         assertEquals(valid.size + 1, written)
-        for (key in listOf("\uD800", "\uDC00", "a\uD800b")) {
+        assertEquals(written, qualifiers.size)
+
+        // Construct lone code units at runtime so source compilation cannot replace them.
+        val high = charArrayOf(0xD800.toChar()).concatToString()
+        val low = charArrayOf(0xDC00.toChar()).concatToString()
+        for (key in listOf(high, low, "a${high}b")) {
             written = 0
+            val entries = mapOf("?" to "question", "\uFFFD" to "replacement", key to "invalid")
+            assertEquals(3, entries.size)
             assertFailsWith<IllegalArgumentException> {
-                writeMapToStorage<IsPropertyDefinition<*>, String, String>(0, null, { _, _, _, _ -> written++ }, definition, mapOf("first" to "value", key to "invalid"))
+                writeMapToStorage<IsPropertyDefinition<*>, String, String>(0, null, { _, _, _, _ -> written++ }, definition, entries)
             }
             assertEquals(0, written)
         }

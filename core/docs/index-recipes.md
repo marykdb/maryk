@@ -37,6 +37,11 @@ Those map naturally onto:
 - `ReferenceToMax`
 - `Multiple`
 
+Each predicate on a collection wildcard can match a different member. Use a
+single `Range` when both bounds must match the same member. The planner can use
+the first applicable wildcard predicate to select index candidates and checks
+the complete filter against each candidate record.
+
 ### Search index queries
 
 Named search indexes are queried explicitly through search filters.

@@ -15,6 +15,7 @@ import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.IncMapKeyAdditions
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
+import maryk.core.values.MutableValueItems
 import maryk.json.JsonReader
 import maryk.json.JsonWriter
 import maryk.test.models.CompleteMarykModel
@@ -111,6 +112,39 @@ class SelectionIntegrityTest {
         assertEquals(mapOf("a" to firstOnly, "b" to secondOnly), projected.get { records })
         assertEquals(SelectionIntegrityCase.A(firstOnly), projected.get { typed })
         assertEquals(3, source.get { records }!!.size)
+    }
+
+    @Test
+    fun projectionsCombineDuplicateIndexesAndOwnTheirValueItems() {
+        val leaf = SelectionIntegrityLeaf.create {
+            first with "first"
+            second with "second"
+        }
+        val source = SelectionIntegrityModel.create {
+            records with mapOf("a" to leaf, "b" to leaf)
+            details with leaf
+            typed with SelectionIntegrityCase.A(leaf)
+        }
+        val branches = SelectionIntegrityModel.graph {
+            listOf(records.graph("a") { listOf(first) }, records,
+                graph(details) { listOf(first) }, details,
+                typed.withTypeGraph(SelectionIntegrityCase.A) { listOf(first) },
+                typed.withTypeGraph(SelectionIntegrityCase.A) { listOf(second) })
+        }
+        val unsorted = object : IsPropRefGraph<SelectionIntegrityModel> {
+            override val properties = branches.properties.reversed()
+        }
+        for (selection in listOf(branches, unsorted)) {
+            val projection = source.filterWithSelect(selection)
+            assertEquals(source, projection)
+            (projection.values as MutableValueItems).remove(SelectionIntegrityModel.records.index)
+            assertNull(projection.get { records })
+            assertEquals(mapOf("a" to leaf, "b" to leaf), source.get { records })
+        }
+        val sparse = SelectionIntegrityModel.create { details with leaf }
+        assertEquals(sparse, sparse.filterWithSelect(branches))
+        val emptySelection = SelectionIntegrityModel.graph { emptyList() }
+        assertEquals(0, source.filterWithSelect(emptySelection).values.size)
     }
 
     @Test

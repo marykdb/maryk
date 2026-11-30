@@ -13,6 +13,7 @@ import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.GeoPoint
+import maryk.core.properties.types.GeoPolygonGeometry
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
@@ -25,12 +26,18 @@ data class GeoWithinPolygon(
 ) : IsFilter {
     override val filterType = FilterType.GeoWithinPolygon
 
+    internal val geometry: GeoPolygonGeometry
+        get() = (vertices as? OwnedPolygonVertices)?.geometry ?: GeoPolygonGeometry(vertices)
+
+    internal fun copyWithOwnedVertices(): GeoWithinPolygon =
+        if (vertices is OwnedPolygonVertices) this else copy(vertices = OwnedPolygonVertices(vertices))
+
     init {
         require(vertices.size >= 3) { "A polygon needs at least three vertices" }
     }
 
     constructor(reference: IsPropertyReference<GeoPoint, *, *>, vararg vertices: GeoPoint) :
-        this(reference, vertices.toList())
+        this(reference, OwnedPolygonVertices(vertices.asList()))
 
     override fun singleReference(predicate: (IsPropertyReference<*, *, *>) -> Boolean) =
         reference.takeIf { it.unwrap().asReversed().any(predicate) }
@@ -58,6 +65,14 @@ data class GeoWithinPolygon(
             vertices = values<List<GeoPoint>>(2u),
         )
     }
+}
+
+private class OwnedPolygonVertices(source: List<GeoPoint>) : AbstractList<GeoPoint>(), RandomAccess {
+    private val points = source.toList()
+    val geometry by lazy(LazyThreadSafetyMode.PUBLICATION) { GeoPolygonGeometry(points) }
+
+    override val size get() = points.size
+    override fun get(index: Int) = points[index]
 }
 
 /** Transport representation of one [GeoWithinPolygon] vertex. */

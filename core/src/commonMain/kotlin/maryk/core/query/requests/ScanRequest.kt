@@ -53,6 +53,9 @@ fun <DM : IsRootDataModel> DM.scan(
         cursor = cursor,
     )
 
+/** The resolved index window can be absent even when the request has an explicit start key. */
+class FrozenIndexStart internal constructor(val window: IndexScanWindow?)
+
 /**
  * A Request to scan DataObjects by key from [startKey] until [limit]
  * for specific [dataModel] and only return [select]
@@ -75,6 +78,14 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
     override val allowTableScan: Boolean = false,
     override val cursor: ScanCursor? = null,
 ) : IsScanRequest<DM, ValuesResponse<DM>>, IsTransportableRequest<ValuesResponse<DM>> {
+    /** Process-local start resolved when a live secondary window opens. */
+    var frozenIndexStart: FrozenIndexStart? = null
+        private set
+
+    /** Preserve the opening index tuple, including when the requested start had no index entry. */
+    fun withFrozenIndexStart(window: IndexScanWindow?): ScanRequest<DM> =
+        copy().also { it.frozenIndexStart = FrozenIndexStart(window) }
+
     override val requestType = Scan
     override val responseModel = ValuesResponse
 

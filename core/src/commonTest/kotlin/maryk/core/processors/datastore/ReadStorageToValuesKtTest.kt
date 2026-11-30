@@ -2,9 +2,17 @@ package maryk.core.processors.datastore
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
+import maryk.core.exceptions.DefNotFoundException
 import maryk.core.exceptions.StorageException
+import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
+import maryk.core.models.RootDataModel
 import maryk.core.models.emptyValues
+import maryk.core.properties.definitions.string
+import maryk.core.properties.references.ReferenceType.VALUE
 import maryk.core.properties.types.invoke
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.pairs.with
 import maryk.test.models.ComplexModel
 import maryk.test.models.SimpleMarykTypeEnum.S1
 import maryk.test.models.TestMarykModel
@@ -13,7 +21,56 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
+private class ReservationReadModel(reservations: List<UInt>) :
+    RootDataModel<ReservationReadModel>(reservedIndices = reservations) {
+    val retained by string(1u)
+}
+
 class ReadStorageToValuesKtTest {
+    @Test
+    fun activeStorageRowsDoNotTraverseReservedIndices() {
+        var inspected = 0
+        val reservations = object : AbstractList<UInt>() {
+            override val size = 1_000
+
+            override fun get(index: Int): UInt {
+                require(index in indices)
+                inspected++
+                return 100u + index.toUInt()
+            }
+        }
+        val model = ReservationReadModel(reservations)
+        model.checkModel()
+        val reference = model.retained.ref()
+        val active = reference.toStorageByteArray()
+        val expected = model.create { retained with "stored" }
+
+        fun qualifiers(vararg qualifiers: ByteArray): (((Int) -> Byte, Int) -> Unit) -> Boolean {
+            var index = 0
+            return { handle ->
+                val qualifier = qualifiers.getOrNull(index++)
+                qualifier?.let { bytes -> handle({ offset -> bytes[offset] }, bytes.size) }
+                qualifier != null
+            }
+        }
+
+        inspected = 0
+        assertEquals(expected, model.readStorageToValues(qualifiers(active), null) { _, _ -> "stored" })
+        assertEquals(listOf(VersionedChanges(2uL, listOf(Change(reference with "stored")))),
+            model.readStorageToChanges(qualifiers(active), null, null) { _, _, read -> read(2uL, "stored") })
+        assertEquals(0, inspected)
+
+        fun qualifier(index: UInt) = buildList { index.writeVarIntWithExtraInfo(VALUE.value, ::add) }.toByteArray()
+
+        assertEquals(expected, model.readStorageToValues(qualifiers(active, qualifier(1099u)), null) { _, ref ->
+            assertEquals(reference, ref)
+            "stored"
+        })
+        assertFailsWith<DefNotFoundException> {
+            model.readStorageToValues(qualifiers(qualifier(1_100u)), null) { _, _ -> error("Unknown payload read") }
+        }
+    }
+
     @Test
     fun incompleteCollectionsFailFullReads() {
         for (header in listOf("4b", "54", "7a")) {

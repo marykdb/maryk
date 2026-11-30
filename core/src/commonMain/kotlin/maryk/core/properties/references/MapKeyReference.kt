@@ -5,6 +5,7 @@ import maryk.core.processors.datastore.matchers.ReferencedQualifierMatcher
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.definitions.alternateCollectionLookupKey
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.protobuf.calculateKeyAndContentLength
@@ -20,6 +21,7 @@ class MapKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal constru
     ),
     CanContainMapItemReference<K, IsPropertyDefinition<K>, Map<K, V>>,
     IsPropertyReferenceWithParent<K, IsPropertyDefinition<K>, CanContainMapItemReference<*, *, *>, Map<K, V>> {
+    private val alternateKey by lazy { mapDefinition.keyDefinition.alternateCollectionLookupKey(key) }
     override val completeName by lazy {
         this.parentReference?.let {
             "${it.completeName}.#${mapDefinition.keyDefinition.asString(key).escapeReferenceSegment(allowEmpty = true)}"
@@ -29,9 +31,7 @@ class MapKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal constru
     override fun resolveFromAny(value: Any): Any {
         @Suppress("UNCHECKED_CAST")
         val map = (value as? Map<K, V>) ?: throw UnexpectedValueException("Expected Map to get value by reference")
-        if (map.containsKey(this.key)) {
-            return this.key
-        } else throw UnexpectedValueException("Expected Map to contain key to get by reference")
+        return resolve(map) ?: throw UnexpectedValueException("Expected Map to contain key to get by reference")
     }
 
     override fun calculateTransportByteLength(cacher: WriteCacheWriter): Int {
@@ -60,5 +60,6 @@ class MapKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal constru
     override fun toQualifierMatcher(childMatcher: ReferencedQualifierMatcher?) =
         entryReference().toQualifierMatcher(childMatcher)
 
-    override fun resolve(values: Map<K, V>): K? = key.takeIf(values::containsKey)
+    override fun resolve(values: Map<K, V>): K? =
+        key.takeIf(values::containsKey) ?: alternateKey?.takeIf(values::containsKey)
 }

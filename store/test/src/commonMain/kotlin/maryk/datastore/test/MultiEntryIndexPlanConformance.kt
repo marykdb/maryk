@@ -2,12 +2,13 @@ package maryk.datastore.test
 
 import maryk.core.models.graph
 import maryk.core.models.key
+import maryk.core.query.ValueRange
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.GreaterThan
-import maryk.core.query.filters.LessThan
+import maryk.core.query.filters.Range
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
@@ -52,10 +53,10 @@ suspend fun assertPaginatedMultiEntryPlanMatchesPrimary(store: IsDataStore) {
 
     suspend fun checkAt(version: ULong?) {
         val primary = store.execute(model.get(*keys.toTypedArray(), toVersion = version)).values
-        val lower = GreaterThan(index with "plan-b")
+        val lower = index with "plan-b"
         for (bounded in listOf(false, true)) {
-            val where = if (bounded) And(lower, LessThan(index with "plan-z"), residual)
-                else And(lower, residual)
+            val where = if (bounded) And(Range(lower.reference with ValueRange("plan-b", "plan-z", false, false)), residual)
+                else And(GreaterThan(lower), residual)
             for (descending in listOf(false, true)) {
                 val order = if (descending) index.descending() else index.ascending()
                 val positioned = primary.filter { it.values { name } == "plan-keep" }.mapNotNull { row ->

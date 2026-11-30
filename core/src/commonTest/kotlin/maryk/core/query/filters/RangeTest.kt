@@ -30,6 +30,15 @@ class RangeTest {
     )
 
     @Test
+    fun wildcardRangeRoundTripsWithScalarBoundaries() {
+        val member = (TestMarykModel.ref { list.any() } with 3).reference
+        val filter = Range(member with 3..5)
+        checkProtoBufConversion(filter, Range, { context })
+        checkJsonConversion(filter, Range, { context })
+        checkYamlConversion(filter, Range, { context })
+    }
+
+    @Test
     fun convertToProtoBufAndBack() {
         checkProtoBufConversion(this.range, Range, { this.context })
     }

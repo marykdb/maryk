@@ -10,6 +10,7 @@ import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.GeoPoint
+import maryk.core.properties.types.atWirePrecision
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
@@ -21,6 +22,7 @@ data class GeoWithinRadius(
     val radiusMeters: Double,
 ) : IsFilter {
     override val filterType = FilterType.GeoWithinRadius
+    internal val centerAtWirePrecision = center.atWirePrecision()
 
     init {
         require(radiusMeters.isFinite() && radiusMeters >= 0.0) {

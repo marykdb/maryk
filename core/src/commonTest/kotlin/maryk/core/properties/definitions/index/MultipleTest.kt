@@ -186,6 +186,17 @@ class MultipleTest {
     }
 
     @Test
+    fun mixedStringFramesRoundTripAsCompoundIndexMetadata() {
+        val model = NestedAnyOfModel
+        val index = Multiple(model.prefix.ref(), AnyOf(model.first.ref(), Reversed(model.second.ref())))
+        fun context() = DefinitionsConversionContext(propertyDefinitions = model)
+
+        checkProtoBufConversion(index, Multiple.Model, context = ::context)
+        checkJsonConversion(index, Multiple.Model, context = ::context)
+        checkYamlConversion(index, Multiple.Model, context = ::context)
+    }
+
+    @Test
     fun convertDefinitionToYAMLAndBack() {
         expect(
             """

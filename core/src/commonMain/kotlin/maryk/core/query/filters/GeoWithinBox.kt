@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.GeoPoint
+import maryk.core.properties.types.atWirePrecision
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 
@@ -19,6 +20,8 @@ data class GeoWithinBox(
     val northEast: GeoPoint,
 ) : IsFilter {
     override val filterType = FilterType.GeoWithinBox
+    internal val southWestAtWirePrecision = southWest.atWirePrecision()
+    internal val northEastAtWirePrecision = northEast.atWirePrecision()
 
     init {
         require(southWest.latitude <= northEast.latitude) {

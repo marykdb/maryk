@@ -23,6 +23,14 @@ class PrefixTest {
     )
 
     @Test
+    fun wildcardPrefixRoundTripsAsScalarMember() {
+        val filter = Prefix(TestMarykModel.ref { listOfString.any() } with "te")
+        checkProtoBufConversion(filter, Prefix, { context })
+        checkJsonConversion(filter, Prefix, { context })
+        checkYamlConversion(filter, Prefix, { context })
+    }
+
+    @Test
     fun convertToProtoBufAndBack() {
         checkProtoBufConversion(this.prefix, Prefix, { this.context })
     }

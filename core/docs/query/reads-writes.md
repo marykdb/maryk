@@ -2,6 +2,11 @@
 
 Use the [query overview](../query.md) to choose a request and a write boundary.
 
+Build filters, projections, orders, aggregations, and changes from the fields of
+the request model. Field numbers are local to each model. For example, filtering
+books by a shelf description requires following a declared reference from the
+book to the shelf. The same rule applies to changes sent through `processUpdate`: each named field must belong to the model reached at that point in its path.
+
 ## Add
 
 With [`AddRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/AddRequest.kt), objects can be
@@ -221,7 +226,15 @@ these scans after reordering index declarations as well. When several indexes
 satisfy a query, their declaration order can determine which index supplies the
 page boundary.
 For multi-entry indexes, cursor paging emits each record once through its first
-eligible entry in the requested direction.
+eligible entry in the requested direction. A scan that starts from an explicit
+`startKey` keeps that original index boundary and its inclusivity in each new
+cursor. Later pages select the record's first eligible entry within that original
+window before applying the last emitted entry as the page boundary. Restart
+in-progress multi-entry scans that began with `startKey` on an older version,
+since their cursor does not carry the original window.
+With a stable snapshot, paging reconstructs the same ordered result as a single
+scan. Use a fixed `toVersion` on historical stores when writes may occur between
+pages.
 Live scans retain this rule as records change: a row whose first eligible entry
 falls before the cursor stays excluded even if it has another entry after it.
 The cursor record itself remains excluded if its index values later move.

@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
+import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.IsSerializablePropertyDefinition
 import maryk.core.properties.definitions.contextual.ContextualPropertyValueDefinition
@@ -16,7 +17,9 @@ import maryk.core.properties.definitions.wrapper.ContextualDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.references.ListAnyItemReference
 import maryk.core.properties.references.MapAnyKeyReference
 import maryk.core.properties.references.MapAnyValueReference
 import maryk.core.properties.references.SetAnyValueReference
@@ -45,15 +48,8 @@ data class ReferenceValuePair<T : Any> internal constructor(
             definition = ContextualPropertyValueDefinition(
                 contextualResolver = { context: RequestContext? ->
                     context?.reference?.let {
-                        // Wildcard filters compare each member with the operand.
-                        val definition = when (it) {
-                            is MapAnyKeyReference<*, *, *> -> it.mapDefinition.keyDefinition
-                            is MapAnyValueReference<*, *, *> -> it.mapDefinition.valueDefinition
-                            is SetAnyValueReference<*, *> -> it.setDefinition.valueDefinition
-                            else -> it.comparablePropertyDefinition
-                        }
                         @Suppress("UNCHECKED_CAST")
-                        definition as IsSerializablePropertyDefinition<Any, IsPropertyContext>
+                        it.operandDefinition() as IsSerializablePropertyDefinition<Any, IsPropertyContext>
                     } ?: throw ContextNotFoundException()
                 }
             ),
@@ -64,6 +60,15 @@ data class ReferenceValuePair<T : Any> internal constructor(
             value = values(2u)
         )
     }
+}
+
+/** Only a terminal wildcard compares a single member of the collection. */
+internal fun AnyPropertyReference.operandDefinition(): IsPropertyDefinition<*> = when (this) {
+    is ListAnyItemReference<*, *> -> propertyDefinition.valueDefinition
+    is MapAnyKeyReference<*, *, *> -> mapDefinition.keyDefinition
+    is MapAnyValueReference<*, *, *> -> mapDefinition.valueDefinition
+    is SetAnyValueReference<*, *> -> setDefinition.valueDefinition
+    else -> comparablePropertyDefinition
 }
 
 /** Convenience infix method to create Reference [value] pairs */

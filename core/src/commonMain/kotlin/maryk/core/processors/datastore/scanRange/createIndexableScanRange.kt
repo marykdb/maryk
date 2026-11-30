@@ -7,8 +7,8 @@ import maryk.core.processors.datastore.matchers.IndexPartialToBeSmaller
 import maryk.core.processors.datastore.matchers.IndexPartialToMatch
 import maryk.core.processors.datastore.matchers.IndexPartialToRegexMatch
 import maryk.core.processors.datastore.matchers.IsIndexPartialToMatch
-import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.processors.datastore.matchers.convertFilterToIndexPartsToMatch
+import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.query.filters.And
 import maryk.core.query.filters.IsFilter
@@ -83,6 +83,9 @@ private fun createScanRangeFromParts(
     val toRemove = mutableListOf<IsIndexPartialToMatch>()
 
     for (keyPart in listOfParts) {
+        // Residual matchers contribute no bytes to the contiguous seek prefix.
+        if (keyPart is IndexPartialToRegexMatch || keyPart is IndexPartialSizeToMatch) continue
+
         if (keyPart.indexableIndex in anchoredIndexParts) {
             if (isAnyOf && keyPart is IndexPartialToMatch) {
                 valueMatches += IndexValueMatch(keyPart.toMatch, keyPart.partialMatch)
@@ -190,12 +193,7 @@ private fun createScanRangeFromParts(
                     }
                 }
             }
-            is IndexPartialToRegexMatch -> {
-                // Cannot create a scan range with a Regular Expression so ignore
-            }
-            is IndexPartialSizeToMatch -> {
-                // Partial sizes are not used for scan range creation
-            }
+            is IndexPartialToRegexMatch, is IndexPartialSizeToMatch -> Unit
         }
     }
 

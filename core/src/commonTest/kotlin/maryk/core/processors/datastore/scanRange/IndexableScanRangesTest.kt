@@ -4,7 +4,9 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
 import maryk.core.extensions.bytes.MAX_BYTE
 import maryk.core.models.key
+import maryk.core.processors.datastore.matchers.IndexPartialToBeOneOf
 import maryk.core.processors.datastore.matchers.IndexPartialToMatch
+import maryk.core.processors.datastore.matchers.IndexPartialToRegexMatch
 import maryk.core.properties.definitions.index.indexComponents
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.Multiple
@@ -29,12 +31,58 @@ import maryk.test.models.CompleteMarykModel.time
 import maryk.test.models.MarykEnumEmbedded.E1
 import maryk.test.models.SimpleMarykTypeEnum.S1
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.expect
 
 class IndexableScanRangesTest {
+    @Test
+    fun regexLeavesFollowingCompoundPartsResidual() {
+        val composite = Multiple(string.ref(), number.ref())
+        val regex = RegEx(string.ref() with Regex("J.*"))
+        val expectedRange = composite.createScanRange(null, keyScanRange).ranges.single()
+        val acceptedRow = composite.toStorageByteArrayForIndex(matchDO, matchKey.bytes)!!
+        val rejectedRow = composite.toStorageByteArrayForIndex(earlierDO, earlierKey.bytes)!!
+        val acceptedSize = composite.indexComponents(matchDO).sumOf { it.size }
+        val rejectedSize = composite.indexComponents(earlierDO).sumOf { it.size }
+
+        for ((predicate, residual) in listOf(
+            Equals(number.ref() with 5u) to IndexPartialToMatch::class,
+            ValueIn(number.ref() with setOf(2u, 5u)) to IndexPartialToBeOneOf::class,
+        )) {
+            val plan = composite.createScanRange(And(regex, predicate), keyScanRange)
+            val range = plan.ranges.single()
+            assertContentEquals(expectedRange.start, range.start)
+            assertContentEquals(expectedRange.end, range.end)
+            val partials = plan.partialMatches.orEmpty()
+            assertTrue(partials.any { it is IndexPartialToRegexMatch && it.indexableIndex == 0 })
+            assertTrue(partials.any { residual.isInstance(it) && it.indexableIndex == 1 })
+            assertTrue(plan.matchesPartials(acceptedRow, length = acceptedSize))
+            assertFalse(plan.matchesPartials(rejectedRow, length = rejectedSize))
+        }
+    }
+
+    @Test
+    fun regexKeepsBoundsFromTheSameCompoundPart() {
+        val composite = Multiple(string.ref(), number.ref())
+        val regex = RegEx(string.ref() with Regex("J.*"))
+        val second = Equals(number.ref() with 5u)
+
+        for (bound in listOf(Equals(string.ref() with "Jannes"), GreaterThan(string.ref() with "Ja"))) {
+            val expected = composite.createScanRange(And(bound, second), keyScanRange).ranges.single()
+            val plan = composite.createScanRange(And(regex, bound, second), keyScanRange)
+            val range = plan.ranges.single()
+            assertTrue(expected.start.isNotEmpty())
+            assertContentEquals(expected.start, range.start)
+            assertContentEquals(expected.end, range.end)
+            assertEquals(expected.startInclusive, range.startInclusive)
+            assertEquals(expected.endInclusive, range.endInclusive)
+            assertTrue(plan.partialMatches.orEmpty().any { it is IndexPartialToRegexMatch && it.indexableIndex == 0 })
+        }
+    }
+
     @Test
     fun repeatedPredicatesAnchorEachIndexPartOnlyOnce() {
         val reference = number.ref()

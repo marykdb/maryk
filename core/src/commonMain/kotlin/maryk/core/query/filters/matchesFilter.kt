@@ -1,12 +1,18 @@
 package maryk.core.query.filters
 
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.LocalTime
+import maryk.core.properties.definitions.DateTimeDefinition
 import maryk.core.properties.definitions.IsCollectionDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.TimeDefinition
+import maryk.core.properties.definitions.atPrecision
 import maryk.core.properties.references.MapKeyReference
 import maryk.core.properties.references.SetItemReference
+import maryk.core.properties.references.TypeReference
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.references.MapAnyKeyReference
@@ -14,10 +20,11 @@ import maryk.core.properties.references.MapAnyValueReference
 import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.query.ValueRange
+import maryk.core.query.pairs.operandDefinition
 import maryk.core.properties.types.GeoPoint
+import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.distanceTo
 import maryk.core.properties.types.isWithinBox
-import maryk.core.properties.types.isWithinPolygon
 
 /**
  * Test if values should be filtered based on given [filter]
@@ -55,9 +62,14 @@ fun matchesFilterWithPresence(
     checkFilterNesting(filter)
     // A map key lives in the qualifier. Its entry's presence determines whether the key is available.
     return matchesFilterInternal(filter, { reference, test ->
-        if (reference is MapKeyReference<*, *, *>) {
-            test(reference.key.takeIf { presenceMatcher(reference.entryReference()) })
-        } else valueMatcher(reference, test)
+        when (reference) {
+            is MapKeyReference<*, *, *> -> test(reference.key.takeIf { presenceMatcher(reference.entryReference()) })
+            // Stored scalar cases can arrive with their payload. A discriminator compares only the case.
+            is TypeReference<*, *, *> -> valueMatcher(reference) { value ->
+                test(if (value is TypedValue<*, *>) reference.resolveFromAny(value) else value)
+            }
+            else -> valueMatcher(reference, test)
+        }
     }, presenceMatcher, normalizer, searchMatcher, searchPrefixMatcher, searchRegexMatcher)
 }
 
@@ -120,54 +132,14 @@ private fun matchesFilterInternal(
             }
             return true
         }
-        FilterType.LessThan -> {
-            val lessThan = filter as LessThan
-            for ((propRef, value) in lessThan.referenceValuePairs) {
-                @Suppress("UNCHECKED_CAST")
-                if (!valueMatcher(propRef) {
-                        val normalizedActual = normalizer(propRef, it)
-                        val normalizedValue = normalizer(propRef, value)
-                        normalizedActual != null && (normalizedValue as Comparable<Any>) > normalizedActual
-                    }) return false
-            }
-            return true
-        }
-        FilterType.LessThanEquals -> {
-            val lessThanEquals = filter as LessThanEquals
-            for ((propRef, value) in lessThanEquals.referenceValuePairs) {
-                @Suppress("UNCHECKED_CAST")
-                if (!valueMatcher(propRef) {
-                        val normalizedActual = normalizer(propRef, it)
-                        val normalizedValue = normalizer(propRef, value)
-                        normalizedActual != null && (normalizedValue as Comparable<Any>) >= normalizedActual
-                    }) return false
-            }
-            return true
-        }
-        FilterType.GreaterThan -> {
-            val greaterThan = filter as GreaterThan
-            for ((propRef, value) in greaterThan.referenceValuePairs) {
-                @Suppress("UNCHECKED_CAST")
-                if (!valueMatcher(propRef) {
-                        val normalizedActual = normalizer(propRef, it)
-                        val normalizedValue = normalizer(propRef, value)
-                        normalizedActual != null && (normalizedValue as Comparable<Any>) < normalizedActual
-                    }) return false
-            }
-            return true
-        }
-        FilterType.GreaterThanEquals -> {
-            val greaterThanEquals = filter as GreaterThanEquals
-            for ((propRef, value) in greaterThanEquals.referenceValuePairs) {
-                @Suppress("UNCHECKED_CAST")
-                if (!valueMatcher(propRef) {
-                        val normalizedActual = normalizer(propRef, it)
-                        val normalizedValue = normalizer(propRef, value)
-                        normalizedActual != null && (normalizedValue as Comparable<Any>) <= normalizedActual
-                    }) return false
-            }
-            return true
-        }
+        FilterType.LessThan ->
+            return matchesOrderedFilter(filter as LessThan, valueMatcher, normalizer) { it > 0 }
+        FilterType.LessThanEquals ->
+            return matchesOrderedFilter(filter as LessThanEquals, valueMatcher, normalizer) { it >= 0 }
+        FilterType.GreaterThan ->
+            return matchesOrderedFilter(filter as GreaterThan, valueMatcher, normalizer) { it < 0 }
+        FilterType.GreaterThanEquals ->
+            return matchesOrderedFilter(filter as GreaterThanEquals, valueMatcher, normalizer) { it <= 0 }
         FilterType.Prefix -> {
             val prefixFilter = filter as Prefix
             for ((propRef, prefix) in prefixFilter.referenceValuePairs) {
@@ -194,10 +166,12 @@ private fun matchesFilterInternal(
         FilterType.Range -> {
             val rangeFilter = filter as Range
             for ((propRef, range) in rangeFilter.referenceValuePairs) {
+                val definition = propRef.operandDefinition()
+                val bounds = range.normalized(propRef, definition, normalizer)
                 @Suppress("UNCHECKED_CAST")
                 if (!valueMatcher(propRef) {
-                        val normalizedActual = normalizer(propRef, it) as? Comparable<Any>
-                        normalizedActual != null && normalizedActual in range.normalized(propRef, normalizer)
+                        val normalizedActual = definition.atComparisonPrecision(normalizer(propRef, it)) as? Comparable<Any>
+                        normalizedActual != null && normalizedActual in bounds
                     }) return false
             }
             return true
@@ -250,35 +224,56 @@ private fun matchesFilterInternal(
             val geoFilter = filter as GeoWithinBox
             return valueMatcher(geoFilter.reference) {
                 it is GeoPoint && it.isWithinBox(
-                    geoFilter.southWest.latitude,
-                    geoFilter.southWest.longitude,
-                    geoFilter.northEast.latitude,
-                    geoFilter.northEast.longitude,
+                    geoFilter.southWestAtWirePrecision.latitude,
+                    geoFilter.southWestAtWirePrecision.longitude,
+                    geoFilter.northEastAtWirePrecision.latitude,
+                    geoFilter.northEastAtWirePrecision.longitude,
                 )
             }
         }
         FilterType.GeoWithinRadius -> {
             val geoFilter = filter as GeoWithinRadius
             return valueMatcher(geoFilter.reference) {
-                it is GeoPoint && geoFilter.center.distanceTo(it) <= geoFilter.radiusMeters
+                it is GeoPoint && geoFilter.centerAtWirePrecision.distanceTo(it) <= geoFilter.radiusMeters
             }
         }
         FilterType.GeoWithinPolygon -> {
             val geoFilter = filter as GeoWithinPolygon
             return valueMatcher(geoFilter.reference) {
-                it is GeoPoint && it.isWithinPolygon(geoFilter.vertices)
+                it is GeoPoint && geoFilter.geometry.contains(it)
             }
         }
     }
 }
 
+private inline fun matchesOrderedFilter(
+    filter: IsReferenceValuePairsFilter<*>,
+    valueMatcher: (AnyPropertyReference, (Any?) -> Boolean) -> Boolean,
+    crossinline normalizer: (AnyPropertyReference, Any?) -> Any?,
+    crossinline accepts: (Int) -> Boolean,
+): Boolean {
+    for ((reference, value) in filter.referenceValuePairs) {
+        val operand = normalizer(reference, value)
+        val definition = if (operand is LocalDateTime || operand is LocalTime) reference.operandDefinition() else null
+        val expected = if (definition == null) operand else definition.atComparisonPrecision(operand)
+        @Suppress("UNCHECKED_CAST")
+        if (!valueMatcher(reference) {
+                val normalized = normalizer(reference, it)
+                val actual = if (definition == null) normalized else definition.atComparisonPrecision(normalized)
+                actual != null && accepts((expected as Comparable<Any>).compareTo(actual))
+            }) return false
+    }
+    return true
+}
+
 @Suppress("UNCHECKED_CAST")
 private fun ValueRange<*>.normalized(
     propertyReference: AnyPropertyReference,
+    definition: IsPropertyDefinition<*>,
     normalizer: (AnyPropertyReference, Any?) -> Any?
 ) = ValueRange(
-    from = normalizer(propertyReference, this.from) as Comparable<Any>,
-    to = normalizer(propertyReference, this.to) as Comparable<Any>,
+    from = definition.atComparisonPrecision(normalizer(propertyReference, this.from)) as Comparable<Any>,
+    to = definition.atComparisonPrecision(normalizer(propertyReference, this.to)) as Comparable<Any>,
     inclusiveFrom = this.inclusiveFrom,
     inclusiveTo = this.inclusiveTo
 )
@@ -286,7 +281,8 @@ private fun ValueRange<*>.normalized(
 /** Ordinary floating values retain raw payload identity; collection qualifiers canonicalize NaNs. */
 private fun transformedEquals(reference: AnyPropertyReference, actual: Any?, expected: Any?): Boolean {
     val definition = reference.comparablePropertyDefinition
-    val memberDefinition = (definition as? IsCollectionDefinition<*, *, *, *>)?.valueDefinition ?: definition
+    val memberDefinition = (definition as? IsCollectionDefinition<*, *, *, *>)?.valueDefinition
+        ?: reference.operandDefinition()
     if (memberDefinition is StringDefinition && actual is Collection<*> && expected is Collection<*> &&
         actual.size >= 16 && expected.size >= 16 && actual.all { it is String } && expected.all { it is String }
     ) {
@@ -326,5 +322,14 @@ private fun filterScalarEquals(
             else -> Unit
         }
     }
-    return actual == expected
+    if (actual == expected) return true
+    if (actual is GeoPoint && expected is GeoPoint) return actual.asLong() == expected.asLong()
+    return definition.atComparisonPrecision(actual) == definition.atComparisonPrecision(expected)
+}
+
+/** Match the precision used by both index keys and Protobuf filter operands. */
+private fun IsPropertyDefinition<*>.atComparisonPrecision(value: Any?): Any? = when (value) {
+    is LocalDateTime -> if (this is DateTimeDefinition) value.atPrecision(precision) else value
+    is LocalTime -> if (this is TimeDefinition) value.atPrecision(precision) else value
+    else -> value
 }

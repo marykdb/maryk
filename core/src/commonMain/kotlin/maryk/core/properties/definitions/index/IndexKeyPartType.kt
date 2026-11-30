@@ -14,6 +14,7 @@ import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.query.DefinitionsConversionContext
 import maryk.json.ArrayType
+import maryk.json.MapType
 import maryk.json.TokenType
 import maryk.json.ValueType
 import maryk.json.ValueType.IsNullValueType
@@ -41,7 +42,7 @@ sealed class IndexKeyPartType<out T: IsIndexable>(
     object UUIDv7 : IndexKeyPartType<UUIDv7Key>(6u), IsNullValueType
     object Normalize : IndexKeyPartType<NormalizeInstance>(7u), ValueType<String>
     object Split : IndexKeyPartType<SplitInstance>(8u), ValueType<String>
-    object AnyOf : IndexKeyPartType<AnyOfInstance>(9u), ArrayType
+    object AnyOf : IndexKeyPartType<AnyOfInstance>(9u), MapType
     object GeoHash : IndexKeyPartType<GeoHashInstance>(10u), ValueType<String>
     object NormalizeV2 : IndexKeyPartType<NormalizeInstance>(11u), ValueType<String>
     object MultipleV2 : IndexKeyPartType<MultipleInstance>(12u), ArrayType

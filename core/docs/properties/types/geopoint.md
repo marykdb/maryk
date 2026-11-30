@@ -101,7 +101,9 @@ val nearby = store.execute(
 )
 ```
 
-`nearby.values` contains only points inside the requested radius. The GeoHash
+`nearby.values` contains only points inside the requested radius. At either pole,
+longitude does not affect distance. The two stored antimeridian longitudes
+represent the same meridian for distance, even with a zero radius. The GeoHash
 index narrows candidates; the radius predicate performs the exact final check.
 
 ## Polygon geofences
@@ -123,7 +125,9 @@ Polygon edges and vertices are inclusive. Edges take the shortest longitude
 path, so a polygon can cross the antimeridian. This filter targets a `GeoPoint`
 property; holes, multipolygons, stored shapes, and shape-to-shape relations are
 not supported. A compatible GeoHash index uses the polygon bounds for candidate
-scanning and exact point-in-polygon matching removes false positives.
+scanning and exact point-in-polygon matching removes false positives. Candidate
+bounds follow the continuous edges even for wide polygons, and an edge on the
+antimeridian includes both stored longitudes, `180` and `-180`.
 
 `GeoHash` index precision is byte-aligned: use 8, 16, 24, 32, 40, or 48 bits.
 

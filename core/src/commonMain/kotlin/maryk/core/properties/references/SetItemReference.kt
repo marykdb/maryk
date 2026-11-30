@@ -5,6 +5,7 @@ import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.writeCollectionQualifierBytes
+import maryk.core.properties.definitions.alternateCollectionLookupKey
 import maryk.core.properties.definitions.IsChangeableValueDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.IsStorageBytesEncodable
@@ -27,6 +28,7 @@ class SetItemReference<T : Any, CX : IsPropertyContext> internal constructor(
         setDefinition.valueDefinition, parentReference
     ),
     IsPropertyReferenceWithParent<T, IsValueDefinition<T, CX>, CanContainSetItemReference<*, *, *>, Set<T>> {
+    private val alternateValue by lazy { setDefinition.valueDefinition.alternateCollectionLookupKey(value) }
     override val completeName: String by lazy {
         this.parentReference?.let {
             "${it.completeName}.#${setDefinition.valueDefinition.asString(value).escapeReferenceSegment(allowEmpty = true)}"
@@ -46,12 +48,11 @@ class SetItemReference<T : Any, CX : IsPropertyContext> internal constructor(
             ReferenceValuePair(this as IsPropertyReference<T, IsChangeableValueDefinition<T, IsPropertyContext>, *>, value)
         }
 
-    override fun resolveFromAny(value: Any) =
-        if (value is Set<*> && value.contains(this.value)) {
-            this.value
-        } else {
-            throw UnexpectedValueException("Expected List to get value by reference")
-        }
+    override fun resolveFromAny(value: Any): T {
+        @Suppress("UNCHECKED_CAST")
+        val set = value as? Set<T> ?: throw UnexpectedValueException("Expected Set to get value by reference")
+        return resolve(set) ?: throw UnexpectedValueException("Expected Set to contain the item to get by reference")
+    }
 
     override fun calculateTransportByteLength(cacher: WriteCacheWriter): Int {
         val parentLength = this.parentReference?.calculateTransportByteLength(cacher) ?: 0
@@ -84,6 +85,6 @@ class SetItemReference<T : Any, CX : IsPropertyContext> internal constructor(
         valueDefinition.writeCollectionQualifierBytes(value, writer)
     }
 
-    override fun resolve(values: Set<T>) =
-        values.find { this.value == it }
+    override fun resolve(values: Set<T>): T? =
+        if (value in values) values.find { value == it } else alternateValue?.takeIf(values::contains)
 }

@@ -87,8 +87,11 @@ private tailrec fun IsIndexablePropertyReference<String>.searchStorageReference(
 }
 
 internal fun IsIndexablePropertyReference<String>.toPropertyReference(): IsPropertyReference<*, *, *> =
-    searchStorageReference() as? IsPropertyReference<*, *, *>
-        ?: throw IllegalArgumentException("Search index reference $this cannot be resolved to a property reference")
+    when (val reference = searchStorageReference()) {
+        is Reversed -> reference.reference
+        is IsPropertyReference<*, *, *> -> reference
+        else -> throw IllegalArgumentException("Search index reference $this cannot be resolved to a property reference")
+    }
 
 private fun List<ByteArray>.distinctByContent(): List<ByteArray> {
     val distinct = mutableListOf<ByteArray>()

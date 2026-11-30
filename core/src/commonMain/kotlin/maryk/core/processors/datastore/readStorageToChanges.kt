@@ -398,11 +398,11 @@ private fun <DM : IsDataModel> DM.readQualifier(
                 } else Unit
             }
             else -> {
-                if (index in (this as? IsValuesDataModel)?.Meta?.reservedIndices.orEmpty()) {
-                    return@decodeStorageIndex
-                }
                 val definition = this[index]
-                    ?: throw DefNotFoundException("No definition for $index in $this at $index")
+                if (definition == null) {
+                    if (index in (this as? IsValuesDataModel)?.Meta?.reservedIndices.orEmpty()) return@decodeStorageIndex
+                    throw DefNotFoundException("No definition for $index in $this at $index")
+                }
 
                 val ref = definition.ref(parentReference)
 

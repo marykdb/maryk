@@ -51,6 +51,10 @@ See [Multiple](index-reference.md#multiple).
 
 ## Search index building blocks
 
+A physical index entry is derived from one record. Its sources can include an
+embedded property or the stored key of a referenced record. Queries that need a
+property of the referenced record can follow the reference in a filter.
+
 ### `Split`
 
 Emit terms with `Whitespace` or `WordBoundary` boundaries. See [Split](index-reference.md#split).

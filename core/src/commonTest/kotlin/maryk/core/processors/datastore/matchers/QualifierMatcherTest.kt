@@ -6,6 +6,7 @@ import maryk.core.processors.datastore.matchers.FuzzyMatchResult.OUT_OF_RANGE
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.list
+import maryk.core.properties.references.ListAnyItemReference
 import maryk.core.properties.references.ListAnyValuePropertyReference
 import maryk.core.query.pairs.with
 import maryk.lib.exceptions.ParseException
@@ -59,6 +60,11 @@ class QualifierMatcherTest {
         )
         expect<Any?>(listOf("a", "c")) { values[ref] }
         expect<Any?>(listOf("a", "c")) { ref.resolve(values) }
+
+        val allItems = assertIs<ListAnyItemReference<*, *>>(
+            WildcardListModel.getPropertyReferenceByName("items.*.marykModel.listOfString.*")
+        )
+        expect<Any?>(listOf("a", "b", "c", "d")) { values[allItems] }
     }
 
     @Test

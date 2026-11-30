@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.contextual.ContextualValueDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.query.pairs.operandDefinition
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
@@ -64,7 +65,7 @@ data class ValueRange<T : Comparable<T>>(
             definition = ContextualValueDefinition(
                 contextualResolver = { context: RequestContext? ->
                     @Suppress("UNCHECKED_CAST")
-                    context?.reference?.comparablePropertyDefinition as? IsValueDefinition<Any, IsPropertyContext>?
+                    context?.reference?.operandDefinition() as? IsValueDefinition<Any, IsPropertyContext>?
                         ?: throw ContextNotFoundException()
                 }
             )
@@ -76,7 +77,7 @@ data class ValueRange<T : Comparable<T>>(
             definition = ContextualValueDefinition(
                 contextualResolver = { context: RequestContext? ->
                     @Suppress("UNCHECKED_CAST")
-                    context?.reference?.comparablePropertyDefinition as? IsValueDefinition<Any, IsPropertyContext>?
+                    context?.reference?.operandDefinition() as? IsValueDefinition<Any, IsPropertyContext>?
                         ?: throw ContextNotFoundException()
                 }
             )

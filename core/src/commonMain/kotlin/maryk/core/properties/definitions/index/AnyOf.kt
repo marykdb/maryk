@@ -108,7 +108,8 @@ data class AnyOf(
                 contextTransformer = { context: AnyOfContext? -> context?.definitionsConversionContext },
                 definition = InternalMultiTypeDefinition(
                     typeEnum = IndexKeyPartType,
-                    definitionMap = mapOfStringIndexKeyPartDefinitions,
+                    definitionMap = mapOfStringIndexKeyPartDefinitions +
+                        (IndexKeyPartType.Reversed to mapOfSimpleIndexKeyPartDefinitions.getValue(IndexKeyPartType.Reversed)),
                     keepAsValues = true
                 )
             ),

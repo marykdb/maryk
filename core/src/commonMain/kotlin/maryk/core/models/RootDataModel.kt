@@ -14,6 +14,7 @@ import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.UUIDv4Key
+import maryk.core.properties.definitions.index.canIndexStoredRecords
 import maryk.core.properties.definitions.index.hasSameKeyEncodingAs
 import maryk.core.properties.definitions.wrapper.AnyDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.EmbeddedObjectDefinitionWrapper
@@ -91,8 +92,7 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
                 val orderedIndices = indexes.sortedBy { it.referenceStorageByteArray }
 
                 if (storedDataModel.Meta.indexes == null) {
-                    // Only index the values which have stored properties on the stored model
-                    val toIndex = orderedIndices.filter { it.isCompatibleWithModel(storedDataModel) }
+                    val toIndex = orderedIndices.filter { it.canIndexStoredRecords(storedDataModel) }
                     indexesToIndex.addAll(toIndex)
                 } else {
                     val storedOrderedIndices = storedDataModel.Meta.indexes!!.sortedBy { it.referenceStorageByteArray }
@@ -103,9 +103,11 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
                         { newValue, storedValue ->
                             newValue.referenceStorageByteArray compareTo storedValue.referenceStorageByteArray
                         },
+                        processBoth = { newIndex, storedIndex ->
+                            if (!newIndex.hasSameKeyEncodingAs(storedIndex)) indexesToIndex.add(newIndex)
+                        },
                         processOnlyOnIterator1 = { newIndex ->
-                            // Only index the values which have stored properties on the stored model
-                            if (newIndex.isCompatibleWithModel(storedDataModel)) {
+                            if (newIndex.canIndexStoredRecords(storedDataModel)) {
                                 indexesToIndex.add(newIndex)
                             }
                         }

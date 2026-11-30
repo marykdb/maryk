@@ -79,6 +79,24 @@ class GeoFilterTest {
     }
 
     @Test
+    fun polygonMatchingObservesTheSameVerticesAsThePublicFilter() {
+        val vertices = mutableListOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 10.0), GeoPoint(10.0, 0.0))
+        val polygon = GeoWithinPolygon(reference, vertices)
+        val submitted = polygon.copyWithOwnedVertices()
+        fun matches(filter: GeoWithinPolygon) = matchesFilter(filter, valueMatcher = { _, predicate ->
+            predicate(GeoPoint(2.0, 2.0))
+        })
+        assertTrue(matches(polygon))
+        for (index in vertices.indices) {
+            val point = vertices[index]
+            vertices[index] = GeoPoint(point.latitude + 30.0, point.longitude)
+        }
+        assertFalse(matches(polygon))
+        assertEquals(matches(polygon.copy()), matches(polygon))
+        assertTrue(matches(submitted))
+    }
+
+    @Test
     fun roundTripsWithRequests() {
         val filters = listOf(
             GeoWithinBox(reference, 52.0, 5.0, 52.2, 5.2),

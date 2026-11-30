@@ -2,23 +2,30 @@ package maryk.core.models.migration
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotSame
 import kotlin.test.assertTrue
 import maryk.checkProtoBufConversion
+import maryk.core.definitions.Definitions
 import maryk.core.exceptions.DefNotFoundException
+import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.models.migration.MigrationStatus.NeedsMigration
 import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.reference
+import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.ReferenceDefinition
 import maryk.core.properties.definitions.contextual.LazyDataModelReference
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.DefinitionsContext
+import maryk.core.query.DefinitionsConversionContext
 
 private class IdentityTarget(name: String) : RootDataModel<IdentityTarget>(name = name)
 
@@ -57,6 +64,13 @@ private class EmbeddedIdentityNode(
     target: () -> IsValuesDataModel,
 ) : RootDataModel<EmbeddedIdentityNode>(name = name) {
     val target by embed(index = 1u, dataModel = target, required = false)
+}
+
+private class RecursiveCompatibilityModel(markerRequired: Boolean) : DataModel<RecursiveCompatibilityModel>(
+    meta = { DataModelDefinition(name = "RecursiveCompatibilityModel") },
+) {
+    val nested by embed(index = 1u, dataModel = { this }, required = false)
+    val marker by string(index = 2u, required = markerRequired)
 }
 
 class MigrationModelIdentityTest {
@@ -181,5 +195,28 @@ class MigrationModelIdentityTest {
         currentFirst = EmbeddedIdentityNode("First", { currentSecond })
         currentSecond = EmbeddedIdentityNode("Second", { currentFirst })
         assertEquals(UpToDate, currentFirst.isMigrationNeeded(storedFirst))
+    }
+
+    @Test
+    fun directCompatibilityBetweenDecodedRecursiveDefinitionsChecksTheWholeModel() {
+        fun decode(markerRequired: Boolean = false): DataModel<*> {
+            lateinit var decoded: DataModel<*>
+            checkProtoBufConversion(
+                Definitions(RecursiveCompatibilityModel(markerRequired)), Definitions, { DefinitionsConversionContext() },
+                checker = { converted, _ -> decoded = assertIs<DataModel<*>>(converted.definitions.single()) },
+                resetContextBeforeRead = true,
+            )
+            return decoded
+        }
+
+        val source = decode()
+        val identical = decode()
+        assertNotSame(source, identical)
+        assertTrue(identical[1u]!!.definition.compatibleWith(source[1u]!!.definition))
+
+        val reasons = mutableListOf<String>()
+        val stricter = decode(markerRequired = true)
+        assertFalse(stricter[1u]!!.definition.compatibleWith(source[1u]!!.definition, addIncompatibilityReason = reasons::add))
+        assertTrue(reasons.any { it.contains("Not required property was made required") })
     }
 }

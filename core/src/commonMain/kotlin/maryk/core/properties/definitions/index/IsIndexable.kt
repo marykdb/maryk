@@ -97,10 +97,26 @@ interface IsIndexable {
  * Migration decisions must use this canonical signature instead of Kotlin object equality,
  * because stored definitions are reconstructed as different object instances.
  */
-internal fun IsIndexable.hasSameKeyEncodingAs(other: IsIndexable): Boolean =
-    if (this is Multiple && other is Multiple) {
+internal fun IsIndexable.hasSameKeyEncodingAs(other: IsIndexable): Boolean = when {
+    this is Multiple && other is Multiple ->
         references.size == other.references.size && references.indices.all { references[it].hasSameKeyEncodingAs(other.references[it]) }
-    } else this.referenceStorageByteArray == other.referenceStorageByteArray
+    this is ReferenceToMax<*> && other is ReferenceToMax<*> ->
+        referenceStorageByteArray == other.referenceStorageByteArray &&
+            missingValueStorageBytes().contentEquals(other.missingValueStorageBytes())
+    else -> referenceStorageByteArray == other.referenceStorageByteArray
+}
+
+/** Whether the secondary namespace and the encoding of its entries are both unchanged. */
+fun IsIndexable.hasSameIndexEncodingAs(other: IsIndexable): Boolean =
+    referenceStorageByteArray == other.referenceStorageByteArray && hasSameKeyEncodingAs(other)
+
+/** Whether rows written under [storedModel] can contribute entries under this descriptor. */
+internal fun IsIndexable.canIndexStoredRecords(storedModel: IsRootDataModel): Boolean = when (this) {
+    is AnyOf -> references.any { it.canIndexStoredRecords(storedModel) }
+    is Multiple -> references.all { it.canIndexStoredRecords(storedModel) }
+    is ReferenceToMax<*> -> isCompatibleWithModel(storedModel) || missingValueStorageBytes() != null
+    else -> isCompatibleWithModel(storedModel)
+}
 
 /** Convert indexable to a ByteArray so it can be referenced */
 internal fun IsIndexable.toReferenceStorageByteArray(): ByteArray {

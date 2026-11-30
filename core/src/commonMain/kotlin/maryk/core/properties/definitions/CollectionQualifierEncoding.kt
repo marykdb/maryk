@@ -32,6 +32,19 @@ internal fun <T : Any> IsStorageBytesEncodable<T>.toCollectionQualifierBytes(val
         writeCollectionQualifierBytes(value) { bytes[offset++] = it }
     }
 
+/** A decoded collection uses the value read from the qualifier as its lookup key. */
+@Suppress("UNCHECKED_CAST")
+internal fun <T : Any> IsPropertyDefinition<T>.alternateCollectionLookupKey(value: T): T? {
+    if (this is StringDefinition) return null
+    val codec = this as? IsStorageBytesEncodable<T> ?: return null
+    val canonical = normalizeStoredOperand(value) {
+        val bytes = codec.toCollectionQualifierBytes(value)
+        var offset = 0
+        codec.readStorageBytes(bytes.size) { bytes[offset++] }
+    } as T
+    return canonical.takeUnless { it == value }
+}
+
 /** Resolve an existing collection member by qualifier, or decode the qualifier for a new member. */
 @Suppress("UNCHECKED_CAST")
 internal fun IsPropertyDefinition<*>.resolveCollectionMember(value: Any, members: Set<Any>): Any {

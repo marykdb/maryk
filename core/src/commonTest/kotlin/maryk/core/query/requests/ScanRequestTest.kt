@@ -20,6 +20,7 @@ import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.index.AnyOf
+import maryk.core.properties.definitions.index.ReferenceToMax
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.definitions.index.UUIDv7Key
 import maryk.core.properties.graph.IsPropRefGraphNode
@@ -66,6 +67,20 @@ private object CursorSameLayoutB : RootDataModel<CursorSameLayoutB>(
     keyDefinition = { UUIDv4Key },
 ) {
     val label by string(index = 1u, maxSize = 40u, default = "second")
+}
+
+private object CursorShortPeriod : RootDataModel<CursorShortPeriod>(
+    name = "CursorPeriod",
+    indexes = { listOf(ReferenceToMax(CursorShortPeriod.end.ref())) },
+) {
+    val end by number(1u, SInt32, required = false, maxValue = 30)
+}
+
+private object CursorLongPeriod : RootDataModel<CursorLongPeriod>(
+    name = "CursorPeriod",
+    indexes = { listOf(ReferenceToMax(CursorLongPeriod.end.ref())) },
+) {
+    val end by number(1u, SInt32, required = false, maxValue = 40)
 }
 
 private object CursorDeclarationOrderA : RootDataModel<CursorDeclarationOrderA>(
@@ -258,6 +273,7 @@ class ScanRequestTest {
         val continuation = assertNotNull(request.resolveCursor())
         assertContentEquals(key.bytes, continuation.key.bytes)
         assertContentEquals(orderKey, continuation.orderKey?.bytes)
+        assertEquals(null, continuation.originalWindow)
         checkProtoBufConversion(request, ScanRequest, { this.context })
         checkJsonConversion(request, ScanRequest, { this.context })
         checkYamlConversion(request, ScanRequest, { this.context })
@@ -267,6 +283,31 @@ class ScanRequestTest {
         }
         assertFailsWith<RequestException> {
             request.copy(startKey = key)
+        }
+    }
+
+    @Test
+    fun indexWindowRoundTripsAndRejectsMalformedBounds() {
+        val key = SimpleMarykModel.key("Zk6m4QpZQegUg5s13JVYlQ")
+        val base = scanMaxRequest.copy(startKey = key, includeStart = false)
+        val orderKey = byteArrayOf(3, 4, 5)
+        for (include in listOf(false, true)) {
+            val window = IndexScanWindow(Bytes(byteArrayOf(1, 2, 3)), include)
+            val cursor = base.createCursor(key, orderKey, window)
+            val request = base.copy(startKey = null, includeStart = true, cursor = cursor)
+            val decoded = assertNotNull(request.resolveCursor())
+            assertContentEquals(orderKey, decoded.orderKey?.bytes)
+            assertEquals(window, decoded.originalWindow)
+            checkProtoBufConversion(request, ScanRequest, { this.context })
+            checkJsonConversion(request, ScanRequest, { this.context })
+            checkYamlConversion(request, ScanRequest, { this.context })
+
+            val raw = cursor.token.bytes
+            val flag = raw.size - window.orderKey.size - Int.SIZE_BYTES - 1
+            for (invalid in listOf(raw.copyOf(raw.size - 1), raw + 0.toByte(), raw.copyOf().also { it[flag] = 2 })) {
+                val malformed = ScanCursor.Model.create { token with Bytes(invalid) }.toDataObject()
+                assertFailsWith<RequestException> { request.copy(cursor = malformed).resolveCursor() }
+            }
         }
     }
 
@@ -317,6 +358,17 @@ class ScanRequestTest {
         val continuation = assertNotNull(CursorDeclarationOrderB.scan(cursor = cursor).resolveCursor())
 
         assertContentEquals(key.bytes, continuation.key.bytes)
+    }
+
+    @Test
+    fun cursorBindsFallbackIndexMaximum() {
+        val request = CursorShortPeriod.scan()
+        val key = CursorShortPeriod.key(ByteArray(CursorShortPeriod.Meta.keyByteSize))
+        val cursor = request.createCursor(key, orderKey = null)
+        assertEquals(key, assertNotNull(request.copy(cursor = cursor).resolveCursor()).key)
+        assertFailsWith<RequestException> {
+            CursorLongPeriod.scan(cursor = cursor).resolveCursor()
+        }
     }
 
     @Test

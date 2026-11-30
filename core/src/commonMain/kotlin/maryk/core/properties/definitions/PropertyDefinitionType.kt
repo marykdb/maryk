@@ -1,5 +1,6 @@
 package maryk.core.properties.definitions
 
+import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.wrapper.EmbeddedValuesDefinitionWrapper
@@ -10,11 +11,13 @@ import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ListDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.MapDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.MultiTypeDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.ReferenceDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.SetDefinitionWrapper
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.IsCoreEnum
 import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.types.Key
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.json.MapType
 
@@ -163,7 +166,12 @@ internal val mapOfPropertyDefWrappers = mapOf<PropertyDefinitionType, SensitiveW
         )
     },
     PropertyDefinitionType.Number to createFixedBytesWrapperWithSensitivity,
-    PropertyDefinitionType.Reference to createFixedBytesWrapperWithSensitivity,
+    PropertyDefinitionType.Reference to { index, name, altNames, sensitive, definition ->
+        @Suppress("UNCHECKED_CAST")
+        ReferenceDefinitionWrapper<Key<IsRootDataModel>, IsRootDataModel, IsReferenceDefinition<IsRootDataModel, IsPropertyContext>, Any>(
+            index, name, definition as IsReferenceDefinition<IsRootDataModel, IsPropertyContext>, altNames, sensitive,
+        )
+    },
     PropertyDefinitionType.Set to { index, name, altNames, _, definition ->
         @Suppress("UNCHECKED_CAST")
         SetDefinitionWrapper(

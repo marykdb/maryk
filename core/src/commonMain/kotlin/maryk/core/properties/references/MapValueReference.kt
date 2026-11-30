@@ -7,6 +7,7 @@ import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.writeCollectionQualifierBytes
+import maryk.core.properties.definitions.alternateCollectionLookupKey
 import maryk.core.properties.definitions.IsChangeableValueDefinition
 import maryk.core.properties.definitions.IsEmbeddedDefinition
 import maryk.core.properties.definitions.IsMapDefinition
@@ -36,6 +37,7 @@ class MapValueReference<K : Any, V : Any, CX : IsPropertyContext> internal const
     HasEmbeddedPropertyReference<V> {
     @Volatile
     private var cachedCompleteName: String? = null
+    private val alternateKey by lazy { mapDefinition.keyDefinition.alternateCollectionLookupKey(key) }
 
     override val completeName: String
         get() = cachedCompleteName ?: (parentReference?.let {
@@ -60,7 +62,7 @@ class MapValueReference<K : Any, V : Any, CX : IsPropertyContext> internal const
     override fun resolveFromAny(value: Any): Any {
         @Suppress("UNCHECKED_CAST")
         val map = (value as? Map<K, V>) ?: throw UnexpectedValueException("Expected Map to get value by reference")
-        return map[this.key] as Any?
+        return resolve(map)
             ?: throw UnexpectedValueException("Expected Map to contain key to get value by reference")
     }
 
@@ -94,9 +96,7 @@ class MapValueReference<K : Any, V : Any, CX : IsPropertyContext> internal const
         propertyDefinition.anonymousCollectionReferenceType()?.let { 0u.writeVarIntWithExtraInfo(it.value, writer) }
     }
 
-    override fun resolve(values: Map<K, V>): V? {
-        return values[key]
-    }
+    override fun resolve(values: Map<K, V>): V? = values[key] ?: alternateKey?.let(values::get)
 
     override fun getEmbedded(name: String, context: IsPropertyContext?): AnyPropertyReference =
         when (this.propertyDefinition) {

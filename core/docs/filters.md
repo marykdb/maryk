@@ -44,6 +44,9 @@ Prefix(
 Checks whether a value exists. Empty lists, sets, maps and embedded values still
 exist; an absent or deleted property does not.
 
+When a wildcard selects several embedded records, `Exists` on a list property
+matches as soon as one of those records has the list, even if it is empty.
+
 ```kotlin
 Exists(
     propertyReference1,
@@ -55,6 +58,10 @@ Exists(
 ### Equals
 
 Matches when a property equals the provided value.
+
+For a list property below a wildcard, one selected list must contain all the
+requested members. For example, requesting `[1, 2]` matches a child with
+`[1, 2, 3]`. Two children containing `[1]` and `[2]` do not satisfy it.
 
 Float/Double equality follows ordinary storage identity, including signed zero
 and distinct NaN payloads. NaNs used as map keys or set members use canonical

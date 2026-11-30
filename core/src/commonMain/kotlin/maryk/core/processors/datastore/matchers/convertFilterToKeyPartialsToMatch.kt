@@ -17,6 +17,8 @@ import maryk.core.properties.definitions.index.normalizeStringForIndex
 import maryk.core.properties.definitions.index.coveringPrefixes
 import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.references.MapKeyReference
+import maryk.core.properties.references.SetAnyValueReference
+import maryk.core.properties.references.MapAnyKeyReference
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.filters.And
@@ -39,7 +41,6 @@ import maryk.core.query.filters.RegEx
 import maryk.core.query.filters.ValueIn
 import maryk.core.properties.types.GeoBounds
 import maryk.core.properties.types.radiusBounds
-import maryk.core.properties.types.polygonBounds
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.lib.extensions.compare.compareTo
 
@@ -73,10 +74,10 @@ fun convertFilterToIndexPartsToMatch(
         is GeoWithinBox -> handleGeoBounds(
             filter.reference,
             GeoBounds(
-                filter.southWest.latitude,
-                filter.southWest.longitude,
-                filter.northEast.latitude,
-                filter.northEast.longitude,
+                filter.southWestAtWirePrecision.latitude,
+                filter.southWestAtWirePrecision.longitude,
+                filter.northEastAtWirePrecision.latitude,
+                filter.northEastAtWirePrecision.longitude,
             ),
             indexable,
             keySize,
@@ -85,7 +86,7 @@ fun convertFilterToIndexPartsToMatch(
         )
         is GeoWithinRadius -> handleGeoBounds(
             filter.reference,
-            filter.center.radiusBounds(filter.radiusMeters),
+            filter.centerAtWirePrecision.radiusBounds(filter.radiusMeters),
             indexable,
             keySize,
             totalIndexPartCount,
@@ -93,7 +94,7 @@ fun convertFilterToIndexPartsToMatch(
         )
         is GeoWithinPolygon -> handleGeoBounds(
             filter.reference,
-            filter.vertices.polygonBounds(),
+            filter.geometry.bounds,
             indexable,
             keySize,
             totalIndexPartCount,
@@ -203,7 +204,7 @@ private fun handleEquals(
     listOfUniqueFilters: MutableList<UniqueToMatch>?
 ) {
     listOfEqualPairs?.addAll(filter.referenceValuePairs)
-    walkFilterReferencesAndValues(filter, indexable, listOfUniqueFilters) { index, definition, byteArray ->
+    walkFilterReferencesAndValues(filter, indexable, listOfIndexParts, listOfUniqueFilters) { index, definition, byteArray ->
         val keyIndex = convertIndex?.invoke(index)
         val component = definition.encodeIndexComponent(byteArray)
         listOfIndexParts.add(IndexPartialToMatch(index, keyIndex, keySize, indexPartCount, component))
@@ -219,7 +220,7 @@ private fun handlePrefix(
     listOfIndexParts: MutableList<IsIndexPartialToMatch>
 ) {
     // A prefix may identify several unique values, so it cannot use an exact lookup.
-    walkFilterReferencesAndValues(filter, indexable) { index, definition, byteArray ->
+    walkFilterReferencesAndValues(filter, indexable, listOfIndexParts) { index, definition, byteArray ->
         val keyIndex = convertIndex?.invoke(index)
         val component = definition.encodeIndexComponent(byteArray, partial = true)
         listOfIndexParts.add(IndexPartialToMatch(index, keyIndex, keySize, indexPartCount, component, partialMatch = true))
@@ -236,7 +237,7 @@ private fun handleComparison(
     isReversed: Boolean,
     isInclusive: Boolean
 ) {
-    walkFilterReferencesAndValues(filter, indexable) { index, keyDefinition, byteArray ->
+    walkFilterReferencesAndValues(filter, indexable, listOfIndexParts) { index, keyDefinition, byteArray ->
         if (keyDefinition is Split) return@walkFilterReferencesAndValues
         val keyIndex = convertIndex?.invoke(index)
         listOfIndexParts.add(
@@ -262,7 +263,7 @@ private fun handleRange(
     listOfIndexParts: MutableList<IsIndexPartialToMatch>
 ) {
     for ((reference, value) in filter.referenceValuePairs) {
-        getDefinitionOrNull(indexable, reference) { index, keyDefinition ->
+        getDefinitionOrNull(indexable, reference, listOfIndexParts) { index, keyDefinition ->
             if (keyDefinition is Split) return@getDefinitionOrNull
             val keyIndex = convertIndex?.invoke(index)
             val fromBytes = convertValueToIndexableBytes(keyDefinition, value.from)
@@ -304,7 +305,7 @@ private fun handleValueIn(
     listOfUniqueFilters: MutableList<UniqueToMatch>?
 ) {
     for ((reference, value) in filter.referenceValuePairs) {
-        getDefinitionOrNull(indexable, reference) { index, keyDefinition ->
+        getDefinitionOrNull(indexable, reference, listOfIndexParts) { index, keyDefinition ->
             val keyIndex = convertIndex?.invoke(index)
             val list = value.map { convertValueToIndexableBytes(keyDefinition, it) }.sortedWith { a, b -> a compareTo b }
             listOfIndexParts.add(IndexPartialToBeOneOf(index, keyIndex, keySize, indexPartCount, list))
@@ -330,7 +331,7 @@ private fun handleRegEx(
     listOfIndexParts: MutableList<IsIndexPartialToMatch>
 ) {
     for ((reference, regex) in filter.referenceValuePairs) {
-        getDefinitionOrNull(indexable, reference) { index, keyDefinition ->
+        getDefinitionOrNull(indexable, reference, listOfIndexParts) { index, keyDefinition ->
             listOfIndexParts += IndexPartialToRegexMatch(index, keySize, indexPartCount, regex, stringTransformerForIndex(keyDefinition))
         }
     }
@@ -370,11 +371,12 @@ private fun convertValueToIndexableBytes(
 private fun <T : Any> walkFilterReferencesAndValues(
     referenceValuePairs: IsReferenceValuePairsFilter<T>,
     indexable: IsIndexable,
+    listOfIndexParts: MutableList<IsIndexPartialToMatch>,
     listOfUniqueFilters: MutableList<UniqueToMatch>? = null,
     handleKeyBytes: (Int, IsIndexablePropertyReference<Any>, ByteArray) -> Unit
 ) {
     for ((reference, value) in referenceValuePairs.referenceValuePairs) {
-        getDefinitionOrNull(indexable, reference) { index, keyDefinition ->
+        getDefinitionOrNull(indexable, reference, listOfIndexParts) { index, keyDefinition ->
             handleKeyBytes(index, keyDefinition, convertValueToIndexableBytes(keyDefinition, value, forIndex = false))
         }
 
@@ -409,9 +411,15 @@ private fun <T : Any> createUniqueToMatch(
 private fun <T : Any> getDefinitionOrNull(
     indexable: IsIndexable,
     reference: IsPropertyReference<out T, IsSerializablePropertyDefinition<out T, IsPropertyContext>, *>,
+    listOfIndexParts: List<IsIndexPartialToMatch>,
     processKeyDefinitionWhenFound: (Int, IsIndexablePropertyReference<Any>) -> Unit
 ) {
     resolveDefinitionOrNull(indexable, reference)?.let { (index, keyDefinition) ->
+        // Each wildcard predicate can match a different member of the row. An atom can
+        // supply several bounds, but only that atom may constrain this posting component.
+        if ((reference is SetAnyValueReference<*, *> || reference is MapAnyKeyReference<*, *, *>) &&
+            listOfIndexParts.any { it.indexableIndex == index }
+        ) return
         processKeyDefinitionWhenFound(index, keyDefinition)
     }
 }
@@ -436,6 +444,8 @@ private fun <T : Any> resolveDefinitionOrNull(
             @Suppress("UNCHECKED_CAST")
             indexOffset to (keyDef as IsIndexablePropertyReference<Any>)
         }
+        // GeoHash only narrows spatial predicates. Ordinary predicates are evaluated on the row.
+        is GeoHash -> null
         is IsIndexablePropertyReference<*> -> {
             if (indexable.isForPropertyReference(reference)) {
                 @Suppress("UNCHECKED_CAST")

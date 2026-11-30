@@ -172,7 +172,8 @@ data class Multiple private constructor(
             getter = Multiple::references,
             valueDefinition = InternalMultiTypeDefinition(
                 typeEnum = IndexKeyPartType,
-                definitionMap = mapOfSimpleIndexKeyPartDefinitions
+                definitionMap = mapOfSimpleIndexKeyPartDefinitions +
+                    (IndexKeyPartType.AnyOf to mapOfIndexKeyPartDefinitions.getValue(IndexKeyPartType.AnyOf))
             ),
             toSerializable = { value ->
                 TypedValue(value.descriptorKeyPartType, value)

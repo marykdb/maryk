@@ -22,8 +22,10 @@ class StringIndexEncodingTest {
         val fixtures = mapOf(
             "" to "0000",
             "A" to "00ff410000",
+            "?" to "00ff3f0000",
             "\u0000" to "00ff00ff0000",
             "\u0100" to "0100ff0000",
+            "\uFFFD" to "fffd0000",
             "😃" to "d83dde030000",
         )
         for ((text, hex) in fixtures) {
@@ -73,7 +75,11 @@ class StringIndexEncodingTest {
 
     @Test
     fun directStringsKeepMalformedSurrogateValidation() {
-        assertFailsWith<IllegalArgumentException> { StringIndexEncodingModel.value.ref().encodeIndexValue("\uD800") }
-        assertFailsWith<IllegalArgumentException> { StringIndexEncodingModel.value.ref().encodeIndexValue("\uDC00") }
+        val reference = StringIndexEncodingModel.value.ref()
+        for (unit in listOf(0xD800, 0xDC00)) {
+            val value = charArrayOf(unit.toChar()).concatToString()
+            assertEquals(unit, value.single().code)
+            assertFailsWith<IllegalArgumentException> { reference.encodeIndexValue(value) }
+        }
     }
 }

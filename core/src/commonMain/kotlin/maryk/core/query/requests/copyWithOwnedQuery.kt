@@ -29,7 +29,7 @@ fun <RQ : IsFetchRequest<*, *>> RQ.copyWithOwnedFetch(): RQ = when (this) {
     is GetUpdateHistoryRequest<*> -> copyHistoryGet()
     is ScanUpdateHistoryRequest<*> -> copyHistoryScan()
     else -> this
-} as RQ
+}.also { it.validateRequestReferences() } as RQ
 
 private fun <DM : IsRootDataModel> GetRequest<DM>.copyGet() =
     copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())

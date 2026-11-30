@@ -30,7 +30,11 @@ internal fun <DM : IsStoreRequest<*, *>> IsObjectDataModel<DM>.addDataModel(
                 } ?: throw ContextNotFoundException()
             }
         ),
-        getter = getter,
+        getter = { request ->
+            // Check before numeric wire qualifiers discard the declaring field's identity.
+            request.validateRequestReferences()
+            getter(request)
+        },
         toSerializable = { value, _ ->
             value?.let {
                 DataModelReference(it.Meta.name) { it }

@@ -28,7 +28,7 @@ private fun IsFilter.copyFilter(): IsFilter = when (this) {
     is Matches -> copy(nameValuePairs = nameValuePairs.toList())
     is MatchesPrefix -> copy(nameValuePairs = nameValuePairs.toList())
     is MatchesRegEx -> copy(nameRegexPairs = nameRegexPairs.toList())
-    is GeoWithinPolygon -> copy(vertices = vertices.toList())
+    is GeoWithinPolygon -> copyWithOwnedVertices()
     else -> this
 }
 

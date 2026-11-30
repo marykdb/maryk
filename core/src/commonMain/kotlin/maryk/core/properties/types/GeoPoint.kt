@@ -38,6 +38,10 @@ data class GeoPoint(
     override fun toString() = "$latitude,$longitude"
 }
 
+/** Geographic points on the wire and in storage use the same two fixed-point coordinates. */
+internal fun GeoPoint.atWirePrecision(): GeoPoint =
+    GeoPoint(latitudeAsInt(), longitudeAsInt())
+
 /** Convert string to geo point. Throws ParseException if invalid format. */
 fun String.toGeoPoint(): GeoPoint {
     val elements = this.split(',')

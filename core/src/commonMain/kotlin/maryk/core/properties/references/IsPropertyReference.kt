@@ -182,27 +182,74 @@ interface IsPropertyReference<T : Any, out D : IsPropertyDefinition<T>, V : Any>
 
 /** Keep an intermediate collection intact for its next selector. Terminal projections collect their results. */
 internal fun AnyPropertyReference.resolvePath(start: Any, flattenTerminalCollections: Boolean = false): Any? {
-    var current: Any = start
-    var collecting = false
-    val path = unwrap()
-    for ((index, part) in path.withIndex()) {
-        if (collecting) {
-            val items = current as Collection<*>
-            current = buildList {
-                for (item in items) {
-                    val resolved = item?.let { part.resolve(it) } ?: continue
-                    val flattenTerminal = index == path.lastIndex && (resolved is List<*> || flattenTerminalCollections)
-                    if (resolved is Collection<*> && (part is IsFuzzyReference || flattenTerminal)) {
-                        resolved.filterNotNullTo(this)
-                    } else {
-                        add(resolved)
-                    }
-                }
-            }
-        } else {
-            current = part.resolve(current) ?: return null
-            collecting = part is IsFuzzyReference
+    var current = start
+    val path = unwrap().iterator()
+    while (path.hasNext()) {
+        val part = path.next()
+        current = part.resolve(current) ?: return null
+        if (part is IsFuzzyReference && path.hasNext()) {
+            return path.resolveMembers(current as Collection<*>, flattenTerminalCollections)
         }
     }
     return current
+}
+
+// Keep this traversal separate so Kotlin/Native debug builds check each selector's own type.
+private fun Iterator<IsPropertyReference<*, *, in Any>>.resolveMembers(
+    members: Collection<*>,
+    flattenTerminalCollections: Boolean,
+): Collection<*> {
+    var current = members
+    while (hasNext()) {
+        val part = next()
+        val terminal = !hasNext()
+        val flattenCollections = part is IsFuzzyReference || terminal && flattenTerminalCollections
+        val inputs = current
+        current = buildList {
+            for (item in inputs) {
+                val resolved = item?.let { part.resolve(it) } ?: continue
+                if (resolved is Collection<*> && (flattenCollections || terminal && resolved is List<*>)) {
+                    resolved.filterNotNullTo(this)
+                } else {
+                    add(resolved)
+                }
+            }
+        }
+    }
+    return current
+}
+
+/** Test each resolved wildcard branch, keeping a named terminal collection as one value. */
+internal fun AnyPropertyReference.matchesFilterValue(start: Any, matches: (Any?) -> Boolean): Boolean =
+    unwrap().matchesFilterValue(start, 0, matches)
+
+private fun List<IsPropertyReference<*, *, in Any>>.matchesFilterValue(
+    start: Any,
+    startIndex: Int,
+    matches: (Any?) -> Boolean,
+): Boolean {
+    var current = start
+    for (index in startIndex until size) {
+        val part = this[index]
+        if (part is IsFuzzyReference) {
+            val members = part.filterMembers(current) ?: return startIndex == 0 && matches(null)
+            return members.any { member ->
+                member != null && matchesFilterValue(member, index + 1, matches)
+            }
+        }
+        // A missing concrete path may match null. A missing member path contributes no candidate.
+        current = part.resolve(current) ?: return startIndex == 0 && matches(null)
+    }
+    return matches(current)
+}
+
+/** Built-in member selectors can traverse their backing collection directly. */
+private fun IsPropertyReference<*, *, in Any>.filterMembers(value: Any): Collection<*>? {
+    val reference: AnyPropertyReference = this
+    return when (reference) {
+        is MapAnyKeyReference<*, *, *> -> (value as Map<*, *>).keys
+        is MapAnyValueReference<*, *, *> -> (value as Map<*, *>).values
+        is SetAnyValueReference<*, *> -> value as Set<*>
+        else -> resolve(value) as Collection<*>?
+    }
 }

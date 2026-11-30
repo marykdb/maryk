@@ -23,6 +23,34 @@ import kotlin.test.assertNull
 
 class ValuesWorkingCopyTest {
     @Test
+    fun clearingAndRecreatingCollectionsInOneBatchMatchesSequentialReplay() {
+        val model = TestMarykModel
+        val list = model.ref { this.list }
+        val set = model.ref { setOfString }
+        val allocated = model.ref { incMap }
+        val before = model.create(setDefaults = false) {
+            this.list with listOf(1, 2)
+            setOfString with setOf("old")
+            incMap with mapOf(3u to "old")
+        }
+        val clear = Change(list with null, set with null, allocated with null)
+        val noOp = ListChange(list.change(deleteValues = listOf(1)))
+        val cleared = before.change(clear, noOp)
+        assertNull(cleared[list])
+        assertNull(cleared[set])
+        assertNull(cleared[allocated])
+
+        val append = ListChange(list.change(addValuesToEnd = listOf(4, 4)))
+        val insert = SetChange(set.change(addValues = setOf("new")))
+        val allocate = IncMapAddition(IncMapKeyAdditions(allocated, listOf(7u), listOf("new")))
+        val recreated = before.change(clear, noOp, append, insert, allocate)
+        assertEquals(cleared.change(append, insert, allocate), recreated)
+        assertEquals(listOf(4, 4), recreated[list])
+        assertEquals(setOf("new"), recreated[set])
+        assertEquals(mapOf(7u to "new"), recreated[allocated])
+    }
+
+    @Test
     fun stagedParentDeletionMakesFollowingChildDeletionANoopAndRejectsChildSetting() {
         val supplied = EmbeddedMarykModel.create(setDefaults = false) { value with "original" }
         val original = TestMarykModel.create(setDefaults = false) { embeddedValues with supplied }

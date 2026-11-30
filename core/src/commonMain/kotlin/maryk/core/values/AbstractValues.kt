@@ -8,7 +8,6 @@ import maryk.core.models.IsStorableDataModel
 import maryk.core.models.IsTypedDataModel
 import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.models.serializers.IsDataModelSerializer
-import maryk.core.processors.datastore.matchers.QualifierFuzzyMatcher
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
@@ -23,10 +22,12 @@ import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.exceptions.PropertyConversionDirection
 import maryk.core.properties.exceptions.PropertyConversionException
 import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.CanContainListItemReference
 import maryk.core.properties.references.CanContainMapItemReference
 import maryk.core.properties.references.CanContainSetItemReference
 import maryk.core.properties.references.CanHaveComplexChildReference
+import maryk.core.properties.references.matchesFilterValue
 import maryk.core.properties.references.resolvePath
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.TypedValue
@@ -137,44 +138,30 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
     }
 
     /** Test if values matches given [filter] */
-    fun matches(filter: IsFilter?) = matchesFilterWithPresence(
-        filter,
-        valueMatcher = { propertyReference, valueMatcher ->
-            @Suppress("UNCHECKED_CAST")
-            val value = get(propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>)
+    fun matches(filter: IsFilter?): Boolean = matches(filter) { _, value -> value }
 
-            if (value is List<*> && propertyReference.toQualifierMatcher() is QualifierFuzzyMatcher) {
-                value.any { valueMatcher(it) }
-            } else {
-                valueMatcher(value)
-            }
-        },
-        presenceMatcher = { propertyReference ->
-            @Suppress("UNCHECKED_CAST")
-            val value = get(propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>)
-            if (propertyReference.toQualifierMatcher() is QualifierFuzzyMatcher && value is Collection<*>) {
-                value.isNotEmpty()
-            } else value != null
-        },
+    /** Match local predicates with a transform applied to property comparison values. */
+    fun matches(
+        filter: IsFilter?,
+        normalizer: (AnyPropertyReference, Any?) -> Any?,
+    ): Boolean = matchesFilterWithPresence(
+        filter,
+        valueMatcher = { reference, match -> reference.matchesFilterValue(this, match) },
+        presenceMatcher = { reference -> reference.matchesFilterValue(this) { it != null } },
+        normalizer = normalizer,
         searchMatcher = { name, value ->
             (dataModel as? IsRootDataModel)?.matchesNamedSearchIndex(name, value) { propertyReference, valueMatcher ->
-                @Suppress("UNCHECKED_CAST")
-                val actualValue = get(propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>)
-                valueMatcher(actualValue)
+                propertyReference.matchesFilterValue(this, valueMatcher)
             } ?: false
         },
         searchPrefixMatcher = { name, value ->
             (dataModel as? IsRootDataModel)?.matchesNamedSearchIndexPrefix(name, value) { propertyReference, valueMatcher ->
-                @Suppress("UNCHECKED_CAST")
-                val actualValue = get(propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>)
-                valueMatcher(actualValue)
+                propertyReference.matchesFilterValue(this, valueMatcher)
             } ?: false
         },
         searchRegexMatcher = { name, regex ->
             (dataModel as? IsRootDataModel)?.matchesNamedSearchIndexRegex(name, regex) { propertyReference, valueMatcher ->
-                @Suppress("UNCHECKED_CAST")
-                val actualValue = get(propertyReference as IsPropertyReference<Any, IsPropertyDefinition<Any>, Any>)
-                valueMatcher(actualValue)
+                propertyReference.matchesFilterValue(this, valueMatcher)
             } ?: false
         }
     )

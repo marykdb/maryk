@@ -178,19 +178,18 @@ fun IsRootDataModel.validateRecordIdentity(key: Key<*>, values: Values<*>) {
     val definition = Meta.keyDefinition
     if (definition === UUIDv4Key || definition === UUIDv7Key) return
 
-    val keyBytes = key.bytes
     var offset = 0
     fun matches(part: IsIndexable): Boolean {
         if (part is Multiple) return part.references.all(::matches)
         val size = checkKeyDefinitionAndCountBytes(part)
         val start = offset
         offset += size
-        if (offset > keyBytes.size) return false
+        if (offset > key.size) return false
         if (part is IsFixedBytesPropertyReference<*> && part.toQualifierStorageByteArray() == null) return true
         val expected = part.toKeyStorageBytes(values, size)
-        return expected.indices.all { keyBytes[start + it] == expected[it] }
+        return expected.indices.all { key[start + it] == expected[it] }
     }
-    if (!matches(definition) || offset != keyBytes.size) {
+    if (!matches(definition) || offset != key.size) {
         throw InvalidValueException(null, "Record key does not match the properties defined as key parts")
     }
 }
@@ -235,14 +234,18 @@ private fun encodeKeyBytes(
     expectedByteSize: Int,
     encoder: ((Byte) -> Unit) -> Unit,
 ): ByteArray {
-    val bytes = mutableListOf<Byte>()
-    encoder { bytes += it }
+    val bytes = ByteArray(expectedByteSize.coerceAtLeast(0))
+    var written = 0
+    encoder { byte ->
+        if (written < bytes.size) bytes[written] = byte
+        written++
+    }
 
-    if (bytes.size != expectedByteSize) {
+    if (written != expectedByteSize) {
         throw ParseException(
-            "Invalid runtime byte length for key. Expected $expectedByteSize instead of ${bytes.size}"
+            "Invalid runtime byte length for key. Expected $expectedByteSize instead of $written"
         )
     }
 
-    return bytes.toByteArray()
+    return bytes
 }

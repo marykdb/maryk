@@ -5,7 +5,9 @@ import maryk.core.models.IsDataModel
 import maryk.core.models.IsTypedDataModel
 import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
+import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.graph.IsPropRefGraph
+import maryk.core.properties.graph.IsPropRefGraphNode
 import maryk.core.properties.graph.selectionReference
 import maryk.core.properties.graph.projectSelectionValue
 import maryk.core.properties.types.MutableTypedValue
@@ -37,12 +39,41 @@ interface IsValueItemsImpl : IsValueItems {
         }
     }
 
-    override fun copySelecting(select: IsPropRefGraph<*>) = MutableValueItems(
-        list.mapNotNullTo(ArrayList()) { valueItem ->
-            val nodes = select.properties.filter { it.index == valueItem.index }
-            if (nodes.isEmpty()) null else ValueItem(valueItem.index, projectSelectionValue(valueItem.value, nodes.first().selectionReference(), select))
+    override fun copySelecting(select: IsPropRefGraph<*>): MutableValueItems {
+        val nodes = select.properties
+        val source = list
+        val projected = ArrayList<ValueItem>()
+        if (source.isEmpty()) return MutableValueItems(projected)
+
+        fun project(item: ValueItem, node: IsPropRefGraphNode<*>) =
+            if (node is IsDefinitionWrapper<*, *, *, *>) item
+            else ValueItem(item.index, projectSelectionValue(item.value, node.selectionReference(), select))
+
+        // DSL and decoded graphs are sorted. Custom graphs can present nodes in any order.
+        var valuePosition = 0
+        var previousIndex = 0u
+        for (node in nodes) {
+            val index = node.index
+            if (index < previousIndex) {
+                projected.clear()
+                return MutableValueItems(source.mapNotNullTo(projected) { item ->
+                    nodes.firstOrNull { it.index == item.index }?.let { project(item, it) }
+                })
+            }
+            previousIndex = index
+
+            while (valuePosition < source.size && source[valuePosition].index < index) {
+                valuePosition++
+            }
+            val item = source.getOrNull(valuePosition)
+            if (item?.index == index) {
+                // The projection matcher considers every branch for this field.
+                projected.add(project(item, node))
+                valuePosition++
+            }
         }
-    )
+        return MutableValueItems(projected)
+    }
 
     override fun toString(dataModel: IsDataModel) = list.joinToString(
         separator = ", ",
@@ -123,10 +154,14 @@ value class MutableValueItems(
                     else -> list.add(-index - 1, ValueItem(referenceIndex, mutableValueCreator(changedValue, preserveValues = true) ?: changedValue))
                 }
             }
-            else -> when (val changedValue = valueChanger(originalValue, list[index].value)) {
-                Unit -> list[index] = ValueItem(referenceIndex, Unit)
-                null -> Unit
-                else -> list[index] = ValueItem(referenceIndex, mutableValueCreator(changedValue, preserveValues = true) ?: changedValue)
+            else -> {
+                // A staged deletion masks the original slot and is absent to later edits.
+                val currentValue = list[index].value.takeUnless { it is Unit }
+                when (val changedValue = valueChanger(originalValue, currentValue)) {
+                    Unit -> list[index] = ValueItem(referenceIndex, Unit)
+                    null -> Unit
+                    else -> list[index] = ValueItem(referenceIndex, mutableValueCreator(changedValue, preserveValues = true) ?: changedValue)
+                }
             }
         }
     }

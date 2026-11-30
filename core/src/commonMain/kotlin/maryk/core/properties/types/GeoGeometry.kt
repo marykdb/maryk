@@ -2,6 +2,7 @@ package maryk.core.properties.types
 
 import kotlin.math.atan2
 import kotlin.math.asin
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.PI
 import kotlin.math.sin
@@ -18,10 +19,10 @@ data class GeoBounds(
 
 /** Great-circle distance using the Haversine formula and mean Earth radius. */
 fun GeoPoint.distanceTo(other: GeoPoint): Double {
-    if (this == other) return 0.0
+    if (latitude == other.latitude && (longitude == other.longitude || latitude == 90.0 || latitude == -90.0)) return 0.0
 
     val latitudeDelta = (other.latitude - latitude).toRadians()
-    val longitudeDelta = (other.longitude - longitude).toRadians()
+    val longitudeDelta = (other.longitude - longitude).normalizedLongitudeDegrees().toRadians()
     val latitude1 = latitude.toRadians()
     val latitude2 = other.latitude.toRadians()
     val haversine = sin(latitudeDelta / 2).let { it * it } +
@@ -51,55 +52,121 @@ fun GeoPoint.isWithinBox(south: Double, west: Double, north: Double, east: Doubl
  * Inclusive point-in-polygon test. Polygon edges follow the shortest longitude path,
  * so polygons may cross the antimeridian without repeating or shifting vertices.
  */
-fun GeoPoint.isWithinPolygon(vertices: List<GeoPoint>): Boolean {
-    require(vertices.size >= 3) { "A polygon needs at least three vertices" }
+fun GeoPoint.isWithinPolygon(vertices: List<GeoPoint>): Boolean = GeoPolygonGeometry(vertices).contains(this)
 
-    var previousLongitude: Double? = null
-    val points = vertices.map { point ->
-        var unwrappedLongitude = point.longitude.relativeTo(longitude)
-        previousLongitude?.let { previous ->
-            while (unwrappedLongitude - previous > 180.0) unwrappedLongitude -= 360.0
-            while (previous - unwrappedLongitude > 180.0) unwrappedLongitude += 360.0
+/** Latitude and longitude bounds of the continuous edges, including the antimeridian when touched. */
+fun List<GeoPoint>.polygonBounds(): GeoBounds = GeoPolygonGeometry(this).bounds
+
+internal class GeoPolygonGeometry(vertices: List<GeoPoint>) {
+    private val latitudes = DoubleArray(vertices.size) { vertices[it].latitude }
+    private val longitudes = DoubleArray(vertices.size)
+    private val signedWest: Double
+    private val westTurns: Int
+    private val east: Double
+    private val closingLongitude: Double
+    private val windsAroundWorld: Boolean
+    val bounds: GeoBounds
+
+    init {
+        require(vertices.size >= 3) { "A polygon needs at least three vertices" }
+        val first = vertices.first().longitude
+        longitudes[0] = first
+        var westIndex = 0
+        var westernTurns = 0
+        var eastIndex = 0
+        var turns = 0
+        var previous = first
+        for (index in 1..vertices.lastIndex) {
+            val current = vertices[index].longitude
+            turns += longitudeStep(previous, current)
+            val unwrapped = current + 360.0 * turns
+            longitudes[index] = unwrapped
+            if (unwrapped < longitudes[westIndex]) {
+                westIndex = index
+                westernTurns = turns
+            }
+            if (unwrapped > longitudes[eastIndex]) eastIndex = index
+            previous = current
         }
-        previousLongitude = unwrappedLongitude
-        unwrappedLongitude to point.latitude
+        signedWest = vertices[westIndex].longitude
+        westTurns = westernTurns
+        east = longitudes[eastIndex]
+        val closingTurns = turns + longitudeStep(previous, first)
+        closingLongitude = first + 360.0 * closingTurns
+        windsAroundWorld = closingTurns != 0
+        val allLongitudes = windsAroundWorld || east - longitudes[westIndex] >= 360.0
+        val signedEast = vertices[eastIndex].longitude
+        // An endpoint on the meridian is stored as either +180 or -180. A
+        // wrapped interval reaches both representations in the GeoHash index.
+        bounds = GeoBounds(
+            south = latitudes.min(),
+            west = if (allLongitudes) -180.0 else signedWest.asWestIncludingMeridian(),
+            north = latitudes.max(),
+            east = if (allLongitudes) 180.0 else signedEast.asEastIncludingMeridian(),
+        )
     }
-    var inside = false
-    for (index in points.indices) {
-        val first = points[index]
-        val second = points[(index + 1) % points.size]
-        if (isOnLineSegment(0.0, latitude, first.first, first.second, second.first, second.second)) {
-            return true
+
+    fun contains(point: GeoPoint): Boolean {
+        if (point.latitude !in bounds.south..bounds.north) return false
+        if (windsAroundWorld) {
+            // Preserve the original nearest lift for rings whose closing edge
+            // winds around the world. Their candidate bounds are unrestricted.
+            val first = longitudes[0]
+            return isOnWindingBoundary(point) ||
+                containsUnwrapped(first - first.relativeTo(point.longitude), point.latitude)
         }
-        if ((first.second > latitude) != (second.second > latitude)) {
-            val crossingLongitude = (second.first - first.first) *
-                (latitude - first.second) / (second.second - first.second) + first.first
-            if (crossingLongitude > 0.0) inside = !inside
+        // Test the copies of the point at the same longitudes as the unwrapped ring.
+        val offset = when {
+            signedWest == -180.0 && point.longitude == 180.0 -> -1
+            point.longitude < signedWest -> 1
+            else -> 0
         }
+        var longitude = point.longitude + 360.0 * (westTurns + offset)
+        while (longitude <= east) {
+            if (containsUnwrapped(longitude, point.latitude)) return true
+            longitude += 360.0
+        }
+        return false
     }
-    return inside
+
+    private fun isOnWindingBoundary(point: GeoPoint): Boolean {
+        for (index in longitudes.indices) {
+            val next = (index + 1) % longitudes.size
+            val start = longitudes[index]
+            val end = if (next == 0) closingLongitude else longitudes[next]
+            val west = minOf(start, end)
+            val lift = point.longitude + 360.0 * ceil((west - point.longitude) / 360.0)
+            if (lift <= maxOf(start, end) && isOnLineSegment(
+                    lift, point.latitude, start, latitudes[index], end, latitudes[next],
+                )
+            ) return true
+        }
+        return false
+    }
+
+    private fun containsUnwrapped(longitude: Double, latitude: Double): Boolean {
+        var inside = false
+        var previous = longitudes.lastIndex
+        for (current in longitudes.indices) {
+            val firstX = longitudes[previous]
+            val firstY = latitudes[previous]
+            val secondX = longitudes[current]
+            val secondY = latitudes[current]
+            if (isOnLineSegment(longitude, latitude, firstX, firstY, secondX, secondY)) return true
+            if ((firstY > latitude) != (secondY > latitude)) {
+                val crossing = (secondX - firstX) * (latitude - firstY) / (secondY - firstY) + firstX
+                if (crossing > longitude) inside = !inside
+            }
+            previous = current
+        }
+        return inside
+    }
 }
 
-/** Smallest longitude arc which contains all [vertices], including antimeridian crossings. */
-fun List<GeoPoint>.polygonBounds(): GeoBounds {
-    require(size >= 3) { "A polygon needs at least three vertices" }
-    val longitudes = map { if (it.longitude < 0.0) it.longitude + 360.0 else it.longitude }.sorted()
-    var largestGap = -1.0
-    var westIndex = 0
-    for (index in longitudes.indices) {
-        val next = if (index == longitudes.lastIndex) longitudes.first() + 360.0 else longitudes[index + 1]
-        val gap = next - longitudes[index]
-        if (gap > largestGap) {
-            largestGap = gap
-            westIndex = (index + 1) % longitudes.size
-        }
-    }
-    return GeoBounds(
-        south = minOf { it.latitude },
-        west = longitudes[westIndex].toSignedLongitude(),
-        north = maxOf { it.latitude },
-        east = longitudes[(westIndex - 1 + longitudes.size) % longitudes.size].toSignedLongitude(),
-    )
+private fun longitudeStep(previous: Double, current: Double): Int = when {
+    current - previous < -180.0 -> 1
+    current - previous > 180.0 -> -1
+    else -> 0
 }
 
 /** Conservative spherical bounding box for an inclusive radius query. */
@@ -124,9 +191,9 @@ fun GeoPoint.radiusBounds(radiusMeters: Double): GeoBounds {
     val longitudeDelta = asin((sin(angularDistance) / cos(latitudeRadians)).coerceIn(-1.0, 1.0)).toDegrees()
     return GeoBounds(
         south = south,
-        west = (longitude - longitudeDelta).normalizedLongitudeDegrees(),
+        west = (longitude - longitudeDelta).normalizedLongitudeDegrees().asWestIncludingMeridian(),
         north = north,
-        east = (longitude + longitudeDelta).normalizedLongitudeDegrees(),
+        east = (longitude + longitudeDelta).normalizedLongitudeDegrees().asEastIncludingMeridian(),
     )
 }
 
@@ -174,7 +241,8 @@ fun GeoPoint.geoHashBits(precisionBits: UInt = 32u): ByteArray {
 private fun Double.toRadians() = this * kotlin.math.PI / 180.0
 private fun Double.toDegrees() = this * 180.0 / kotlin.math.PI
 private fun Double.relativeTo(center: Double): Double = (this - center).normalizedLongitudeDegrees()
-private fun Double.toSignedLongitude(): Double = if (this > 180.0) this - 360.0 else this
+private fun Double.asWestIncludingMeridian() = if (this == -180.0) 180.0 else this
+private fun Double.asEastIncludingMeridian() = if (this == 180.0) -180.0 else this
 private fun Double.normalizedLongitudeDegrees(): Double {
     var normalized = this
     while (normalized < -180.0) normalized += 360.0

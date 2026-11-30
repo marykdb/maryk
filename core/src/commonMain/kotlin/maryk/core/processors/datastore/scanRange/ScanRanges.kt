@@ -20,3 +20,6 @@ interface ScanRanges {
     fun keyWithinRanges(key: ByteArray, keyIndex: Int = 0): Boolean =
         ranges.any { !it.keyBeforeStart(key, keyIndex) && !it.keyOutOfRange(key, keyIndex) }
 }
+
+internal fun ScanRange.isExactInclusiveRange(): Boolean =
+    start.isNotEmpty() && startInclusive && endInclusive && end?.contentEquals(start) == true

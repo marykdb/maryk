@@ -26,6 +26,10 @@ Key structures must have fixed byte lengths so they can be indexed and scanned e
 Properties used in a key must be required and final. Use an immutable creation
 time for time-based keys; an editable timestamp belongs in a secondary index.
 Changing a key property cannot move an existing record to another key.
+For schemas that declared a reference key property editable, ordinary changes
+and update replay must still preserve the stored reference. An earlier write
+that left the stored key and record values inconsistent needs an explicit
+data migration.
 When an add or replay supplies an explicit key, its property-derived parts must
 match the values in the record. Generated UUID parts can retain their supplied
 bytes.

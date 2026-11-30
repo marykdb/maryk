@@ -32,7 +32,7 @@ data class ReferenceValueSetPair<T : Any> internal constructor(
             valueDefinition = ContextualPropertyValueDefinition(
                 contextualResolver = { context: RequestContext? ->
                     context?.reference?.let {
-                        it.comparablePropertyDefinition as IsSerializablePropertyDefinition<Any, IsPropertyContext>
+                        it.operandDefinition() as IsSerializablePropertyDefinition<Any, IsPropertyContext>
                     } ?: throw ContextNotFoundException()
                 }
             )

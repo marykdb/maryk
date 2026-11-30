@@ -82,6 +82,12 @@ data class ReferenceToMax<T : Any>(
         maxValue()
     }
 
+    internal fun missingValueStorageBytes(): ByteArray? = try {
+        toStorageBytes(maxValue())
+    } catch (_: RequiredException) {
+        null
+    }
+
     override fun calculateStorageByteLength(value: T) = reference.calculateStorageByteLength(value)
 
     override fun writeStorageBytes(value: T, writer: (byte: Byte) -> Unit) =

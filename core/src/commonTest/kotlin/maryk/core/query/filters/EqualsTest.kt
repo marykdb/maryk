@@ -4,11 +4,14 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.references.dsl.any
+import maryk.core.properties.references.dsl.at
 import maryk.core.query.RequestContext
 import maryk.core.query.pairs.with
 import maryk.test.models.AnyValueIncMapIndexModel
 import maryk.test.models.AnyValueMapIndexModel
 import maryk.test.models.AnyValueSetIndexModel
+import maryk.test.models.ComplexModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertNotNull
@@ -37,6 +40,12 @@ class EqualsTest {
                 AnyValueMapIndexModel.ref { mapValues.anyValue() } with "value",
             ),
             AnyValueIncMapIndexModel to Equals(AnyValueIncMapIndexModel.ref { incMapValues.anyKey() } with 2u),
+            TestMarykModel to Equals(TestMarykModel.ref { list.any() } with 42),
+            ComplexModel to Equals(
+                ComplexModel.ref { mapWithList.at("labels") { ::anyItemRef } } with "member",
+                ComplexModel.ref { mapWithList.at("labels") } with listOf("member"),
+                ComplexModel.ref { mapIntObject.any { value } } with "embedded",
+            ),
         )
         for ((model, filter) in wildcardFilters) {
             val newContext = {

@@ -22,17 +22,13 @@ data class KeyScanRanges internal constructor(
             return false
         }
 
-        val exactRanges = ranges.filter {
-            it.start.isNotEmpty() &&
-                it.startInclusive &&
-                it.endInclusive &&
-                it.end?.contentEquals(it.start) == true
+        var hasExactRange = false
+        for (range in ranges) {
+            if (!range.isExactInclusiveRange()) continue
+            if (range.start.size == length || hasExactPrefixExpansion(range.start)) return true
+            hasExactRange = true
         }
-        if (exactRanges.isEmpty()) return true
-
-        return exactRanges.any {
-            it.start.size == length || hasExactPrefixExpansion(it.start)
-        }
+        return !hasExactRange
     }
 
     override fun keyWithinRanges(key: ByteArray, keyIndex: Int): Boolean =
@@ -64,10 +60,4 @@ data class KeyScanRanges internal constructor(
                 it.partialMatch &&
                 it.toMatch.contentEquals(rangeStart)
         } == true
-
-    private fun ScanRange.isExactInclusiveRange() =
-        start.isNotEmpty() &&
-            startInclusive &&
-            endInclusive &&
-            end?.contentEquals(start) == true
 }

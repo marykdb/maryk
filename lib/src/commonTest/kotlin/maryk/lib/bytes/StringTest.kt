@@ -23,15 +23,18 @@ class StringTest {
 
     @Test
     fun checkedUtf8LengthsRejectOverflowBeforeWrapping() {
-        for (text in listOf("", "ASCII", "é", "ไทย", "😀", "aé😀\u0000")) {
+        for (text in listOf("", "ASCII", "?", "é", "ไทย", "😀", "\uFFFD", "aé😀\u0000")) {
             val length = text.encodeToByteArray().size
             expect(length) { text.calculateUTF8ByteLengthChecked(length) }
             if (length > 0) assertFailsWith<IllegalArgumentException> {
                 text.calculateUTF8ByteLengthChecked(length - 1)
             }
         }
-        assertFailsWith<IllegalArgumentException> { "\uD800".calculateUTF8ByteLengthChecked() }
-        assertFailsWith<IllegalArgumentException> { "\uDC00".calculateUTF8ByteLengthChecked() }
+        for (unit in listOf(0xD800, 0xDC00)) {
+            val value = charArrayOf(unit.toChar()).concatToString()
+            expect(unit) { value.single().code }
+            assertFailsWith<IllegalArgumentException> { value.calculateUTF8ByteLengthChecked() }
+        }
     }
 
     @Test

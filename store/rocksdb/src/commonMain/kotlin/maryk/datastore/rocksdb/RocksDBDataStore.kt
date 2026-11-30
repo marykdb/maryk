@@ -512,11 +512,9 @@ class RocksDBDataStore private constructor(
         upgradeRocksStorageFormat(
             storePath = storePath,
             storeMeta = storeMeta,
+            hasRequiredModelMigration = hasRequiredModelMigration,
             preparePublication = { rebuildLegacyIndexes ->
                 if (rebuildLegacyIndexes) {
-                    if (hasRequiredModelMigration || storeMeta.models.keys.any { it !in dataModelsById }) {
-                        throw MigrationException("Open with all compatible source models to upgrade the legacy index layout before changing schemas")
-                    }
                     migrateStoredIndexKeyFormat()
                     indexKeyFormatReady.value = true
                 }

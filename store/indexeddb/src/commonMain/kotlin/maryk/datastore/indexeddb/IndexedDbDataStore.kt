@@ -2095,6 +2095,7 @@ class IndexedDbDataStore private constructor(
                             keepAllVersions,
                             keepUpdateHistoryIndex,
                             fieldEncryptionProvider,
+                            configuredModels = dataModelsById,
                             preparePublication = { storedModels ->
                                 prepareLegacyPublication(storedModels.filterKeys(dataModelsById::containsKey))
                                 val omitted = storedModels.keys - dataModelsById.keys

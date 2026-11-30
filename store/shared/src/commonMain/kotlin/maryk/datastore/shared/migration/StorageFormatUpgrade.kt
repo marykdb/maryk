@@ -15,10 +15,21 @@ import maryk.core.models.migration.StorageFormat
 val StorageMaintenanceMetadataKey = "maryk.storage/maintenance".encodeToByteArray()
 val StorageFormatMetadataKey = "maryk.storage/format".encodeToByteArray()
 val StorageFormatUpgradeStateKey = "maryk.storage/upgrade".encodeToByteArray()
+val StorageFormatNamespaceInventoryKey = "maryk.storage/namespace-inventory".encodeToByteArray()
 val CurrentStorageFormatStamp get() = StorageFormat.CURRENT.toString().encodeToByteArray()
 private val StagePrefix = "maryk.storage/stage/".encodeToByteArray()
 private val TargetPrefix = "maryk.storage/target/".encodeToByteArray()
+private val ExpandCursorKey = "maryk.storage/expand-cursor".encodeToByteArray()
 private const val BatchSize = 64u
+private const val StagedCountPrefix = "staged-count:"
+private const val ExternalExpandCursor = "external-expand-cursor-v1"
+// The general migration state stores the inline bytes as a field of up to 4,096 Base64 characters.
+private const val MaxInlineCursorBytes = 3_072
+private const val MaxInlineMigrationIdBytes = 3_072
+private const val CursorHeaderBytes = UInt.SIZE_BYTES + ULong.SIZE_BYTES
+const val StorageFormatNamespacePolicy = ",collection-count-proof-v1,allocation-proof-v1"
+private val MigrationIdPrefix = "storage:${StorageFormat.LEGACY}->${StorageFormat.CURRENT}:"
+private val InventoryDigestPrefix = MigrationIdPrefix + "inventory-sha256:"
 
 data class StorageFormatRow(val key: ByteArray, val value: ByteArray)
 data class StorageFormatWrite(val namespace: Int, val key: ByteArray, val value: ByteArray?)
@@ -58,6 +69,32 @@ fun decodeStorageFormat(bytes: ByteArray?): Int {
     return format
 }
 
+/** A resumed conversion addresses physical namespaces by the ordinals it originally checkpointed. */
+suspend fun <T : Any> restoreStorageFormatNamespaceOrder(
+    namespaces: List<T>,
+    checkpoint: ByteArray?,
+    readMetadata: suspend (ByteArray) -> ByteArray?,
+    describe: (T) -> String,
+): List<T> {
+    if (checkpoint == null) return namespaces
+    val identifier = MigrationState.requireFromPersistedBytes(checkpoint).migrationId
+    val identity = if (identifier.startsWith(InventoryDigestPrefix)) {
+        val inventory = readMetadata(StorageFormatNamespaceInventoryKey)
+            ?: throw malformedUpgrade("missing namespace inventory")
+        if (inventory.migrationInventoryId() != identifier) throw malformedUpgrade("namespace inventory differs from its checkpoint")
+        inventory.decodeToString(throwOnInvalidSequence = true)
+    } else identifier
+    if (!identity.startsWith(MigrationIdPrefix) || !identity.endsWith(StorageFormatNamespacePolicy)) {
+        throw malformedUpgrade("checkpoint uses a different storage conversion policy")
+    }
+    val saved = identity.removePrefix(MigrationIdPrefix).removeSuffix(StorageFormatNamespacePolicy).split(',')
+    val available = namespaces.associateByTo(mutableMapOf(), describe)
+    if (saved.size != namespaces.size || available.size != namespaces.size || saved.last() != namespaces.lastOrNull()?.let(describe)) {
+        throw malformedUpgrade("namespace inventory differs from its checkpoint")
+    }
+    return saved.map { available.remove(it) ?: throw malformedUpgrade("namespace inventory differs from its checkpoint") }
+}
+
 /**
  * Stage only changed cells, then remove their old identities before installing new ones.
  * Staging leaves unrelated records/indexes untouched and makes key movement restart-safe.
@@ -65,24 +102,53 @@ fun decodeStorageFormat(bytes: ByteArray?): Int {
  */
 suspend fun StorageFormatUpgradeStore.upgradeStorageFormat() {
     if (readStorageFormat() == StorageFormat.CURRENT) return
-    val migrationId = "storage:${StorageFormat.LEGACY}->${StorageFormat.CURRENT}:$identity"
     val persistedState = get(0, StorageFormatUpgradeStateKey)
-    var state = persistedState?.let(MigrationState::requireFromPersistedBytes)
+    val persisted = persistedState?.let(MigrationState::requireFromPersistedBytes)
+    val inlineId = MigrationIdPrefix + identity
+    val inventory = if (persisted?.migrationId == inlineId) null else
+        inlineId.encodeToByteArray().takeIf { it.size > MaxInlineMigrationIdBytes }
+    val migrationId = inventory?.migrationInventoryId() ?: inlineId
+    var state = persisted
         ?: MigrationState(migrationId, MigrationPhase.Expand, MigrationStateStatus.Running, 1u, StorageFormat.LEGACY.toString(), StorageFormat.CURRENT.toString())
     state.requireMatchingMigration(migrationId, StorageFormat.LEGACY.toString(), StorageFormat.CURRENT.toString())
-    if (persistedState != null) validateResumeState(state)
+    val savedInventory = get(0, StorageFormatNamespaceInventoryKey)
+    if (!savedInventory.contentEquals(inventory.takeIf { persisted != null })) {
+        throw malformedUpgrade("namespace inventory differs from its checkpoint")
+    }
+    var newInventory = inventory.takeIf { persisted == null }
+    val expand = readExpandCursor(state)
+    if (persistedState != null) validateResumeState(state, expand)
     suspend fun checkpoint(next: MigrationState, writes: List<StorageFormatWrite> = emptyList()) {
-        commit(writes + StorageFormatWrite(0, StorageFormatUpgradeStateKey, next.toPersistedBytes()))
+        val mutations = writes + StorageFormatWrite(0, StorageFormatUpgradeStateKey, next.toPersistedBytes())
+        val firstInventory = newInventory
+        commit(if (firstInventory == null) mutations else mutations + StorageFormatWrite(0, StorageFormatNamespaceInventoryKey, firstInventory))
+        newInventory = null
         state = next
     }
 
     if (state.phase == MigrationPhase.Expand) {
-        var cursor = decodeCursor(state.cursor)
+        val longInlineIdentifier = state.migrationId.encodeToByteArray().size > MaxInlineMigrationIdBytes
+        suspend fun checkpointExpansion(cursor: Cursor, writes: List<StorageFormatWrite> = emptyList()) {
+            val encoded = cursor.encode()
+            // Near-limit inline identifiers from an older checkpoint also leave less room for the key.
+            if (encoded.size > MaxInlineCursorBytes || cursor.key != null && longInlineIdentifier) {
+                val digest = encoded.storageUpgradeDigest()
+                val stored = cursor.copy(key = digest).encode()
+                checkpoint(state.copy(cursor = stored, message = ExternalExpandCursor),
+                    writes + StorageFormatWrite(0, ExpandCursorKey, requireNotNull(cursor.key)))
+            } else {
+                val next = state.copy(cursor = encoded, message = null)
+                if (state.message == ExternalExpandCursor) checkpoint(next, writes + StorageFormatWrite(0, ExpandCursorKey, null))
+                else checkpoint(next, writes)
+            }
+        }
+
+        var cursor = requireNotNull(expand)
         while (cursor.namespace <= namespaceCount) {
             val rows = scan(cursor.namespace, cursor.key, BatchSize)
             if (rows.isEmpty()) {
                 cursor = Cursor(cursor.namespace + 1, null, cursor.sequence)
-                checkpoint(state.copy(cursor = cursor.encode()))
+                checkpointExpansion(cursor)
                 continue
             }
             val writes = mutableListOf<StorageFormatWrite>()
@@ -110,9 +176,9 @@ suspend fun StorageFormatUpgradeStore.upgradeStorageFormat() {
                 targets[target.toHex()] = row.key
             }
             cursor = cursor.copy(key = rows.last().key)
-            checkpoint(state.copy(cursor = cursor.encode()), writes)
+            checkpointExpansion(cursor, writes)
         }
-        checkpoint(state.copy(phase = MigrationPhase.Backfill, cursor = null))
+        checkpoint(state.copy(phase = MigrationPhase.Backfill, cursor = null, message = "$StagedCountPrefix${cursor.sequence}"))
     }
 
     // Preserve the released checkpoint names. Backfill removes old keys, Verify
@@ -159,27 +225,55 @@ suspend fun StorageFormatUpgradeStore.upgradeStorageFormat() {
             after = rows.last().key
         }
     }
-    commit(listOf(StorageFormatWrite(0, StorageFormatMetadataKey, StorageFormat.CURRENT.toString().encodeToByteArray()), StorageFormatWrite(0, StorageFormatUpgradeStateKey, null)))
+    commit(buildList {
+        add(StorageFormatWrite(0, StorageFormatMetadataKey, CurrentStorageFormatStamp))
+        add(StorageFormatWrite(0, StorageFormatUpgradeStateKey, null))
+        if (inventory != null) add(StorageFormatWrite(0, StorageFormatNamespaceInventoryKey, null))
+    })
 }
 
 private suspend fun StorageFormatUpgradeStore.stagedRows(after: ByteArray?) =
     scan(0, after ?: StagePrefix, BatchSize).takeWhile { it.key.startsWith(StagePrefix) }
 
 /** Validate the durable work inventory before a resumed migration can delete any more source rows. */
-private suspend fun StorageFormatUpgradeStore.validateResumeState(state: MigrationState) {
+private suspend fun StorageFormatUpgradeStore.readExpandCursor(state: MigrationState): Cursor? {
+    val external = get(0, ExpandCursorKey)
+    val expectsExternal = state.phase == MigrationPhase.Expand && state.message == ExternalExpandCursor
+    if (!expectsExternal && (external != null || state.message == ExternalExpandCursor)) {
+        throw malformedUpgrade("unexpected external expansion cursor")
+    }
+    if (state.phase != MigrationPhase.Expand) return null
+
+    val stored = try {
+        decodeCursor(state.cursor)
+    } catch (_: IllegalArgumentException) {
+        throw malformedUpgrade("invalid expansion cursor")
+    }
+    if (!expectsExternal) return stored
+    if (external == null || external.isEmpty()) {
+        throw malformedUpgrade("missing or invalid external expansion cursor")
+    }
+    val cursor = stored.copy(key = external)
+    if (!cursor.encode().storageUpgradeDigest().contentEquals(stored.key)) {
+        throw malformedUpgrade("external expansion cursor differs from its checkpoint")
+    }
+    return cursor
+}
+
+private suspend fun StorageFormatUpgradeStore.validateResumeState(state: MigrationState, expand: Cursor?) {
     val stateCursor = state.cursor
     val cleanup = state.phase == MigrationPhase.Contract && state.message == "cleanup"
     if (state.message == "cleanup" && !cleanup || cleanup && state.cursor != null) {
         throw malformedUpgrade("invalid cleanup checkpoint")
     }
-    val expand = if (state.phase == MigrationPhase.Expand) try {
-        decodeCursor(state.cursor)
-    } catch (_: IllegalArgumentException) {
-        throw malformedUpgrade("invalid expansion cursor")
-    } else null
     if (expand != null && (expand.namespace.toLong() > namespaceCount.toLong() + 1 ||
             expand.namespace == namespaceCount + 1 && expand.key != null)) {
         throw malformedUpgrade("expansion cursor is outside the namespace inventory")
+    }
+    val expectedCount = if (expand != null) expand.sequence else if (cleanup) null else {
+        state.message?.takeIf { it.startsWith(StagedCountPrefix) }
+            ?.removePrefix(StagedCountPrefix)?.toULongOrNull()
+            ?: throw malformedUpgrade("missing or invalid expected staging count")
     }
     if (expand == null && stateCursor != null) stageSequence(stateCursor)
     if (get(0, StagePrefix) != null) throw malformedUpgrade("invalid staging key")
@@ -209,7 +303,7 @@ private suspend fun StorageFormatUpgradeStore.validateResumeState(state: Migrati
         }
         after = rows.last().key
     }
-    if (expand != null && expand.sequence != sequence) throw malformedUpgrade("staged entry count differs from its checkpoint")
+    if (expectedCount != null && expectedCount != sequence) throw malformedUpgrade("staged entry count differs from its checkpoint")
     if (!foundCursor) throw malformedUpgrade("checkpoint refers to a missing staged entry")
     if (!cleanup) {
         var targetCount = 0uL
@@ -241,7 +335,7 @@ private data class Cursor(val namespace: Int, val key: ByteArray?, var sequence:
 }
 private fun decodeCursor(bytes: ByteArray?): Cursor {
     bytes ?: return Cursor(1, null, 0u)
-    require(bytes.size >= 12) { "Invalid storage upgrade cursor" }
+    require(bytes.size >= CursorHeaderBytes) { "Invalid storage upgrade cursor" }
     var index = 0
     val namespace = initUInt(reader = { bytes[index++] }).toInt()
     val sequence = initULong(reader = { bytes[index++] })
@@ -264,7 +358,9 @@ private fun decodeEntry(bytes: ByteArray): Entry {
     return Entry(namespace, oldKey, StorageFormatRow(newKey, bytes.copyOfRange(index, bytes.size)))
 }
 private suspend fun targetKey(namespace: Int, key: ByteArray) =
-    TargetPrefix + CryptographyProvider.Default.get(SHA256).hasher().hash(namespace.toUInt().bytes() + key)
+    TargetPrefix + (namespace.toUInt().bytes() + key).storageUpgradeDigest()
+private suspend fun ByteArray.storageUpgradeDigest() = CryptographyProvider.Default.get(SHA256).hasher().hash(this)
+private suspend fun ByteArray.migrationInventoryId() = InventoryDigestPrefix + storageUpgradeDigest().toHex()
 private fun UInt.bytes() = ByteArray(4).also { bytes -> var index = 0; writeBytes({ bytes[index++] = it }) }
 private fun ULong.bytes() = ByteArray(8).also { bytes -> var index = 0; writeBytes({ bytes[index++] = it }) }
 private fun ByteArray.startsWith(prefix: ByteArray) = size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }

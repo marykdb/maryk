@@ -172,6 +172,19 @@ private suspend fun IndexedDbByteStore.validateModelInventory(
     }
     val namesById = storedModels.mapValues { (_, model) -> model.Meta.name } +
         initializations.mapValues { (_, bytes) -> bytes.decodeToString(endIndex = bytes.size - InitializationDigestSize) }
+    validateIndexedDbModelNames(namesById, configuredModels)
+    for ((id, stores) in retainedStoresByModelId()) {
+        if (id !in namesById && stores.any { scan(it, limit = 1u).isNotEmpty() }) {
+            throw MigrationException("IndexedDB model $id has retained data without a published schema or initialization identity. Recover its writing schema before opening.")
+        }
+    }
+    return initializations
+}
+
+internal fun validateIndexedDbModelNames(
+    namesById: Map<UInt, String>,
+    configuredModels: Map<UInt, IsRootDataModel>,
+) {
     val idsByName = mutableMapOf<String, UInt>()
     for ((id, name) in namesById) {
         val previousId = idsByName.put(name, id)
@@ -190,12 +203,6 @@ private suspend fun IndexedDbByteStore.validateModelInventory(
             throw RequestException("IndexedDB model ID $id is bound to $storedName and cannot be opened as $name")
         }
     }
-    for ((id, stores) in retainedStoresByModelId()) {
-        if (id !in namesById && stores.any { scan(it, limit = 1u).isNotEmpty() }) {
-            throw MigrationException("IndexedDB model $id has retained data without a published schema or initialization identity. Recover its writing schema before opening.")
-        }
-    }
-    return initializations
 }
 
 internal suspend fun IndexedDbByteStore.migrateStoreMetadata(

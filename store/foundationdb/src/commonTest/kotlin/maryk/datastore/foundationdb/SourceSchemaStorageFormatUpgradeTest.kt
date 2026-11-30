@@ -7,6 +7,9 @@ import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.definitions.DataModelDefinition
+import maryk.core.models.migration.MigrationException
+import maryk.core.models.migration.MigrationPhase
+import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.StorageFormat
 import maryk.core.properties.definitions.DateTimeDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
@@ -15,11 +18,18 @@ import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.types.TimePrecision.NANOS
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.UInt32
+import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.requests.get
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.datastore.foundationdb.metadata.toMetadataBytes
 import maryk.datastore.foundationdb.model.encodeModelDefinition
 import maryk.datastore.foundationdb.model.modelDefinitionKey
 import maryk.datastore.foundationdb.model.modelDependentsDefinitionKey
@@ -27,13 +37,23 @@ import maryk.datastore.foundationdb.model.readStoredModelDefinition
 import maryk.datastore.foundationdb.model.readStoredModelDefinitionsFromDirectory
 import maryk.datastore.foundationdb.model.sourceSchemaStorageFormatKey
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
+import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
+import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
+import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
+import maryk.datastore.test.legacyFloatBytes
+import maryk.foundationdb.Range
+import maryk.foundationdb.Transaction
 import maryk.test.models.SimpleMarykModel
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private val sourceNanosDefaults = listOf(LocalDateTime(1970, 1, 1, 0, 0, 8, 1))
@@ -65,7 +85,130 @@ private object SecondRecursiveSource : RootDataModel<SecondRecursiveSource>() {
     val detail by embed(1u, dataModel = { SecondRecursiveDetail })
 }
 
+private object UpgradeReferenceTarget : RootDataModel<UpgradeReferenceTarget>(keyDefinition = { UpgradeReferenceTarget.id.ref() }) {
+    val id by number(1u, type = UInt32, final = true)
+    val score by number(2u, type = Float64)
+}
+
+private object UpgradeReferenceOwner : RootDataModel<UpgradeReferenceOwner>(keyDefinition = { UpgradeReferenceOwner.target.ref() }) {
+    val target by reference(1u, dataModel = { UpgradeReferenceTarget }, final = true)
+    val score by number(2u, type = Float64)
+}
+
 class SourceSchemaStorageFormatUpgradeTest {
+    private class Interrupted : RuntimeException()
+
+    @Test
+    fun cannotStampRetainedRowsWithAnUncataloguedModelIdentity() =
+        checkMissingSourceMetadata("catalogue") { transaction ->
+            rootDirectory.open(transaction, listOf("__meta__", "models_by_id")).awaitResult().pack() + 1u.toMetadataBytes()
+        }
+
+    @Test
+    fun cannotStampAStoreWithRetainedRowsAndAMissingUnconfiguredSourceSchema() =
+        checkMissingSourceMetadata("source schema") { getTableDirs(1u).modelPrefix + modelDefinitionKey }
+
+    private fun checkMissingSourceMetadata(
+        expectedError: String,
+        keyToRemove: FoundationDBDataStore.(Transaction) -> ByteArray,
+    ) = runTest {
+        val model = SimpleMarykModel
+        val directory = listOf("maryk", "missing-retained-source-metadata-${Random.nextInt()}")
+        suspend fun openSource() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+            dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val source = openSource()
+        val values = model.create { value with "haha retained" }
+        val added = assertIs<AddSuccess<SimpleMarykModel>>(source.execute(model.add(values)).statuses.single())
+        val formatKey = source.storageFormatPrefix + StorageFormatMetadataKey
+        val valueKey = source.getTableDirs(1u).tablePrefix + added.key.bytes + model.value.ref().toStorageByteArray()
+        try {
+            val (metadataKey, metadata, original) = source.tc.run { transaction ->
+                val key = source.keyToRemove(transaction)
+                val metadata = assertNotNull(transaction.get(key).awaitResult())
+                val original = assertNotNull(transaction.get(valueKey).awaitResult())
+                transaction.clear(key)
+                transaction.clear(formatKey)
+                Triple(key, metadata, original)
+            }
+            val failure = assertFailsWith<MigrationException> {
+                FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+                    dataModelsById = mapOf(2u to NanosDefaultSourceRecord), keepAllVersions = true).close()
+            }
+            assertContains(failure.message.orEmpty(), expectedError)
+            source.tc.run { transaction ->
+                assertNull(transaction.get(formatKey).awaitResult())
+                assertContentEquals(original, transaction.get(valueKey).awaitResult())
+                transaction.set(metadataKey, metadata)
+            }
+        } finally { source.close() }
+
+        val reopened = openSource()
+        try {
+            assertEquals(values, reopened.execute(model.get(added.key, toVersion = added.version)).values.single().values)
+        } finally { reopened.close() }
+    }
+
+    @Test
+    fun resumesAfterRewritingTheSourceSchemasChangesTheirLoadOrder() = runTest {
+        val directory = listOf("maryk", "reordered-source-schema-${Random.nextInt()}")
+        val owner = UpgradeReferenceOwner
+        val target = UpgradeReferenceTarget
+        suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+            dataModelsById = mapOf(1u to owner, 2u to target), keepAllVersions = true)
+        var store = open()
+        try {
+            val targetValues = target.create { id with 7u; score with -3.0 }
+            val addedTarget = assertIs<AddSuccess<UpgradeReferenceTarget>>(store.execute(target.add(targetValues)).statuses.single())
+            val ownerValues = owner.create { this.target with addedTarget.key; score with -2.0 }
+            val addedOwner = assertIs<AddSuccess<UpgradeReferenceOwner>>(store.execute(owner.add(ownerValues)).statuses.single())
+            val ownerDirs = store.getTableDirs(1u) as HistoricTableDirectories
+            val targetDirs = store.getTableDirs(2u) as HistoricTableDirectories
+
+            val context = DefinitionsConversionContext()
+            val cache = WriteCache()
+            val serializer = RootDataModel.Model.Serializer
+            val size = serializer.calculateObjectProtoBufLength(owner, cache, context)
+            val legacySchema = ByteArray(size).also { bytes ->
+                var offset = 0
+                serializer.writeObjectProtoBuf(owner, cache, { bytes[offset++] = it }, context)
+            }
+            store.tc.run { transaction ->
+                fun seedLegacyFloat(dirs: HistoricTableDirectories, key: ByteArray, qualifier: ByteArray, value: Double) {
+                    val current = dirs.tablePrefix + key + qualifier
+                    val currentValue = assertNotNull(transaction.get(current).awaitResult())
+                    transaction.set(current, currentValue.copyOfRange(0, currentValue.size - 8) + legacyFloatBytes(value))
+                    val prefix = dirs.historicTablePrefix + key + encodeZeroFreeUsing01(qualifier)
+                    val historical = transaction.getRange(Range.startsWith(prefix)).iterator().nextBlocking()
+                    transaction.set(historical.key, historical.value.copyOfRange(0, historical.value.size - 8) + legacyFloatBytes(value))
+                }
+                seedLegacyFloat(ownerDirs, addedOwner.key.bytes, owner.score.ref().toStorageByteArray(), -2.0)
+                seedLegacyFloat(targetDirs, addedTarget.key.bytes, target.score.ref().toStorageByteArray(), -3.0)
+                transaction.set(ownerDirs.modelPrefix + modelDefinitionKey, legacySchema)
+                transaction.clear(ownerDirs.modelPrefix + modelDependentsDefinitionKey)
+                transaction.clear(ownerDirs.modelPrefix + sourceSchemaStorageFormatKey)
+                transaction.clear(store.storageFormatPrefix + StorageFormatMetadataKey)
+            }
+            assertEquals(listOf(2u, 1u), readStoredModelDefinitionsFromDirectory("./fdb.cluster", directory).keys.toList())
+
+            assertFailsWith<Interrupted> { store.upgradeFoundationDBStorageFormat(preparePublication = { throw Interrupted() }) }
+            store.tc.run { transaction ->
+                val checkpoint = assertNotNull(transaction.get(store.storageFormatPrefix + StorageFormatUpgradeStateKey).awaitResult())
+                val state = MigrationState.requireFromPersistedBytes(checkpoint)
+                assertEquals(MigrationPhase.Contract, state.phase)
+                assertTrue(state.migrationId.startsWith("storage:1->2:2:table:"))
+                assertNull(transaction.get(store.storageFormatPrefix + StorageFormatMetadataKey).awaitResult())
+            }
+            assertEquals(listOf(1u, 2u), readStoredModelDefinitionsFromDirectory("./fdb.cluster", directory).keys.toList())
+            store.close()
+
+            store = open()
+            for (version in listOf(null, addedOwner.version)) {
+                assertEquals(ownerValues, store.execute(owner.get(addedOwner.key, toVersion = version)).values.single().values)
+                assertEquals(targetValues, store.execute(target.get(addedTarget.key, toVersion = version)).values.single().values)
+            }
+        } finally { store.close() }
+    }
+
     @Test
     fun retainedSourcePairsKeepTheirOwnRecursiveDependenciesInEitherModelOrder() = runTest {
         for (reverse in listOf(false, true)) {

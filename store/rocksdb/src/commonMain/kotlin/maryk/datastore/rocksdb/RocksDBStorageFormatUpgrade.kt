@@ -45,6 +45,7 @@ internal val afterRocksStorageFormatCheckpointForTests = atomic<(() -> Unit)?>(n
 internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
     storePath: String,
     storeMeta: StoreMeta,
+    hasRequiredModelMigration: Boolean = false,
     preparePublication: suspend (Boolean) -> Unit,
 ) {
     val handles = columnFamilyHandles
@@ -72,12 +73,25 @@ internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
     for ((identity, model) in storedModels) {
         models[identity.first] = model
     }
+    for ((id, type, handle) in familyInfo) {
+        if (type == TableType.Model || id in models) continue
+        DBIterator(db.newIterator(handle, maintenanceReadOptions)).use { iterator ->
+            iterator.seekToFirst()
+            if (iterator.isValid()) {
+                throw MigrationException("Model $id has retained data without its source schema; recover the source schema before upgrading storage")
+            }
+        }
+    }
     for ((id, model) in models) {
         if (model.Meta.keyDefinition.requiresKeyStorageFormatUpgrade()) {
             throw MigrationException("Model $id uses a primary key whose storage encoding changes; an explicit key/reference migration is required")
         }
     }
     val rebuildLegacyIndexes = storeMeta.indexKeyFormatVersion < 2 || db.keyExists(metadata, LegacyIndexRebuildKey)
+    if (rebuildLegacyIndexes &&
+        (hasRequiredModelMigration || storeMeta.models.keys.any { it !in dataModelsById } || models.keys.any { it !in dataModelsById })) {
+        throw MigrationException("Open with all compatible source models to upgrade the legacy index layout before changing schemas")
+    }
     val persistedState = db.get(metadata, StorageFormatUpgradeStateKey)
         ?.let(MigrationState::requireFromPersistedBytes)
     val includeRetiredUnique = persistedState?.migrationId

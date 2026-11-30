@@ -3,21 +3,25 @@ package maryk.datastore.foundationdb
 import maryk.core.extensions.bytes.initUInt
 import maryk.core.extensions.bytes.writeBytes
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
+import maryk.datastore.shared.migration.StorageFormatNamespaceInventoryKey
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 
 private const val MetadataChunkSize = 100_000
+private const val MaxInventoryBytes = 1_000_000
 private val MetadataChunkMarker = byteArrayOf(-1, 77, 75, 83, 70, 67, 72, 1)
 private val StagedRowPrefix = "maryk.storage/stage/".encodeToByteArray()
 
 /** Stage entries include two keys as well as a valid, potentially full-sized FDB value. */
 internal class FoundationDBStorageFormatMetadata(private val chunkPrefix: ByteArray) {
     fun read(transaction: Transaction, key: ByteArray, value: ByteArray?): ByteArray? {
-        if (!key.isStagedRow() || value == null || value.size != MetadataChunkMarker.size + 4 ||
+        if (value == null || value.size != MetadataChunkMarker.size + 4 ||
             !MetadataChunkMarker.indices.all { value[it] == MetadataChunkMarker[it] }) return value
+        val limit = key.chunkLimit()
+        if (limit == MetadataChunkSize) return value
         var offset = MetadataChunkMarker.size
         val size = initUInt(reader = { value[offset++] }).toInt()
-        require(size in MetadataChunkSize + 1..2 * MetadataChunkSize) { "Invalid chunked storage upgrade metadata length" }
+        require(size in MetadataChunkSize + 1..limit) { "Invalid chunked storage upgrade metadata length" }
         val result = ByteArray(size)
         val prefix = chunksFor(key)
         offset = 0
@@ -42,8 +46,7 @@ internal class FoundationDBStorageFormatMetadata(private val chunkPrefix: ByteAr
         } else if (value.size <= MetadataChunkSize) {
             transaction.set(prefix + key, value)
         } else {
-            require(key.isStagedRow()) { "Only staged storage rows can use chunked metadata" }
-            require(value.size <= 2 * MetadataChunkSize) { "Storage upgrade metadata exceeds its chunk limit" }
+            require(value.size <= key.chunkLimit()) { "Storage upgrade metadata exceeds its chunk limit" }
             require(chunks.size + 4 <= 10_000) { "Storage upgrade metadata chunk key exceeds FoundationDB's key limit" }
             var offset = 0
             var index = 0u
@@ -64,6 +67,12 @@ internal class FoundationDBStorageFormatMetadata(private val chunkPrefix: ByteAr
 
 private fun ByteArray.isStagedRow() = size == StagedRowPrefix.size + 8 &&
     StagedRowPrefix.indices.all { this[it] == StagedRowPrefix[it] }
+
+private fun ByteArray.chunkLimit() = when {
+    isStagedRow() -> 2 * MetadataChunkSize
+    contentEquals(StorageFormatNamespaceInventoryKey) -> MaxInventoryBytes
+    else -> MetadataChunkSize
+}
 
 private fun UInt.bytes() = ByteArray(4).also { bytes ->
     var offset = 0

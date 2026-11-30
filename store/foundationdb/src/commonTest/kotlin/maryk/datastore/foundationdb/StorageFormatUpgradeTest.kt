@@ -3,19 +3,28 @@ package maryk.datastore.foundationdb
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.RootDataModel
 import maryk.core.extensions.bytes.writeBytes
+import maryk.core.extensions.bytes.toVarBytes
+import maryk.core.models.migration.toReleasedReferenceStorageByteArray
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.map
+import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.Float64
+import maryk.core.query.filters.Equals
+import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
+import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
+import maryk.datastore.shared.migration.StorageFormatNamespaceInventoryKey
 import maryk.datastore.test.StorageUpgradeFixture
 import maryk.datastore.test.legacyFloatBytes
 import maryk.test.models.SimpleMarykModel
@@ -36,7 +45,71 @@ private object LargeStorageUpgradeRecord : RootDataModel<LargeStorageUpgradeReco
     val entries by map(1u, keyDefinition = NumberDefinition(type = Float64), valueDefinition = StringDefinition())
 }
 
+private object LongExpandCursorRecord : RootDataModel<LongExpandCursorRecord>(indexes = { listOf(LongExpandCursorRecord.label.ref()) }) {
+    val score by number(1u, type = Float64)
+    val label by string(2u)
+    val attributes by map(3u, keyDefinition = StringDefinition(), valueDefinition = StringDefinition())
+}
+
 class StorageFormatUpgradeTest {
+    @Test
+    fun upgradesValuesAndIndexesWithAValidFourKilobyteSourceKey() = runTest {
+        val model = LongExpandCursorRecord
+        val directory = listOf("maryk", "long-upgrade-cursor-${Random.nextInt()}")
+        suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+            dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val values = model.create {
+            score with -2.0
+            attributes with mapOf("x".repeat(4_096) to "preserved")
+            label with "indexed"
+        }
+        var store = open()
+        try {
+            val added = assertIs<AddSuccess<LongExpandCursorRecord>>(store.execute(model.add(values)).statuses.single())
+            val dirs = store.getTableDirs(1u) as HistoricTableDirectories
+            val qualifier = model.score.ref().toStorageByteArray()
+            store.tc.run { transaction ->
+                val currentKey = dirs.tablePrefix + added.key.bytes + qualifier
+                val current = requireNotNull(transaction.get(currentKey).awaitResult())
+                transaction.set(currentKey, current.copyOfRange(0, current.size - 8) + legacyFloatBytes(-2.0))
+                val history = transaction.getRange(Range.startsWith(dirs.historicTablePrefix + added.key.bytes)).iterator()
+                var sawLongKey = false
+                while (history.hasNext()) {
+                    val row = history.nextBlocking()
+                    val start = dirs.historicTablePrefix.size + added.key.bytes.size
+                    val length = row.key.size - start - 9
+                    if (length > 4_096) sawLongKey = true
+                    if (length <= 0 || !decodeZeroFreeUsing01(row.key, start, length).contentEquals(qualifier)) continue
+                    transaction.set(row.key, row.value.copyOfRange(0, row.value.size - 8) + legacyFloatBytes(-2.0))
+                }
+                assertTrue(sawLongKey)
+                val label = "indexed".encodeToByteArray()
+                val descriptor = model.Meta.indexes!!.single().toReleasedReferenceStorageByteArray()
+                val legacyIndex = descriptor + label + label.size.toVarBytes() + added.key.bytes
+                for ((prefix, historic) in listOf(dirs.indexPrefix to false, dirs.historicIndexPrefix to true)) {
+                    val row = transaction.getRange(Range.startsWith(prefix)).iterator().nextBlocking()
+                    val replacement = if (historic) encodeZeroFreeUsing01(legacyIndex) + row.key.copyOfRange(row.key.size - 9, row.key.size) else legacyIndex
+                    transaction.clear(row.key)
+                    transaction.set(prefix + replacement, row.value)
+                }
+                transaction.clear(store.storageFormatPrefix + StorageFormatMetadataKey)
+            }
+            store.close()
+
+            repeat(2) {
+                store = open()
+                for (version in listOf(null, added.version)) {
+                    assertEquals(values, store.execute(model.get(added.key, toVersion = version)).values.single().values)
+                    val label = model.label.ref()
+                    val indexed = store.execute(model.scan(where = Equals(label with "indexed"), order = label.ascending(), toVersion = version))
+                    assertIs<FetchByIndexScan>(indexed.dataFetchType)
+                    assertEquals(listOf(added.key), indexed.values.map { it.key })
+                }
+                store.close()
+            }
+        } finally { store.close() }
+    }
+
     @Test
     fun fullStageBatchFitsNativeLimitsAndAllChunksAreRemoved() = runTest {
         val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster",
@@ -55,7 +128,7 @@ class StorageFormatUpgradeTest {
                 val key = "maryk.storage/stage/".encodeToByteArray() + suffix
                 // A full 100,000-byte cell plus two 10,000-byte identities and the entry header.
                 key to ByteArray(120_012) { (it + sequence).toByte() }
-            }
+            } + (StorageFormatNamespaceInventoryKey to ByteArray(170_000) { (it % 127).toByte() })
             store.tc.run { transaction ->
                 entries.forEach { (key, value) -> metadata.write(transaction, store.storageFormatPrefix, key, value) }
             }

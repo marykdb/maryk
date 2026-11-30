@@ -14,10 +14,13 @@ import maryk.core.models.migration.requiresStorageFormatUpgrade
 import maryk.core.models.migration.requiresKeyStorageFormatUpgrade
 import maryk.core.models.migration.toReleasedReferenceStorageByteArray
 import maryk.core.models.migration.convertLegacyIndexBytes
+import maryk.core.properties.types.Bytes
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.loadStoredModelDefinitions
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
+import maryk.datastore.shared.migration.StorageFormatNamespacePolicy
+import maryk.datastore.shared.migration.restoreStorageFormatNamespaceOrder
 import maryk.datastore.shared.encryption.FieldEncryptionProvider
 import maryk.datastore.shared.migration.FloatingPointStorageMigration
 import maryk.datastore.shared.migration.hasLegacyCollectionStorage
@@ -53,6 +56,7 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
     keepAllVersions: Boolean,
     keepUpdateHistoryIndex: Boolean,
     fieldEncryptionProvider: FieldEncryptionProvider?,
+    configuredModels: Map<UInt, IsRootDataModel> = emptyMap(),
     preparePublication: suspend (Map<UInt, IsRootDataModel>) -> Unit,
 ) {
     if (decodeStorageFormat(get("meta", StorageFormatMetadataKey), get("meta", StorageFormatUpgradeStateKey)) == StorageFormat.CURRENT) return
@@ -76,13 +80,14 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
         models[id] = model
         model
     }
+    validateIndexedDbModelNames(models.mapValues { (_, model) -> model.Meta.name }, configuredModels)
     for ((_, model) in storedModels) {
         if (model.Meta.keyDefinition.requiresKeyStorageFormatUpgrade()) {
             throw MigrationException("Model ${model.Meta.name} uses a primary key whose storage encoding changes; an explicit key/reference migration is required")
         }
     }
     // Original table values must be visited before one-way unique token identities.
-    val namespaces = buildList {
+    val discovered = buildList {
         for ((id, model) in models) {
             if (model.hasFloatingPointStorage() || model.hasLegacyCollectionStorage()) {
                 add("t:$id")
@@ -106,9 +111,10 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
         }
         add(ReceiptNamespace)
     }
+    val namespaces = restoreStorageFormatNamespaceOrder(discovered, get("meta", StorageFormatUpgradeStateKey), { get("meta", it) }) { it }
     val adapter = object : StorageFormatUpgradeStore {
         override val namespaceCount = namespaces.size
-        override val identity = namespaces.joinToString(",") + ",collection-count-proof-v1,allocation-proof-v1"
+        override val identity = namespaces.joinToString(",") + StorageFormatNamespacePolicy
         private fun name(namespace: Int) = if (namespace == 0) "meta" else namespaces[namespace - 1]
         private fun store(namespace: Int) = name(namespace).let { if (it == ReceiptNamespace) "meta" else it }
         override suspend fun get(namespace: Int, key: ByteArray) = this@upgradeIndexedDbStorageFormat.get(store(namespace), key)
@@ -221,9 +227,14 @@ internal suspend fun IndexedDbByteStore.upgradeIndexedDbStorageFormat(
                 }
                 if (!current) checkSnapshotRevision(row.key, row.value)
                 val (meta, rows) = decodeHistoricSnapshot(row.value)
+                val qualifiers = HashSet<Bytes>()
                 val converted = rows.map { (qualifier, value) ->
                     allocations.getValue(id).observe(record, qualifier)
-                    migration.convertCell(record, qualifier, value).let { it.key to it.value }
+                    val cell = migration.convertCell(record, qualifier, value)
+                    if (!qualifiers.add(Bytes(cell.key))) {
+                        throw MigrationException("Storage conversion collides inside a snapshot for model $id")
+                    }
+                    cell.key to cell.value
                 }
                 return StorageFormatRow(row.key, encodeHistoricSnapshot(meta, converted))
             }

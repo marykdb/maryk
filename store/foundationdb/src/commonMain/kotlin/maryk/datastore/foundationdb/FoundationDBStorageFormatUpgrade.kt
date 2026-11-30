@@ -29,6 +29,8 @@ import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.packVersionedKey
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
+import maryk.datastore.shared.migration.StorageFormatNamespacePolicy
+import maryk.datastore.shared.migration.restoreStorageFormatNamespaceOrder
 import maryk.datastore.shared.migration.FloatingPointStorageMigration
 import maryk.datastore.shared.migration.hasLegacyCollectionStorage
 import maryk.datastore.shared.migration.isLegacyZeroCollectionCount
@@ -43,11 +45,14 @@ import maryk.datastore.shared.migration.upgradeStorageFormat
 import maryk.datastore.shared.tagReleasedTransactionReceipt
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
+import maryk.foundationdb.directory.Directory
 import maryk.foundationdb.directory.asDirectory
 import maryk.foundationdb.tuple.Tuple
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 
 private val RebuildingKey = "rebuilding".encodeToByteArray()
+private val SourceDataDirectories = setOf("keys", "table", "unique", "index", "replication_tombstones",
+    "table_versioned", "unique_versioned", "index_versioned", "update_history")
 private const val FormatLeaseId = "storage:upgrade"
 internal val afterFoundationDbStorageFormatCheckpointForTests = atomic<(() -> Unit)?>(null)
 
@@ -66,11 +71,32 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
         val models = linkedMapOf<UInt, IsRootDataModel>()
         val directories = linkedMapOf<UInt, IsTableDirectories>()
         val alreadyRebuilding = tc.run { it.get(prefix + RebuildingKey).awaitResult() != null }
-        val storedModels = loadStoredModelDefinitions(readStoredModelNamesById().entries.sortedBy { it.key }) { (id, name) ->
+        val catalogue = readStoredModelNamesById()
+        val names = catalogue.values.toSet()
+        val root = rootDirectory.asDirectory()
+        val uncatalogued = tc.run { transaction ->
+            globalLease.requireOwnership(transaction, 0u, FormatLeaseId)
+            root.list(transaction).awaitResult().filterNot(names::contains)
+        }
+        for (batch in uncatalogued.chunked(32)) {
+            val retained = tc.run { transaction ->
+                globalLease.requireOwnership(transaction, 0u, FormatLeaseId)
+                batch.firstOrNull { transaction.hasRetainedFormatRows(root, it) }
+            }
+            if (retained != null) {
+                throw MigrationException("Model $retained has retained data without a catalogue entry; recover the source catalogue before upgrading storage")
+            }
+        }
+        val storedModels = loadStoredModelDefinitions(catalogue.entries.sortedBy { it.key }) { (id, name) ->
             val historic = tc.run { rootDirectory.asDirectory().exists(it, listOf(name, "index_versioned")).awaitResult() }
             val dirs = openTableDirs(id, name, historic)
             val model = readStoredModelDefinition(tc, dirs.modelPrefix, context, storeFormat = StorageFormat.LEGACY)
-                ?: return@loadStoredModelDefinitions null
+            if (model == null) {
+                if (tc.run { it.hasRetainedFormatRows(root, name) }) {
+                    throw MigrationException("Model $id has retained data without its source schema; recover the source schema before upgrading storage")
+                }
+                return@loadStoredModelDefinitions null
+            }
             tc.run { transaction ->
                 if (transaction.get(packKey(dirs.modelPrefix, modelMigrationStateKey)).awaitResult() != null ||
                     !alreadyRebuilding && readModelSchemaState(transaction, dirs.modelPrefix) is FoundationDBSchemaState.Rebuilding) {
@@ -120,7 +146,7 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
             guard(transaction)
             rootDirectory.open(transaction, listOf("__meta__", "atomic_receipts")).awaitResult().pack()
         }
-        val namespaces = directories.entries.flatMap { (id, dirs) ->
+        val discovered = directories.entries.flatMap { (id, dirs) ->
             if (!models.getValue(id).let { it.hasFloatingPointStorage() || it.hasLegacyCollectionStorage() }) emptyList() else
                 listOf(FormatIndexNamespace(id, dirs.tablePrefix, false, "table")) +
                     if (dirs is HistoricTableDirectories) listOf(FormatIndexNamespace(id, dirs.historicTablePrefix, true, "table")) else emptyList()
@@ -132,9 +158,20 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
                 listOf(FormatIndexNamespace(id, dirs.indexPrefix, false, "index")) +
                     if (dirs is HistoricTableDirectories) listOf(FormatIndexNamespace(id, dirs.historicIndexPrefix, true, "index")) else emptyList())
         } + FormatIndexNamespace(0u, receiptPrefix, false, "receipts")
+        val checkpoint = tc.run { transaction ->
+            guard(transaction)
+            transaction.get(prefix + StorageFormatUpgradeStateKey).awaitResult()
+        }
+        fun describe(namespace: FormatIndexNamespace) = "${namespace.modelId}:${namespace.kind}:${namespace.historic}"
+        val namespaces = restoreStorageFormatNamespaceOrder(discovered, checkpoint, { key ->
+            tc.run { transaction ->
+                guard(transaction)
+                chunkedMetadata.read(transaction, key, transaction.get(prefix + key).awaitResult())
+            }
+        }, ::describe)
         val adapter = object : StorageFormatUpgradeStore {
             override val namespaceCount = namespaces.size
-            override val identity = namespaces.joinToString(",") { "${it.modelId}:${it.kind}:${it.historic}" } + ",collection-count-proof-v1,allocation-proof-v1"
+            override val identity = namespaces.joinToString(",", transform = ::describe) + StorageFormatNamespacePolicy
             private fun namespacePrefix(namespace: Int) = if (namespace == 0) prefix else namespaces[namespace - 1].prefix
             override suspend fun get(namespace: Int, key: ByteArray) = tc.run { transaction ->
                 guard(transaction)
@@ -345,6 +382,13 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
         globalLease.release(0u, FormatLeaseId)
     }
 }
+
+private fun Transaction.hasRetainedFormatRows(root: Directory, name: String): Boolean =
+    root.list(this, listOf(name)).awaitResult().any { table ->
+        if (table !in SourceDataDirectories) return@any false
+        val prefix = root.open(this, listOf(name, table)).awaitResult().pack()
+        getRange(Range.startsWith(prefix), 1, false).iterator().hasNext()
+    }
 
 private data class FormatIndexNamespace(val modelId: UInt, val prefix: ByteArray, val historic: Boolean, val kind: String)
 private fun ByteArray.hasPrefix(prefix: ByteArray) = size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }

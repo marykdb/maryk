@@ -7,14 +7,22 @@ import kotlinx.datetime.toInstant
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.RootDataModel
+import maryk.core.models.migration.MigrationException
+import maryk.core.models.migration.MigrationPhase
+import maryk.core.models.migration.MigrationState
 import maryk.core.properties.definitions.DateTimeDefinition
 import maryk.core.properties.definitions.ListDefinition
+import maryk.core.properties.definitions.NumberDefinition
+import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.list
+import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.valueObject
 import maryk.core.properties.types.TimePrecision.NANOS
 import maryk.core.properties.types.numeric.Float64
+import maryk.core.properties.types.numeric.UInt32
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.query.changes.Change
@@ -26,12 +34,14 @@ import maryk.core.query.requests.get
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.indexeddb.processors.createChangeLogRowKey
+import maryk.datastore.indexeddb.processors.createHistoricSnapshotRowKey
 import maryk.datastore.indexeddb.processors.createIndexRowKey
 import maryk.datastore.indexeddb.processors.createUpdateHistoryRowKey
 import maryk.datastore.indexeddb.processors.decodeHistoricSnapshot
 import maryk.datastore.indexeddb.processors.encodeHistoricSnapshot
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
+import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.test.FloatingStorageValue
 import maryk.datastore.test.StorageUpgradeFixture
 import maryk.datastore.test.StorageUpgradeRecord
@@ -66,7 +76,125 @@ private object LegacyNanosDefaultsUpgradeModel : RootDataModel<LegacyNanosDefaul
         default = listOf(LocalDateTime(1970, 1, 1, 0, 0, 8, 1)))
 }
 
+private object HistoricQualifierUpgradeModel : RootDataModel<HistoricQualifierUpgradeModel>() {
+    val entries by map(1u, keyDefinition = NumberDefinition(type = Float64), valueDefinition = StringDefinition())
+}
+
+private object UpgradeReferenceTarget : RootDataModel<UpgradeReferenceTarget>(keyDefinition = { UpgradeReferenceTarget.id.ref() }) {
+    val id by number(1u, type = UInt32, final = true)
+    val score by number(2u, type = Float64)
+}
+
+private object UpgradeReferenceOwner : RootDataModel<UpgradeReferenceOwner>(keyDefinition = { UpgradeReferenceOwner.target.ref() }) {
+    val target by reference(1u, dataModel = { UpgradeReferenceTarget }, final = true)
+    val score by number(2u, type = Float64)
+}
+
 class StorageFormatUpgradeTest {
+    private class InterruptedPublication : RuntimeException()
+
+    @Test
+    fun resumesWhenSchemaPublicationChangesTheDiscoveredNamespaceOrder() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-reordered-source-schemas-${Random.nextInt()}"
+        val owner = UpgradeReferenceOwner
+        val target = UpgradeReferenceTarget
+        suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to owner, 2u to target), keepAllVersions = false)
+        val ownerCodecStamp = sourceSchemaFormatMetadataKey(1u)
+        val source = open()
+        try {
+            val context = DefinitionsConversionContext()
+            val cache = WriteCache()
+            val serializer = RootDataModel.Model.Serializer
+            val size = serializer.calculateObjectProtoBufLength(owner, cache, context)
+            val legacySchema = ByteArray(size).also { bytes ->
+                var index = 0
+                serializer.writeObjectProtoBuf(owner, cache, { bytes[index++] = it }, context)
+            }
+            source.byteStore.writeBatch(listOf(
+                IndexedDbWriteOperation.Put("meta", byteArrayOf(3, 0, 0, 0, 1), legacySchema),
+                IndexedDbWriteOperation.Delete("meta", ownerCodecStamp),
+                IndexedDbWriteOperation.Delete("meta", StorageFormatMetadataKey),
+            ))
+        } finally { source.close() }
+
+        val raw = openIndexedDbByteStore(database, setOf("meta"))
+        try {
+            val interrupted = object : IndexedDbByteStore by raw {
+                override suspend fun writeBatch(operations: List<IndexedDbWriteOperation>) {
+                    raw.writeBatch(operations)
+                    if (operations.any { it is IndexedDbWriteOperation.Put && it.key.contentEquals(ownerCodecStamp) }) {
+                        throw InterruptedPublication()
+                    }
+                }
+            }
+            assertFailsWith<InterruptedPublication> {
+                raw.withStartupWriteLock {
+                    interrupted.upgradeIndexedDbStorageFormat(false, false, null, preparePublication = {})
+                }
+            }
+            val state = MigrationState.requireFromPersistedBytes(assertNotNull(raw.get("meta", StorageFormatUpgradeStateKey)))
+            assertEquals(MigrationPhase.Contract, state.phase)
+            assertEquals(true, state.migrationId.startsWith("storage:1->2:t:2,k:2,t:1,k:1,"))
+            assertNull(raw.get("meta", StorageFormatMetadataKey))
+        } finally { raw.close() }
+
+        val reopened = open()
+        try {
+            val addedTarget = assertIs<AddSuccess<UpgradeReferenceTarget>>(reopened.execute(target.add(target.create {
+                id with 7u
+                score with -3.0
+            })).statuses.single())
+            val values = owner.create { this.target with addedTarget.key; score with -2.0 }
+            val added = assertIs<AddSuccess<UpgradeReferenceOwner>>(reopened.execute(owner.add(values)).statuses.single())
+            assertEquals(values, reopened.execute(owner.get(added.key)).values.single().values)
+        } finally { reopened.close() }
+    }
+
+    @Test
+    fun refusesToCollapseDistinctQualifiersInsideARetainedSnapshot() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-colliding-snapshot-upgrade-${Random.nextInt()}"
+        val model = HistoricQualifierUpgradeModel
+        suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to model), keepAllVersions = true)
+        val source = open()
+        val snapshotKey: ByteArray
+        val legacy: ByteArray
+        try {
+            val added = assertIs<AddSuccess<HistoricQualifierUpgradeModel>>(source.execute(model.add(model.create {
+                entries with mapOf(-1.0 to "first", 1.0 to "second")
+            })).statuses.single())
+            assertIs<ChangeSuccess<HistoricQualifierUpgradeModel>>(source.execute(model.change(added.key.change(
+                Change(model.entries.ref() with emptyMap<Double, String>()),
+            ))).statuses.single())
+            snapshotKey = createHistoricSnapshotRowKey(added.key.bytes, added.version)
+            val (meta, rows) = decodeHistoricSnapshot(assertNotNull(source.byteStore.get("ht:1", snapshotKey)))
+            val parent = model.entries.ref().toStorageByteArray()
+            var members = 0
+            val releasedQualifiers = rows.map { (qualifier, value) ->
+                if (qualifier.size <= parent.size) qualifier to value else {
+                    assertContentEquals(parent, qualifier.copyOfRange(0, parent.size))
+                    // Released encoding of two positive NaNs with different payloads.
+                    val key = byteArrayOf(0x7f, 0xf8.toByte(), 0, 0, 0, 0, 0, (2 + members++).toByte())
+                    (qualifier.copyOfRange(0, qualifier.size - key.size) + key) to value
+                }
+            }
+            assertEquals(2, members)
+            legacy = encodeHistoricSnapshot(meta, releasedQualifiers)
+            source.byteStore.writeBatch(listOf(
+                IndexedDbWriteOperation.Put("ht:1", snapshotKey, legacy),
+                IndexedDbWriteOperation.Delete("meta", StorageFormatMetadataKey),
+            ))
+        } finally { source.close() }
+
+        assertFailsWith<MigrationException> { open().close() }
+        val raw = openIndexedDbByteStore(database, setOf("meta", "k:1", "t:1", "ht:1"))
+        try {
+            assertNull(raw.get("meta", StorageFormatMetadataKey))
+            assertContentEquals(legacy, raw.get("ht:1", snapshotKey))
+        } finally { raw.close() }
+    }
+
     @Test
     fun resumesAfterRewritingLegacySourceSchemaDefaults() = runTest {
         installIndexedDbForTests()

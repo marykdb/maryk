@@ -18,8 +18,12 @@ portable backup formats have separate compatibility requirements.
 2. Open a copy with the current release, compatible model definitions and the
    required field encryption providers. Let the format conversion finish before
    serving requests. A pending conversion must resume with its original inputs
-   and intact checkpoint data. Complete any required index rebuild before
-   cutover.
+   and intact checkpoint data, including any separate last-key or namespace
+   inventory metadata. If an older runtime already entered backfill,
+   finish the conversion with that runtime before switching, or start again
+   from the original copy. The current converter records the expected staging
+   count before it starts removing source rows. Complete any required index
+   rebuild before cutover.
 3. Verify current records, retained revisions and indexes. Restart cursors and
    subscriptions from a fresh snapshot. Active serialized schemas use
    `MultipleV2`, `NormalizeV2`, `TypedBranch` for typed branch indexes,

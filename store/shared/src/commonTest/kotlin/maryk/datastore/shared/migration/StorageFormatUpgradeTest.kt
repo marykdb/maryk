@@ -17,6 +17,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private object NanQualifierModel : RootDataModel<NanQualifierModel>() {
@@ -54,6 +56,92 @@ class StorageFormatUpgradeTest {
     }
 
     @Test
+    fun resumesFromAnExpansionKeyLargerThanAnInlineCheckpoint() = runTest {
+        val longKey = ByteArray(4_096) { 9 }
+        val payload = byteArrayOf(77)
+        val store = Store().apply { seed(); data[longKey.toHexString()] = longKey to payload; failAfter = 1 }
+
+        assertFailsWith<Interrupted> { store.upgradeStorageFormat() }
+        assertEquals(StorageFormat.LEGACY, store.readStorageFormat())
+        assertContentEquals(payload, store.get(1, longKey))
+
+        val overflowKey = "maryk.storage/expand-cursor".encodeToByteArray()
+        assertContentEquals(longKey, store.get(0, overflowKey))
+        val state = MigrationState.requireFromPersistedBytes(requireNotNull(store.get(0, StorageFormatUpgradeStateKey)))
+        assertEquals(MigrationPhase.Expand, state.phase)
+        assertTrue(requireNotNull(state.cursor).size < 100)
+        store.failAfter = Int.MAX_VALUE
+
+        for (replacement in listOf(null, longKey.copyOf().also { it[it.lastIndex] = 0 })) {
+            store.commit(listOf(StorageFormatWrite(0, overflowKey, replacement)))
+            val commits = store.commits
+            assertFailsWith<MigrationException> { store.upgradeStorageFormat() }
+            assertEquals(commits, store.commits)
+            assertContentEquals(byteArrayOf(10), store.get(1, byteArrayOf(0)))
+            assertContentEquals(byteArrayOf(11), store.get(1, byteArrayOf(1)))
+        }
+        store.commit(listOf(StorageFormatWrite(0, overflowKey, longKey)))
+        store.upgradeStorageFormat()
+
+        assertEquals(StorageFormat.CURRENT, store.readStorageFormat())
+        assertNull(store.get(0, overflowKey))
+        assertContentEquals(byteArrayOf(11), store.get(1, byteArrayOf(0)))
+        assertContentEquals(byteArrayOf(10), store.get(1, byteArrayOf(1)))
+        assertContentEquals(payload, store.get(1, longKey))
+    }
+
+    @Test
+    fun restoresPersistedNamespaceOrdinalsAfterSourceDefinitionsReorder() = runTest {
+        val names = listOf("t:1", "t:2", "ht:1", "receipts")
+        val oldOrder = listOf("t:2", "t:1", "ht:1", "receipts")
+        fun checkpoint(order: List<String>) = MigrationState(
+            "storage:1->2:" + order.joinToString(",") + StorageFormatNamespacePolicy,
+            MigrationPhase.Contract, MigrationStateStatus.Running, 1u, "1", "2", message = "staged-count:0",
+        ).toPersistedBytes()
+
+        assertEquals(names, restoreStorageFormatNamespaceOrder(names, null, { null }) { it })
+        assertEquals(oldOrder, restoreStorageFormatNamespaceOrder(names, checkpoint(oldOrder), { null }) { it })
+        for (invalid in listOf(oldOrder.drop(1), oldOrder.reversed(), oldOrder.toMutableList().apply { this[0] = "t:1" })) {
+            assertFailsWith<MigrationException> { restoreStorageFormatNamespaceOrder(names, checkpoint(invalid), { null }) { it } }
+        }
+    }
+
+    @Test
+    fun resumesWithAnInventoryLargerThanTheInlineMigrationIdentifier() = runTest {
+        val order = (10_000..10_600).map { "t:$it" } + "receipts"
+        val discovered = order.dropLast(1).reversed() + "receipts"
+        val store = Store().apply {
+            identity = order.joinToString(",") + StorageFormatNamespacePolicy
+            seed()
+            failAfter = 1
+        }
+        val inline = "storage:1->2:${store.identity}"
+        assertTrue(inline.length > 4_096)
+        assertFailsWith<Interrupted> { store.upgradeStorageFormat() }
+        store.failAfter = Int.MAX_VALUE
+
+        val checkpoint = assertNotNull(store.get(0, StorageFormatUpgradeStateKey))
+        val raw = assertNotNull(store.get(0, StorageFormatNamespaceInventoryKey))
+        assertContentEquals(inline.encodeToByteArray(), raw)
+        assertTrue(MigrationState.requireFromPersistedBytes(checkpoint).migrationId.length < 100)
+        assertEquals(order, restoreStorageFormatNamespaceOrder(discovered, checkpoint, { store.get(0, it) }) { it })
+
+        for (replacement in listOf(null, raw.copyOf().also { it[it.lastIndex] = 0 })) {
+            store.commit(listOf(StorageFormatWrite(0, StorageFormatNamespaceInventoryKey, replacement)))
+            val commits = store.commits
+            assertFailsWith<MigrationException> { store.upgradeStorageFormat() }
+            assertEquals(commits, store.commits)
+            assertEquals(StorageFormat.LEGACY, store.readStorageFormat())
+        }
+        store.commit(listOf(StorageFormatWrite(0, StorageFormatNamespaceInventoryKey, raw)))
+        store.upgradeStorageFormat()
+        assertEquals(StorageFormat.CURRENT, store.readStorageFormat())
+        assertNull(store.get(0, StorageFormatNamespaceInventoryKey))
+        assertContentEquals(byteArrayOf(11), store.get(1, byteArrayOf(0)))
+        assertContentEquals(byteArrayOf(10), store.get(1, byteArrayOf(1)))
+    }
+
+    @Test
     fun missingStagedEntryCannotLoseASwappedSourceValue() = runTest {
         val store = Store().apply { seed(); failAfter = 1 }
         assertFailsWith<Interrupted> { store.upgradeStorageFormat() }
@@ -86,7 +174,13 @@ class StorageFormatUpgradeTest {
             val staged = store.scan(0, prefix, 64u).filter { it.key.decodeToString().startsWith("maryk.storage/stage/") }
             assertEquals(2, staged.size)
             val source = store.data.mapValues { it.value.second.toHexString() }
-            store.commit(listOf(StorageFormatWrite(0, staged.last().key, null)))
+            val targetPrefix = "maryk.storage/target/".encodeToByteArray()
+            val targets = store.scan(0, targetPrefix, 64u).filter { it.key.decodeToString().startsWith("maryk.storage/target/") }
+            assertEquals(2, targets.size)
+            store.commit(listOf(
+                StorageFormatWrite(0, staged.last().key, null),
+                StorageFormatWrite(0, targets.single { it.value.contentEquals(staged.last().value.copyOfRange(12, 13)) }.key, null),
+            ))
             val commits = store.commits
             assertFailsWith<MigrationException>("Commit $boundary, phase ${state.phase}") { store.upgradeStorageFormat() }
             assertEquals(commits, store.commits)

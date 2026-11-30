@@ -58,6 +58,7 @@ internal fun ensureModelNameMappings(tr: Transaction, metadataPrefix: ByteArray,
 
 internal fun missingModelNameMappings(stored: Map<UInt, String>, names: Map<UInt, String>): Map<UInt, String> {
     val idsByName = stored.entries.associate { (id, name) -> name to id }
+    if (idsByName.size != stored.size) throw StorageException("The stored model catalogue maps a name to multiple model IDs")
     val missing = mutableMapOf<UInt, String>()
     for ((id, name) in names) {
         val existingName = stored[id]

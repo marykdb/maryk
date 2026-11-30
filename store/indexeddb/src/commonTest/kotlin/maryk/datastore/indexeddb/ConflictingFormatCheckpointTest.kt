@@ -10,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class ConflictingFormatCheckpointTest {
@@ -32,6 +33,45 @@ class ConflictingFormatCheckpointTest {
                 assertContentEquals(value, raw.get("t:17", key))
             } finally { raw.close() }
         }
+    }
+
+    @Test
+    fun duplicateSourceBindingsCannotPublishTheStorageFormat() = runTest {
+        installIndexedDbForTests()
+        val name = "duplicate-source-model-${Random.nextInt()}"
+        val originalDefinitionKey = byteArrayOf(3, 0, 0, 0, 1)
+        val duplicateDefinitionKey = byteArrayOf(3, 0, 0, 0, 2)
+        val originalFormatKey = sourceSchemaFormatMetadataKey(1u)
+        val duplicateFormatKey = sourceSchemaFormatMetadataKey(2u)
+        suspend fun open() = IndexedDbDataStore.open(name, mapOf(1u to SimpleMarykModel))
+        val source = open()
+        val definition = try {
+            val bytes = assertNotNull(source.byteStore.get("meta", originalDefinitionKey))
+            source.byteStore.writeBatch(listOf(
+                IndexedDbWriteOperation.Put("meta", duplicateDefinitionKey, bytes),
+                IndexedDbWriteOperation.Delete("meta", originalFormatKey),
+                IndexedDbWriteOperation.Delete("meta", StorageFormatMetadataKey),
+            ))
+            bytes
+        } finally {
+            source.close()
+        }
+
+        val failure = assertFailsWith<MigrationException> { open().close() }
+        assertContains(failure.message.orEmpty(), "stored under IDs")
+        val raw = openIndexedDbByteStore(name, setOf("meta"))
+        try {
+            assertNull(raw.get("meta", StorageFormatMetadataKey))
+            assertNull(raw.get("meta", StorageFormatUpgradeStateKey))
+            assertNull(raw.get("meta", originalFormatKey))
+            assertNull(raw.get("meta", duplicateFormatKey))
+            assertContentEquals(definition, raw.get("meta", originalDefinitionKey))
+            assertContentEquals(definition, raw.get("meta", duplicateDefinitionKey))
+            raw.delete("meta", duplicateDefinitionKey)
+        } finally {
+            raw.close()
+        }
+        open().close()
     }
 
     @Test

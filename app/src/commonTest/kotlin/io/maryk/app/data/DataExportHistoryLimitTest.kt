@@ -20,6 +20,7 @@ import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class DataExportHistoryLimitTest {
     @Test
@@ -66,6 +67,28 @@ class DataExportHistoryLimitTest {
             assertFailsWith<RequestException> {
                 loadCompleteChangesForKey(store, SimpleMarykModel, key, maxHistoryVersions = 2u)
             }
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun historyLoadingRejectsWideRevisionsWithinTheVersionLimit() = runTest {
+        val model = SimpleMarykModel
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val added = assertStatusIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(model.add(model.create { value with "ha initial" })).statuses.single(),
+            )
+            repeat(3) { index ->
+                val response = store.execute(model.change(added.key.change(Change(model.value.ref() with "ha edited $index"))))
+                assertStatusIs<ChangeSuccess<SimpleMarykModel>>(response.statuses.single())
+            }
+            val failure = assertFailsWith<RequestException> {
+                loadCompleteChangesForKey(store, model, added.key, maxHistoryVersions = 10u, maxHistoryBytes = 64)
+            }
+            assertTrue(failure.message.orEmpty().contains("byte limit"))
+            assertEquals(4, loadCompleteChangesForKey(store, model, added.key, maxHistoryBytes = 1024)?.changes?.size)
         } finally {
             store.close()
         }

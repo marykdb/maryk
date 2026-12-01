@@ -15,6 +15,7 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 
 private const val HISTORY_PAGE_SIZE = 1000u
+private const val BOUNDED_HISTORY_PAGE_SIZE = 64u
 
 /** Read all retained changes for one lifetime, using the committed snapshot at creation. */
 suspend fun IsDataStore.readCompleteRecordHistory(
@@ -25,6 +26,18 @@ suspend fun IsDataStore.readCompleteRecordHistory(
     allowSingleVersionFallback: Boolean = false,
 ): DataObjectVersionedChange<IsRootDataModel>? =
     readCompleteRecordHistory(model, key, toVersion, maxHistoryVersions, allowSingleVersionFallback, select = null)
+
+/** Read a record's retained history within a serialized revision budget, in small pages. */
+suspend fun IsDataStore.readCompleteRecordHistoryWithinByteLimit(
+    model: IsRootDataModel,
+    key: Key<IsRootDataModel>,
+    maxHistoryBytes: Int,
+    toVersion: ULong? = null,
+    maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
+    allowSingleVersionFallback: Boolean = false,
+): DataObjectVersionedChange<IsRootDataModel>? =
+    readCompleteRecordHistory(model, key, toVersion, maxHistoryVersions, allowSingleVersionFallback,
+        select = null, maxHistoryBytes = maxHistoryBytes)
 
 internal suspend fun IsDataStore.readCompleteRecordHistory(
     model: IsRootDataModel,
@@ -37,6 +50,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     maxHistoryBytes: Int? = null,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
+    require(maxHistoryBytes == null || maxHistoryBytes > 0) { "History byte limit must be at least 1" }
     val newestFirst = mutableListOf<VersionedChanges>()
     val codec by lazy { RestoreCodec(mapOf(model.Meta.name to model)) }
     var sortingKey: Bytes? = null
@@ -129,7 +143,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
             expectedOverlap = oldest
             upperVersion = oldest.version
             if (maxHistoryBytes != null) {
-                val estimated = (maxHistoryBytes / largestRevision).coerceIn(2L, HISTORY_PAGE_SIZE.toLong()).toUInt()
+                val estimated = (remainingBytes / largestRevision).coerceIn(2L, BOUNDED_HISTORY_PAGE_SIZE.toLong()).toUInt()
                 pageSize = minOf(pageSize * 2u, estimated)
             }
         } else {

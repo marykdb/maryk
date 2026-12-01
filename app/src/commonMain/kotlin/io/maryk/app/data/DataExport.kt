@@ -21,7 +21,7 @@ import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.RecordInventoryCapture
 import maryk.datastore.shared.DEFAULT_HISTORY_VERSIONS_PER_RECORD
 import maryk.datastore.shared.captureSnapshotVersion
-import maryk.datastore.shared.readCompleteRecordHistory
+import maryk.datastore.shared.readCompleteRecordHistoryWithinByteLimit
 import maryk.datastore.shared.verifyBackupHistoryAtCutoff
 import maryk.datastore.shared.withVerifiedRecordInventory
 import maryk.datastore.shared.readVerifiedExportRecord
@@ -264,7 +264,8 @@ private suspend fun RecordInventoryCapture.writeModelData(
         if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
         if (format == DataExportFormat.PROTO) append(protoDataHeader(model, DataImportScope.MULTIPLE, includeVersionHistory))
 
-        scanWithEvidence(model, readVersion, batchSize = 250u, filterSoftDeleted = !includeVersionHistory, select = selection,
+        val batchSize = if (includeVersionHistory) 250u else 16u
+        scanWithEvidence(model, readVersion, batchSize = batchSize, filterSoftDeleted = !includeVersionHistory, select = selection,
             materialize = { record ->
                 val change = if (includeVersionHistory) {
                     val history = loadFullChangesForKey(dataStore, model, record.key, readVersion)
@@ -354,8 +355,10 @@ internal suspend fun loadCompleteChangesForKey(
     key: Key<IsRootDataModel>,
     toVersion: ULong? = null,
     maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
+    maxHistoryBytes: Int = MAX_IMPORT_FILE_BYTES.toInt(),
 ): DataObjectVersionedChange<IsRootDataModel>? =
-    dataStore.readCompleteRecordHistory(model, key, toVersion, maxHistoryVersions, allowSingleVersionFallback = true)
+    dataStore.readCompleteRecordHistoryWithinByteLimit(model, key, maxHistoryBytes, toVersion, maxHistoryVersions,
+        allowSingleVersionFallback = true)
 
 private fun sanitizeVersionedChanges(versionedChanges: VersionedChanges): VersionedChanges? {
     if (versionedChanges.changes.isEmpty()) return versionedChanges

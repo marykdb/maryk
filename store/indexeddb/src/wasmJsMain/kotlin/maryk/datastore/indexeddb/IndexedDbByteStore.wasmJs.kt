@@ -91,7 +91,8 @@ private class WasmIndexedDbByteStore(
     private val database: JsAny,
     private val databaseName: String,
     private val lockName: String,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore {
+) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
+    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -145,6 +146,25 @@ private class WasmIndexedDbByteStore(
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray): Pair<ByteArray?, ByteArray?> {
         val (first, second) = readBatchValues(secondStore, listOf(firstKey, secondKey), leadingStore = firstStore)
         return first to second
+    }
+
+    override suspend fun readAddTarget(
+        directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
+    ): IndexedDbAddTarget {
+        val nativeStores = JsArray<JsString>().also { array ->
+            primary.forEachIndexed { index, name -> array[index] = name.toJsString() }
+        }
+        return suspendCancellableCoroutine { continuation ->
+            readIndexedDbAddTarget(database, directory, tombstones, nativeStores, key.toIndexedDbKey(),
+                start.toIndexedDbKey(), end?.toIndexedDbKey(), onSuccess = { record, tombstone, hasPrimaryRows ->
+                    if (continuation.isActive) continuation.resumeWith(runCatching {
+                        IndexedDbAddTarget(record?.toByteArrayFromIndexed(), tombstone?.toByteArrayFromIndexed(), hasPrimaryRows)
+                    })
+                }, onError = {
+                    if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it))
+                }, onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
     }
 
     override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?> =
@@ -611,6 +631,40 @@ private fun probeIndexedDbKeys(
                 if (range === null ? request.result.length !== 0 : request.result !== undefined) found = true;
             };
         }
+        """
+    )
+}
+
+private fun readIndexedDbAddTarget(
+    database: JsAny,
+    directory: String,
+    tombstones: String,
+    primary: JsArray<JsString>,
+    key: JsArray<JsNumber>,
+    start: JsArray<JsNumber>,
+    endExclusive: JsArray<JsNumber>?,
+    onSuccess: (JsAny?, JsAny?, Boolean) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        const transaction = database.transaction([directory, tombstones, ...primary], "readonly");
+        const record = transaction.objectStore(directory).get(key);
+        const tombstone = transaction.objectStore(tombstones).get(key);
+        let hasPrimaryRows = false;
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB add-target read aborted");
+        transaction.oncomplete = () => onSuccess(record.result ?? null, tombstone.result ?? null, hasPrimaryRows);
+        record.onsuccess = () => {
+            if (record.result != null) return;
+            const range = endExclusive == null ? globalThis.IDBKeyRange.lowerBound(start)
+                : globalThis.IDBKeyRange.bound(start, endExclusive, false, true);
+            for (const store of primary) {
+                const probe = transaction.objectStore(store).getKey(range);
+                probe.onsuccess = () => { if (probe.result !== undefined) hasPrimaryRows = true; };
+            }
+        };
         """
     )
 }

@@ -24,10 +24,11 @@ import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.IndexedDbTransactionMode
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
+import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.createTableRowKey
 import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.encodeStorageValue
-import maryk.datastore.indexeddb.getPair
+import maryk.datastore.indexeddb.readAddTarget
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UniqueException
@@ -53,6 +54,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
     val historicUniqueStoreName = "hu:$modelId"
     val historicIndexCleanupStoreName = "hik:$modelId"
     val historicUniqueCleanupStoreName = "huk:$modelId"
+    val primaryStores = primaryRecordStoreNames(modelId)
     val statuses = ArrayList<IsAddResponseStatus<DM>>(request.objects.size.coerceAtLeast(4))
     val writeStoreNames = modelWriteStoreNames(
         keyStoreName = keyStoreName,
@@ -72,10 +74,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
         try {
             byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
                 val key = request.keysForObjects?.getOrNull(index) ?: request.dataModel.key(values)
-                val (record, tombstone) = byteStore.getPair(keyStoreName, key.bytes, "hd:$modelId", key.bytes)
+                val (record, tombstone, hasPrimaryRows) = byteStore.readAddTarget(
+                    keyStoreName, "hd:$modelId", primaryStores, key.bytes, createObjectRowKeyPrefix(key.bytes),
+                )
                 val currentMeta = record?.let(::decodeRecordMeta)
                 val tombstoneVersion = tombstone?.readTombstoneVersion()
-                checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, key.bytes) }) {
+                checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRows }) {
                     statuses += ServerFail(it)
                     return@transaction
                 }

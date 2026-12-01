@@ -507,11 +507,12 @@ class IndexedDbDataStore private constructor(
 
     override val supportsVersionedRestore get() = supportsAtomicRequests
 
+    internal fun primaryRecordStoreNames(modelId: UInt): List<String> =
+        if (keepAllVersions) listOf("t:$modelId", "ht:$modelId", "c:$modelId") else listOf("t:$modelId", "c:$modelId")
+
     internal suspend fun hasPrimaryRecordRows(store: IndexedDbByteStore, modelId: UInt, key: ByteArray): Boolean {
         val start = createObjectRowKeyPrefix(key)
-        val end = keyPrefixUpperBound(start)
-        val tables = if (keepAllVersions) listOf("t:$modelId", "ht:$modelId", "c:$modelId") else listOf("t:$modelId", "c:$modelId")
-        return store.hasAnyKeyInRange(tables, start, end)
+        return store.hasAnyKeyInRange(primaryRecordStoreNames(modelId), start, keyPrefixUpperBound(start))
     }
 
     internal suspend fun requireAbsentRecord(store: IndexedDbByteStore, modelId: UInt, key: ByteArray) {

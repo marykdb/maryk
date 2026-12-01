@@ -93,7 +93,8 @@ private class BrowserIndexedDbByteStore(
     private val databaseName: String,
     private val lockName: String,
     val dataStoreNames: List<String>,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore {
+) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
+    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -143,6 +144,40 @@ private class BrowserIndexedDbByteStore(
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray): Pair<ByteArray?, ByteArray?> {
         val (first, second) = readBatchValues(secondStore, listOf(firstKey, secondKey), leadingStore = firstStore)
         return first to second
+    }
+
+    override suspend fun readAddTarget(
+        directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
+    ): IndexedDbAddTarget = suspendCancellableCoroutine { continuation ->
+        val transaction = database.transaction(arrayOf(directory, tombstones) + primary, "readonly")
+        val nativeKey = key.toIndexedDbKey()
+        val record = transaction.objectStore(directory).get(nativeKey)
+        val tombstone = transaction.objectStore(tombstones).get(nativeKey)
+        var hasPrimaryRows = false
+        continuation.invokeOnCancellation { abortTransaction(transaction) }
+        transaction.onabort = { _: dynamic ->
+            if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB add-target read aborted"))
+        }
+        transaction.oncomplete = { _: dynamic ->
+            if (continuation.isActive) {
+                continuation.resumeWith(runCatching {
+                    IndexedDbAddTarget(
+                        if (record.result == null) null else toByteArrayValue(record.result),
+                        if (tombstone.result == null) null else toByteArrayValue(tombstone.result),
+                        hasPrimaryRows,
+                    )
+                })
+            }
+        }
+        record.onsuccess = { _: dynamic ->
+            if (record.result == null && continuation.isActive) {
+                val range = createRange(start, true, end, false)
+                for (store in primary) {
+                    val probe = transaction.objectStore(store).getKey(range)
+                    probe.onsuccess = { _: dynamic -> if (probe.result != null) hasPrimaryRows = true }
+                }
+            }
+        }
     }
 
     override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?> =

@@ -1,5 +1,7 @@
 package maryk.datastore.indexeddb
 
+import maryk.datastore.indexeddb.processors.keyPrefixUpperBound
+
 /** Optional native capability; custom adapters retain the ordered get fallback. */
 internal interface IndexedDbBatchReadStore {
     suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?>
@@ -33,3 +35,20 @@ internal suspend fun IndexedDbByteStore.getPair(
     firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray,
 ): Pair<ByteArray?, ByteArray?> = if (this is IndexedDbPairReadStore) getPair(firstStore, firstKey, secondStore, secondKey)
 else get(firstStore, firstKey) to get(secondStore, secondKey)
+
+internal data class IndexedDbAddTarget(val record: ByteArray?, val tombstone: ByteArray?, val hasPrimaryRows: Boolean)
+
+/** Probe primary rows on a directory miss in the same browser read transaction. */
+internal interface IndexedDbAddTargetReadStore {
+    suspend fun readAddTarget(
+        directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
+    ): IndexedDbAddTarget
+}
+
+internal suspend fun IndexedDbByteStore.readAddTarget(
+    directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray? = keyPrefixUpperBound(start),
+): IndexedDbAddTarget = if (this is IndexedDbAddTargetReadStore) readAddTarget(directory, tombstones, primary, key, start, end)
+else {
+    val (record, tombstone) = getPair(directory, key, tombstones, key)
+    IndexedDbAddTarget(record, tombstone, record == null && hasAnyKeyInRange(primary, start, end))
+}

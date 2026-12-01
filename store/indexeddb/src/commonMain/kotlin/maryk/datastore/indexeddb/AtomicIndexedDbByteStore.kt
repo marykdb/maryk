@@ -17,7 +17,8 @@ interface AtomicIndexedDbByteStore : IndexedDbByteStore
 internal class AtomicAwareIndexedDbByteStore(
     private val delegate: IndexedDbByteStore,
     private val owner: Any,
-) : IndexedDbByteStore by delegate, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbKeyRangeProbe, IndexedDbPairReadStore {
+) : IndexedDbByteStore by delegate, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbKeyRangeProbe,
+    IndexedDbPairReadStore, IndexedDbAddTargetReadStore {
     private suspend fun active() = currentAtomicContext(owner)?.transaction as? StagedIndexedDbByteStore ?: delegate
     override suspend fun <T> transaction(storeNames: Set<String>, mode: IndexedDbTransactionMode, block: suspend (IndexedDbByteStore) -> T): T =
         if (active() !== delegate) block(this) else delegate.transaction(storeNames, mode) { block(this) }
@@ -29,6 +30,8 @@ internal class AtomicAwareIndexedDbByteStore(
     }
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray) =
         active().getPair(firstStore, firstKey, secondStore, secondKey)
+    override suspend fun readAddTarget(directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?) =
+        active().readAddTarget(directory, tombstones, primary, key, start, end)
     override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?, includeStart: Boolean, limit: Int?) =
         active().getAllKeys(storeName, startKey, endKey, includeStart, limit)
     override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?) =

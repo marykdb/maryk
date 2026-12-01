@@ -56,7 +56,9 @@ class SqlCommand : Command {
                 "--file" -> {
                     if (statement != null) return error("Provide one SQL statement or one --file")
                     val path = arguments.getOrNull(index++) ?: return error("--file requires a path")
-                    statement = try { File.readText(path, maxBytes = 64 * 1024) } catch (failure: Throwable) {
+                    statement = try {
+                        File.readBytes(path, maxBytes = 64 * 1024)?.decodeToString(throwOnInvalidSequence = true)
+                    } catch (failure: Throwable) {
                         failure.rethrowIfFatal()
                         return error("Cannot read SQL file: ${failure.message}")
                     } ?: return error("Cannot read SQL file (maximum 64 KiB)")

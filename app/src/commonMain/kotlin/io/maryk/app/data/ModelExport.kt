@@ -51,10 +51,13 @@ internal fun exportModelToFolder(
     allModels: Map<String, IsRootDataModel>,
 ) {
     val content = serializeModel(model, format, allModels)
-    val fileName = modelExportFileNames(allModels.keys + model.Meta.name, format).getValue(model.Meta.name)
+    val fileName = singleModelExportFileName(model.Meta.name, format)
     val path = joinExportPath(folder, fileName)
     File.writeTextViaTemporaryFile(path, content)
 }
+
+internal fun singleModelExportFileName(modelName: String, format: ModelExportFormat): String =
+    "${dataExportModelPart(modelName)}~.${format.extension}"
 
 internal fun modelExportFileNames(
     modelNames: Iterable<String>,

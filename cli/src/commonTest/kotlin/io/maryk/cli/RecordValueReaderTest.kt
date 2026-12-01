@@ -1,11 +1,18 @@
 package io.maryk.cli
 
 import maryk.core.models.RootDataModel
+import maryk.core.definitions.Definitions
 import maryk.core.properties.definitions.string
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.DefinitionsConversionContext
+import maryk.datastore.shared.ModelBoundProtoKind
+import maryk.datastore.shared.modelBoundProtoHeader
 import maryk.file.File
 import maryk.json.JsonReader
 import maryk.json.JsonToken
 import maryk.lib.exceptions.ParseException
+import maryk.yaml.YamlWriter
+import kotlinx.coroutines.runBlocking
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,6 +21,42 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class RecordValueReaderTest {
+    @Test
+    fun protoRequiresTheOriginalSchemaEvenWhenTheFieldTagsMatch() {
+        val path = "cli-record-input-${Random.nextInt()}.proto"
+        val schemaPath = "$path.yaml"
+        val raw = byteArrayOf(10, 3, 111, 110, 101) // field 1, UTF-8 "one"
+        try {
+            val header = runBlocking { modelBoundProtoHeader(RecordInputModel, ModelBoundProtoKind.SingleRecordValues) }
+            File.writeBytes(path, header + raw)
+            val loaded = readRecordValues(RecordInputModel, path, SaveFormat.PROTO, useMeta = false)
+            assertEquals("one", loaded.values[RecordInputModel.label.ref()])
+            assertFailsWith<IllegalArgumentException> {
+                readRecordValues(OtherRecordInputModel, path, SaveFormat.PROTO, useMeta = false)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                readRecordValues(RecordInputModel, path, SaveFormat.PROTO, useMeta = true)
+            }
+
+            File.writeBytes(path, raw)
+            assertFailsWith<IllegalArgumentException> {
+                readRecordValues(RecordInputModel, path, SaveFormat.PROTO, useMeta = false)
+            }
+            File.writeText(schemaPath, buildString {
+                Definitions.Serializer.writeObjectAsJson(Definitions(listOf(RecordInputModel)),
+                    YamlWriter { append(it) }, DefinitionsConversionContext(DefinitionsContext()), skip = null)
+            })
+            val legacy = readRecordValues(RecordInputModel, path, SaveFormat.PROTO, useMeta = false, legacyProtoSchemaPath = schemaPath)
+            assertEquals(loaded, legacy)
+            assertFailsWith<IllegalArgumentException> {
+                readRecordValues(OtherRecordInputModel, path, SaveFormat.PROTO, useMeta = false, legacyProtoSchemaPath = schemaPath)
+            }
+        } finally {
+            File.delete(path)
+            File.delete(schemaPath)
+        }
+    }
+
     @Test
     fun countsAnnotatedYamlDocumentStarts() {
         val path = "cli-record-input-${Random.nextInt()}.yaml"
@@ -111,6 +154,10 @@ class RecordValueReaderTest {
 
 private object RecordInputModel : RootDataModel<RecordInputModel>() {
     val label by string(1u)
+}
+
+private object OtherRecordInputModel : RootDataModel<OtherRecordInputModel>() {
+    val accountName by string(1u)
 }
 
 private fun readerAfterEmptyObject(content: String): JsonReader {

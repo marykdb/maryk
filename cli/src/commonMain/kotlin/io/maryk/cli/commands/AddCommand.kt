@@ -34,7 +34,7 @@ class AddCommand : Command {
         if (arguments.size < 2) {
             return CommandResult(
                 lines = listOf(
-                    "Usage: add <model> <file> [--yaml|--json|--proto] [--meta] [--key <base64>]",
+                    "Usage: add <model> <file> [--yaml|--json|--proto] [--meta] [--key <base64>] [--legacy-proto-schema <yaml>]",
                     "Example: add SimpleMarykModel ./record.yaml",
                 ),
                 isError = true,
@@ -155,6 +155,7 @@ class AddCommand : Command {
         val format: SaveFormat,
         val useMeta: Boolean,
         val keyToken: String?,
+        val legacyProtoSchemaPath: String?,
     )
 
     private sealed class AddInput {
@@ -180,6 +181,7 @@ class AddCommand : Command {
         var format: SaveFormat? = null
         var useMeta = false
         var keyToken: String? = null
+        var legacyProtoSchemaPath: String? = null
         var index = 0
 
         while (index < tokens.size) {
@@ -205,6 +207,11 @@ class AddCommand : Command {
                     format = next
                 }
                 lowered == "--meta" -> useMeta = true
+                lowered == "--legacy-proto-schema" -> {
+                    if (legacyProtoSchemaPath != null) return AddOptionsResult.Error("Provide only one original Protobuf schema.")
+                    legacyProtoSchemaPath = tokens.getOrNull(++index)
+                        ?: return AddOptionsResult.Error("--legacy-proto-schema requires a YAML path.")
+                }
                 lowered.startsWith("--key=") -> {
                     val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
                         return AddOptionsResult.Error("`--key` requires a value.")
@@ -232,6 +239,9 @@ class AddCommand : Command {
 
         val resolvedPath = path ?: return AddOptionsResult.Error("Missing file path.")
         val resolvedFormat = format ?: SaveFormat.YAML
+        if (legacyProtoSchemaPath != null && resolvedFormat != SaveFormat.PROTO) {
+            return AddOptionsResult.Error("--legacy-proto-schema requires --proto.")
+        }
 
         return AddOptionsResult.Success(
             AddOptions(
@@ -239,6 +249,7 @@ class AddCommand : Command {
                 format = resolvedFormat,
                 useMeta = useMeta,
                 keyToken = keyToken,
+                legacyProtoSchemaPath = legacyProtoSchemaPath,
             )
         )
     }
@@ -248,11 +259,12 @@ class AddCommand : Command {
         options: AddOptions,
     ): AddInput {
         if (options.useMeta) {
-            val loaded = readRecordValues(dataModel, options.path, options.format, useMeta = true)
+            val loaded = readRecordValues(dataModel, options.path, options.format,
+                useMeta = true, legacyProtoSchemaPath = options.legacyProtoSchemaPath)
             return AddInput.Single(loaded.values, loaded.meta, options.keyToken)
         }
 
-        return when (val parsed = readRecordValuesInput(dataModel, options.path, options.format)) {
+        return when (val parsed = readRecordValuesInput(dataModel, options.path, options.format, options.legacyProtoSchemaPath)) {
             is ParsedRecordValues.Multi -> {
                 if (parsed.values.isEmpty()) {
                     throw IllegalArgumentException("No objects found in ${options.path}.")

@@ -54,6 +54,14 @@ class DataExportPathTest {
     }
 
     @Test
+    fun separateSchemaExportsUseDistinctPathsOnCaseInsensitiveVolumes() {
+        assertNotEquals(
+            singleModelExportFileName("Person", ModelExportFormat.JSON).lowercase(),
+            singleModelExportFileName("person", ModelExportFormat.JSON).lowercase(),
+        )
+    }
+
+    @Test
     fun disambiguationKeepsAnExistingModelNameWithTheSameSuffix() {
         val reservedName = "Person-${"Person".fileNameHash()}"
         val models = listOf("Person", "person", reservedName)

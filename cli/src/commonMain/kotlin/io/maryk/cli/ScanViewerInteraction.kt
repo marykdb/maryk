@@ -109,7 +109,7 @@ class ScanViewerInteraction(
                         return completeToken(currentToken, listOf("load"))
                     }
                     if (currentToken.startsWith("--")) {
-                        return completeToken(currentToken, listOf("--yaml", "--json", "--proto", "--if-version", "--meta"))
+                        return completeToken(currentToken, listOf("--yaml", "--json", "--proto", "--if-version", "--meta", "--legacy-proto-schema"))
                     }
                     if (endsWithSpace && tokens.size > 1 && tokens.drop(1).any { !it.startsWith("--") }) {
                         return "--yaml"
@@ -373,6 +373,7 @@ class ScanViewerInteraction(
                 format = loadOptions.format,
                 ifVersion = loadOptions.ifVersion,
                 useMeta = loadOptions.useMeta,
+                legacyProtoSchemaPath = loadOptions.legacyProtoSchemaPath,
             )
         } catch (e: Throwable) {
             e.rethrowIfFatal()
@@ -751,18 +752,6 @@ class ScanViewerInteraction(
         data class Error(val message: String) : SaveOptionsResult()
     }
 
-    private data class LoadOptions(
-        val path: String,
-        val format: SaveFormat,
-        val ifVersion: ULong?,
-        val useMeta: Boolean,
-    )
-
-    private sealed class LoadOptionsResult {
-        data class Success(val options: LoadOptions) : LoadOptionsResult()
-        data class Error(val message: String) : LoadOptionsResult()
-    }
-
     private data class DeleteOptions(
         val hardDelete: Boolean,
     )
@@ -828,57 +817,6 @@ class ScanViewerInteraction(
                 packageName = packageName,
                 noDeps = noDeps,
                 legacyDirect = legacyDirect,
-            )
-        )
-    }
-
-    private fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
-        var path: String? = null
-        var format: SaveFormat? = null
-        var ifVersion: ULong? = null
-        var useMeta = false
-        var index = 0
-
-        while (index < tokens.size) {
-            val token = tokens[index]
-            val lowered = token.lowercase()
-            when {
-                lowered == "--yaml" -> format = selectFormat(format, SaveFormat.YAML)
-                    ?: return LoadOptionsResult.Error("Choose only one format: --yaml, --json, or --proto")
-                lowered == "--json" -> format = selectFormat(format, SaveFormat.JSON)
-                    ?: return LoadOptionsResult.Error("Choose only one format: --yaml, --json, or --proto")
-                lowered == "--proto" -> format = selectFormat(format, SaveFormat.PROTO)
-                    ?: return LoadOptionsResult.Error("Choose only one format: --yaml, --json, or --proto")
-                lowered == "--meta" -> useMeta = true
-                lowered.startsWith("--if-version=") -> {
-                    val value = token.substringAfter("=").ifBlank {
-                        return LoadOptionsResult.Error("`--if-version` requires a value.")
-                    }
-                    ifVersion = value.toULongOrNull()
-                        ?: return LoadOptionsResult.Error("Invalid `--if-version` value: $value")
-                }
-                lowered == "--if-version" -> {
-                    val value = tokens.getOrNull(index + 1)
-                        ?: return LoadOptionsResult.Error("`--if-version` requires a value.")
-                    ifVersion = value.toULongOrNull()
-                        ?: return LoadOptionsResult.Error("Invalid `--if-version` value: $value")
-                    index += 1
-                }
-                token.startsWith("--") -> return LoadOptionsResult.Error("Unknown option: $token")
-                path == null -> path = token
-                else -> return LoadOptionsResult.Error("Unexpected argument: $token")
-            }
-            index += 1
-        }
-
-        val resolvedPath = path ?: return LoadOptionsResult.Error("Load requires a file path.")
-        val resolvedFormat = format ?: SaveFormat.YAML
-        return LoadOptionsResult.Success(
-            LoadOptions(
-                path = resolvedPath,
-                format = resolvedFormat,
-                ifVersion = ifVersion,
-                useMeta = useMeta,
             )
         )
     }

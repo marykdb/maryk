@@ -46,6 +46,7 @@ internal data class LoadOptions(
     val format: SaveFormat,
     val ifVersion: ULong?,
     val useMeta: Boolean,
+    val legacyProtoSchemaPath: String?,
 )
 
 internal sealed class LoadOptionsResult {
@@ -180,6 +181,7 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
     var format: SaveFormat? = null
     var ifVersion: ULong? = null
     var useMeta = false
+    var legacyProtoSchemaPath: String? = null
     var index = 0
 
     while (index < tokens.size) {
@@ -205,6 +207,11 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
                 format = next
             }
             lowered == "--meta" -> useMeta = true
+            lowered == "--legacy-proto-schema" -> {
+                if (legacyProtoSchemaPath != null) return LoadOptionsResult.Error("Provide only one original Protobuf schema.")
+                legacyProtoSchemaPath = tokens.getOrNull(++index)
+                    ?: return LoadOptionsResult.Error("--legacy-proto-schema requires a YAML path.")
+            }
             lowered.startsWith("--if-version=") -> {
                 val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
                     return LoadOptionsResult.Error("`--if-version` requires a value.")
@@ -235,6 +242,9 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
 
     val resolvedPath = path ?: return LoadOptionsResult.Error("Load requires a file path.")
     val resolvedFormat = format ?: SaveFormat.YAML
+    if (legacyProtoSchemaPath != null && resolvedFormat != SaveFormat.PROTO) {
+        return LoadOptionsResult.Error("--legacy-proto-schema requires --proto.")
+    }
 
     return LoadOptionsResult.Success(
         LoadOptions(
@@ -242,6 +252,7 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
             format = resolvedFormat,
             ifVersion = ifVersion,
             useMeta = useMeta,
+            legacyProtoSchemaPath = legacyProtoSchemaPath,
         )
     )
 }

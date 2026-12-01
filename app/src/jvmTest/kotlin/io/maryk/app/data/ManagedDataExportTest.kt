@@ -77,7 +77,6 @@ class ManagedDataExportTest {
     @Test
     fun separatelyExportedModelsWithCaseDistinctNamesKeepTheirOwnFiles() = runBlocking {
         val models = mapOf(1u to UpperCaseExportModel, 2u to LowerCaseExportModel)
-        val modelsByName = models.values.associateBy { it.Meta.name }
         val entries = models.map { (id, model) -> ModelEntry(model.Meta.name, id) }
         val upperStore = InMemoryDataStore.open(dataModelsById = mapOf(1u to UpperCaseExportModel))
         val lowerStore = InMemoryDataStore.open(dataModelsById = mapOf(2u to LowerCaseExportModel))
@@ -92,7 +91,7 @@ class ManagedDataExportTest {
             exportRowDataToFolder(upperStore, UpperCaseExportModel, upper.key, upper.key.toString(), DataExportFormat.JSON, folder.toString())
             exportRowDataToFolder(lowerStore, LowerCaseExportModel, lower.key, lower.key.toString(), DataExportFormat.JSON, folder.toString())
             for (model in models.values) {
-                exportModelToFolder(model, ModelExportFormat.JSON, folder.toString(), modelsByName)
+                exportModelToFolder(model, ModelExportFormat.JSON, folder.toString(), mapOf(model.Meta.name to model))
                 exportModelDataToFolder(if (model == UpperCaseExportModel) upperStore else lowerStore,
                     model, DataExportFormat.JSON, folder.toString())
             }
@@ -311,6 +310,37 @@ class ManagedDataExportTest {
             assertEquals(1, captures)
         } finally {
             source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun anOversizedRevisionKeepsThePreviousRoundTrippableExport() = runBlocking {
+        val model = ManagedExportOne
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = false)
+        val folder = Files.createTempDirectory("maryk-oversized-data-export-")
+        try {
+            val format = DataExportFormat.PROTO
+            exportAllDataToManagedRevision(store, listOf(model), format, folder.toString())
+            val root = folder.resolve(".maryk-export")
+            val current = root.resolve("current")
+            val original = Files.readString(current)
+            val oneMiB = "a".repeat(1024 * 1024)
+            repeat(65) { index ->
+                assertIs<AddSuccess<ManagedExportOne>>(store.execute(model.add(model.create {
+                    id with (index + 1).toUInt()
+                    label with oneMiB
+                })).statuses.single())
+            }
+            val error = assertFailsWith<IllegalArgumentException> {
+                exportAllDataToManagedRevision(store, listOf(model), format, folder.toString())
+            }
+            assertTrue(error.message.orEmpty().contains("exceeds the import limit"))
+            assertEquals(original, Files.readString(current))
+            val revisions = Files.list(root.resolve("revisions")).use { it.toList() }
+            assertEquals(listOf(original.trim()), revisions.map { it.fileName.toString() })
+        } finally {
+            store.close()
             folder.toFile().deleteRecursively()
         }
     }

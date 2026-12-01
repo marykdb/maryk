@@ -22,6 +22,8 @@ import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.AlreadyExists
 import maryk.test.models.SimpleMarykModel
+import maryk.file.File
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -29,6 +31,21 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class SqlCommandTest {
+    @Test
+    fun rejectsMalformedUtf8InSqlFiles() {
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", FakeDataStore())) }
+        val context = CommandContext(CommandRegistry(state, BasicCliEnvironment), state, BasicCliEnvironment)
+        val path = "maryk-sql-invalid-${Random.nextInt()}.sql"
+        try {
+            File.writeBytes(path, "SELECT '".encodeToByteArray() + byteArrayOf(0xc0.toByte()) + byteArrayOf(39))
+            val result = SqlCommand().execute(context, listOf("--file", path))
+            assertTrue(result.isError)
+            assertTrue(result.lines.single().contains("Cannot read SQL file"))
+        } finally {
+            File.delete(path)
+        }
+    }
+
     @Test
     fun explicitWritesPreserveSqlAndReportTransactionOutcomes() {
         var calls = 0

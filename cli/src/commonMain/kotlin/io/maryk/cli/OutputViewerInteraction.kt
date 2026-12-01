@@ -31,7 +31,7 @@ class OutputViewerInteraction(
                 add("save <dir> [$formatOptions] [--package <name>] [--meta] [--legacy-direct]$noDepsSuffix")
             }
             if (loadContext != null) {
-                add("load <file> [--yaml|--json|--proto] [--if-version <n>] [--meta]")
+                add("load <file> [--yaml|--json|--proto] [--if-version <n>] [--meta] [--legacy-proto-schema <yaml>]")
                 add("set <ref> <value> [--if-version <n>]")
                 add("unset <ref> [--if-version <n>]")
                 add("append <ref> <value> [--if-version <n>]")
@@ -116,7 +116,7 @@ class OutputViewerInteraction(
                     return completeToken(currentToken, listOf("load"))
                 }
                 if (currentToken.startsWith("--")) {
-                    return completeToken(currentToken, listOf("--yaml", "--json", "--proto", "--if-version", "--meta"))
+                    return completeToken(currentToken, listOf("--yaml", "--json", "--proto", "--if-version", "--meta", "--legacy-proto-schema"))
                 }
                 if (endsWithSpace && tokens.size > 1 && tokens.drop(1).any { !it.startsWith("--") }) {
                     return "--yaml"
@@ -301,6 +301,7 @@ class OutputViewerInteraction(
                         format = loadOptions.format,
                         ifVersion = loadOptions.ifVersion,
                         useMeta = loadOptions.useMeta,
+                        legacyProtoSchemaPath = loadOptions.legacyProtoSchemaPath,
                     )
                 } catch (e: Throwable) {
                     e.rethrowIfFatal()

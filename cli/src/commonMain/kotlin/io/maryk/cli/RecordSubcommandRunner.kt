@@ -61,6 +61,7 @@ internal fun runRecordSubcommand(
                             format = loadOptions.format,
                             ifVersion = loadOptions.ifVersion,
                             useMeta = loadOptions.useMeta,
+                            legacyProtoSchemaPath = loadOptions.legacyProtoSchemaPath,
                         )
                     } catch (e: Throwable) {
                         e.rethrowIfFatal()

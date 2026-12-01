@@ -108,7 +108,7 @@ class CliInputCompleter(
     }
 
     private fun completeAddToken(tokens: List<String>, endsWithSpace: Boolean, currentToken: String): String? {
-        val options = listOf("--yaml", "--json", "--proto", "--meta", "--key")
+        val options = listOf("--yaml", "--json", "--proto", "--meta", "--key", "--legacy-proto-schema")
 
         if (tokens.size == 1) {
             return if (endsWithSpace) {

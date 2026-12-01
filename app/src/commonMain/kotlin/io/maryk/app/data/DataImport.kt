@@ -24,6 +24,7 @@ import maryk.datastore.shared.restore
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requireMatchingAddAcknowledgements
 import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.shared.migration.matchesDataExportSchemaIdentity
 import maryk.file.File
 import maryk.json.JsonReader
 import maryk.json.JsonToken
@@ -286,14 +287,14 @@ private suspend fun ImportSnapshot.requireProtoSchema(
         require(envelope.scope == scope && envelope.includesHistory == includesHistory) {
             "Maryk Protobuf export does not match the requested scope and history mode."
         }
-        if (!envelope.schemaIdentity.contentEquals(migrationTargetIdentity(model))) {
+        if (!matchesDataExportSchemaIdentity(model, envelope.schemaIdentity)) {
             throw ProtoDataSchemaMismatch(model.Meta.name)
         }
     } else if (!bytes.isEmptyProtoModelCorpus(scope, includesHistory)) {
         val source = requireNotNull(legacyProtoSource) {
             "Legacy Protobuf input has no source schema identity. Re-export it from its original store."
         }
-        require(migrationTargetIdentity(source).contentEquals(migrationTargetIdentity(model))) {
+        require(matchesDataExportSchemaIdentity(model, migrationTargetIdentity(source))) {
             "Legacy Protobuf source schema does not match ${model.Meta.name}."
         }
     }
@@ -443,7 +444,7 @@ private suspend fun forEachYamlDocument(content: String, scope: DataImportScope,
     }
 }
 
-private const val MAX_IMPORT_FILE_BYTES = 64L * 1024L * 1024L
+internal const val MAX_IMPORT_FILE_BYTES = 64L * 1024L * 1024L
 
 private suspend fun readProtoRecords(
     snapshot: ImportSnapshot,

@@ -32,6 +32,7 @@ import io.maryk.app.data.exportModelDataToFolder
 import io.maryk.app.data.exportModelToFolder
 import io.maryk.app.data.fileNameHash
 import io.maryk.app.data.modelExportFileNames
+import io.maryk.app.data.singleModelExportFileName
 import io.maryk.app.data.serializeModels
 import io.maryk.app.data.serializeProtoModels
 import io.maryk.app.data.exportRowDataToFolder
@@ -1766,6 +1767,7 @@ internal fun resolveModelIdFromImportPath(path: String, models: List<ModelEntry>
     val names = models.map { it.name }
     if (baseName.endsWith('~')) {
         val schemaFormat = ModelExportFormat.entries.firstOrNull { it.extension == extension } ?: return null
+        models.firstOrNull { singleModelExportFileName(it.name, schemaFormat) == "$baseName.$extension" }?.let { return it.id }
         val exportedNames = modelExportFileNames(names, schemaFormat)
         return models.firstOrNull { exportedNames[it.name] == "$baseName.$extension" }?.id
     }

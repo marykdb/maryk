@@ -63,13 +63,21 @@ data class LoadContext(
         format: SaveFormat,
         ifVersion: ULong? = null,
         useMeta: Boolean = false,
+    ): ApplyResult = loadResult(path, format, ifVersion, useMeta, legacyProtoSchemaPath = null)
+
+    internal fun loadResult(
+        path: String,
+        format: SaveFormat,
+        ifVersion: ULong?,
+        useMeta: Boolean,
+        legacyProtoSchemaPath: String?,
     ): ApplyResult {
         if (format == SaveFormat.KOTLIN) {
             return ApplyResult("Kotlin input is not supported.", success = false)
         }
 
         val loaded = try {
-            readRecordValues(dataModel, path, format, useMeta)
+            readRecordValues(dataModel, path, format, useMeta, legacyProtoSchemaPath)
         } catch (e: Throwable) {
             e.rethrowIfFatal()
             return ApplyResult(

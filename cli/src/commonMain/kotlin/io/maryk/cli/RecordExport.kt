@@ -1,5 +1,6 @@
 package io.maryk.cli
 
+import kotlinx.coroutines.runBlocking
 import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.asValues
@@ -10,6 +11,9 @@ import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.ObjectValues
 import maryk.core.values.Values
+import maryk.datastore.shared.ModelBoundProtoKind
+import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.shared.modelBoundProtoHeader
 import maryk.yaml.YamlWriter
 
 internal fun buildSaveContext(
@@ -30,7 +34,9 @@ internal fun buildSaveContext(
         serializer.writeJson(values, writer)
     }
     val dataJson = serializer.writeJson(values)
-    val dataProto = writeDataProto(serializer, values)
+    val schemaIdentity = runBlocking { migrationTargetIdentity(dataModel) }
+    val dataProto = modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecordValues) +
+        writeDataProto(serializer, values)
 
     val requestContext = dataModel.createRequestContext()
     val metaValues = ValuesWithMetaData.asValues(valuesWithMetaData, requestContext)
@@ -40,7 +46,8 @@ internal fun buildSaveContext(
         ValuesWithMetaData.Serializer.writeJson(metaValues, writer, requestContext)
     }
     val metaJson = ValuesWithMetaData.Serializer.writeJson(metaValues, requestContext)
-    val metaProto = writeMetaProto(metaValues, requestContext)
+    val metaProto = modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecord) +
+        writeMetaProto(metaValues, requestContext)
 
     return SaveContext(
         key = keyToken,

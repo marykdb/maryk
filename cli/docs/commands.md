@@ -190,6 +190,7 @@ Notes:
 - `--key` must match the metadata key when `--meta` is used.
 - YAML/JSON files can contain a list of objects to add multiple records.
 - Use `-` as the file path to read from stdin.
+- Protobuf record files carry their source schema identity. For older bare Protobuf files, use `--proto --legacy-proto-schema <yaml>` with the original model and its dependencies exported from the source store. The same option is available for `load`.
 
 ## Reference paths
 

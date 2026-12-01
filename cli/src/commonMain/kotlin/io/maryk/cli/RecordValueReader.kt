@@ -1,9 +1,13 @@
 package io.maryk.cli
 
+import kotlinx.coroutines.runBlocking
+import maryk.core.definitions.Definitions
 import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.serializers.IsDataModelSerializer
 import maryk.core.properties.IsPropertyContext
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.DefinitionsConversionContext
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
@@ -15,6 +19,10 @@ import maryk.json.IsJsonLikeReader
 import maryk.json.JsonToken
 import maryk.json.JsonReader
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.ModelBoundProtoKind
+import maryk.datastore.shared.migration.migrationTargetIdentity
+import maryk.datastore.shared.migration.matchesDataExportSchemaIdentity
+import maryk.datastore.shared.readModelBoundProtoHeader
 
 internal data class LoadedRecordValues(
     val values: Values<IsRootDataModel>,
@@ -31,11 +39,12 @@ internal fun readRecordValues(
     path: String,
     format: SaveFormat,
     useMeta: Boolean,
+    legacyProtoSchemaPath: String? = null,
 ): LoadedRecordValues {
     return if (useMeta) {
-        readRecordMetaValues(dataModel, path, format)
+        readRecordMetaValues(dataModel, path, format, legacyProtoSchemaPath)
     } else {
-        LoadedRecordValues(readRecordDataValues(dataModel, path, format))
+        LoadedRecordValues(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath))
     }
 }
 
@@ -43,6 +52,7 @@ internal fun readRecordValuesInput(
     dataModel: IsRootDataModel,
     path: String,
     format: SaveFormat,
+    legacyProtoSchemaPath: String? = null,
 ): ParsedRecordValues {
     @Suppress("UNCHECKED_CAST")
     val serializer = dataModel.Serializer as IsDataModelSerializer<
@@ -78,7 +88,7 @@ internal fun readRecordValuesInput(
                 else -> throw IllegalArgumentException("Expected object or list at top level.")
             }
         }
-        SaveFormat.PROTO -> ParsedRecordValues.Single(readRecordDataValues(dataModel, path, format))
+        SaveFormat.PROTO -> ParsedRecordValues.Single(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath))
         SaveFormat.KOTLIN -> throw IllegalArgumentException("Kotlin input is not supported.")
     }
 }
@@ -87,6 +97,7 @@ private fun readRecordDataValues(
     dataModel: IsRootDataModel,
     path: String,
     format: SaveFormat,
+    legacyProtoSchemaPath: String?,
 ): Values<IsRootDataModel> {
     @Suppress("UNCHECKED_CAST")
     val serializer = dataModel.Serializer as IsDataModelSerializer<
@@ -109,7 +120,7 @@ private fun readRecordDataValues(
             serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.PROTO -> {
-            val bytes = readBytesInput(path)
+            val bytes = readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecordValues, legacyProtoSchemaPath)
             readProtoInputPayload(bytes, "record") { reader ->
                 serializer.readProtoBuf(bytes.size, reader = reader, context = context)
             }
@@ -184,6 +195,7 @@ private fun readRecordMetaValues(
     dataModel: IsRootDataModel,
     path: String,
     format: SaveFormat,
+    legacyProtoSchemaPath: String?,
 ): LoadedRecordValues {
     val requestContext = dataModel.createRecordInputContext()
 
@@ -200,7 +212,7 @@ private fun readRecordMetaValues(
             ValuesWithMetaData.Serializer.readJson(reader, requestContext).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.PROTO -> {
-            val bytes = readBytesInput(path)
+            val bytes = readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecord, legacyProtoSchemaPath)
             readProtoInputPayload(bytes, "record metadata") { reader ->
                 ValuesWithMetaData.Serializer.readProtoBuf(bytes.size, reader = reader, context = requestContext)
             }
@@ -218,6 +230,35 @@ private fun IsRootDataModel.createRecordInputContext() = createRequestContext().
 }
 
 private fun readTextInput(path: String): String = readBytesInput(path).decodeToString(throwOnInvalidSequence = true)
+
+private fun readBoundRecordProto(
+    model: IsRootDataModel,
+    path: String,
+    kind: ModelBoundProtoKind,
+    legacyProtoSchemaPath: String?,
+): ByteArray {
+    val bytes = readBytesInput(path)
+    val header = bytes.readModelBoundProtoHeader()
+    val sourceIdentity = if (header != null) {
+        require(header.kind == kind) { "Protobuf export metadata mode does not match the command. Check --meta." }
+        header.schemaIdentity
+    } else {
+        val sourcePath = requireNotNull(legacyProtoSchemaPath) {
+            "Legacy Protobuf input has no source schema identity. Provide --legacy-proto-schema with the original YAML model definitions."
+        }
+        require(sourcePath != "-") { "The original Protobuf schema must be a YAML file." }
+        val reader = singleYamlDocumentReader(readTextInput(sourcePath), "model definitions")
+        val definitions = Definitions.Serializer.readJson(reader, DefinitionsConversionContext(DefinitionsContext()))
+            .also { ensureJsonInputEnded(reader) }.toDataObject()
+        val source = definitions.definitions.filterIsInstance<IsRootDataModel>().singleOrNull { it.Meta.name == model.Meta.name }
+            ?: throw IllegalArgumentException("The legacy Protobuf schema does not define ${model.Meta.name} exactly once.")
+        runBlocking { migrationTargetIdentity(source) }
+    }
+    require(runBlocking { matchesDataExportSchemaIdentity(model, sourceIdentity) }) {
+        "Maryk Protobuf source schema does not match ${model.Meta.name}."
+    }
+    return if (header == null) bytes else bytes.copyOfRange(header.payloadOffset, bytes.size)
+}
 
 internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): ByteArray {
     return if (path == "-") {

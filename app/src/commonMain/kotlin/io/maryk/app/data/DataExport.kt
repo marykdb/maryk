@@ -209,7 +209,7 @@ internal fun rowDataExportFileName(
 
 // The same model must get the same path even when exported from a different catalog.
 // The separator is unavailable to sanitized source names.
-private fun dataExportModelPart(name: String): String =
+internal fun dataExportModelPart(name: String): String =
     "${sanitizeFilePart(name, MAX_FILE_PART_LENGTH - 17)}~${name.fileNameHash()}"
 
 internal fun rowExportModelFileParts(modelNames: Iterable<String>): Map<String, String> =
@@ -253,7 +253,13 @@ private suspend fun RecordInventoryCapture.writeModelData(
     }
     val selection = if (includeVersionHistory) model.graph { emptyList() } else null
     val requestContext = buildRequestContext(model)
-    writeBufferedFile(path) { append ->
+    writeBufferedFile(path) { appendToFile ->
+        var size = 0L
+        fun append(bytes: ByteArray) {
+            size += bytes.size
+            requireImportableExportSize(size)
+            appendToFile(bytes)
+        }
         var hasAny = false
         if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
         if (format == DataExportFormat.PROTO) append(protoDataHeader(model, DataImportScope.MULTIPLE, includeVersionHistory))
@@ -315,10 +321,17 @@ private suspend fun exportToTemporaryPath(
     val temporaryPath = joinExportPath(folder, ".maryk-${Uuid.random()}.tmp")
     try {
         write(temporaryPath)
+        requireImportableExportSize(checkNotNull(File.size(temporaryPath)))
         currentCoroutineContext().ensureActive()
         File.moveReplace(temporaryPath, path)
     } finally {
         File.delete(temporaryPath)
+    }
+}
+
+private fun requireImportableExportSize(size: Long) {
+    require(size <= MAX_IMPORT_FILE_BYTES) {
+        "Data export exceeds the import limit of $MAX_IMPORT_FILE_BYTES bytes."
     }
 }
 

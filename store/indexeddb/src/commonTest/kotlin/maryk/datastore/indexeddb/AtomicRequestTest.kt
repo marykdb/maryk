@@ -29,10 +29,18 @@ import maryk.test.models.SimpleMarykModel
 
 class AtomicRequestTest {
     @Test
-    fun sharedAtomicContract() = runTest {
+    fun sharedAtomicContract() = runTest { withHistoryStore { runAtomicDataStoreTests(it) } }
+
+    @Test
+    fun sharedTransactionContractWithHistory() = runTest { withHistoryStore { runTransactionDataStoreTests(it) } }
+
+    private suspend fun withHistoryStore(test: suspend (IndexedDbDataStore) -> Unit) {
         installIndexedDbForTests()
         val store = IndexedDbDataStore.open(databaseName = "maryk-atomic-${Random.nextInt()}", dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)
-        try { assertTrue(store.supportsAtomicRequests); runAtomicDataStoreTests(store); runTransactionDataStoreTests(store) } finally { store.close() }
+        try {
+            assertTrue(store.supportsAtomicRequests)
+            test(store)
+        } finally { store.close() }
     }
     @Test
     fun competingBrowserContexts() = runTest {

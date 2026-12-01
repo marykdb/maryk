@@ -718,7 +718,12 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
     suspend fun descendingParticipantCursorTraversesMoreThanFiveHundredRecords() {
         withStore("care-desc-participant-cursor") { store ->
             val older = store.addRecord(time = 0L, direction = Option.V1)
-            val newer = (1L..505L).map { store.addRecord(time = it) }
+            val newer = (1L..505L).chunked(64).flatMap { times ->
+                val values = times.map { recordValues(time = it) }
+                val result = store.execute(QueryRecord.add(*values.toTypedArray())).statuses
+                assertEquals(times.size, result.size)
+                result.map { assertIs<AddSuccess<QueryRecord>>(it) }
+            }
             val request = QueryRecord.scan(
                 where = Equals(QueryRecord.ref { participant } with "participant"),
                 order = Orders(QueryRecord.ref { participant }.descending(), QueryRecord.ref { updatedAt }.descending()),
@@ -826,7 +831,17 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
         direction: Option = Option.V2,
         status: Option = Option.V1,
         recipient: Values<Profile>? = null,
-    ): AddSuccess<QueryRecord> = assertIs<AddSuccess<QueryRecord>>(execute(QueryRecord.add(QueryRecord.create {
+    ): AddSuccess<QueryRecord> = assertIs<AddSuccess<QueryRecord>>(
+        execute(QueryRecord.add(recordValues(time, message, direction, status, recipient))).statuses.single(),
+    )
+
+    private fun recordValues(
+        time: Long,
+        message: String = "Patient",
+        direction: Option = Option.V2,
+        status: Option = Option.V1,
+        recipient: Values<Profile>? = null,
+    ): Values<QueryRecord> = QueryRecord.create {
         messageType with message
         this.direction with direction
         this.status with status
@@ -838,7 +853,7 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
         familyName with "Mous"
         this.recipient with recipient
         practitioner with Profile.create { label with "practitioner" }
-    })).statuses.single())
+    }
 
     private suspend fun withStore(name: String, block: suspend (IsDataStore) -> Unit) {
         val store = createStore(name)

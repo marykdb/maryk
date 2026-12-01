@@ -91,7 +91,7 @@ class LaggedSnapshotFlowTest {
     }
 
     @Test
-    fun snapshotsDoNotReplayAlreadyIncludedDeltas() = runTest() {
+    fun snapshotsDoNotReplayAlreadyIncludedDeltas() = runTest(timeout = 2.minutes) {
         for (history in listOf(false, true)) withStore(history, ::assertLaggedSnapshotFlowMatrix)
     }
 

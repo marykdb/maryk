@@ -294,6 +294,37 @@ class ManagedRevisionPublisherTest {
     }
 
     @Test
+    fun syncsNestedDirectoryEntriesBeforeSelectingARevision() {
+        val output = Files.createTempDirectory("managed-export-directories-")
+        val root = output.resolve(".maryk-export")
+        val revisions = root.resolve("revisions")
+        val target = revisions.resolve("next")
+        val stagedPath = revisions.resolve(".staging-next")
+        try {
+            publishManagedRevision(output.toString(), revisionId = "previous") {
+                writeText("data.json", "[]")
+            }
+            val staging = ManagedExportStaging(stagedPath.toString())
+            staging.writeText("a/b/data.json", "[1]")
+            val synced = mutableListOf<String>()
+            assertFailsWith<IllegalStateException> {
+                publishStagedRevision(root.toString(), target.toString(), "next", staging, syncDirectoryEntry = {
+                    synced += it
+                    if (it == revisions.toString()) error("directory entry sync failed")
+                })
+            }
+            assertEquals(
+                listOf("$stagedPath/a/b/.", "$stagedPath/a/.", "$stagedPath/.", target.toString(), revisions.toString()),
+                synced,
+            )
+            assertEquals("previous\n", Files.readString(root.resolve("current")))
+            assertTrue(Files.notExists(target))
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun defaultStreamingPublicationChecksTheJobAfterWriting() = runBlocking {
         val output = Files.createTempDirectory("managed-export-canceled-job-")
         try {

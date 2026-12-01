@@ -109,6 +109,7 @@ internal fun publishStagedRevision(
     revisionDirectory: String,
     revisionId: String,
     staging: ManagedExportStaging,
+    syncDirectoryEntry: (String) -> Unit = ::syncExportDirectoryEntry,
     publishCurrent: (String, String) -> Unit = { pointerRoot, id ->
         File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n")
     },
@@ -123,14 +124,24 @@ internal fun publishStagedRevision(
         check(File.syncFile(staging.pathOf(relativePath))) { "Could not sync staged export: $relativePath" }
     }
     check(File.syncFile("${staging.directory}/manifest.sha256")) { "Could not sync staged manifest" }
-    File.syncParentDirectory("${staging.directory}/manifest.sha256")
+    val stagedDirectories = linkedSetOf(staging.directory)
+    for (relativePath in staging.paths) {
+        var directory = staging.pathOf(relativePath).substringBeforeLast('/')
+        while (stagedDirectories.add(directory)) {
+            directory = directory.substringBeforeLast('/')
+        }
+    }
+    for (directory in stagedDirectories.sortedByDescending { it.length }) {
+        syncDirectoryEntry("$directory/.")
+    }
 
     var moved = false
     try {
         File.moveReplace(staging.directory, revisionDirectory)
         moved = true
-        File.syncParentDirectory("$revisionDirectory/manifest.sha256")
-        File.syncParentDirectory(revisionDirectory)
+        syncDirectoryEntry(revisionDirectory)
+        syncDirectoryEntry("$root/revisions")
+        syncDirectoryEntry(root)
         publishCurrent(root, revisionId)
         return ManagedExportRevision(revisionId, revisionDirectory, "$revisionDirectory/manifest.sha256")
     } catch (exception: Throwable) {
@@ -138,6 +149,14 @@ internal fun publishStagedRevision(
         throw exception
     }
 }
+
+private fun syncExportDirectoryEntry(path: String) {
+    if (managedExportDirectorySyncRequired()) {
+        check(File.syncParentDirectory(path)) { "Could not sync managed export directory entry: $path" }
+    }
+}
+
+internal expect fun managedExportDirectorySyncRequired(): Boolean
 
 /** Safe output writer for one unpublished managed revision. */
 class ManagedExportStaging internal constructor(

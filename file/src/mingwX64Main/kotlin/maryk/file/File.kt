@@ -289,6 +289,8 @@ actual object File {
     }
 }
 
+internal actual fun managedExportDirectorySyncRequired(): Boolean = false
+
 @OptIn(ExperimentalForeignApi::class)
 private fun writeAll(handle: HANDLE?, bytes: ByteArray) {
     bytes.usePinned { pinned ->

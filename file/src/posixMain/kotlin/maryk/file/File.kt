@@ -229,6 +229,8 @@ private fun sync(path: String): Boolean {
     }
 }
 
+internal actual fun managedExportDirectorySyncRequired(): Boolean = true
+
 private fun parentDirectory(path: String): String {
     val separatorIndex = path.lastIndexOf('/')
     return when {

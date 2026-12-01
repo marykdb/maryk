@@ -100,6 +100,17 @@ internal class NormalizeTest {
     }
 
     @Test
+    fun keepsCanonicalAsciiAndMapsPunctuationAndCaseAcrossTheFullAlphabet() {
+        val ascii = (0..127).map(Int::toChar).joinToString("")
+        val controls = (0..31).map(Int::toChar).joinToString("")
+        val letters = "abcdefghijklmnopqrstuvwxyz"
+        assertEquals(controls + "0123456789" + letters + letters + '\u007f', normalizeStringForIndex(ascii))
+        assertEquals("record1234", normalizeStringForIndex("record1234"))
+        assertEquals("record1234suffix", normalizeStringForIndex("record1234 Suffix"))
+        assertEquals("record1234emile", normalizeStringForIndex("record1234 Émile"))
+    }
+
+    @Test
     fun usesPinnedUnicodeDataForCasingAndCharacterCategories() {
         assertEquals("\u0264", normalizeStringForIndex("\uA7CB"))
         assertEquals("ας", normalizeStringForIndex("ΑΣ"))

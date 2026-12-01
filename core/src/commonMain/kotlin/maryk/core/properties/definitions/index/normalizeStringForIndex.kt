@@ -1,18 +1,32 @@
 package maryk.core.properties.definitions.index
 
 fun normalizeStringForIndex(value: String): String {
-    if (value.all { it.code < 128 }) {
-        return buildString(value.length) {
-            for (character in value) {
-                when (character) {
-                    in 'A'..'Z' -> append(character + ('a' - 'A'))
-                    in ' '..'/', in ':'..'@', in '['..'`', in '{'..'~' -> Unit
-                    else -> append(character)
-                }
+    var firstChange = 0
+    while (firstChange < value.length) {
+        val character = value[firstChange]
+        if (character.code >= 128) return normalizeNonAsciiForIndex(value)
+        if (character in 'A'..'Z' || character.isRemovedFromAsciiIndex()) break
+        firstChange++
+    }
+    if (firstChange == value.length) return value
+    for (offset in firstChange + 1 until value.length) {
+        if (value[offset].code >= 128) return normalizeNonAsciiForIndex(value)
+    }
+    return buildString(value.length) {
+        appendRange(value, 0, firstChange)
+        for (offset in firstChange until value.length) {
+            val character = value[offset]
+            when {
+                character in 'A'..'Z' -> append(character + ('a' - 'A'))
+                !character.isRemovedFromAsciiIndex() -> append(character)
             }
         }
     }
+}
 
+private fun Char.isRemovedFromAsciiIndex(): Boolean = this in ' '..'/' || this in ':'..'@' || this in '['..'`' || this in '{'..'~'
+
+private fun normalizeNonAsciiForIndex(value: String): String {
     val decomposed = decomposeUnicodeForIndex(lowercaseUnicodeForIndex(value))
     return buildString(decomposed.length) {
         var offset = 0

@@ -47,9 +47,9 @@ source.backupState(writer)
 The default batch is 250 records, with at most 1 MiB of records and allocation
 metadata per chunk. A single record must also fit. `DataStoreStateBackupOptions`
 can adjust the batch size up to 1,000 records or lower the byte limit. The export
-starts with a small scan page and adjusts future pages to the largest record
-measured so far. The byte limit on each emitted chunk is checked independently.
-An oversized record fails before publication.
+reads at most 16 records per page and reduces the page size after seeing large
+records. A chunk can include records from several pages. An oversized record
+fails before publication.
 
 ## Restore and switch
 

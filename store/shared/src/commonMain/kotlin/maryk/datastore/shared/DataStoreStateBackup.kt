@@ -20,6 +20,7 @@ import maryk.core.values.Values
 import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 
 const val DATA_STORE_STATE_BACKUP_FORMAT_VERSION = 2u
+private const val STATE_BACKUP_MAX_READ_PAGE_SIZE = 16u
 
 /** A consistent logical image, without claiming that historical revisions are available. */
 data class DataStoreStateBackupManifest(
@@ -132,43 +133,47 @@ internal suspend fun IsDataStore.captureStateBackup(
         var cursor: ScanCursor? = null
         var previous: Key<IsRootDataModel>? = null
         var maximumRecordBytes = 0
-        var pageSize = minOf(request.options.batchSize, 4u)
+        val maxPageSize = minOf(request.options.batchSize, STATE_BACKUP_MAX_READ_PAGE_SIZE)
+        var pageSize = maxPageSize
+        val records = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
+        val allocations = mutableMapOf<Key<IsRootDataModel>, StateBackupAllocations>()
+        val encodings = archive?.let { mutableMapOf<Key<IsRootDataModel>, ByteArray>() }
+        var bytes = 0
+        suspend fun writeRecords(batch: List<ValuesWithMetaData<IsRootDataModel>>) {
+            if (batch.isEmpty()) return
+            val keys = batch.map { it.key }.toSet()
+            val batchAllocations = allocations.filterKeys { it in keys }
+            try {
+                // State values can encode more compactly than their atomic import request.
+                // Split before publishing a chunk that exceeds the common replay ceiling.
+                val replay = RestoreVersionRequest.state(model, batch, batchAllocations)
+                validateRestoreVersion(replay, requireNotNull(atomicCapabilities))
+            } catch (error: RequestException) {
+                if (batch.size == 1) throw error
+                val middle = batch.size / 2
+                writeRecords(batch.subList(0, middle))
+                writeRecords(batch.subList(middle, batch.size))
+                return
+            }
+            val chunk = DataStoreStateBackupChunk(model.Meta.name, batch, batchAllocations)
+            if (archive != null) {
+                archive.writeCaptured(chunk, batch.map { requireNotNull(encodings?.get(it.key)) })
+            } else {
+                request.writer.write(chunk)
+            }
+        }
+        suspend fun flush() {
+            writeRecords(records.toList())
+            records.clear()
+            allocations.clear()
+            encodings?.clear()
+            bytes = 0
+        }
         do {
             currentCoroutineContext().ensureActive()
             val page = scan(model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true))
-            val records = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
-            val allocations = mutableMapOf<Key<IsRootDataModel>, StateBackupAllocations>()
-            val encodings = archive?.let { mutableMapOf<Key<IsRootDataModel>, ByteArray>() }
-            var bytes = 0
-            suspend fun writeRecords(batch: List<ValuesWithMetaData<IsRootDataModel>>) {
-                if (batch.isEmpty()) return
-                val keys = batch.map { it.key }.toSet()
-                val batchAllocations = allocations.filterKeys { it in keys }
-                try {
-                    // State values can encode more compactly than their atomic import request.
-                    // Split before publishing a chunk that exceeds the common replay ceiling.
-                    val replay = RestoreVersionRequest.state(model, batch, batchAllocations)
-                    validateRestoreVersion(replay, requireNotNull(atomicCapabilities))
-                } catch (error: RequestException) {
-                    if (batch.size == 1) throw error
-                    val middle = batch.size / 2
-                    writeRecords(batch.subList(0, middle))
-                    writeRecords(batch.subList(middle, batch.size))
-                    return
-                }
-                val chunk = DataStoreStateBackupChunk(model.Meta.name, batch, batchAllocations)
-                if (archive != null) {
-                    archive.writeCaptured(chunk, batch.map { requireNotNull(encodings?.get(it.key)) })
-                } else {
-                    request.writer.write(chunk)
-                }
-            }
-            suspend fun flush() {
-                writeRecords(records.toList())
-                records.clear()
-                allocations.clear()
-                encodings?.clear()
-                bytes = 0
+            if (page.dataModel != model || page.values.size.toUInt() > pageSize) {
+                throw RequestException("State backup scan returned an unexpected model or page size")
             }
             for (record in page.values) {
                 validateStateRecord(record)
@@ -188,15 +193,16 @@ internal suspend fun IsDataStore.captureStateBackup(
                     else codec.encode(model.Meta.name, detached, request.options.maxChunkBytes))
                 allocations[record.key] = recordAllocations
                 bytes += encoded.size + allocationBytes
+                if (records.size.toUInt() == request.options.batchSize) flush()
             }
-            flush()
-            // Materializing a scan page can cost much more heap than writing a chunk.
-            // Grow gradually and size subsequent reads from the largest actual record.
+            // A run of small records can be followed by much larger ones. Keep a
+            // separate read ceiling even while the output can pack many small records.
             val estimatedLimit = request.options.maxChunkBytes / maximumRecordBytes.coerceAtLeast(1)
-            pageSize = minOf(request.options.batchSize, pageSize * 2u, maxOf(1, estimatedLimit).toUInt())
+            pageSize = minOf(maxPageSize, estimatedLimit.coerceAtLeast(1).toUInt())
             cursor = page.nextCursor
             if (page.values.isEmpty() && cursor != null) throw RequestException("State backup scan returned an empty continuation page")
         } while (cursor != null)
+        flush()
     }
     currentCoroutineContext().ensureActive()
     validateSnapshot()

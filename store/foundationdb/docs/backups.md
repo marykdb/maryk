@@ -109,8 +109,9 @@ resulting `store/foundationdb/bin` directory when running the drill. On macOS,
 install the matching recovery programs separately. Local tooling pins server
 7.3.81 and API 730.
 
-The drill creates two disposable loopback clusters and its own agents. It does
-not use the application cluster, `FDB_CLUSTER_FILE` or managed test port 4500.
+The drill creates two disposable SSD-backed loopback clusters and its own
+agents. It does not use the application cluster, `FDB_CLUSTER_FILE` or managed
+test port 4500.
 It requires matching tool versions, compares the restored user keyspace before
 reopening Maryk, and checks reads, history, indexes, soft deletes, uniqueness and
 new writes with history enabled and disabled. It retries a backed-up transaction

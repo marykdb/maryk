@@ -148,9 +148,11 @@ fun main() = runBlocking {
         }
         daemon("fdbserver", "-C", clusterFile.path, "-p", "127.0.0.1:$port",
             "-d", File(directory, "data").path, "-L", directory.path,
-            "--locality-machineid", name, "--locality-zoneid", name)
+            "--locality-machineid", name, "--locality-zoneid", name,
+            "--memory", "512MiB", "--storage-memory", "256MiB", "--cache-memory", "64MiB",
+            "--knob_min_available_space_ratio=0.001", "--knob_disable_posix_kernel_aio=1")
         command("fdbcli", "-C", clusterFile.path, "--timeout", "30", "--exec",
-            "configure new single memory logs=1 commit_proxies=1 grv_proxies=1")
+            "configure new single ssd logs=1 commit_proxies=1 grv_proxies=1")
         command("fdbcli", "-C", clusterFile.path, "--timeout", "30", "--exec", "status minimal")
         daemon("backup_agent", "-C", clusterFile.path, "--logdir", directory.path)
         return clusterFile

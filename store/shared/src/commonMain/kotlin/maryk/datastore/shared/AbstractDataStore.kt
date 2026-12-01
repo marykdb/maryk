@@ -268,7 +268,7 @@ abstract class AbstractDataStore(
     protected open suspend fun validateStateBackupSnapshot() {}
 
     /** Whether a failed backup page may be retried with fewer records in the same capture. */
-    protected open fun isStateBackupReadLimitExceeded(error: RequestException): Boolean = false
+    protected open fun isStateBackupReadLimitExceeded(error: RequestException): Boolean = error is DataStoreReadBudgetExceeded
 
     override suspend fun restoreStateVersion(model: IsRootDataModel, records: List<ValuesWithMetaData<IsRootDataModel>>, allocations: Map<Key<IsRootDataModel>, StateBackupAllocations>) {
         if (!supportsStateBackup || keepAllVersions) throw RequestException("State import requires a supporting store with history disabled")

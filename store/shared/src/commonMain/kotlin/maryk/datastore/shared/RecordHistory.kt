@@ -17,6 +17,9 @@ import maryk.core.query.requests.getChanges
 private const val HISTORY_PAGE_SIZE = 1000u
 private const val BOUNDED_HISTORY_PAGE_SIZE = 64u
 
+/** A datastore read failed because the decoded rows exceeded its materialization budget. */
+interface DataStoreReadBudgetExceeded
+
 /** Read all retained changes for one lifetime, using the committed snapshot at creation. */
 suspend fun IsDataStore.readCompleteRecordHistory(
     model: IsRootDataModel,
@@ -56,7 +59,8 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     var sortingKey: Bytes? = null
     var upperVersion = toVersion
     var creationVersion: ULong? = null
-    var pageSize = if (maxHistoryBytes == null) HISTORY_PAGE_SIZE else 2u
+    var maxPageSize = if (maxHistoryBytes == null) HISTORY_PAGE_SIZE else BOUNDED_HISTORY_PAGE_SIZE
+    var pageSize = if (maxHistoryBytes == null) maxPageSize else 2u
     var expectedOverlap: VersionedChanges? = null
     val revisionSize = maxHistoryBytes?.let { codec.historyRevisionSizer(model.Meta.name) }
     var remainingBytes = maxHistoryBytes?.toLong() ?: Long.MAX_VALUE
@@ -78,6 +82,13 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
                 select = select, filterSoftDeleted = false))
         } catch (error: Throwable) {
             error.rethrowIfFatal()
+            if (error is DataStoreReadBudgetExceeded && pageSize > 2u) {
+                // Keep the same inclusive cutoff and expected overlap on retry. A page
+                // needs at least two slots to verify the overlap and still make progress.
+                maxPageSize = (pageSize / 2u).coerceAtLeast(2u)
+                pageSize = maxPageSize
+                continue
+            }
             if (!allowSingleVersionFallback || newestFirst.isNotEmpty() || pageSize == 1u) throw error
             pageSize = 1u
             continue
@@ -143,7 +154,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
             expectedOverlap = oldest
             upperVersion = oldest.version
             if (maxHistoryBytes != null) {
-                val estimated = (remainingBytes / largestRevision).coerceIn(2L, BOUNDED_HISTORY_PAGE_SIZE.toLong()).toUInt()
+                val estimated = (remainingBytes / largestRevision).coerceIn(2L, maxPageSize.toLong()).toUInt()
                 pageSize = minOf(pageSize * 2u, estimated)
             }
         } else {

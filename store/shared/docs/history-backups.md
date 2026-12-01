@@ -74,7 +74,9 @@ and `maxHistoryBytesPerRecord` when a larger record must be exported. Export
 chunks also target the smaller of 64 MiB and the configured record byte limit,
 using a conservative estimate that includes allocation evidence. A record that
 exceeds the chunk target is emitted by itself. The export can assemble one chunk
-from multiple bounded source pages. Restore merges the ordered
+from multiple bounded source pages. FoundationDB retries smaller history pages
+while retaining a checked overlap. Its read budget must fit that overlap and
+the next revision. Restore merges the ordered
 revisions of staged records one source-version group at a time. It checks every
 group before applying the first one. The staging and atomic replay limits still
 apply.

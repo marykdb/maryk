@@ -2,11 +2,12 @@ package maryk.datastore.foundationdb
 
 import kotlinx.atomicfu.atomic
 import maryk.core.exceptions.RequestException
+import maryk.datastore.shared.DataStoreReadBudgetExceeded
 import maryk.foundationdb.KeyValue
 
 class FoundationDBReadLimitExceededException(val limitBytes: Long) : RequestException(
     "FoundationDB read exceeds the $limitBytes-byte materialization budget; use a projection or a smaller page",
-)
+), DataStoreReadBudgetExceeded
 
 internal class FoundationDBReadBudget(
     private val limit: Long,

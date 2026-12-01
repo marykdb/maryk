@@ -33,6 +33,8 @@ import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.backup
+import maryk.datastore.shared.readCompleteRecordHistory
+import maryk.datastore.shared.readCompleteRecordHistoryWithinByteLimit
 import maryk.datastore.shared.restore
 import maryk.datastore.test.AtomicRestoreBackup
 import kotlin.test.Test
@@ -65,6 +67,47 @@ private object HistoryMergeBudgetRecord : RootDataModel<HistoryMergeBudgetRecord
 }
 
 class FoundationDBChangeReadBudgetTest {
+    @Test fun completeHistoryKeepsItsOverlapWhenAPageExceedsTheReadBudget() = runBlocking<Unit> {
+        val model = ChangeBudgetRecord
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "complete-history-budget", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to model), keepAllVersions = true,
+            transactionConfiguration = FoundationDBTransactionConfiguration(),
+            executionConfiguration = FoundationDBExecutionConfiguration(maxRecordReadBytes = 70_000, maxRequestReadBytes = 110_000),
+        )
+        try {
+            val texts = List(12) { "$it " + "history row ".repeat(1700) }
+            val added = assertIs<AddSuccess<ChangeBudgetRecord>>(store.execute(model.add(model.create {
+                label with "paged"
+                payload with texts.first()
+            })).statuses.single())
+            val payload = model.payload.ref()
+            val versions = listOf(added.version) + texts.drop(1).map { text ->
+                assertIs<ChangeSuccess<ChangeBudgetRecord>>(store.execute(model.change(
+                    added.key.change(Change(payload with text)),
+                )).statuses.single()).version
+            }
+            assertFailsWith<FoundationDBReadLimitExceededException> {
+                store.execute(model.getChanges(added.key, maxVersions = 4u))
+            }
+            val bounded = store.readCompleteRecordHistoryWithinByteLimit(model, added.key, 1024 * 1024)
+            val unbounded = store.readCompleteRecordHistory(model, added.key)
+            val archive = AtomicRestoreBackup()
+            store.backup(archive, snapshotVersion = versions.last() + 1uL)
+            val records = buildList { archive.read { addAll(it.records) } }
+            val history = requireNotNull(bounded)
+            assertEquals(versions, history.changes.map { it.version })
+            assertEquals(texts, history.changes.map { revision ->
+                revision.changes.filterIsInstance<Change>().flatMap { it.referenceValuePairs }
+                    .single { it.reference == payload }.value
+            })
+            assertEquals(history, unbounded)
+            assertEquals(listOf(history), records)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test fun historyMergeReadsOnlyPotentialUniqueRootsOnTheTarget() = runBlocking<Unit> {
         val model = HistoryMergeBudgetRecord
         val targetPath = listOf("maryk", "history-merge-budget", Uuid.random().toString())

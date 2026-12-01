@@ -66,6 +66,14 @@ fun <DM : IsRootDataModel> DM.readStorageToValues(
     getQualifier: (((Int) -> Byte, Int) -> Unit) -> Boolean,
     select: RootPropRefGraph<DM>?,
     processValue: ValueReader
+): Values<DM> = readStorageToValues(getQualifier, select, qualifierCount = 0, processValue)
+
+/** Allows list preallocation against the qualified rows already present in an owned snapshot. */
+fun <DM : IsRootDataModel> DM.readStorageToValues(
+    getQualifier: (((Int) -> Byte, Int) -> Unit) -> Boolean,
+    select: RootPropRefGraph<DM>?,
+    qualifierCount: Int,
+    processValue: ValueReader,
 ): Values<DM> {
     // Used to collect all found ValueItems
     val mutableValuesItems = MutableValueItems()
@@ -87,9 +95,10 @@ fun <DM : IsRootDataModel> DM.readStorageToValues(
             }
         }
     }
+    val capacityAwareReader = StorageValueReader(readValue, qualifierCount)
     processQualifiers(getQualifier) { qualifierReader, qualifierLength, addToCache ->
         // Otherwise, try to get a new qualifier processor from DataModel
-        this.readQualifier(qualifierReader, qualifierLength, 0, select, null, valueAdder, readValue, addToCache)
+        this.readQualifier(qualifierReader, qualifierLength, 0, select, null, valueAdder, capacityAwareReader, addToCache)
     }
 
     return Values(this, mutableValuesItems).also { values ->
@@ -109,6 +118,20 @@ fun <DM : IsRootDataModel> DM.readStorageToValues(
 private fun Int.collectionCapacity(): Int {
     if (this < 0) throw StorageException("Stored collection has a negative count")
     return minOf(this, 1024)
+}
+
+private class StorageValueReader(private val read: ValueReader, rowCount: Int = 0) {
+    private var remaining = rowCount.coerceIn(0, 65_536)
+
+    operator fun invoke(type: StorageTypeEnum<IsPropertyDefinition<out Any>>, reference: IsPropertyReferenceForCache<*, *>): Any? =
+        read(type, reference)
+
+    fun listCapacity(count: Int): Int {
+        val ordinary = count.collectionCapacity()
+        val capacity = maxOf(ordinary, minOf(count, remaining))
+        remaining = maxOf(0, remaining - capacity)
+        return capacity
+    }
 }
 
 /** Preserve the original root-list overload for existing binary callers. */
@@ -133,9 +156,9 @@ fun <T : Any> readStorageToList(
     var list: MutableList<T>? = null
     var count: Int? = null
     var first = true
-    val readValue: ValueReader = { type, ref ->
+    val readValue = StorageValueReader({ type, ref ->
         processValue(type, ref).also { if (type == ListSize && ref == reference) count = it as Int? }
-    }
+    })
     processQualifiers(getQualifier) { reader, length, addToCache ->
         if (first) {
             if (length != prefix.size || prefix.indices.any { reader(it) != prefix[it] }) {
@@ -168,7 +191,7 @@ private fun <DM : IsValuesDataModel> DM.readQualifier(
     select: IsPropRefGraph<*>?,
     parentReference: IsPropertyReference<*, *, *>?,
     addValueToOutput: AddToValues,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     addToCache: CacheProcessor
 ) {
     var currentOffset = offset
@@ -224,7 +247,7 @@ private fun readQualifierOfType(
     select: IsPropRefGraph<*>?,
     reference: IsPropertyReference<*, *, *>,
     addValueToOutput: AddToValues,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     addToCache: CacheProcessor,
     hasCollectionParent: Boolean = false,
 ): Unit? {
@@ -309,7 +332,7 @@ private fun readQualifierOfType(
 
                 if (listSize != null) {
                     // If not null we can create an empty list of listSize
-                    val list = ArrayList<Any>(listSize.collectionCapacity())
+                    val list = ArrayList<Any>(readValueFromStorage.listCapacity(listSize))
                     val listValueAdder: AddToValues = { i, value ->
                         val listIndex = i.toIntOrNull()
                             ?: throw StorageException("List index $i is outside supported range")
@@ -523,7 +546,7 @@ private fun readQualifierOfType(
 /** Read embedded values into Values object */
 private fun <DM : IsRootDataModel> readEmbeddedValues(
     offset: Int,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     definition: IsEmbeddedValuesDefinition<*, *>,
     parentReference: IsPropertyReference<*, *, *>,
     select: IsPropRefGraph<DM>?,
@@ -567,7 +590,7 @@ private fun readTypedValue(
     qualifierReader: (Int) -> Byte,
     qualifierLength: Int,
     offset: Int,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     valueDefinition: IsMultiTypeDefinition<TypeEnum<Any>, Any, IsPropertyContext>,
     select: IsPropRefGraph<*>?,
     parentReference: IsPropertyReference<*, *, *>,
@@ -630,7 +653,7 @@ private fun IsMultiTypeDefinition<TypeEnum<Any>, Any, IsPropertyContext>.readCom
     qualifierReader: (Int) -> Byte,
     qualifierLength: Int,
     offset: Int,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     select: IsPropRefGraph<*>?,
     reference: IsPropertyReference<*, *, *>?,
     addToCache: CacheProcessor,
@@ -679,7 +702,7 @@ private fun readComplexWithSubDefinition(
     qualifierReader: (Int) -> Byte,
     qualifierLength: Int,
     offset: Int,
-    readValueFromStorage: ValueReader,
+    readValueFromStorage: StorageValueReader,
     parentDefinition: IsPropertyDefinition<*>,
     valueDefinition: IsSubDefinition<out Any, Nothing>,
     select: IsPropRefGraph<*>?,

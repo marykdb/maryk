@@ -67,9 +67,8 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     val values: Values<DM> = if (toVersion == null) {
         val prefixWithKeyRange = packKey(tableDirs.tablePrefix, key.bytes)
 
-        val iterator = FDBIterator(
-            (preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)).awaitRows().iterator()
-        )
+        val rows = (preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)).awaitRows()
+        val iterator = FDBIterator(rows.iterator())
 
         checkExistence(iterator, prefixWithKeyRange)
 
@@ -82,6 +81,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         this.readStorageToValues(
             getQualifier = getQualifier,
             select = select,
+            qualifierCount = rows.size,
             processValue = { storageType, reference ->
                 val currentVersion: ULong
                 val value = iterator.current.value

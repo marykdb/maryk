@@ -94,7 +94,7 @@ class ProjectionRangeReadTest {
     fun narrowCurrentProjectionPreservesMissingFieldsHistoryAndDeleteVersions() = runTest {
         val model = ProjectionRangeRecord
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
-        val selection = model.graph { listOf(title, footer) }
+        val selection = model.graph { listOf(title, footer, footer) }
         try {
             val added = assertIs<AddSuccess<ProjectionRangeRecord>>(store.execute(model.add(model.create {
                 title with "title"; components with List(2048) { "part-$it" }
@@ -115,6 +115,7 @@ class ProjectionRangeReadTest {
             assertEquals(unrelated.version, historical.lastVersion)
             assertEquals(historical, current)
             assertEquals("footer", current.values { footer })
+            assertEquals(listOf(1u, 300u), current.values.map { it.index })
             val deleted = assertIs<DeleteSuccess<ProjectionRangeRecord>>(store.execute(model.delete(added.key)).statuses.single())
             val hidden = store.execute(model.get(added.key, select = selection, filterSoftDeleted = false)).values.single()
             assertTrue(hidden.isDeleted)

@@ -11,6 +11,7 @@ import maryk.core.properties.definitions.IsSimpleValueDefinition
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.FlexBytesDefinitionWrapper
 import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.references.decodeStorageIndex
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.ValueItem
 import maryk.core.values.MutableValueItems
@@ -38,6 +39,9 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
     }
     if (toVersion == null && record.values.size <= 15 && (select == null || select.properties.isNotEmpty())) {
         readSimpleRootValues(select, record)?.let { return it }
+    }
+    if (toVersion == null && projectedQualifiers != null) {
+        readProjectedRootValues(record, projectedQualifiers)?.let { return it }
     }
     var valueIndex = -1
     var maxVersion = if (toVersion == null) record.lastVersion else record.historicalVersionAt(toVersion)
@@ -160,5 +164,39 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
         isDeleted = false, // A soft-delete marker would have selected the general reader.
         firstVersion = record.firstVersion.timestamp,
         lastVersion = maxVersion.timestamp,
+    )
+}
+
+/** Project only canonical root-scalar qualifiers proved by the request planner. */
+private fun <DM : IsRootDataModel> DM.readProjectedRootValues(
+    record: DataRecord<DM>,
+    targets: List<ByteArray>,
+): ValuesWithMetaData<DM>? {
+    var latestVersion = record.lastVersion
+    var nextIndex = 0
+    val items = ArrayList<ValueItem>(targets.size)
+    for (target in targets) {
+        val index = record.values.binarySearch(fromIndex = nextIndex) { it.reference compareTo target }
+        if (index < 0) {
+            nextIndex = -index - 1
+            continue
+        }
+        nextIndex = index + 1
+        val newest = record.values[index].visibleValue(null) ?: continue
+        if (newest.version > latestVersion) latestVersion = newest.version
+        if (target.contentEquals(objectSoftDeleteQualifier) || newest !is DataRecordValue<*>) continue
+        val value = newest.value
+        if (value is TypeEnum<*> || value is TypedValue<*, *>) return null
+        if (value is Unit) continue
+        var offset = 0
+        val propertyIndex = decodeStorageIndex({ target[offset++] }) { index, _ -> index }
+        items += ValueItem(propertyIndex, value)
+    }
+    return ValuesWithMetaData(
+        key = record.key,
+        values = emptyValues().copy(MutableValueItems(items)),
+        isDeleted = record.isDeleted(null),
+        firstVersion = record.firstVersion.timestamp,
+        lastVersion = latestVersion.timestamp,
     )
 }

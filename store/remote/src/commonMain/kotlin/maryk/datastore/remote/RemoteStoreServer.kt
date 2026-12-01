@@ -173,9 +173,16 @@ interface RemoteStoreServerHandle {
     fun stop(gracePeriodMillis: Long = 0, timeoutMillis: Long = 0)
 }
 
+/** Await the port bound by the listener returned from [RemoteStoreServer.start]. */
+suspend fun RemoteStoreServerHandle.awaitBoundPort(): Int =
+    (this as? KtorRemoteStoreServerHandle)?.awaitBoundPort()
+        ?: throw UnsupportedOperationException("This remote store server handle cannot report its port")
+
 private class KtorRemoteStoreServerHandle(
     private val engine: EmbeddedServer<*, *>,
 ) : RemoteStoreServerHandle {
+    suspend fun awaitBoundPort(): Int = engine.engine.resolvedConnectors().single().port
+
     override fun stop(gracePeriodMillis: Long, timeoutMillis: Long) {
         engine.stop(gracePeriodMillis, timeoutMillis)
     }

@@ -1,12 +1,12 @@
 package maryk.datastore.foundationdb
 
-import java.net.ServerSocket
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import maryk.datastore.remote.RemoteDataStore
 import maryk.datastore.remote.RemoteStoreConfig
 import maryk.datastore.remote.RemoteStoreServer
+import maryk.datastore.remote.awaitBoundPort
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.test.HistoryBoundsRegressionCases
@@ -307,9 +307,9 @@ class HistoryBoundsRegressionTest {
 
     private suspend fun openThroughRemote(store: FoundationDBDataStore): IsDataStore {
         try {
-            val port = ServerSocket(0).use { it.localPort }
-            val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+            val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
             try {
+                val port = server.awaitBoundPort()
                 val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
                 return object : IsDataStore by remote, ReplicationTombstoneCompactor by store {
                     override suspend fun close() {

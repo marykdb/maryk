@@ -692,6 +692,7 @@ internal fun nativeSqlOrder(plan: BoundQuery, filterSoftDeleted: Boolean = true)
     val order = plan.query.orderBy.singleOrNull() ?: return null
     val column = (order.expression as? SqlExpr.Column)?.let { plan.references[it] } ?: return null
     val source = plan.sources.single()
+    if (column.sourceId != source.id) return null
     val access = nativeAccess(plan, source)
     if (access.keyExpressions != null) return null
     if (plan.query.select.any { !isSafeToReorder(it.expression) } || plan.query.where?.let { !isSafeToReorder(it) } == true) return null

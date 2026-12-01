@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsUsableInMapValue
 import maryk.core.properties.definitions.MapDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.types.Decimal
+import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.requests.add
 import maryk.test.models.TestMarykModel
@@ -31,7 +32,27 @@ private object UpsertFieldModel : RootDataModel<UpsertFieldModel>(keyDefinition 
     val excluded by number(2u, UInt64)
 }
 
+private object CorrelatedOrder : RootDataModel<CorrelatedOrder>(indexes = { listOf(CorrelatedOrder.rank.ref()) }) {
+    val id by number(index = 1u, type = SInt32)
+    val rank by number(index = 2u, type = SInt32, required = false)
+}
+
 class SqlMaturityTest {
+    @Test
+    fun orderingByAnOuterColumnKeepsInnerRowsWithMissingIndexedValues() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to CorrelatedOrder))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
+            sql.execute("INSERT INTO CorrelatedOrder (id, rank) VALUES (1, 1), (2, NULL)")
+            val query = """
+                SELECT (SELECT i.id FROM CorrelatedOrder i
+                    WHERE i.id <> o.id AND o.rank IS NOT NULL ORDER BY o.rank)
+                FROM CorrelatedOrder o WHERE o.id = 1
+            """.trimIndent()
+            assertEquals(SqlValue.Int64(2), sql.query(query).rows.single()[0])
+        } finally { store.close() }
+    }
+
     @Test
     fun topNAndSimpleAggregatesUseBoundedStateAcrossPages() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))

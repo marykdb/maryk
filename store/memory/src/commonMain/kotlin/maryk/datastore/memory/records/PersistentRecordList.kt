@@ -45,6 +45,16 @@ internal class PersistentRecordList<T> private constructor(private var root: Nod
         return -offset - 1
     }
 
+    fun find(compare: (T) -> Int): T? {
+        var node = root
+        while (node != null) {
+            val order = compare(node.value)
+            if (order == 0) return node.value
+            node = if (order < 0) node.right else node.left
+        }
+        return null
+    }
+
     /** Iterate a bounded range without looking up each record by rank. */
     fun iterateFrom(index: Int, reverse: Boolean = false): Iterator<T> {
         if (index !in indices) return emptyList<T>().iterator()

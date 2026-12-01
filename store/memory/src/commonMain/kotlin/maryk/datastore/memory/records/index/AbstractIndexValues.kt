@@ -71,8 +71,8 @@ internal abstract class AbstractIndexValues<DM : IsRootDataModel, T : Any>(
     }
 
     operator fun get(value: T): IndexOwner<DM>? =
-        indexValues.getOrNull(indexValues.binarySearch { it.value.compareTo(value) })?.owner
+        indexValues.find { it.value.compareTo(value) }?.owner
 
     operator fun get(value: T, version: HLC): IndexOwner<DM>? =
-        indexValues.getOrNull(indexValues.binarySearch { it.value.compareTo(value) })?.ownerAtVersion(version)
+        indexValues.find { it.value.compareTo(value) }?.ownerAtVersion(version)
 }

@@ -289,11 +289,7 @@ internal class DataStore<DM : IsRootDataModel>(
         return getByKey(Bytes(key))
     }
 
-    internal fun getByKey(key: Bytes): DataRecord<DM>? {
-        val index = this.records.binarySearch { it.key compareTo key }
-
-        return if (index >= 0) this.records[index] else null
-    }
+    internal fun getByKey(key: Bytes): DataRecord<DM>? = records.find { it.key compareTo key }
 
     internal fun lastAppliedVersion(key: ByteArray): HLC? {
         val recordVersion = getByKey(key)?.lastVersion

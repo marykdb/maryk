@@ -26,6 +26,7 @@ internal fun IsIndexable.componentDefinition(): IsPropertyDefinition<*>? = when 
     is Reversed<*> -> reference.componentDefinition()
     is Normalize -> reference.componentDefinition()
     is LegacyNormalize -> reference.componentDefinition()
+    is LegacyNormalizeV2 -> reference.componentDefinition()
     is Split -> reference.componentDefinition()
     is ReferenceToMax<*> -> reference.componentDefinition()
     is MapAnyKeyReference<*, *, *> -> mapDefinition.keyDefinition

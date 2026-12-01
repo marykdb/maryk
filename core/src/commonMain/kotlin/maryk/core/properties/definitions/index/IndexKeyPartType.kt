@@ -47,10 +47,11 @@ sealed class IndexKeyPartType<out T: IsIndexable>(
     object NormalizeV2 : IndexKeyPartType<NormalizeInstance>(11u), ValueType<String>
     object MultipleV2 : IndexKeyPartType<MultipleInstance>(12u), ArrayType
     object TypedBranch : IndexKeyPartType<SimpleTypedValueReference<*, *, *>>(13u), ValueType<String>
+    object NormalizeV3 : IndexKeyPartType<NormalizeInstance>(14u), ValueType<String>
 
     companion object : IndexedEnumDefinition<IndexKeyPartType<*>>(
         IndexKeyPartType::class, {
-            listOf(UUIDv4, Reference, Reversed, Multiple, ReferenceToMax, UUIDv7, Normalize, Split, AnyOf, GeoHash, NormalizeV2, MultipleV2, TypedBranch)
+            listOf(UUIDv4, Reference, Reversed, Multiple, ReferenceToMax, UUIDv7, Normalize, Split, AnyOf, GeoHash, NormalizeV2, MultipleV2, TypedBranch, NormalizeV3)
         }
     )
 }
@@ -59,6 +60,7 @@ sealed class IndexKeyPartType<out T: IsIndexable>(
 internal val IsIndexable.descriptorKeyPartType: IndexKeyPartType<IsIndexable>
     get() = when (this) {
         is MultipleInstance -> versionedDescriptorType
+        is NormalizeInstance -> versionedDescriptorType
         is SimpleTypedValueReference<*, *, *> -> versionedDescriptorType
         else -> indexKeyPartType
     }
@@ -78,7 +80,8 @@ internal val mapOfSimpleIndexKeyPartDefinitions: Map<IndexKeyPartType<IsIndexabl
         IndexKeyPartType.ReferenceToMax to EmbeddedObjectDefinition(dataModel = { ReferenceToMaxInstance.Model }),
         IndexKeyPartType.UUIDv7 to EmbeddedObjectDefinition(dataModel = { UUIDv7Key.Model }),
         IndexKeyPartType.Normalize to EmbeddedObjectDefinition(dataModel = { LegacyNormalize.Model }),
-        IndexKeyPartType.NormalizeV2 to EmbeddedObjectDefinition(dataModel = { NormalizeInstance.Model }),
+        IndexKeyPartType.NormalizeV2 to EmbeddedObjectDefinition(dataModel = { LegacyNormalizeV2.Model }),
+        IndexKeyPartType.NormalizeV3 to EmbeddedObjectDefinition(dataModel = { NormalizeInstance.Model }),
         IndexKeyPartType.Split to EmbeddedObjectDefinition(dataModel = { SplitInstance.Model }),
         IndexKeyPartType.GeoHash to EmbeddedObjectDefinition(dataModel = { GeoHashInstance.Model }),
     )
@@ -97,6 +100,7 @@ internal val mapOfStringIndexKeyPartDefinitions: Map<IndexKeyPartType<*>, IsValu
         IndexKeyPartType.Reference to mapOfSimpleIndexKeyPartDefinitions.getValue(IndexKeyPartType.Reference),
         IndexKeyPartType.TypedBranch to indexPropertyReferenceDefinition,
         IndexKeyPartType.Normalize to EmbeddedObjectDefinition(dataModel = { LegacyNormalize.Model }),
-        IndexKeyPartType.NormalizeV2 to EmbeddedObjectDefinition(dataModel = { NormalizeInstance.Model }),
+        IndexKeyPartType.NormalizeV2 to EmbeddedObjectDefinition(dataModel = { LegacyNormalizeV2.Model }),
+        IndexKeyPartType.NormalizeV3 to EmbeddedObjectDefinition(dataModel = { NormalizeInstance.Model }),
         IndexKeyPartType.Split to EmbeddedObjectDefinition(dataModel = { SplitInstance.Model }),
     )

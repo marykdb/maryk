@@ -100,6 +100,16 @@ internal class NormalizeTest {
     }
 
     @Test
+    fun usesPinnedUnicodeDataForCasingAndCharacterCategories() {
+        assertEquals("\u0264", normalizeStringForIndex("\uA7CB"))
+        assertEquals("ας", normalizeStringForIndex("ΑΣ"))
+        assertEquals("ασα", normalizeStringForIndex("ΑΣ’Α"))
+        assertEquals("i", normalizeStringForIndex("İ"))
+        assertEquals("ab", normalizeStringForIndex("A😀B"))
+        assertEquals("\ud801\udc28", normalizeStringForIndex("\ud801\udc00"))
+    }
+
+    @Test
     fun canonicallyEquivalentStringsProduceTheSameIndexBytes() {
         with(MarykModel.Meta.indexes!![0] as Normalize) {
             for (value in listOf("Ǻ", "A\u030A\u0301")) {
@@ -146,7 +156,7 @@ internal class NormalizeTest {
 
     @Test
     fun toReferenceStorageBytes() {
-        expect("130a09") { Normalize(MarykModel.value.ref()).toReferenceStorageByteArray().toHexString() }
+        expect("000e020a09") { Normalize(MarykModel.value.ref()).toReferenceStorageByteArray().toHexString() }
     }
 
     @Test

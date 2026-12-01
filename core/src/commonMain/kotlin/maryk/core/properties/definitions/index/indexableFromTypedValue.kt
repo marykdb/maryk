@@ -13,7 +13,10 @@ internal fun TypedValue<IndexKeyPartType<*>, *>.toIndexable(): IsIndexable = whe
         IndexKeyPartType.Normalize -> LegacyNormalize.Model.invoke(
             typedValue as ObjectValues<LegacyNormalize, LegacyNormalize.Model>
         )
-        IndexKeyPartType.NormalizeV2 -> Normalize.Model.invoke(typedValue as ObjectValues<Normalize, Normalize.Model>)
+        IndexKeyPartType.NormalizeV2 -> LegacyNormalizeV2.Model.invoke(
+            typedValue as ObjectValues<LegacyNormalizeV2, LegacyNormalizeV2.Model>
+        )
+        IndexKeyPartType.NormalizeV3 -> Normalize.Model.invoke(typedValue as ObjectValues<Normalize, Normalize.Model>)
         IndexKeyPartType.Split -> Split.Model.invoke(typedValue as ObjectValues<Split, Split.Model>)
         IndexKeyPartType.AnyOf -> AnyOf.Model.invoke(typedValue as ObjectValues<AnyOf, AnyOf.Model>)
         IndexKeyPartType.Reversed -> Reversed.Model.invoke(typedValue as ObjectValues<Reversed<out Any>, Reversed.Model>)

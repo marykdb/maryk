@@ -1,5 +1,7 @@
 package maryk.core.models
 
+import maryk.core.properties.definitions.index.withPreviousNormalizeDescriptor
+import maryk.core.query.MigrationDefinitionsConversionContext
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.DefNotFoundException
@@ -168,6 +170,11 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
             "meta",
             EmbeddedObjectDefinition(required = true, final = true, dataModel = { RootDataModelDefinition.Model }),
             getter = RootDataModel<*>::Meta,
+            toSerializable = { value, context ->
+                if ((context as? MigrationDefinitionsConversionContext)?.usePreviousNormalizeDescriptor == true) {
+                    value?.copy(indexes = value.indexes?.map { it.withPreviousNormalizeDescriptor() })
+                } else value
+            },
         ).also(this::addSingle)
 
         override fun invoke(values: ObjectValues<RootDataModel<*>, IsObjectDataModel<RootDataModel<*>>>): RootDataModel<*> =

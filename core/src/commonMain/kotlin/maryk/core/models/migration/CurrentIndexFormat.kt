@@ -6,6 +6,7 @@ import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.IndexKeyPartType
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.LegacyNormalize
+import maryk.core.properties.definitions.index.LegacyNormalizeV2
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.ReferenceToMax
@@ -34,6 +35,7 @@ private fun IsIndexable.legacyFormat(): String? {
         is Multiple -> references.firstNotNullOfOrNull { it.legacyFormat() }
         is SimpleTypedValueReference<*, *, *> -> "Ref for a typed branch".takeIf { descriptorKeyPartType == IndexKeyPartType.Reference }
         is LegacyNormalize -> "Normalize"
+        is LegacyNormalizeV2 -> "NormalizeV2"
         is AnyOf -> references.firstNotNullOfOrNull { it.legacyFormat() }
         is Normalize -> reference.legacyFormat()
         is ReferenceToMax<*> -> reference.legacyFormat()

@@ -9,7 +9,14 @@ import maryk.core.properties.definitions.contextual.ModelContext
 import maryk.core.properties.definitions.contextual.MultiTypeDefinitionContext
 
 /** Canonical collection ordering used only to identify a migration's complete target schema. */
-class MigrationDefinitionsConversionContext : StorageDefinitionsConversionContext()
+class MigrationDefinitionsConversionContext() : StorageDefinitionsConversionContext() {
+    internal var usePreviousNormalizeDescriptor = false
+        private set
+
+    constructor(usePreviousNormalizeDescriptor: Boolean) : this() {
+        this.usePreviousNormalizeDescriptor = usePreviousNormalizeDescriptor
+    }
+}
 
 internal fun IsPropertyContext?.writesMigrationSchemaIdentity(): Boolean = when (this) {
     is MigrationDefinitionsConversionContext -> true

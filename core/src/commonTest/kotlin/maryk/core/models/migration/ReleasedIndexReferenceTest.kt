@@ -14,6 +14,7 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.LegacyNormalize
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
+import maryk.core.properties.definitions.index.withPreviousNormalizeDescriptor
 import maryk.core.properties.definitions.index.ReferenceToMax
 import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
@@ -121,7 +122,7 @@ class ReleasedIndexReferenceTest {
             Multiple(Normalize(text), AnyOf(text)),
         )
         for (index in indexes) {
-            assertContentEquals(releasedFixture(index), index.toReleasedReferenceStorageByteArray())
+            assertContentEquals(releasedFixture(index.withPreviousNormalizeDescriptor()), index.toReleasedReferenceStorageByteArray())
             assertTrue(index.requiresStorageFormatUpgrade())
         }
     }

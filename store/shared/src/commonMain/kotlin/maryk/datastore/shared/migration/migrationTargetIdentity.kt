@@ -11,8 +11,18 @@ import maryk.core.protobuf.WriteCache
 import maryk.core.query.MigrationDefinitionsConversionContext
 
 /** Stable identity of the complete target definition, using the persisted schema codec. */
-suspend fun migrationTargetIdentity(dataModel: IsRootDataModel): ByteArray {
-    val context = MigrationDefinitionsConversionContext()
+suspend fun migrationTargetIdentity(dataModel: IsRootDataModel): ByteArray =
+    migrationTargetIdentity(dataModel, MigrationDefinitionsConversionContext())
+
+/** Match record exports written before the derived Normalize index layout changed. */
+suspend fun matchesDataExportSchemaIdentity(dataModel: IsRootDataModel, identity: ByteArray): Boolean =
+    identity.contentEquals(migrationTargetIdentity(dataModel)) ||
+        identity.contentEquals(migrationTargetIdentity(dataModel, MigrationDefinitionsConversionContext(usePreviousNormalizeDescriptor = true)))
+
+private suspend fun migrationTargetIdentity(
+    dataModel: IsRootDataModel,
+    context: MigrationDefinitionsConversionContext,
+): ByteArray {
     val root = dataModel as RootDataModel<*>
     val rootCache = WriteCache()
     val rootSize = RootDataModel.Model.Serializer.calculateObjectProtoBufLength(root, rootCache, context)

@@ -1,51 +1,29 @@
 package maryk.core.properties.definitions.index
 
-import kotlin.text.CharCategory.COMBINING_SPACING_MARK
-import kotlin.text.CharCategory.CONNECTOR_PUNCTUATION
-import kotlin.text.CharCategory.CURRENCY_SYMBOL
-import kotlin.text.CharCategory.DASH_PUNCTUATION
-import kotlin.text.CharCategory.ENCLOSING_MARK
-import kotlin.text.CharCategory.END_PUNCTUATION
-import kotlin.text.CharCategory.FINAL_QUOTE_PUNCTUATION
-import kotlin.text.CharCategory.INITIAL_QUOTE_PUNCTUATION
-import kotlin.text.CharCategory.LINE_SEPARATOR
-import kotlin.text.CharCategory.MATH_SYMBOL
-import kotlin.text.CharCategory.MODIFIER_SYMBOL
-import kotlin.text.CharCategory.NON_SPACING_MARK
-import kotlin.text.CharCategory.OTHER_PUNCTUATION
-import kotlin.text.CharCategory.OTHER_SYMBOL
-import kotlin.text.CharCategory.PARAGRAPH_SEPARATOR
-import kotlin.text.CharCategory.SPACE_SEPARATOR
-import kotlin.text.CharCategory.START_PUNCTUATION
-
 fun normalizeStringForIndex(value: String): String {
-    val decomposed = decomposeUnicodeForIndex(value.lowercase())
-    val normalized = StringBuilder(decomposed.length)
-
-    for (character in decomposed) {
-        when (character.category) {
-            NON_SPACING_MARK,
-            COMBINING_SPACING_MARK,
-            ENCLOSING_MARK,
-            SPACE_SEPARATOR,
-            LINE_SEPARATOR,
-            PARAGRAPH_SEPARATOR,
-            CONNECTOR_PUNCTUATION,
-            DASH_PUNCTUATION,
-            START_PUNCTUATION,
-            END_PUNCTUATION,
-            INITIAL_QUOTE_PUNCTUATION,
-            FINAL_QUOTE_PUNCTUATION,
-            OTHER_PUNCTUATION,
-            MATH_SYMBOL,
-            CURRENCY_SYMBOL,
-            MODIFIER_SYMBOL,
-            OTHER_SYMBOL -> {}
-            else -> normalized.append(normalizedReplacement(character) ?: character)
+    if (value.all { it.code < 128 }) {
+        return buildString(value.length) {
+            for (character in value) {
+                when (character) {
+                    in 'A'..'Z' -> append(character + ('a' - 'A'))
+                    in ' '..'/', in ':'..'@', in '['..'`', in '{'..'~' -> Unit
+                    else -> append(character)
+                }
+            }
         }
     }
 
-    return normalized.toString()
+    val decomposed = decomposeUnicodeForIndex(lowercaseUnicodeForIndex(value))
+    return buildString(decomposed.length) {
+        var offset = 0
+        while (offset < decomposed.length) {
+            val codePoint = decomposed.indexCodePointAt(offset)
+            offset += codePoint.indexCodePointWidth
+            if (isRemovedByIndexNormalization(codePoint)) continue
+            val replacement = if (codePoint < 0x10000) normalizedReplacement(codePoint.toChar()) else null
+            if (replacement == null) appendIndexCodePoint(codePoint) else append(replacement)
+        }
+    }
 }
 
 private fun normalizedReplacement(character: Char): String? = when (character) {

@@ -40,6 +40,13 @@ It changes the stored index value before it is written. For strings this current
 - punctuation and symbol cleanup
 - whitespace normalization/removal
 
+Normalize uses Unicode 17.0.0 for casing, canonical decomposition and
+character categories on every platform. Opening an existing store with a
+configured normalized secondary index rebuilds its current and retained
+historical rows from primary values because the new descriptor changes its
+stored layout. Start a new scan after the rebuild. A model using an older
+normalization descriptor as a primary key needs an explicit key migration.
+
 Use it when you want ordered lookups and scans to happen on normalized text instead of original text.
 
 Good for:

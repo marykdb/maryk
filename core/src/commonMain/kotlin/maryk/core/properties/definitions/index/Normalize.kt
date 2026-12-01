@@ -1,7 +1,5 @@
 package maryk.core.properties.definitions.index
 
-import maryk.core.extensions.bytes.calculateVarIntWithExtraInfoByteSize
-import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.SingleValueDataModel
 import maryk.core.properties.definitions.InternalMultiTypeDefinition
@@ -20,6 +18,7 @@ data class Normalize(
     val reference: IsIndexablePropertyReference<String>
 ) : IsIndexablePropertyReference<String> {
     override val indexKeyPartType = IndexKeyPartType.NormalizeV2
+    internal val versionedDescriptorType get() = IndexKeyPartType.NormalizeV3
     override val referenceStorageByteArray by lazy { Bytes(this.toReferenceStorageByteArray()) }
 
     override fun getValue(values: IsValuesGetter) =
@@ -69,14 +68,11 @@ data class Normalize(
 
     override fun calculateReferenceStorageByteLength() =
         this.reference.calculateReferenceStorageByteLength().let { refLength ->
-            refLength.calculateVarIntWithExtraInfoByteSize() + refLength
+            indexReferenceHeaderSize(refLength, legacy = false) + refLength
         }
 
     override fun writeReferenceStorageBytes(writer: (Byte) -> Unit) {
-        this.reference.calculateReferenceStorageByteLength().writeVarIntWithExtraInfo(
-            this.indexKeyPartType.index.toByte(),
-            writer
-        )
+        writeIndexReferenceHeader(reference.calculateReferenceStorageByteLength(), legacy = false, writer)
         this.reference.writeReferenceStorageBytes(writer)
     }
 

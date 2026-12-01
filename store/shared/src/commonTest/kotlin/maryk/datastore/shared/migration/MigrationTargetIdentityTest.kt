@@ -17,6 +17,9 @@ import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.set
+import maryk.core.properties.definitions.string
+import maryk.core.properties.definitions.index.AnyOf
+import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.protobuf.WriteCache
@@ -24,6 +27,7 @@ import maryk.core.query.StorageDefinitionsConversionContext
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 private class IdentityLeaf(name: String, contents: Map<String, String>) : DataModel<IdentityLeaf>({ DataModelDefinition(name = name) }) {
     val defaults by map(1u, keyDefinition = StringDefinition(), valueDefinition = StringDefinition(), default = contents)
@@ -73,7 +77,23 @@ private class IdentityEnumTarget(reverse: Boolean) : RootDataModel<IdentityEnumT
     }))
 }
 
+private object PreviousNormalizeIdentity : RootDataModel<PreviousNormalizeIdentity>(indexes = {
+    listOf(AnyOf("name", Normalize(PreviousNormalizeIdentity.label.ref())))
+}) {
+    val label by string(1u)
+}
+
 class MigrationTargetIdentityTest {
+    @Test
+    fun recordExportsAcceptTheReleasedNormalizeSchemaIdentity() = runTest {
+        val released = "6b41a1f066e2cd4c4ca49377a55dc0880a08546a5c44213c4babac36621b0e60".hexToByteArray()
+        val current = migrationTargetIdentity(PreviousNormalizeIdentity)
+        assertFalse(current.contentEquals(released))
+        assertTrue(matchesDataExportSchemaIdentity(PreviousNormalizeIdentity, current))
+        assertTrue(matchesDataExportSchemaIdentity(PreviousNormalizeIdentity, released))
+        assertFalse(matchesDataExportSchemaIdentity(PreviousNormalizeIdentity, released.copyOf().also { it[0] = 0 }))
+    }
+
     @Test
     fun enumCaseInsertionOrderIsCanonicalOnlyForMigrationIdentity() = runTest {
         val first = IdentityEnumTarget(false)

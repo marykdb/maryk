@@ -27,6 +27,7 @@ private fun IsIndexablePropertyReference<String>.searchTokens(value: String): Li
         else -> source.searchTokens(value).flatMap { splitStringForIndex(it, on) }
     }
     is LegacyNormalize -> reference.searchTokens(value)
+    is LegacyNormalizeV2 -> reference.searchTokens(value)
     else -> listOf(value)
 }
 
@@ -83,6 +84,7 @@ private tailrec fun IsIndexablePropertyReference<String>.searchStorageReference(
     is Normalize -> reference.searchStorageReference()
     is Split -> reference.searchStorageReference()
     is LegacyNormalize -> reference.searchStorageReference()
+    is LegacyNormalizeV2 -> reference.searchStorageReference()
     else -> this
 }
 

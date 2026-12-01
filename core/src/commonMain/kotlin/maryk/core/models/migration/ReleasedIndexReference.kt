@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.LegacyNormalize
+import maryk.core.properties.definitions.index.LegacyNormalizeV2
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.ReferenceToMax
@@ -33,6 +34,7 @@ fun IsIndexable.toReleasedReferenceStorageByteArray(): ByteArray = when (this) {
     is ReferenceToMax<*> -> releasedReference(reference.toReleasedStorageByteArray())
     is Normalize -> releasedReference(reference.toReleasedReferenceStorageByteArray())
     is LegacyNormalize -> releasedReference(reference.toReleasedReferenceStorageByteArray())
+    is LegacyNormalizeV2 -> releasedReference(reference.toReleasedReferenceStorageByteArray())
     is Split -> reference.toReleasedReferenceStorageByteArray().let { bytes ->
         buildList { writeReferenceDescriptor(bytes.size, { writer -> bytes.forEach(writer) }, ::add) }.toByteArray()
     }

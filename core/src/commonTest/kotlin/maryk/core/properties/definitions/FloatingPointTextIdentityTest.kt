@@ -28,6 +28,20 @@ private object FloatingPointTextModel : RootDataModel<FloatingPointTextModel>() 
 
 class FloatingPointTextIdentityTest {
     @Test
+    fun contextualBoundsCanPrecedeTheTypeInTextDefinitions() {
+        val json = """{"default":"0.1","maxValue":"0.2","type":"Float32"}"""
+        val yaml = "default: 0.1\nmaxValue: 0.2\ntype: Float32\n"
+        for (result in listOf(
+            NumberDefinition.Model.Serializer.readJson(json, NumericContext()),
+            NumberDefinition.Model.Serializer.readJson(MarykYamlReader(yaml), NumericContext()),
+        )) {
+            val definition = result.toDataObject()
+            assertEquals(0.1f.toRawBits(), (definition.default as Float).toRawBits())
+            assertEquals(0.2f.toRawBits(), (definition.maxValue as Float).toRawBits())
+        }
+    }
+
+    @Test
     fun finiteYamlFloat32RoundTripsAtTheDeclaredWidth() {
         for (original in listOf(0.1f, 20_000_000_000_000_000_000f, Float.MIN_VALUE, Float.MAX_VALUE)) {
             val values = FloatingPointTextModel.create(setDefaults = false) { float with original }

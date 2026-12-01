@@ -37,7 +37,7 @@ internal class ArithmeticAccumulator<T : Comparable<T>>(private val definition: 
 
     fun sum(): T? = when {
         exact -> exactSum?.let(::result)
-        floating -> floatingSum?.let { floatingResult(it.sum()) }
+        floating -> floatingSum?.let { floatingResult(it, divisor = 1L) }
         else -> sum
     }
 
@@ -47,12 +47,12 @@ internal class ArithmeticAccumulator<T : Comparable<T>>(private val definition: 
         } else it.divideAndRemainder(count).first
         result(average)
     } else if (floating) {
-        floatingSum?.let { floatingResult(it.average(count)) }
+        floatingSum?.let { floatingResult(it, divisor = count) }
     } else sum?.let { definition.average(it, count) }
 
     @Suppress("UNCHECKED_CAST")
-    private fun floatingResult(value: Double): T =
-        if (numericType == Float32) value.toFloat() as T else value as T
+    private fun floatingResult(value: CompensatedDoubleSum, divisor: Long): T =
+        if (numericType == Float32) value.averageFloat(divisor) as T else value.average(divisor) as T
 
     @Suppress("UNCHECKED_CAST")
     private fun result(value: Decimal): T = when (definition) {

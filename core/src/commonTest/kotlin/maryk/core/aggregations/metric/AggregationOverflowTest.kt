@@ -25,6 +25,18 @@ private object OverflowModel : RootDataModel<OverflowModel>() {
 
 class AggregationOverflowTest {
     @Test
+    fun floatSumAndAverageDoNotRoundThroughDouble() {
+        val ref = OverflowModel.ref { float }
+        val sum = SumAggregator(Sum(ref))
+        listOf(1f, 1f / (1 shl 24), Float.MIN_VALUE).forEach { value -> sum.aggregate { value } }
+        assertEquals(0x3f800001, assertNotNull(sum.toResponse().value).toRawBits())
+
+        val average = AverageAggregator(Average(ref))
+        listOf(2f, 2f, 1f / (1 shl 22), Float.MIN_VALUE).forEach { value -> average.aggregate { value } }
+        assertEquals(0x3f800001, assertNotNull(average.toResponse().value).toRawBits())
+    }
+
+    @Test
     fun cancellingLargeValuesPreservesTheSmallerContribution() {
         val stats = StatsAggregator(Stats(OverflowModel.ref { double }))
         listOf(1e16, 1.0, -1e16).forEach { value -> stats.aggregate { value } }

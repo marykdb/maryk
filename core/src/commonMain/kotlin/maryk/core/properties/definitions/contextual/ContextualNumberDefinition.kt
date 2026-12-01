@@ -3,6 +3,7 @@ package maryk.core.properties.definitions.contextual
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsContextualEncodable
 import maryk.core.properties.definitions.IsSubDefinition
+import maryk.core.properties.definitions.NumericContext
 import maryk.core.properties.definitions.fromNativeType
 import maryk.core.properties.definitions.readYamlFloat32
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
@@ -67,17 +68,8 @@ class ContextualNumberDefinition<in CX : IsPropertyContext>(
 
     override fun readJson(reader: IsJsonLikeReader, context: CX?): Comparable<Any> = reader.currentToken.let {
         when (it) {
-            is Value<*> -> {
-                when (val jsonValue = it.value) {
-                    null -> throw ParseException("Contextual number cannot be null in JSON")
-                    is String -> contextualResolver(context).ofString(jsonValue)
-                    else -> {
-                        val type = contextualResolver(context)
-                        readYamlFloat32(type, it) ?: fromNativeType(type, jsonValue)
-                            ?: throw ParseException("Contextual number was not defined as a number or string")
-                    }
-                }
-            }
+            is Value<*> -> if (context is NumericContext && context.deferTextNumbers) NumericJsonValue(it)
+                else readContextualNumber(it, contextualResolver(context))
             else -> throw ParseException("Contextual number has to be a value")
         }
     }
@@ -115,3 +107,15 @@ class ContextualNumberDefinition<in CX : IsPropertyContext>(
         }
     }
 }
+
+internal class NumericJsonValue(val token: Value<*>) : Comparable<Any> {
+    override fun compareTo(other: Any): Int = error("Numeric schema value has not resolved its declared type")
+}
+
+internal fun readContextualNumber(token: Value<*>, type: NumberDescriptor<Comparable<Any>>): Comparable<Any> =
+    when (val value = token.value) {
+        null -> throw ParseException("Contextual number cannot be null in JSON")
+        is String -> type.ofString(value)
+        else -> readYamlFloat32(type, token) ?: fromNativeType(type, value)
+            ?: throw ParseException("Contextual number was not defined as a number or string")
+    }

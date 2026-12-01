@@ -39,12 +39,27 @@ class CompensatedDoubleSum(initial: Double) {
         if (offset > 0) addWord(word + 2, (significand ushr (Long.SIZE_BITS - offset)) * sign)
     }
 
-    fun sum(): Double = rounded(1L)
+    fun sum(): Double = roundedDouble(1L)
 
     fun average(count: Long): Double {
         require(count > 0)
-        return rounded(count)
+        return roundedDouble(count)
     }
+
+    /** Round the exact accumulated value directly to Float32. */
+    fun sumFloat(): Float = roundedFloat(1L)
+
+    fun averageFloat(count: Long): Float {
+        require(count > 0)
+        return roundedFloat(count)
+    }
+
+    private fun roundedDouble(divisor: Long): Double =
+        if (!nonFinite.isFinite()) nonFinite else Double.fromBits(roundedBits(divisor, 52, 0, 0x7ff))
+
+    private fun roundedFloat(divisor: Long): Float =
+        if (!nonFinite.isFinite()) nonFinite.toFloat()
+        else Float.fromBits(roundedBits(divisor, 23, 1074 - 149, 0xff).toInt())
 
     private fun addWord(start: Int, addend: Long) {
         var index = start
@@ -74,9 +89,11 @@ class CompensatedDoubleSum(initial: Double) {
         }
     }
 
-    private fun rounded(divisor: Long): Double {
-        if (!nonFinite.isFinite()) return nonFinite
-        if (lastWord < 0) return if (negativeZero) -0.0 else 0.0
+    private fun roundedBits(divisor: Long, fractionBits: Int, minimumShift: Int, maximumExponent: Int): Long {
+        val signMask = 1L shl (fractionBits + maximumExponent.countOneBits())
+        if (lastWord < 0) return if (negativeZero) signMask else 0L
+        val hiddenBit = 1L shl fractionBits
+        val fractionMask = hiddenBit - 1
 
         // Four lower words give the quotient at least 64 bits before rounding when
         // the accumulator scale is above the subnormal range, even for a Long divisor.
@@ -103,13 +120,13 @@ class CompensatedDoubleSum(initial: Double) {
         val remainder = if (divisor == 1L) 0L else divide(words, divisor)
         val last = words.indexOfLast { it != 0L }
         val highBit = if (last == -1) 0 else last * WordBits + Long.SIZE_BITS - 1 - words[last].countLeadingZeroBits()
-        var shift = maxOf(0, highBit - 52)
+        var shift = maxOf(0, minimumShift - baseWord * WordBits, highBit - fractionBits)
         val start = shift / WordBits
         val offset = shift % WordBits
-        val pair = words[start] or ((words.getOrNull(start + 1) ?: 0L) shl WordBits)
+        val pair = (words.getOrNull(start) ?: 0L) or ((words.getOrNull(start + 1) ?: 0L) shl WordBits)
         var significand = pair ushr offset
         if (offset > 0) significand = significand or ((words.getOrNull(start + 2) ?: 0L) shl (Long.SIZE_BITS - offset))
-        significand = significand and (HiddenBit * 2 - 1)
+        significand = significand and (hiddenBit * 2 - 1)
         val odd = significand and 1L != 0L
         val roundUp = if (shift == 0) {
             val complement = divisor - remainder
@@ -118,20 +135,21 @@ class CompensatedDoubleSum(initial: Double) {
             val halfBit = shift - 1
             val halfWord = halfBit / WordBits
             val halfMask = 1L shl (halfBit % WordBits)
-            words[halfWord] and halfMask != 0L && (
-                odd || remainder != 0L || words[halfWord] and (halfMask - 1) != 0L ||
+            val halfway = words.getOrNull(halfWord) ?: 0L
+            halfway and halfMask != 0L && (
+                odd || remainder != 0L || halfway and (halfMask - 1) != 0L ||
                     (0 until halfWord).any { words[it] != 0L }
                 )
         }
         if (roundUp) significand++
-        if (significand == HiddenBit * 2) {
-            significand = HiddenBit
+        if (significand == hiddenBit * 2) {
+            significand = hiddenBit
             shift++
         }
-        val exponent = if (significand < HiddenBit) 0 else shift + baseWord * WordBits + 1
-        val sign = if (negative) Long.MIN_VALUE else 0L
-        if (exponent >= 0x7ff) return Double.fromBits(sign or (0x7ffL shl 52))
-        return Double.fromBits(sign or (exponent.toLong() shl 52) or (significand and FractionMask))
+        val exponent = if (significand < hiddenBit) 0 else shift + baseWord * WordBits - minimumShift + 1
+        val sign = if (negative) signMask else 0L
+        if (exponent >= maximumExponent) return sign or (maximumExponent.toLong() shl fractionBits)
+        return sign or (exponent.toLong() shl fractionBits) or (significand and fractionMask)
     }
 
     private fun divide(words: LongArray, divisor: Long): Long {

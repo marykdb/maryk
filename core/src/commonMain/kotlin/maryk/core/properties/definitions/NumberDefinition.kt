@@ -5,11 +5,14 @@ import maryk.core.extensions.bytes.MAX_BYTE
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
+import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.exceptions.InvalidValueException
 import maryk.core.properties.exceptions.serializableValidationReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.definitions.contextual.ContextualNumberDefinition
+import maryk.core.properties.definitions.contextual.NumericJsonValue
+import maryk.core.properties.definitions.contextual.readContextualNumber
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
@@ -31,6 +34,7 @@ import maryk.core.properties.types.numeric.SInt64
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.values.ObjectValues
+import maryk.core.values.MutableValueItems
 import maryk.json.IsJsonLikeReader
 import maryk.json.JsonToken
 import maryk.json.IsJsonLikeWriter
@@ -191,6 +195,25 @@ data class NumberDefinition<T : Comparable<T>>(
     object Model : ContextualDataModel<NumberDefinition<*>, Model, IsPropertyContext, NumericContext>(
         contextTransformer = { NumericContext() },
     ) {
+        override val Serializer = object : ObjectDataModelSerializer<NumberDefinition<*>, Model, IsPropertyContext, NumericContext>(this) {
+            override fun readJsonToMap(reader: IsJsonLikeReader, context: NumericContext?): MutableValueItems {
+                val actual = context ?: NumericContext()
+                val previous = actual.deferTextNumbers
+                actual.deferTextNumbers = true
+                try {
+                    val fields = super.readJsonToMap(reader, actual)
+                    for (field in listOf(minValue, maxValue, default)) {
+                        val deferred = fields[field.index] as? NumericJsonValue ?: continue
+                        val descriptor = actual.numberType ?: throw ParseException("Number definition has no type")
+                        fields[field.index] = readContextualNumber(deferred.token, descriptor)
+                    }
+                    return fields
+                } finally {
+                    actual.deferTextNumbers = previous
+                }
+            }
+        }
+
         val required by boolean(1u, NumberDefinition<*>::required, default = true)
         val final by boolean(2u, NumberDefinition<*>::final, default = false)
         val unique by boolean(3u, NumberDefinition<*>::unique, default = false)
@@ -259,6 +282,7 @@ data class NumberDefinition<T : Comparable<T>>(
 
 class NumericContext : IsPropertyContext {
     var numberType: NumberDescriptor<Comparable<Any>>? = null
+    internal var deferTextNumbers = false
 }
 
 internal fun <T : Comparable<T>> readYamlFloat32(type: NumberDescriptor<T>, token: JsonToken): T? {

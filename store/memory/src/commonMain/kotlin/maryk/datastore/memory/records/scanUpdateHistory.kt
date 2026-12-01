@@ -78,3 +78,40 @@ internal fun List<UpdateHistoryRecord>.scanUpdateHistory(
         groupStart = groupEnd
     }
 }
+
+internal fun PersistentRecordList<UpdateHistoryRecord>.lastAtOrBefore(version: ULong): Int =
+    if (version == ULong.MAX_VALUE) lastIndex else
+        -binarySearch { if (it.version <= version) -1 else 1 } - 2
+
+/** Iterate the backdated tree in version-descending and key-ascending order. */
+internal fun PersistentRecordList<UpdateHistoryRecord>.scanBackdatedHistory(
+    fromVersion: ULong,
+    toVersion: ULong,
+    afterKey: ByteArray?,
+): Sequence<UpdateHistoryRecord> = sequence {
+    var lastInGroup = lastAtOrBefore(toVersion)
+    var descending = iterateFrom(lastInGroup, reverse = true)
+    var entry = if (descending.hasNext()) descending.next() else null
+    while (entry != null && entry.version >= fromVersion) {
+        val version = entry.version
+        val following = if (descending.hasNext()) descending.next() else null
+        if (following?.version == version) {
+            val firstInGroup = -binarySearch { if (it.version < version) -1 else 1 } - 1
+            val start = if (version == toVersion && afterKey != null) {
+                -binarySearch { if (it.comparePosition(version, afterKey) <= 0) -1 else 1 } - 1
+            } else firstInGroup
+            if (start <= lastInGroup) {
+                val ascending = iterateFrom(start)
+                for (index in start..lastInGroup) yield(ascending.next())
+            }
+
+            lastInGroup = firstInGroup - 1
+            descending = iterateFrom(lastInGroup, reverse = true)
+            entry = if (descending.hasNext()) descending.next() else null
+        } else {
+            if (version != toVersion || afterKey == null || entry.keyBytes > afterKey) yield(entry)
+            lastInGroup--
+            entry = following
+        }
+    }
+}

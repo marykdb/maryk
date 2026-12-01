@@ -172,10 +172,10 @@ internal class DataStore<DM : IsRootDataModel>(
         val appended = updateHistoryEntries.asReversed().scanUpdateHistory(fromVersion, toVersion, afterKey)
         val backdated = backdatedUpdateHistory ?: return appended
         if (backdated.last().version < fromVersion) return appended
-        val backdatedSnapshot = backdated.fork().asReversed()
+        val backdatedSnapshot = backdated.fork()
         return mergeUpdateHistory(
             appended,
-            backdatedSnapshot.scanUpdateHistory(fromVersion, toVersion, afterKey),
+            backdatedSnapshot.scanBackdatedHistory(fromVersion, toVersion, afterKey),
         ) { left, right ->
             if (left.version == right.version) left.keyBytes <= right.keyBytes else left.version > right.version
         }
@@ -186,8 +186,7 @@ internal class DataStore<DM : IsRootDataModel>(
         val appendStart = if (toVersion == ULong.MAX_VALUE) 0 else appended.firstHistoryIndexAtOrBefore(toVersion)
         val descending = Sequence { appended.listIterator(appendStart) }
         val backdated = backdatedUpdateHistory?.fork() ?: return descending
-        val treeStart = if (toVersion == ULong.MAX_VALUE) backdated.lastIndex
-            else backdated.lastIndex - backdated.asReversed().firstHistoryIndexAtOrBefore(toVersion)
+        val treeStart = backdated.lastAtOrBefore(toVersion)
         return mergeUpdateHistory(descending, Sequence { backdated.iterateFrom(treeStart, reverse = true) }) { left, right ->
             left.comparePosition(right.version, right.keyBytes) >= 0
         }

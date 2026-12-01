@@ -59,6 +59,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     decryptValue: DecryptValue? = null,
     preparedRead: PreparedRecordRead? = null,
     readBudget: FoundationDBReadBudget? = null,
+    stagedVersion: ULong? = null,
 ): ValuesWithMetaData<DM>? {
     if (toVersion != null && creationVersion > toVersion) return null
     var maxVersion = creationVersion
@@ -73,7 +74,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         checkExistence(iterator, prefixWithKeyRange)
 
         // The current record marker contains the latest version, including property removals.
-        maxVersion = iterator.current.value.requireStoredLatestVersion(key, creationVersion)
+        val latest = iterator.current.value.requireStoredLatestVersion(key, creationVersion)
 
         // Will start by going to next key so will miss the creation timestamp
         val getQualifier = iterator.nonHistoricQualifierRetriever(prefixWithKeyRange)
@@ -88,12 +89,11 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
 
                 when (storageType) {
                     ObjectDelete -> {
-                        val deleted = value.withCurrentPayload(decryptValue, tableDirs.modelId, { key.bytes }, { iterator.current.key.copyOfRange(prefixWithKeyRange.size, iterator.current.key.size) }) { payload, offset, length ->
-                            if (length == 1) decodeStoredSoftDeleteFlag(payload[offset]) else null
-                        }
-                        if (deleted != null) {
-                            currentVersion = maxOf(value.readVersionBytes(), maxVersion)
-                            isDeleted = deleted
+                        val qualifierOffset = prefixWithKeyRange.size
+                        val storedKey = iterator.current.key
+                        if (storedKey.size == qualifierOffset + 1 && storedKey[qualifierOffset] == SOFT_DELETE_INDICATOR) {
+                            isDeleted = value.requireCurrentSoftDeleteFlag()
+                            currentVersion = value.readVersionBytes()
                             true
                         } else {
                             currentVersion = 0uL
@@ -141,10 +141,18 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
                     }
                     TypeValue -> throw StorageException("Not used in direct encoding")
                 }.also {
-                    maxVersion = maxOf(currentVersion, maxVersion)
+                    // A check inside a change can see this transaction's cells before it publishes their revision.
+                    if (stagedVersion == null || currentVersion != stagedVersion) {
+                        maxVersion = maxOf(currentVersion, maxVersion)
+                    }
                 }
             }
-        )
+        ).also {
+            if (maxVersion > latest) {
+                throw StorageException("Stored cell revision $maxVersion exceeds the latest version $latest for $key")
+            }
+            maxVersion = latest
+        }
     } else {
         if (tableDirs !is HistoricTableDirectories) {
             throw RequestException("No historic table present so cannot use `toVersion` on get")

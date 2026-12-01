@@ -381,7 +381,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             // Clear old snapshot cache so subsequent reads reflect post-write transaction state.
             storeGetter.clearCache()
 
-            fun checkedValues(check: Check): Values<DM>? =
+            fun checkedValues(check: Check, stagedVersion: ULong? = null): Values<DM>? =
                 if (check.referenceValuePairs.any { it.reference.comparablePropertyDefinition !is IsSimpleValueDefinition<*, *> }) {
                     dataModel.readTransactionIntoValuesWithMetaData(
                         tr, createdBytes.readHLCTimestampIfExact()!!, tableDirs, key, null, null,
@@ -389,6 +389,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                         decryptValue = { modelId, value, offset, length, recordKey, qualifier ->
                             decryptValueIfNeeded(modelId, recordKey, qualifier, value, offset, length)
                         },
+                        stagedVersion = stagedVersion,
                     )?.values
                 } else null
 
@@ -507,7 +508,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                             isChanged = true
                         }
                         is Check -> {
-                            val completeValues = checkedValues(change)
+                            val completeValues = checkedValues(change, writeVersion.timestamp.takeIf { isChanged })
                             for ((reference, expected) in change.referenceValuePairs) {
                                 if (checkedValue(reference, completeValues) != expected) {
                                     addValidation(InvalidValueException(reference, expected.toString()))

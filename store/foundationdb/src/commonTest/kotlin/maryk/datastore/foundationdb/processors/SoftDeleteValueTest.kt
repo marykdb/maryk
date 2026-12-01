@@ -15,7 +15,6 @@ import maryk.datastore.test.dataModelsForTests
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.uuid.Uuid
 
@@ -84,7 +83,7 @@ class SoftDeleteValueTest {
     }
 
     @Test
-    fun currentIsSoftDeletedIgnoresOverlongValue() {
+    fun currentIsSoftDeletedRejectsOverlongValue() {
         runBoundedIntegrationTest {
             val store = FoundationDBDataStore.open(
                 directoryPath = listOf("maryk", "test", "soft-delete-current-overlong", Uuid.random().toString()),
@@ -106,9 +105,9 @@ class SoftDeleteValueTest {
                     )
                 }
 
-                assertFalse(store.runTransaction { tr ->
-                    isSoftDeleted(tr, tableDirs, null, key.bytes)
-                })
+                assertFailsWith<StorageException> {
+                    store.runTransaction { tr -> isSoftDeleted(tr, tableDirs, null, key.bytes) }
+                }
             } finally {
                 store.close()
             }

@@ -1,10 +1,11 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.core.exceptions.StorageException
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
-import maryk.datastore.foundationdb.processors.helpers.handleCurrentValue
+import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
@@ -27,9 +28,14 @@ internal fun isSoftDeleted(
     key.copyInto(softDeleteQualifier, 0, keyOffset, keyOffset + keyLength)
     softDeleteQualifier[keyLength] = SOFT_DELETE_INDICATOR
 
+    if (toVersion == null) {
+        val current = (preparedValue ?: transaction.get(packKey(tableDirectories.tablePrefix, softDeleteQualifier))).awaitResult()
+        return current?.requireCurrentSoftDeleteFlag() == true
+    }
+
     // A legacy current marker can be newer than the retained historic marker.
     // Never use it for a snapshot before the marker's own timestamp.
-    if (toVersion != null && tableDirectories is HistoricTableDirectories) {
+    if (tableDirectories is HistoricTableDirectories) {
         val current = transaction.get(packKey(tableDirectories.tablePrefix, softDeleteQualifier)).awaitResult()
         if (current != null && current.size == ULong.SIZE_BYTES + 1 && current.readVersionBytes() <= toVersion) {
             return decodeStoredSoftDeleteFlag(current.last())
@@ -42,7 +48,6 @@ internal fun isSoftDeleted(
         softDeleteQualifier,
         keyLength,
         decryptValue = decryptValue,
-        preparedValue = if (toVersion == null) preparedValue else null,
     ) { b, o, l ->
         if (l != 1) return@getValue false
         decodeStoredSoftDeleteFlag(b[o + l - 1])
@@ -50,11 +55,12 @@ internal fun isSoftDeleted(
 }
 
 /** Decode an already-awaited current marker with the same payload rules as a point read. */
-internal fun isCurrentSoftDeleted(
-    value: ByteArray?,
-    tableDirectories: IsTableDirectories,
-    key: ByteArray,
-    decryptValue: DecryptValue?,
-): Boolean = value?.handleCurrentValue(
-    decryptValue, tableDirectories.modelId, key, byteArrayOf(SOFT_DELETE_INDICATOR),
-) { bytes, offset, length -> length == 1 && decodeStoredSoftDeleteFlag(bytes[offset]) } == true
+internal fun isCurrentSoftDeleted(value: ByteArray?): Boolean = value?.requireCurrentSoftDeleteFlag() == true
+
+// Record metadata uses its own plaintext qualifier outside the field encryption definitions.
+internal fun ByteArray.requireCurrentSoftDeleteFlag(): Boolean {
+    if (size != VERSION_BYTE_SIZE + 1) {
+        throw StorageException("Invalid stored soft-delete marker length: $size")
+    }
+    return decodeStoredSoftDeleteFlag(this[VERSION_BYTE_SIZE])
+}

@@ -94,7 +94,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processGetRequ
                                 } else tr.readCreationVersion(tableDirs, keyBytes, getRequest.toVersion)
                                 val value = if (creationVersion == null) null else {
                                     val preparedSoftDeleted = if (getRequest.toVersion == null && getRequest.filterSoftDeleted) {
-                                        record.currentSoftDeleted(tableDirs, keyBytes, valueDecryptor)
+                                        record.currentSoftDeleted()
                                     } else null
                                     if (getRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, key.size, creationVersion,
                                             getRequest.toVersion, valueDecryptor, preparedSoftDeleted = preparedSoftDeleted)) {
@@ -185,7 +185,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processCurrentF
                         tr, tableDirs, key.bytes, readContext.readBudget, request.filterSoftDeleted,
                     )
                     val softDeleted = if (request.filterSoftDeleted) {
-                        isCurrentSoftDeleted(prepared.awaitCurrentSoftDeleteValue(), tableDirs, key.bytes, valueDecryptor)
+                        isCurrentSoftDeleted(prepared.awaitCurrentSoftDeleteValue())
                     } else null
                     if (request.shouldBeFiltered(tr, tableDirs, key.bytes, 0, key.size, version, null, valueDecryptor,
                             preparedSoftDeleted = softDeleted)) {

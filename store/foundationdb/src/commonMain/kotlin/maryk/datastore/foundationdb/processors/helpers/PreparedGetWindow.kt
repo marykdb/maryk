@@ -69,9 +69,9 @@ internal class PreparedGetRecord {
     var reuseSoftDeleteFromRead = false
     private var released = false
 
-    suspend fun currentSoftDeleted(tableDirs: IsTableDirectories, key: ByteArray, decryptValue: DecryptValue?): Boolean? =
+    suspend fun currentSoftDeleted(): Boolean? =
         if (reuseSoftDeleteFromRead) {
-            isCurrentSoftDeleted(checkNotNull(read).awaitCurrentSoftDeleteValue(), tableDirs, key, decryptValue)
+            isCurrentSoftDeleted(checkNotNull(read).awaitCurrentSoftDeleteValue())
         } else null
 
     fun release() {

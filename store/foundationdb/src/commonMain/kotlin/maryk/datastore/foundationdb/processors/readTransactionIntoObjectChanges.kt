@@ -122,19 +122,14 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
 
                     val value = when (storageType) {
                         ObjectDelete -> {
-                            val deleted = valueBytes.withCurrentPayload(decryptValue, tableDirs.modelId, key.bytes, keyBytes.copyOfRange(prefixWithKeyRange.size, keyBytes.size)) { payload, offset, length ->
-                                if (length == 1) decodeStoredSoftDeleteFlag(payload[offset]) else null
-                            }
-                            if (deleted == null) {
+                            val qualifierOffset = prefixWithKeyRange.size
+                            if (keyBytes.size == qualifierOffset + 1 && keyBytes[qualifierOffset] == SOFT_DELETE_INDICATOR) {
+                                val deleted = valueBytes.requireCurrentSoftDeleteFlag()
+                                currentVersion = valueBytes.readVersionBytes()
+                                if (currentVersion >= fromVersion) deleted else null
+                            } else {
                                 currentVersion = 0uL
                                 null
-                            } else {
-                                currentVersion = valueBytes.readVersionBytes()
-                                cachedRead(reference, currentVersion) {
-                                    if (currentVersion >= fromVersion && keyBytes[prefixWithKeyRange.size] == 0.toByte()) {
-                                        deleted
-                                    } else null
-                                }
                             }
                         }
                         Value -> {

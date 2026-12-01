@@ -131,7 +131,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetUpdatesRequest(
                                             key,
                                             getRequest.select,
                                             readVersion,
-                                            cacheReader
+                                            cachedRead = cacheReader
                                         )?.let { values ->
                                             if (readVersion == null) values
                                             else values.withHistoricalSoftDelete(

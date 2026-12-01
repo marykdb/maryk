@@ -1,5 +1,7 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.ValuesWithMetaData
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
@@ -7,13 +9,21 @@ import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
-import maryk.datastore.rocksdb.processors.helpers.getValue
+import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.lib.recyclableByteArray
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
+import maryk.rocksdb.rocksDBNotFound
+
+internal fun ByteArray.currentSoftDeleteFlag(valueLength: Int = size): Boolean {
+    if (valueLength != VERSION_BYTE_SIZE + 1) {
+        throw StorageException("Invalid stored soft-delete marker length: $valueLength")
+    }
+    return decodeStoredSoftDeleteFlag(this[VERSION_BYTE_SIZE])
+}
 
 internal fun DBAccessor.softDeletionRevision(
     families: TableColumnFamilies, options: ReadOptions, key: ByteArray, fromVersion: ULong, toVersion: ULong?,
@@ -22,10 +32,11 @@ internal fun DBAccessor.softDeletionRevision(
     if (fromVersion > upper) return null
     val qualifier = key + SOFT_DELETE_INDICATOR
     val current = get(families.table, options, qualifier)
-    if (current != null && current.size == ULong.SIZE_BYTES + 1) {
+    if (current != null) {
+        val deleted = current.currentSoftDeleteFlag()
         val version = current.readVersionBytes()
         if (version <= upper) {
-            return version.takeIf { it >= fromVersion && decodeStoredSoftDeleteFlag(current.last()) }
+            return version.takeIf { it >= fromVersion && deleted }
         }
     }
     if (families !is HistoricTableColumnFamilies || toVersion == null) return null
@@ -60,22 +71,17 @@ internal fun isSoftDeleted(
     key.copyInto(softDeleteQualifier, 0, keyOffset, keyOffset + keyLength)
     softDeleteQualifier[keyLength] = SOFT_DELETE_INDICATOR
 
-    if (toVersion != null && columnFamilies is HistoricTableColumnFamilies) {
+    if (toVersion != null) {
+        val historicalFamilies = columnFamilies as? HistoricTableColumnFamilies
+            ?: throw RequestException("Cannot use toVersion on a non historic table")
         return dbAccessor.historicalSoftDeleteState(
-            columnFamilies, readOptions, toVersion, softDeleteQualifier, historicalTableReader
+            historicalFamilies, readOptions, toVersion, softDeleteQualifier, historicalTableReader
         )?.isDeleted == true
     }
 
-    return dbAccessor.getValue(
-        columnFamilies,
-        readOptions,
-        toVersion,
-        softDeleteQualifier,
-        historicalTableReader
-    ) { b, o, l ->
-        if (l != 1) return@getValue false
-        decodeStoredSoftDeleteFlag(b[l + o - 1])
-    } == true
+    val value = recyclableByteArray
+    val size = dbAccessor.get(columnFamilies.table, readOptions, softDeleteQualifier, value)
+    return size != rocksDBNotFound && value.currentSoftDeleteFlag(size)
 }
 
 internal data class HistoricalSoftDeleteState(val version: ULong, val isDeleted: Boolean)
@@ -91,10 +97,11 @@ internal fun DBAccessor.historicalSoftDeleteState(
     // Older stores can have the latest marker in the current table only.
     val buffer = recyclableByteArray
     val size = get(families.table, options, qualifier, buffer)
-    if (size == ULong.SIZE_BYTES + 1) {
+    if (size != rocksDBNotFound) {
+        val deleted = buffer.currentSoftDeleteFlag(size)
         val version = buffer.readVersionBytes()
         if (version <= upper) {
-            return HistoricalSoftDeleteState(version, decodeStoredSoftDeleteFlag(buffer[size - 1]))
+            return HistoricalSoftDeleteState(version, deleted)
         }
     }
 

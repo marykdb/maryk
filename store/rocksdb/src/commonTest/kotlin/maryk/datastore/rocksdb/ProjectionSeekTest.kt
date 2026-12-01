@@ -1,22 +1,34 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.StorageException
+import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.RootDataModel
 import maryk.core.models.graph
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.string
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.createTestDBFolder
+import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
+import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.rocksdb.processors.readTransactionIntoValuesWithMetaData
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
+import maryk.deleteFolder
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -34,6 +46,60 @@ private object EncryptedProjectionModel : RootDataModel<EncryptedProjectionModel
 }
 
 class ProjectionSeekTest {
+    @Test
+    fun incompleteSoftDeleteMarkerCannotExposeADeletedRecord() = runTest {
+        val folder = createTestDBFolder("projection-incomplete-soft-delete")
+        val model = CollectionProjectionModel
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            val added = assertIs<AddSuccess<CollectionProjectionModel>>(store.execute(model.add(
+                model.create { entries with emptyMap<String, String>(); title with "deleted" },
+            )).statuses.single())
+            val deleted = assertIs<DeleteSuccess<CollectionProjectionModel>>(store.execute(model.delete(added.key)).statuses.single())
+            val visible = model.get(added.key, select = model.graph { listOf(title) })
+            assertTrue(store.execute(visible).values.isEmpty())
+
+            val families = store.getColumnFamilies(model)
+            store.db.put(families.table, added.key.bytes + SOFT_DELETE_INDICATOR, deleted.version.toByteArray())
+            assertFailsWith<StorageException> { store.execute(visible) }
+            assertFailsWith<StorageException> { store.execute(model.get(added.key, filterSoftDeleted = false)) }
+            assertFailsWith<StorageException> { store.execute(model.getChanges(added.key, filterSoftDeleted = false)) }
+            assertFailsWith<StorageException> { store.execute(model.scan(allowTableScan = true)) }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun selectedCellsCannotCarryARevisionNewerThanTheCurrentRecord() = runTest {
+        val folder = createTestDBFolder("projection-revision-contradiction")
+        val model = CollectionProjectionModel
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            val added = assertIs<AddSuccess<CollectionProjectionModel>>(store.execute(model.add(
+                model.create { entries with mapOf("unselected" to "value"); title with "before" },
+            )).statuses.single())
+            val titleChange = Change(model.title.ref() with "after")
+            val changed = assertIs<ChangeSuccess<CollectionProjectionModel>>(store.execute(
+                model.change(added.key.change(titleChange)),
+            ).statuses.single())
+            val selectTitle = model.graph { listOf(title) }
+            val current = model.get(added.key, select = selectTitle)
+            assertEquals(changed.version, store.execute(current).values.single().lastVersion)
+            assertEquals(changed.version, store.execute(model.get(added.key, select = model.graph { emptyList() })).values.single().lastVersion)
+
+            val families = store.getColumnFamilies(model)
+            store.db.put(families.table, added.key.bytes + LAST_VERSION_INDICATOR, added.version.toByteArray())
+            assertFailsWith<StorageException> { store.execute(current) }
+            assertFailsWith<StorageException> { store.execute(model.get(added.key)) }
+            assertFailsWith<StorageException> { store.execute(model.scan(select = selectTitle, allowTableScan = true)) }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun scanProjectionUsesEachRecordsKeyAndDeletionMetadata() = runTest {
         val store = RocksDBDataStore.open(relativePath = createTestDBFolder("projection-scan"), dataModelsById = mapOf(1u to CollectionProjectionModel))

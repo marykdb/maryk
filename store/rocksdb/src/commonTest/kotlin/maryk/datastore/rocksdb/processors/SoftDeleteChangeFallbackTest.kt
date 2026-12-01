@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb.processors
 
 import kotlinx.coroutines.test.runTest
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.models.key
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectSoftDeleteChange
@@ -14,7 +15,7 @@ import maryk.deleteFolder
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 
 class SoftDeleteChangeFallbackTest {
     @Test
@@ -106,7 +107,7 @@ class SoftDeleteChangeFallbackTest {
     }
 
     @Test
-    fun ignoresOverlongSoftDeleteValueForDeletionChecks() = runTest {
+    fun rejectsOverlongSoftDeleteValueForDeletionChecks() = runTest {
         val folder = createTestDBFolder("soft-delete-overlong")
         val store = RocksDBDataStore.open(
             relativePath = folder,
@@ -128,7 +129,7 @@ class SoftDeleteChangeFallbackTest {
             )
 
             DBAccessor(store).use { dbAccessor ->
-                assertFalse(
+                assertFailsWith<StorageException> {
                     isSoftDeleted(
                         dbAccessor = dbAccessor,
                         columnFamilies = columnFamilies,
@@ -136,7 +137,7 @@ class SoftDeleteChangeFallbackTest {
                         toVersion = null,
                         key = key.bytes
                     )
-                )
+                }
             }
         } finally {
             store.close()

@@ -50,10 +50,11 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     key: Key<DM>,
     select: RootPropRefGraph<DM>?,
     toVersion: ULong?,
+    stagedVersion: ULong? = null,
     cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
 ): ValuesWithMetaData<DM>? = readTransactionIntoValuesWithMetaDataPrepared(
     iterator, dataStore, creationVersion, columnFamilies, key, select, toVersion,
-    if (toVersion == null) prepareProjectedQualifiers(select) else null, cachedRead,
+    if (toVersion == null) prepareProjectedQualifiers(select) else null, stagedVersion, cachedRead,
 )
 
 internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrepared(
@@ -65,6 +66,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
     select: RootPropRefGraph<DM>?,
     toVersion: ULong?,
     projectionQualifiers: List<ByteArray>?,
+    stagedVersion: ULong? = null,
     cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
 ): ValuesWithMetaData<DM>? {
     if (toVersion != null && creationVersion > toVersion) return null
@@ -78,7 +80,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
         val getQualifier = projectedQualifierRetriever(iterator, key, projectionQualifiers)
             ?: iterator.nonHistoricQualifierRetriever(key)
 
-        var foundLatestVersion = false
+        var storedLatestVersion: ULong? = null
         var index: Int
         this.readStorageToValues(
             getQualifier = getQualifier,
@@ -90,19 +92,13 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                         val storedKey = iterator.key()
                         if (storedKey.size == key.size + 1 && storedKey.last() == LAST_VERSION_INDICATOR) {
                             currentVersion = iterator.value().requireStoredLatestVersion(key, creationVersion)
-                            foundLatestVersion = true
+                            storedLatestVersion = currentVersion
                             false
                         } else if (storedKey.size == key.size + 1 && storedKey.last() == SOFT_DELETE_INDICATOR) {
                             val value = iterator.value()
-                            if (value.size == VERSION_BYTE_SIZE + 1) {
-                                currentVersion = maxOf(value.readVersionBytes(), maxVersion)
-                                index = VERSION_BYTE_SIZE
-                                isDeleted = decodeStoredSoftDeleteFlag(value[index])
-                                true
-                            } else {
-                                currentVersion = 0uL
-                                false
-                            }
+                            isDeleted = value.currentSoftDeleteFlag()
+                            currentVersion = maxOf(value.readVersionBytes(), maxVersion)
+                            true
                         } else {
                             currentVersion = 0uL
                             false
@@ -163,11 +159,18 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                     }
                     TypeValue -> throw StorageException("Not used in direct encoding")
                 }.also {
-                    maxVersion = maxOf(currentVersion, maxVersion)
+                    // A check inside a change can see this transaction's cells before it publishes their revision.
+                    if (stagedVersion == null || currentVersion != stagedVersion) {
+                        maxVersion = maxOf(currentVersion, maxVersion)
+                    }
                 }
             }
         ).also {
-            if (!foundLatestVersion) throw StorageException("Latest version is missing for $key")
+            val latest = storedLatestVersion ?: throw StorageException("Latest version is missing for $key")
+            if (maxVersion > latest) {
+                throw StorageException("Stored cell revision $maxVersion exceeds the latest version $latest for $key")
+            }
+            maxVersion = latest
         }
     } else {
         if (columnFamilies !is HistoricTableColumnFamilies) {

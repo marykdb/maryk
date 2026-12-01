@@ -63,7 +63,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
         dbAccessor.getIterator(readOptions, family).use { valueIterator ->
             requireNotNull(readTransactionIntoValuesWithMetaData(
                 valueIterator, dataStore, creationVersion, columnFamilies, key, snapshotSelect, snapshotVersion,
-                { _, _, reader -> reader() },
+                cachedRead = { _, _, reader -> reader() },
             )).values
         }
     }
@@ -85,20 +85,17 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                 val value = when (storageType) {
                     ObjectDelete -> {
                         val valueBytes = iterator.value()
-                        if (valueBytes.size != VERSION_BYTE_SIZE + 1) {
-                            if (iterator.key()[key.size] == LAST_VERSION_INDICATOR) {
+                        val qualifier = iterator.key()[key.size]
+                        if (qualifier == SOFT_DELETE_INDICATOR) {
+                            val deleted = valueBytes.currentSoftDeleteFlag()
+                            currentVersion = valueBytes.readVersionBytes()
+                            if (currentVersion >= fromVersion) deleted else null
+                        } else {
+                            if (qualifier == LAST_VERSION_INDICATOR) {
                                 recordHead = valueBytes.readVersionBytesIfExact()
                             }
                             currentVersion = 0uL
                             null
-                        } else {
-                            currentVersion = valueBytes.readVersionBytes()
-
-                            cachedRead(reference, currentVersion) {
-                                if (currentVersion >= fromVersion && iterator.key()[key.size] == 0.toByte()) {
-                                    decodeStoredSoftDeleteFlag(valueBytes.last())
-                                } else null
-                            }
                         }
                     }
                     Value -> {

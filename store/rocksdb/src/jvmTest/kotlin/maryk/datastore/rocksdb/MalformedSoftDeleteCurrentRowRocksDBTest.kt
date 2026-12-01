@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import maryk.core.clock.HLC
+import maryk.core.exceptions.StorageException
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
@@ -23,13 +24,13 @@ import maryk.test.models.Option.V1
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class MalformedSoftDeleteCurrentRowRocksDBTest {
     @Test
-    fun malformedOverlongCurrentSoftDeleteRowIsIgnoredByGetAndGetChanges() = runTest {
+    fun rejectsOverlongCurrentSoftDeleteRowUntilAnExplicitDeleteRepairsIt() = runTest {
         val folder = createTestDBFolder("malformed-soft-delete-current-row")
 
         try {
@@ -50,36 +51,17 @@ class MalformedSoftDeleteCurrentRowRocksDBTest {
                 HLC.toStorageBytes(HLC(addStatus.version + 1u)) + byteArrayOf(1, 0)
             )
 
-            val getResponse = store.execute(
-                Log.get(
-                    key,
-                    filterSoftDeleted = false,
-                )
-            )
-            assertEquals(1, getResponse.values.size)
-            assertFalse(getResponse.values.single().isDeleted)
-
-            val scanResponse = store.execute(
-                Log.scan(
-                    filterSoftDeleted = false,
-                    allowTableScan = true,
-                )
-            )
-            assertEquals(1, scanResponse.values.size)
-            assertFalse(scanResponse.values.single().isDeleted)
-
-            val changesResponse = store.execute(
-                Log.getChanges(
-                    key,
-                    maxVersions = 1u,
-                    filterSoftDeleted = false,
-                )
-            )
-            assertFalse(
-                changesResponse.changes.single().changes.any { versioned ->
-                    versioned.changes.any { it is ObjectSoftDeleteChange }
+            for (filterSoftDeleted in listOf(false, true)) {
+                assertFailsWith<StorageException> {
+                    store.execute(Log.get(key, filterSoftDeleted = filterSoftDeleted))
                 }
-            )
+                assertFailsWith<StorageException> {
+                    store.execute(Log.scan(filterSoftDeleted = filterSoftDeleted, allowTableScan = true))
+                }
+                assertFailsWith<StorageException> {
+                    store.execute(Log.getChanges(key, maxVersions = 1u, filterSoftDeleted = filterSoftDeleted))
+                }
+            }
 
             val changeStatus = assertIs<ChangeSuccess<Log>>(
                 store.execute(
@@ -96,7 +78,7 @@ class MalformedSoftDeleteCurrentRowRocksDBTest {
                 )
             )
             assertEquals(1, deletedResponse.values.size)
-            assertFalse(changeStatus.version <= addStatus.version)
+            assertTrue(changeStatus.version > addStatus.version)
             assertTrue(deletedResponse.values.single().isDeleted)
 
             store.close()

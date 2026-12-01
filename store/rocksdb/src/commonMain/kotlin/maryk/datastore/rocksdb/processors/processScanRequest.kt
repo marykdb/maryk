@@ -94,7 +94,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         scanRequest.select,
                         scanRequest.toVersion,
                         projectionQualifiers,
-                        cacheReader
+                        cachedRead = cacheReader
                     )?.let { values ->
                         if (scanRequest.toVersion == null) {
                             values

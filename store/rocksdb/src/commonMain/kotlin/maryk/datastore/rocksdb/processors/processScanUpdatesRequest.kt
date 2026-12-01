@@ -146,7 +146,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
                 key,
                 select,
                 readVersion,
-                cacheReader
+                cachedRead = cacheReader
             )?.let { values ->
                 if (readVersion == null) {
                     values
@@ -529,7 +529,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         key,
                         scanRequest.select,
                         readVersion,
-                        cacheReader
+                        cachedRead = cacheReader
                     )?.let { values ->
                         if (readVersion == null) {
                             values

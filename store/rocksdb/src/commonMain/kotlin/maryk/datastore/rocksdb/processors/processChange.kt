@@ -385,8 +385,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                             transaction.getIterator(defaultReadOptions, columnFamilies.table).use { iterator ->
                                 dataModel.readTransactionIntoValuesWithMetaData(
                                     iterator, this, persistedVersion, columnFamilies, key, null, null,
-                                    { _, _, reader -> reader() },
-                                )?.values
+                                    stagedVersion = version.timestamp.takeIf { isChanged },
+                                ) { _, _, reader -> reader() }?.values
                             }
                         } else null
                         for ((reference, expected) in change.referenceValuePairs) {

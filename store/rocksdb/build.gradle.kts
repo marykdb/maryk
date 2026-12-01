@@ -67,8 +67,8 @@ dependencies {
     add("coreLibraryDesugaring", libs.android.desugar.jdk.libs)
 }
 
-fun Task.configureTestDatabase() {
-    val testDatabaseDir = layout.buildDirectory.dir("test-database")
+fun Task.configureTestDatabase(testKind: String) {
+    val testDatabaseDir = layout.buildDirectory.dir("test-database/$testKind")
 
     val fs = serviceOf<FileSystemOperations>()
 
@@ -82,7 +82,7 @@ fun Task.configureTestDatabase() {
 }
 
 tasks.withType<Test>().configureEach {
-    configureTestDatabase()
+    configureTestDatabase("jvm")
 }
 
 tasks.matching { it.name == "testAndroidHostTest" }.configureEach {
@@ -111,7 +111,7 @@ kotlin.targets.withType<KotlinNativeTarget>().configureEach {
 
     binaries.withType<TestExecutable>().all {
         tasks.findByName("${this.target.name}Test")?.apply {
-            configureTestDatabase()
+            configureTestDatabase("native")
         }
     }
 }

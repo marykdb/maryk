@@ -1,5 +1,7 @@
 package maryk.datastore.shared
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
@@ -17,8 +19,11 @@ import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.values.Values
 import maryk.datastore.shared.updates.ProcessUpdateActorTest.TestDataStore
+import maryk.lib.bytes.combineToByteArray
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private object StateBackupPagingRecord : RootDataModel<StateBackupPagingRecord>(
@@ -29,6 +34,55 @@ private object StateBackupPagingRecord : RootDataModel<StateBackupPagingRecord>(
 }
 
 class StateBackupPagingTest {
+    @Test
+    fun cannotPublishWhileAnArchiveWriteIsSuspended() = runTest {
+        val model = StateBackupPagingRecord
+        val models = mapOf(1u to model)
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val frames = mutableListOf<ByteArray>()
+        var published: ByteArray? = null
+        val writer = StateBackupArchiveWriter(
+            models,
+            writeBytes = { frames += it },
+            publish = { published = combineToByteArray(*frames.toTypedArray()) },
+            beforeChunk = {
+                entered.complete(Unit)
+                resume.await()
+            },
+            beforeComplete = {},
+        )
+        val name = model.Meta.name
+        writer.begin(DataStoreStateBackupManifest(listOf(name), mapOf(name to model.Meta.version.major)))
+        @Suppress("UNCHECKED_CAST")
+        val values = model.create {
+            id with 1u
+            payload with "pending"
+        } as Values<IsRootDataModel>
+        val record = ValuesWithMetaData(model.key(values), values, 1uL, 1uL, false)
+        val writing = async { writer.write(DataStoreStateBackupChunk(name, listOf(record))) }
+        entered.await()
+        try {
+            assertFailsWith<IllegalStateException> { writer.complete() }
+            assertNull(published)
+        } finally {
+            resume.complete(Unit)
+        }
+        writing.await()
+        writer.complete()
+
+        val archive = checkNotNull(published)
+        var offset = 0
+        val reader = openStateBackupArchive(models) { count ->
+            val end = minOf(archive.size, offset + minOf(count, 3))
+            archive.copyOfRange(offset, end).also { offset = end }
+        }
+        val restored = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
+        reader.read { restored += it.records }
+        assertEquals(listOf(record), restored)
+        assertFailsWith<IllegalStateException> { reader.read { error("Reader has already finished") } }
+    }
+
     @Test
     fun keepsReadPagesSmallAndPacksOutputAcrossPages() = runTest {
         val model = StateBackupPagingRecord

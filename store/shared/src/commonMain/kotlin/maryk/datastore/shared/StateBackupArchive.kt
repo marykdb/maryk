@@ -2,6 +2,7 @@ package maryk.datastore.shared
 
 import dev.whyoleg.cryptography.CryptographyProvider
 import dev.whyoleg.cryptography.algorithms.SHA256
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
@@ -29,6 +30,7 @@ private fun archiveModelsByName(dataModelsById: Map<UInt, IsRootDataModel>): Map
  * [beforeChunk] and [beforeComplete] run before writing their corresponding frames.
  * Supply encryption/compression through the transport when needed. Checksums do not authenticate
  * an archive against deliberate replacement. A failed writer is single-use; discard its output.
+ * An overlapping call is rejected while the current operation continues.
  */
 class StateBackupArchiveWriter(
     dataModelsById: Map<UInt, IsRootDataModel>,
@@ -45,6 +47,7 @@ class StateBackupArchiveWriter(
 
     private val models = archiveModelsByName(dataModelsById)
     private val codec = StateBackupCodec(models)
+    private val operationActive = atomic(false)
     private var started = false
     private var finished = false
     private var failed = false
@@ -72,7 +75,7 @@ class StateBackupArchiveWriter(
         }
     }
 
-    override suspend fun begin(manifest: DataStoreStateBackupManifest) {
+    override suspend fun begin(manifest: DataStoreStateBackupManifest) = withOperation {
         check(!started && !failed) { "Archive writer is single-use" }
         started = true
         try {
@@ -101,7 +104,7 @@ class StateBackupArchiveWriter(
 
     override suspend fun write(chunk: DataStoreStateBackupChunk) = writeChunk(chunk, null)
 
-    private suspend fun writeChunk(chunk: DataStoreStateBackupChunk, encoded: List<ByteArray>?) {
+    private suspend fun writeChunk(chunk: DataStoreStateBackupChunk, encoded: List<ByteArray>?) = withOperation {
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
             beforeChunk(chunk.modelName)
@@ -135,7 +138,7 @@ class StateBackupArchiveWriter(
         } catch (error: Throwable) { failed = true; throw error }
     }
 
-    override suspend fun complete() {
+    override suspend fun complete() = withOperation {
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
             beforeComplete()
@@ -144,6 +147,15 @@ class StateBackupArchiveWriter(
             publish()
             finished = true
         } catch (error: Throwable) { failed = true; throw error }
+    }
+
+    private suspend inline fun withOperation(action: () -> Unit) {
+        check(operationActive.compareAndSet(false, true)) { "Another state archive writer operation is active" }
+        try {
+            action()
+        } finally {
+            operationActive.value = false
+        }
     }
 }
 
@@ -188,10 +200,9 @@ suspend fun openStateBackupArchive(
     val codec = StateBackupCodec(models)
     return object : DataStoreStateBackupReader {
         override val manifest = manifest
-        private var consumed = false
+        private val consumed = atomic(false)
         override suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit) {
-            check(!consumed) { "State archive reader is single-use" }
-            consumed = true
+            check(consumed.compareAndSet(false, true)) { "State archive reader is single-use" }
             val order = StateBackupOrder(manifest.modelNames)
             while (true) {
                 val (frameType, bytes) = input.frame()

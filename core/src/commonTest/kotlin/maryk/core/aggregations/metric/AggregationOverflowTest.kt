@@ -83,6 +83,29 @@ class AggregationOverflowTest {
     }
 
     @Test
+    fun subnormalContributionSurvivesUnequalOverflowAndCancellation() {
+        val max = Double.MAX_VALUE
+        val belowMax = Double.fromBits(max.toBits() - 1L)
+        val tiny = 3 * Double.MIN_VALUE
+        for (sign in listOf(1.0, -1.0)) {
+            val stats = StatsAggregator(Stats(OverflowModel.ref { double }))
+            listOf(-max, -belowMax, tiny, belowMax, max).forEach { value -> stats.aggregate { value * sign } }
+            assertEquals(tiny * sign, stats.toResponse().sum)
+            assertEquals(Double.MIN_VALUE * sign, stats.toResponse().average)
+        }
+    }
+
+    @Test
+    fun averagesNearUnderflowRoundOnce() {
+        val small = Double.fromBits(0x0020fbb4ac22813bL)
+        val large = Double.fromBits(0x44eb1765ef02f46dL)
+        val stats = StatsAggregator(Stats(OverflowModel.ref { double }))
+        listOf(-small, large, -small, large, -large, 123 * Double.MIN_VALUE, -large, small)
+            .forEach { value -> stats.aggregate { value } }
+        assertEquals(-Double.fromBits(0x00043eed2b08a03fL), stats.toResponse().average)
+    }
+
+    @Test
     fun floatAveragesKeepFractionsWhenTheSumIsWhole() {
         val average = AverageAggregator(Average(OverflowModel.ref { float }))
         val stats = StatsAggregator(Stats(OverflowModel.ref { float }))

@@ -184,7 +184,7 @@ class TypesTest {
         assertValue(5349L, ValueType.Int)
         assertValue(16772829L, ValueType.Int)
         assertValue(685230L, ValueType.Int)
-        assertValue(-1170L, ValueType.Int)
+        assertValue(-1230L, ValueType.Int)
         assertValue(-1234L, ValueType.Int)
         assertEndArray()
         assertStartArray()

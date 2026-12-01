@@ -192,10 +192,11 @@ private fun findInt(value: String): Value<Long>? {
     base60RegEx.find(value)?.let {
         val segments = value.replace("_", "").split(':')
         var result = 0L
-        segments.forEach { segment ->
+        segments.forEachIndexed { index, segment ->
             val component = segment.toLongOrNull()
                 ?: throw InvalidYamlContent("Integer value is out of range: $value")
-            result = result.checkedMultiply(60, value).checkedAdd(component, value)
+            val signedComponent = if (index == 0) component else component * minus
+            result = result.checkedMultiply(60, value).checkedAdd(signedComponent, value)
         }
         return Value(result, ValueType.Int)
     }
@@ -233,10 +234,7 @@ private fun findFloat(value: String): Value<Double>? {
             if (!double.isFinite()) {
                 throw InvalidYamlContent("Float value is out of range: $value")
             }
-            Value(
-                double,
-                ValueType.Float
-            )
+            YamlDecimalValue(double, value)
         }
     }
     return null

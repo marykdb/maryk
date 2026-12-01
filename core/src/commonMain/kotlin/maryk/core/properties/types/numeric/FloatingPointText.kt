@@ -17,6 +17,10 @@ internal fun <T : Comparable<T>> NumberDescriptor<T>.asTransportString(value: T)
     else -> value.toString()
 }
 
+/** Keep a whole floating-point value in YAML's float domain on JavaScript. */
+internal fun String.asYamlFloatText(): String =
+    if (removePrefix("-").all { it in '0'..'9' }) "$this.0" else this
+
 /** Keep signed zero distinct even on JavaScript, whose Number.toString() returns "0". */
 internal fun <T : Comparable<T>> NumberDescriptor<T>.asCanonicalString(value: T): String = when (this) {
     Float32 -> if ((value as Float).toRawBits() == Int.MIN_VALUE) "-0.0" else value.toString()

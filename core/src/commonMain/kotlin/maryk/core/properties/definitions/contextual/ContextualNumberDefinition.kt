@@ -4,10 +4,12 @@ import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsContextualEncodable
 import maryk.core.properties.definitions.IsSubDefinition
 import maryk.core.properties.definitions.fromNativeType
+import maryk.core.properties.definitions.readYamlFloat32
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.asTransportString
+import maryk.core.properties.types.numeric.asYamlFloatText
 import maryk.core.properties.types.numeric.NumberDescriptor
 import maryk.core.properties.types.numeric.SInt64
 import maryk.core.properties.types.numeric.UInt64
@@ -70,7 +72,8 @@ class ContextualNumberDefinition<in CX : IsPropertyContext>(
                     null -> throw ParseException("Contextual number cannot be null in JSON")
                     is String -> contextualResolver(context).ofString(jsonValue)
                     else -> {
-                        fromNativeType(contextualResolver(context), jsonValue)
+                        val type = contextualResolver(context)
+                        readYamlFloat32(type, it) ?: fromNativeType(type, jsonValue)
                             ?: throw ParseException("Contextual number was not defined as a number or string")
                     }
                 }
@@ -95,7 +98,7 @@ class ContextualNumberDefinition<in CX : IsPropertyContext>(
         Float64, Float32 -> {
             val stringValue = contextualResolver(context).asTransportString(value)
             if (writer is YamlWriter) {
-                writer.writeValue(stringValue)
+                writer.writeValue(stringValue.asYamlFloatText())
             } else {
                 writer.writeString(stringValue)
             }

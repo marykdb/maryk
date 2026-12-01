@@ -28,6 +28,26 @@ private object FloatingPointTextModel : RootDataModel<FloatingPointTextModel>() 
 
 class FloatingPointTextIdentityTest {
     @Test
+    fun finiteYamlFloat32RoundTripsAtTheDeclaredWidth() {
+        for (original in listOf(0.1f, 20_000_000_000_000_000_000f, Float.MIN_VALUE, Float.MAX_VALUE)) {
+            val values = FloatingPointTextModel.create(setDefaults = false) { float with original }
+            val yaml = buildString { FloatingPointTextModel.Serializer.writeJson(values, YamlWriter { append(it) }) }
+            val restored = FloatingPointTextModel.Serializer.readJson(MarykYamlReader(yaml))
+            assertEquals(original.toRawBits(), restored.get { float }!!.toRawBits(), yaml)
+        }
+
+        val definition = NumberDefinition(type = Float32, default = 0.1f)
+        val yaml = buildString {
+            NumberDefinition.Model.Serializer.writeObjectAsJson(definition, YamlWriter { append(it) }, NumericContext())
+        }
+        val restored = NumberDefinition.Model.Serializer.readJson(MarykYamlReader(yaml), NumericContext()).toDataObject()
+        assertEquals(0.1f.toRawBits(), (restored.default as Float).toRawBits())
+        assertFailsWith<ParseException> {
+            FloatingPointTextModel.Serializer.readJson(MarykYamlReader("float: 1e40"))
+        }
+    }
+
+    @Test
     fun jsonAndYamlPreserveOrdinaryNanPayloadsInScalarsListsAndMapValues() {
         for ((floatBits, doubleBits) in listOf(
             0x7fc00001 to 0x7ff8000000000001L,

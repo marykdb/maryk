@@ -18,6 +18,7 @@ import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.asCanonicalString
 import maryk.core.properties.types.numeric.asTransportString
+import maryk.core.properties.types.numeric.asYamlFloatText
 import maryk.core.properties.types.numeric.NumberDescriptor
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt16
@@ -30,7 +31,10 @@ import maryk.core.properties.types.numeric.SInt64
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.values.ObjectValues
+import maryk.json.IsJsonLikeReader
+import maryk.json.JsonToken
 import maryk.json.IsJsonLikeWriter
+import maryk.yaml.YamlDecimalValue
 import maryk.yaml.YamlWriter
 import maryk.lib.exceptions.ParseException
 import kotlin.experimental.xor
@@ -121,6 +125,11 @@ data class NumberDefinition<T : Comparable<T>>(
 
     override fun fromNativeType(value: Any) = fromNativeType(this.type, value)
 
+    override fun readJson(reader: IsJsonLikeReader, context: IsPropertyContext?): T =
+        reader.currentToken.let { token ->
+            readYamlFloat32(type, token) ?: super<IsArithmeticDefinition>.readJson(reader, context)
+        }
+
     override fun validateWithRef(
         previousValue: T?,
         newValue: T?,
@@ -144,7 +153,7 @@ data class NumberDefinition<T : Comparable<T>>(
         Float64, Float32 -> {
             val stringValue = type.asTransportString(value)
             if (writer is YamlWriter) {
-                writer.writeValue(stringValue)
+                writer.writeValue(stringValue.asYamlFloatText())
             } else {
                 writer.writeString(stringValue)
             }
@@ -250,6 +259,14 @@ data class NumberDefinition<T : Comparable<T>>(
 
 class NumericContext : IsPropertyContext {
     var numberType: NumberDescriptor<Comparable<Any>>? = null
+}
+
+internal fun <T : Comparable<T>> readYamlFloat32(type: NumberDescriptor<T>, token: JsonToken): T? {
+    if (type != Float32 || token !is YamlDecimalValue) return null
+    val value = Float32.ofString(token.text)
+    if (!value.isFinite()) throw ParseException("${token.text} is out of Float32 range")
+    @Suppress("UNCHECKED_CAST")
+    return value as T
 }
 
 fun <T : Comparable<T>> fromNativeType(type: NumberDescriptor<T>, value: Any) =

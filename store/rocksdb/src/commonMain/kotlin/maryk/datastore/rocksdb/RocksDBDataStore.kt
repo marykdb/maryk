@@ -55,6 +55,8 @@ import maryk.core.models.migration.StorageFormat
 import maryk.datastore.shared.migration.validatePendingModelMigration
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.atomicfu.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -297,6 +299,7 @@ class RocksDBDataStore private constructor(
     private val prefixSizesByColumnFamilyHandlesIndex = mutableMapOf<Int, Int>()
     private val uniqueIndicesByDataModelIndex = atomic(mapOf<UInt, List<ByteArray>>())
     private val resourcesClosed = atomic(false)
+    private val synchronousNativeAccess = SynchronizedObject()
     private val physicalBackupMutex = Mutex()
     // 0 = idle, 1 = a backup or snapshot reservation owns the DB, -1 = closing/closed.
     private val physicalBackupState = atomic(0)
@@ -2129,24 +2132,26 @@ class RocksDBDataStore private constructor(
     }
 
     fun closeResources() {
-        if (!physicalBackupState.compareAndSet(0, -1)) {
-            check(physicalBackupState.value == -1) { "Cannot close datastore resources during a backup or snapshot reservation; use suspend close()" }
-            return
-        }
-        if (resourcesClosed.getAndSet(true)) return
+        synchronized(synchronousNativeAccess) {
+            if (!physicalBackupState.compareAndSet(0, -1)) {
+                check(physicalBackupState.value == -1) { "Cannot close datastore resources during a backup or snapshot reservation; use suspend close()" }
+                return@synchronized
+            }
+            if (resourcesClosed.getAndSet(true)) return@synchronized
 
-        columnFamilyHandlesByDataModelIndex.values.forEach {
-            it.close()
+            columnFamilyHandlesByDataModelIndex.values.forEach {
+                it.close()
+            }
+            retainedColumnFamilyHandles.forEach { it.close() }
+            db.close()
+            blockCache.close()
+            defaultWriteOptions.close()
+            defaultReadOptions.close()
+            sequentialReadOptions.close()
+            maintenanceReadOptions.close()
+            ownRocksDBOptions?.close()
+            ownStatistics?.close()
         }
-        retainedColumnFamilyHandles.forEach { it.close() }
-        db.close()
-        blockCache.close()
-        defaultWriteOptions.close()
-        defaultReadOptions.close()
-        sequentialReadOptions.close()
-        maintenanceReadOptions.close()
-        ownRocksDBOptions?.close()
-        ownStatistics?.close()
     }
 
     internal fun getColumnFamilies(dbIndex: UInt) =
@@ -2622,9 +2627,13 @@ class RocksDBDataStore private constructor(
             }
         }
 
-    /** Call while the store is open; counters are cumulative and are not reset by sampling. */
-    fun diagnostics(): RocksDBDiagnostics {
+    internal fun <T> withSynchronousNativeResources(block: () -> T): T = synchronized(synchronousNativeAccess) {
         check(!resourcesClosed.value) { "Datastore is closed" }
+        block()
+    }
+
+    /** Call while the store is open; counters are cumulative and are not reset by sampling. */
+    fun diagnostics(): RocksDBDiagnostics = withSynchronousNativeResources {
         val memory = approximateMemoryUsage(listOf(db), listOf(blockCache.cache))
         fun sum(property: String) = columnFamilyHandles.sumOf { db.getLongProperty(it, property) }
         val counters = ownStatistics?.let { statistics ->
@@ -2634,7 +2643,7 @@ class RocksDBDataStore private constructor(
                 "writeStallMicros" to statistics.getTickerCount(TickerType.STALL_MICROS),
             )
         } ?: emptyMap()
-        return RocksDBDiagnostics(
+        RocksDBDiagnostics(
             blockCacheCapacityBytes = tuning.blockCacheBytes,
             blockCacheUsageBytes = blockCache.cache.getUsage(),
             blockCachePinnedBytes = blockCache.cache.getPinnedUsage(),

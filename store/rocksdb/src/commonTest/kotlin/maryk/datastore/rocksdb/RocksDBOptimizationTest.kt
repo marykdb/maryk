@@ -1,6 +1,13 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import maryk.core.exceptions.StorageException
 import maryk.core.properties.types.Key
 import maryk.createTestDBFolder
@@ -18,8 +25,40 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class RocksDBOptimizationTest {
+    @Test
+    fun synchronousDiagnosticsCanFinishAfterShutdownStarts() = runTest {
+        val folder = createTestDBFolder("diagnostics-during-close")
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val sample = async(Dispatchers.Default) {
+                store.withSynchronousNativeResources {
+                    entered.complete(Unit)
+                    runBlocking { release.await() }
+                    store.diagnostics()
+                }
+            }
+            entered.await()
+            val closing = async(Dispatchers.Default) { store.close() }
+            withContext(Dispatchers.Default) {
+                withTimeout(5.seconds) { checkNotNull(store.coroutineContext[Job]).join() }
+            }
+            assertFalse(closing.isCompleted)
+            release.complete(Unit)
+            assertTrue(sample.await().blockCacheCapacityBytes > 0)
+            closing.await()
+            assertFailsWith<IllegalStateException> { store.diagnostics() }
+        } finally {
+            release.complete(Unit)
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun budgetsDiagnosticsAndMaintenanceReads() = runTest {
         val folder = createTestDBFolder("optimized-resources")

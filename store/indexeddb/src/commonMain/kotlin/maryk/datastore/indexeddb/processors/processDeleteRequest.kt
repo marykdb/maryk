@@ -18,6 +18,7 @@ import maryk.datastore.indexeddb.IndexedDbTransactionMode
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.indexeddb.retainRestoreDeletion
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.updates.Update
@@ -86,6 +87,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 if (currentMeta == null && request.hardDelete) {
                     val operations = mutableListOf<IndexedDbWriteOperation>()
                     operations.put(hardDeleteStoreName, key.bytes, version.timestamp.toBigEndianBytes())
+                    byteStore.retainRestoreDeletion(operations, modelId, key.bytes, version.timestamp)
                     if (keepUpdateHistoryIndex) {
                         operations.put(updateHistoryStoreName, createUpdateHistoryRowKey(version.timestamp, key.bytes), byteArrayOf(1))
                         if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
@@ -135,6 +137,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 operations.delete("meta", updateHistoryLifetimeKey(modelId, key.bytes))
                 deleteIncrementingMapWatermarks(byteStore, operations, modelId, key.bytes)
                 operations.put(hardDeleteStoreName, key.bytes, version.timestamp.toBigEndianBytes())
+                byteStore.retainRestoreDeletion(operations, modelId, key.bytes, version.timestamp)
                 operations.delete(keyStoreName, key.bytes)
                 for ((rowKey, _) in scanTableRows(tableStoreName, key.bytes)) {
                     operations.delete(tableStoreName, rowKey)

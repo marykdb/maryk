@@ -13,6 +13,8 @@ import maryk.datastore.test.recordHistoryBackupModels
 import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
 import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
+import maryk.datastore.test.checkCompactedRestoreDeletion
+import maryk.datastore.test.compactedRestoreKey
 import maryk.datastore.test.checkAtomicRestoreSwap
 import maryk.datastore.test.checkGroupedUniqueSwapHistory
 import maryk.datastore.test.checkHistoryMergeContinuesExistingUniqueOwner
@@ -20,11 +22,37 @@ import maryk.datastore.test.checkHistoryMergeUniqueOwnership
 import maryk.datastore.test.checkHistoryMergeRejectsTemporaryUniqueDuplicate
 import maryk.datastore.test.historyMergeUniqueBoundaries
 import maryk.datastore.test.checkInvalidAtomicRestore
+import maryk.datastore.test.seedCompactedRestoreDeletion
+import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 import kotlin.random.Random
 
 class AtomicRestoreTest {
+    @Test
+    fun historyMergeRespectsCompactedDeletionAfterReopen() = runTest(timeout = 3.minutes) {
+        installIndexedDbForTests()
+        val models = mapOf(1u to SimpleMarykModel)
+        for ((historyIndex, useLegacyHistory) in listOf(false to false, true to false, true to true)) {
+            val name = "maryk-compacted-restore-$historyIndex-$useLegacyHistory-${Random.nextInt()}"
+            suspend fun open(suffix: String) = IndexedDbDataStore.open(
+                "$name-$suffix", models, keepAllVersions = true, keepUpdateHistoryIndex = historyIndex,
+            )
+            var target = open("target")
+            val source = open("source")
+            try {
+                seedCompactedRestoreDeletion(target)
+                if (useLegacyHistory) target.byteStore.delete("meta", restoreDeletionKey(1u, compactedRestoreKey.bytes))
+                target.close()
+                target = open("target")
+                checkCompactedRestoreDeletion(source, target)
+            } finally {
+                source.close()
+                target.close()
+            }
+        }
+    }
+
     @Test
     fun historyBackupRechecksTheExportedIntermediateRevisions() = runTest(timeout = 3.minutes) {
         for (replace in listOf(false, true)) {

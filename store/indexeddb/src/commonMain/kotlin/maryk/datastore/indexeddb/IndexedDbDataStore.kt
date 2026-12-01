@@ -518,8 +518,9 @@ class IndexedDbDataStore private constructor(
 
     private suspend fun verifyAbsentRestoreKeys(modelId: UInt, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
         for (key in keys) {
-            val deletion = byteStore.get("hd:$modelId", key.bytes)?.readTombstoneVersion()
-            checkRestoreCreationVersion(key, creations[key], deletion)
+            creations[key]?.let { creation ->
+                checkRestoreCreationVersion(key, creation, byteStore.readRestoreDeletion(modelId, key.bytes, keepUpdateHistoryIndex))
+            }
             requireAbsentRecord(byteStore, modelId, key.bytes)
         }
     }
@@ -541,7 +542,11 @@ class IndexedDbDataStore private constructor(
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                             processGetRequest(StoreAction(model.get(key, filterSoftDeleted = false), response))
                             response.await().values.singleOrNull().also { current ->
-                                if (current == null) verifyAbsentRestoreKeys(getDataModelId(model), listOf(key))
+                                if (current == null) {
+                                    val creation = request.creationVersion(model, key)
+                                    verifyAbsentRestoreKeys(getDataModelId(model), listOf(key),
+                                        creation?.let { mapOf(key to it) }.orEmpty())
+                                }
                             }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
@@ -2085,6 +2090,7 @@ class IndexedDbDataStore private constructor(
                             }
                             operations += repairs
                         }
+                        store.retainRestoreDeletion(operations, modelId, key, version)
                         operations += IndexedDbWriteOperation.Delete(storeName, key)
                     }
                     if (operations.isNotEmpty()) {

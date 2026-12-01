@@ -35,6 +35,11 @@ fun checkRestoreCreationVersion(key: Key<*>, creation: ULong?, deletion: ULong?)
     }
 }
 
+private val restoreDeletionPrefix = "maryk.history/restore-deletion/".encodeToByteArray()
+
+/** Latest hard-delete revision still authoritative for accepting a restored lifetime. */
+fun retainedRestoreDeletionKey(key: ByteArray): ByteArray = restoreDeletionPrefix + key
+
 /** Packed fixed-width keys, interpreted with the selected server-side model. */
 object RestoreTargetKeysTransportCodec {
     const val MAX_KEYS = 250

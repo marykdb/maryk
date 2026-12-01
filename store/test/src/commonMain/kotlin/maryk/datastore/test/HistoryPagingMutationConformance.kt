@@ -131,8 +131,8 @@ suspend fun assertRestoredHistoryPagingRejectsErasure(
     source.backup(archive, snapshotVersion = 21uL)
     assertEquals(1uL, writer.restore(archive).records)
 
-    assertRecoveredHistoryRejectsErasure(reader, writer, key) {
-        assertEquals(1uL, writer.restore(archive, requireEmpty = false).records)
+    assertRecoveredHistoryRejectsErasure(reader, writer, key, replayedVersions = emptyList()) {
+        assertFailsWith<StorageException> { writer.restore(archive, requireEmpty = false) }
     }
 }
 
@@ -207,6 +207,7 @@ suspend fun assertRecoveredHistoryRejectsErasure(
     reader: IsDataStore,
     writer: IsDataStore,
     key: Key<Log>,
+    replayedVersions: List<ULong> = listOf(20uL, 10uL),
     replay: suspend () -> Unit = { assertEquals(key, seedHistoryForRecovery(writer)) },
 ) {
     val scan = Log.scanUpdateHistory(toVersion = 20uL, limit = 1u)
@@ -240,7 +241,7 @@ suspend fun assertRecoveredHistoryRejectsErasure(
     assertCursorsInvalidated()
     assertIs<ReplicationTombstoneCompactor>(writer).compactReplicationTombstones(erased.version)
     replay()
-    assertEquals(listOf(20uL, 10uL), reader.execute(get.copy(limit = 2u)).updates.map { it.version })
+    assertEquals(replayedVersions, reader.execute(get.copy(limit = 2u)).updates.map { it.version })
     assertCursorsInvalidated()
 }
 

@@ -17,6 +17,7 @@ import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.Transaction
 import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
+import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.deleteCurrentUniqueIndexEntryForKeyByScan
 import maryk.datastore.rocksdb.processors.helpers.deleteIndexValue
@@ -32,6 +33,7 @@ import maryk.datastore.rocksdb.processors.helpers.requireVersionedValueSize
 import maryk.datastore.rocksdb.processors.helpers.setLatestVersion
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.rocksdb.withTransaction
+import maryk.datastore.rocksdb.writeRecordHistory
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UpdateHistoryErasureRevisionKey
 import maryk.datastore.shared.currentAtomicContext
@@ -44,6 +46,7 @@ import maryk.datastore.shared.updates.Update.Deletion
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
+import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.rocksDBNotFound
 import kotlin.uuid.Uuid
@@ -265,8 +268,8 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                 if (hardDelete) {
                     transaction.recordHardDelete(columnFamilies, version.timestamp, key.bytes)
                     if (ignoreIfVersionNotNewer && columnFamilies.updateHistory != null) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
-                } else columnFamilies.updateHistory?.let {
-                    transaction.put(it, version.timestamp.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
+                } else if (columnFamilies.updateHistory != null) {
+                    transaction.writeRecordHistory(columnFamilies, version.timestamp, key.bytes, EMPTY_ARRAY)
                     if (ignoreIfVersionNotNewer) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 }
                 transaction.commit()
@@ -294,13 +297,20 @@ internal fun Transaction.recordHardDelete(families: TableColumnFamilies, version
     val historyKey = version.toReversedVersionBytes() + key
     val updateHistory = families.updateHistory
     val table = updateHistory ?: if (families is HistoricTableColumnFamilies) families.model else return
+    retainRestoreDeletionVersion(families.model, key, version)
     val row = if (updateHistory == null) modelPendingHistoryDeletePrefix + historyKey else historyKey
     if (!repair || get(table, rocksDBDataStore.defaultReadOptions, row)?.singleOrNull() != 1.toByte()) {
-        put(table, row, byteArrayOf(1))
+        if (updateHistory == null) put(table, row, byteArrayOf(1)) else writeRecordHistory(families, version, key, byteArrayOf(1))
         if (repair && updateHistory != null) {
             put(families.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
         }
     }
+}
+
+internal fun Transaction.retainRestoreDeletionVersion(model: ColumnFamilyHandle, key: ByteArray, version: ULong) {
+    val point = retainedRestoreDeletionKey(key)
+    val before = getForUpdate(rocksDBDataStore.defaultReadOptions, model, point)?.readReplicationTombstoneVersion()
+    if (before == null || version > before) put(model, point, HLC.toStorageBytes(HLC(version)))
 }
 
 /** Take care of hard deleting the historical unique values */

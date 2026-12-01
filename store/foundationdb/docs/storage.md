@@ -221,6 +221,12 @@ atomically advances one bucket whether or not the cluster update log is
 enabled. Opening reads the bucket maximum to seed the local clock, including
 versions written by models omitted from the current configuration.
 
+A committed transaction also records its receipt version for each targeted
+mutation key. Subsequent ordinary writes to any of those keys choose a higher
+version inside their native transaction, including through an already-open
+connection. This per-key ordering guarantee does not make the receipt a
+cluster-wide snapshot.
+
 To upgrade an existing Maryk 0.14.0 store, stop all old Maryk processes before
 opening it with the new runtime. Opening takes the maximum of the legacy
 journal buckets and the per-model watermarks, including models omitted from

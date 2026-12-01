@@ -3,6 +3,11 @@ package maryk.datastore.foundationdb
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.IsRootDataModel
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.retainedRestoreDeletionKey
+import maryk.datastore.foundationdb.processors.helpers.packKey
+import maryk.datastore.test.checkCompactedRestoreDeletion
+import maryk.datastore.test.compactedRestoreKey
+import maryk.datastore.test.seedCompactedRestoreDeletion
 import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
 import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
@@ -23,8 +28,34 @@ import maryk.datastore.test.checkInvalidAtomicRestore
 import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 import kotlin.random.Random
+import maryk.test.models.SimpleMarykModel
 
 class AtomicRestoreTest {
+    @Test
+    fun historyMergeRespectsCompactedLegacyDeletion() = runTest(timeout = 3.minutes) {
+        val name = "compacted-restore-${Random.nextInt()}"
+        suspend fun open(suffix: String) = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", name, suffix),
+            dataModelsById = mapOf(1u to SimpleMarykModel), keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        val source = open("source")
+        var target = open("target")
+        try {
+            seedCompactedRestoreDeletion(target)
+            val metadata = target.getTableDirs(1u).modelPrefix
+            target.runTransaction { transaction ->
+                transaction.clear(packKey(metadata, RestoreDeletionBackfillKey))
+                transaction.clear(packKey(metadata, retainedRestoreDeletionKey(compactedRestoreKey.bytes)))
+            }
+            target.close()
+            target = open("target")
+            checkCompactedRestoreDeletion(source, target)
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
     @Test
     fun historyBackupRechecksTheExportedIntermediateRevisions() = runTest(timeout = 3.minutes) {
         for (replace in listOf(false, true)) {

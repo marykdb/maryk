@@ -101,8 +101,9 @@ A Remote merge needs Get permission for the archived models. It also needs
 GetChanges for archived allocation history, and Scan and GetChanges on models
 where the merge introduces or extends unique ownership.
 RocksDB, FoundationDB and IndexedDB check archived keys missing from the record
-directory against primary data and retained history before replay begins. Memory
-also checks the last hard deletion for a missing key. To recreate that key, the
+directory against primary data and retained history before replay begins.
+Memory, RocksDB and FoundationDB check the last retained hard deletion for a
+missing key, including after tombstone compaction. To recreate that key, the
 archived creation must be newer than the deletion. Every
 atomic restore group checks again before creating a record at an apparently
 unused key. Remote merge negotiates this check with the server and stops before

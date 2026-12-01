@@ -1,5 +1,7 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.rocksdb.writeRecordHistory
+
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.properties.definitions.validateValueWithRef
 import maryk.core.properties.definitions.validateValueType
@@ -112,7 +114,6 @@ import maryk.datastore.rocksdb.processors.helpers.setLatestVersion
 import maryk.datastore.rocksdb.processors.helpers.setTypedValue
 import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setValue
-import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.unsetNonChangedValues
 import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
@@ -1038,8 +1039,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
             if (advanceVersionOnNoop) {
                 // An accepted replication event fences older events even when its value is equal.
                 setLatestVersion(transaction, columnFamilies, key, versionBytes, retainWatermark = true)
-                columnFamilies.updateHistory?.let {
-                    transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+                if (columnFamilies.updateHistory != null) {
+                    transaction.writeRecordHistory(columnFamilies, version.timestamp, keyBytes, EMPTY_ARRAY)
                     transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 }
                 updateHandler?.invoke(Update.Change(dataModel, key, version.timestamp, emptyList()))
@@ -1054,8 +1055,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
         if (version.timestamp > persistedVersion) {
             setLatestVersion(transaction, columnFamilies, key, versionBytes)
         }
-        columnFamilies.updateHistory?.let {
-            transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+        if (columnFamilies.updateHistory != null) {
+            transaction.writeRecordHistory(columnFamilies, version.timestamp, keyBytes, EMPTY_ARRAY)
             if (advanceVersionOnNoop) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
         }
 

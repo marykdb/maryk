@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.transactionReceiptFloorKey
+
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.IsPropertyContext
@@ -22,6 +24,7 @@ import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.clusterlog.ClusterLogDeletion
 import maryk.datastore.foundationdb.model.modelPendingHistoryDeletePrefix
+import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.foundationdb.processors.helpers.ByteArrayKey
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.asByteArrayKey
@@ -83,14 +86,18 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
         val tombstoneRead = tr.get(tombstoneKey)
         val existsRead = tr.get(packKey(tableDirs.keysPrefix, keyBytes))
         val versionRead = tr.get(packKey(tableDirs.tablePrefix, keyBytes))
+        val receiptFloor = if (ignoreIfVersionNotNewer) null else tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
+        val acknowledged: ULong
         val (tombstoneVersion, creationVersion, latest) = try {
             val tombstone = tombstoneRead.awaitResult()?.readReplicationTombstoneVersion()
             val creation = existsRead.awaitResult()?.readHLCTimestampIfExact()
+            acknowledged = receiptFloor?.awaitResult()?.readReplicationTombstoneVersion() ?: 0uL
             Triple(tombstone, creation, versionRead.awaitResult())
         } finally {
             tombstoneRead.cancel()
             existsRead.cancel()
             versionRead.cancel()
+            receiptFloor?.cancel()
         }
         val exists = creationVersion != null
         checkRecordDirectory(keyBytes, exists, { latest != null || hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
@@ -131,8 +138,9 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
         }
         val history = if (hardDelete) retainedHistoryDirectories(tr, tableDirs) else null
 
-        val writeVersion = if (!ignoreIfVersionNotNewer && lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {
-            HLC(lastAppliedVersion).increment()
+        val writeFloor = maxOf(lastAppliedVersion ?: 0uL, acknowledged)
+        val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= writeFloor) {
+            HLC(writeFloor).increment()
         } else version
         requireSafeUpdateVersion(writeVersion.timestamp)
         val versionBytes = HLC.toStorageBytes(writeVersion)
@@ -369,6 +377,7 @@ internal fun Transaction.recordHardDelete(directories: IsTableDirectories, versi
     val prefix = updateHistory ?: if (directories is HistoricTableDirectories) {
         packKey(directories.modelPrefix, modelPendingHistoryDeletePrefix)
     } else return
+    retainRestoreDeletionVersion(directories.modelPrefix, key, version)
     val row = packKey(prefix, version.toReversedVersionBytes(), key)
     if (!repair || get(row).awaitResult()?.singleOrNull() != 1.toByte()) {
         set(row, byteArrayOf(1))
@@ -376,6 +385,12 @@ internal fun Transaction.recordHardDelete(directories: IsTableDirectories, versi
             set(packKey(directories.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
         }
     }
+}
+
+internal fun Transaction.retainRestoreDeletionVersion(modelPrefix: ByteArray, key: ByteArray, version: ULong) {
+    val point = packKey(modelPrefix, retainedRestoreDeletionKey(key))
+    val before = get(point).awaitResult()?.readReplicationTombstoneVersion()
+    if (before == null || version > before) set(point, HLC.toStorageBytes(HLC(version)))
 }
 
 private fun deleteCurrentUniqueIndexEntryForKey(

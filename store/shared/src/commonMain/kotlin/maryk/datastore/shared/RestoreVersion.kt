@@ -183,6 +183,19 @@ class RestoreVersionRequest private constructor(
         update.dataModel to (update.update as InitialChangesUpdate).changes.map { it.key }
     }
     val targets get() = ownedTargets.mapValues { (_, keys) -> keys.toList() }
+
+    private val historyCreations by lazy {
+        ownedUpdates.associate { response ->
+            response.dataModel to (response.update as InitialChangesUpdate).changes.mapNotNull { record ->
+                val revision = record.changes.single()
+                if (ObjectCreate in revision.changes) record.key to revision.version else null
+            }.toMap()
+        }
+    }
+
+    /** Creation revision attached to this group, if it starts a record lifetime. */
+    fun creationVersion(model: IsRootDataModel, key: Key<IsRootDataModel>): ULong? =
+        (if (stateBaseline) stateCreationVersions[key] else null) ?: historyCreations[model]?.get(key)
 }
 
 /** Staging has already performed codec validation; each request still owns its containers. */

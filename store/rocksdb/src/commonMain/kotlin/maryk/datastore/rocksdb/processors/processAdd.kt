@@ -1,5 +1,7 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.rocksdb.writeRecordHistory
+
 import maryk.core.clock.HLC
 import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toVarBytes
@@ -41,7 +43,6 @@ import maryk.datastore.rocksdb.processors.helpers.setLatestVersion
 import maryk.datastore.rocksdb.processors.helpers.setTypedValue
 import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setValue
-import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.UniqueException
@@ -119,8 +120,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processAdd(
                 transaction.put(columnFamilies.model, updateHistoryLifetimeKey(keyBytes), Uuid.random().toByteArray())
             }
             setLatestVersion(transaction, columnFamilies, key, versionBytes)
-            columnFamilies.updateHistory?.let {
-                transaction.put(it, version.timestamp.toReversedVersionBytes() + keyBytes, EMPTY_ARRAY)
+            if (columnFamilies.updateHistory != null) {
+                transaction.writeRecordHistory(columnFamilies, version.timestamp, keyBytes, EMPTY_ARRAY)
                 if (ignoreIfVersionNotNewer) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
             }
 

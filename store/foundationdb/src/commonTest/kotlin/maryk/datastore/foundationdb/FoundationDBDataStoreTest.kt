@@ -5,6 +5,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.launch
@@ -17,7 +19,9 @@ import kotlinx.datetime.LocalDateTime
 import maryk.core.clock.HLC
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
+import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.models.migration.MigrationException
 import maryk.core.models.key
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
@@ -43,6 +47,7 @@ import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.ValidationFail
@@ -66,6 +71,8 @@ import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Range
 import maryk.foundationdb.tuple.Tuple
 import maryk.test.models.Log
+import maryk.test.models.ModelV1
+import maryk.test.models.ModelV2
 import maryk.test.models.SimpleMarykModel
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
@@ -80,6 +87,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
 private object ClockTargetModel : RootDataModel<ClockTargetModel>() {
@@ -93,9 +101,11 @@ class FoundationDBDataStoreTest {
         val model = SimpleMarykModel
         suspend fun open() = FoundationDBDataStore.open(
             directoryPath = path, dataModelsById = mapOf(1u to model), keepAllVersions = true, keepUpdateHistoryIndex = true,
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(clusterUpdateLogPollInterval = 60.seconds),
         )
         fun key(value: Byte) = model.key(ByteArray(model.Meta.keyByteSize) { value })
         val original = open()
+        val peer = open()
         val checkpoint = try {
             val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u).timestamp
             original.processUpdate(UpdateResponse(model, AdditionUpdate(
@@ -107,12 +117,18 @@ class FoundationDBDataStoreTest {
             assertEquals(TransactionStatus.Committed, response.status)
             val version = assertNotNull(response.version)
             assertEquals(version, original.runTransaction { original.clockWatermarks.readMaximum(it) })
+            val peerChange = assertIs<ChangeSuccess<*>>(peer.execute(
+                model.change(key(2).change(Change(model.ref { value } with "haha changed by peer"))),
+            ).statuses.single())
+            assertTrue(peerChange.version > version)
+            assertTrue(peer.execute(model.scanUpdateHistory(fromVersion = version)).updates.any { it.version == peerChange.version })
             val sameConnection = assertIs<AddSuccess<*>>(
                 original.execute(model.add(key(3) to model.create { value with "haha immediate next write" })).statuses.single(),
             )
             assertTrue(sameConnection.version > version)
             version
         } finally {
+            peer.close()
             original.close()
         }
         val reopened = open()
@@ -124,6 +140,18 @@ class FoundationDBDataStoreTest {
         } finally {
             reopened.close()
         }
+    }
+
+    @Test
+    fun incompatibleOpenDoesNotReserveAnUninitializedModelId() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "test", "uninitialized-model-id", Uuid.random().toString())
+        suspend fun open(models: Map<UInt, IsRootDataModel>) =
+            FoundationDBDataStore.open(directoryPath = path, dataModelsById = models)
+        open(mapOf(1u to ModelV1)).close()
+        assertFailsWith<MigrationException> {
+            open(mapOf(1u to ModelV2, 2u to Log)).close()
+        }
+        open(mapOf(1u to ModelV1, 2u to SimpleMarykModel)).close()
     }
     @Test
     fun reopenWithFewerModelsAdvancesPastStoreClock() = runTest(timeout = 3.minutes) {
@@ -899,6 +927,31 @@ class FoundationDBDataStoreTest {
             } while (cursor != null)
 
             assertEquals(700, scannedValues.size)
+        } finally {
+            dataStore.close()
+        }
+    }
+
+    @Test
+    fun closeFromACanceledCallerCompletesNativeCleanup() = runTest(timeout = 3.minutes) {
+        val dataStore = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "close-canceled-caller", Uuid.random().toString()),
+            dataModelsById = dataModelsForTests,
+        )
+        val started = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Result<Unit>>()
+        try {
+            val caller = launch {
+                try {
+                    started.complete(Unit)
+                    awaitCancellation()
+                } finally {
+                    closed.complete(runCatching { dataStore.close() })
+                }
+            }
+            started.await()
+            caller.cancelAndJoin()
+            closed.await().getOrThrow()
         } finally {
             dataStore.close()
         }

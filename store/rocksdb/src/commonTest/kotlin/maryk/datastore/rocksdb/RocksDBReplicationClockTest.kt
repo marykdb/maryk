@@ -40,6 +40,41 @@ import kotlin.test.assertTrue
 
 class RocksDBReplicationClockTest {
     @Test
+    fun readOnlyCommitVersionSurvivesReopeningWithoutItsModel() = runTest {
+        for (removeLegacyWatermark in listOf(false, true)) {
+            val folder = createTestDBFolder("read-only-receipt-clock-$removeLegacyWatermark")
+            val allModels = mapOf(1u to Log, 2u to SimpleMarykModel)
+            suspend fun open(subset: Boolean = false) = RocksDBDataStore.open(
+                relativePath = folder,
+                dataModelsById = if (subset) allModels - 1u else allModels,
+                keepAllVersions = true,
+                keepUpdateHistoryIndex = true,
+            )
+            var store = open()
+            try {
+                val value = Log("future source", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+                val key = Log.key(value)
+                val future = HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp
+                store.processUpdate(UpdateResponse(Log, AdditionUpdate(key, future, future, 0, false, value)))
+                val request = TransactionRequest("read-only-clock", List(20) { Log.get(key) }, commit = true)
+                val receipt = store.executeTransaction(request)
+                assertEquals(TransactionStatus.Committed, receipt.status)
+                val watermark = requireNotNull(receipt.version)
+                if (removeLegacyWatermark) store.db.delete(store.transactionMetadataHandle, TransactionReceiptWatermarkKey)
+                store.close()
+                store = open(subset = true)
+                val next = assertIs<AddSuccess<SimpleMarykModel>>(store.execute(
+                    SimpleMarykModel.add(SimpleMarykModel.create { this.value with "haha after receipt" }),
+                ).statuses.single())
+                assertTrue(next.version > watermark, "New write ${next.version} must follow receipt $watermark")
+            } finally {
+                store.close()
+                deleteFolder(folder)
+            }
+        }
+    }
+
+    @Test
     fun subsetReopenPreservesClockFromOmittedModelsAndLegacyRecords() = runTest {
         for (removeLegacyWatermark in listOf(false, true)) {
             val folder = createTestDBFolder("subset-clock-$removeLegacyWatermark")

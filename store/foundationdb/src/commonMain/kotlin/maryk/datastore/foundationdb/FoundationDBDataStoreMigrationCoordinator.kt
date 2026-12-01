@@ -43,6 +43,17 @@ internal class FoundationDBMigrationRequestContext(
     companion object : CoroutineContext.Key<FoundationDBMigrationRequestContext>
 }
 
+internal fun FoundationDBDataStore.requireFoundationDBMigrationHandler(status: NeedsMigration) {
+    if (
+        migrationConfiguration.migrationExpandHandler == null &&
+        migrationConfiguration.migrationHandler == null &&
+        migrationConfiguration.migrationVerifyHandler == null &&
+        migrationConfiguration.migrationContractHandler == null
+    ) {
+        throw MigrationException("Migration needed: No migration handler present. \n$status")
+    }
+}
+
 internal suspend fun FoundationDBDataStore.handleRequiredMigration(
     index: UInt,
     dataModel: IsRootDataModel,
@@ -58,14 +69,7 @@ internal suspend fun FoundationDBDataStore.handleRequiredMigration(
     ) -> Unit,
     deferStartupFinalization: (suspend () -> Unit, suspend () -> Unit) -> Unit,
 ) {
-    if (
-        migrationConfiguration.migrationExpandHandler == null &&
-        migrationConfiguration.migrationHandler == null &&
-        migrationConfiguration.migrationVerifyHandler == null &&
-        migrationConfiguration.migrationContractHandler == null
-    ) {
-        throw MigrationException("Migration needed: No migration handler present. \n$migrationStatus")
-    }
+    requireFoundationDBMigrationHandler(migrationStatus)
     val storedModel = migrationStatus.storedDataModel as StoredRootDataModelDefinition
     val migrationId = "${dataModel.Meta.name}:${storedModel.Meta.version}->${dataModel.Meta.version}"
     val finalizationPendingMessage = MIGRATION_FINALIZATION_PENDING_MESSAGE

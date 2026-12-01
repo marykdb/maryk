@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.transactionReceiptFloorKey
+
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import kotlinx.coroutines.currentCoroutineContext
 import maryk.core.properties.definitions.validateValueWithRef
@@ -208,9 +210,11 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             var tombstoneRead: FdbFuture<ByteArray?>? = null
             var createdRead: FdbFuture<ByteArray?>? = null
             var latestRead: FdbFuture<ByteArray?>? = null
+            val receiptFloor = if (ignoreIfVersionNotNewer) null else tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
             val createdBytes: ByteArray?
             val latest: ByteArray?
             val tombstoneVersion: ULong?
+            val acknowledged: ULong
             try {
                 tombstoneRead = if (ignoreIfVersionNotNewer) {
                     tr.get(packKey(tableDirs.replicationTombstonePrefix, keyBytes))
@@ -220,10 +224,12 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                 createdBytes = requireNotNull(createdRead).await()
                 latest = requireNotNull(latestRead).await()
                 tombstoneVersion = tombstoneRead?.await()?.readReplicationTombstoneVersion()
+                acknowledged = receiptFloor?.await()?.readReplicationTombstoneVersion() ?: 0uL
             } finally {
                 createdRead?.cancel()
                 latestRead?.cancel()
                 tombstoneRead?.cancel()
+                receiptFloor?.cancel()
             }
             val creationVersion = createdBytes?.readHLCTimestampIfExact()
             checkRecordDirectory(keyBytes, creationVersion != null, { latest != null || hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
@@ -248,8 +254,9 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             }
 
             // Recompute inside each retry: another writer may have committed a newer record.
-            val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= latestVersion) {
-                HLC(latestVersion).increment()
+            val writeFloor = maxOf(latestVersion, acknowledged)
+            val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= writeFloor) {
+                HLC(writeFloor).increment()
             } else version
             requireSafeUpdateVersion(writeVersion.timestamp)
             val versionBytes = HLC.toStorageBytes(writeVersion)

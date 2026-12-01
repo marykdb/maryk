@@ -10,6 +10,7 @@ import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.LegacyNormalize
+import maryk.core.properties.definitions.index.LegacyNormalizeV2
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.ReferenceToMax
@@ -363,6 +364,7 @@ private fun IsIndexable.collectIndexReferences(references: MutableList<AnyProper
     is AnyOf -> this.references.all { it.collectIndexReferences(references) }
     is Normalize -> reference.collectIndexReferences(references)
     is LegacyNormalize -> reference.collectIndexReferences(references)
+    is LegacyNormalizeV2 -> reference.collectIndexReferences(references)
     is Split -> reference.collectIndexReferences(references)
     is GeoHash -> reference.collectIndexReferences(references)
     is Reversed<*> -> reference.collectIndexReferences(references)

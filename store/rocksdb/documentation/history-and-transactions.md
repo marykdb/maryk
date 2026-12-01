@@ -34,7 +34,9 @@ For finite, newest-first revision pages, use `getUpdateHistory(key, ...)` or
 `scanUpdateHistory(...)` with both history options enabled and a ready history
 index. Continue with `UpdatesResponse.nextCursor`; the limit counts complete
 record-version entries, independently of property-history `maxVersions`.
-Both queries scan the existing model-wide history index. See
+Point reads use a key-first lookup and confirm each candidate in the model-wide
+history index. Model-wide scans and verified scans use the version-first index.
+Opening an older store populates the key-first lookup in bounded batches. See
 [history paging](../../../core/docs/query/history.md#getscan-update-history) for filters,
 projections, and hard-delete retention limits.
 
@@ -49,7 +51,8 @@ ownership, replication ordering and scans that include deleted records.
 
 Committed atomic requests and transactions persist their version watermark with
 their data and receipt, so snapshots remain current after reopening, including
-when the configured models are a subset of the stored models. See
+when the configured models are a subset of the stored models. Read-only
+transactions also reserve their committed receipt version as a durable checkpoint. See
 [opening existing stores](migrations.md#opening-existing-stores) for the one-time
 watermark repair on older stores.
 

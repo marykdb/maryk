@@ -21,6 +21,7 @@ import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.RocksDBReadContext
+import maryk.datastore.rocksdb.recordHistoryPrefix
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
@@ -146,10 +147,25 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 }
             }
 
-        dbAccessor.getIterator(sequentialReadOptions, columnFamilies.updateHistory).use { historyIterator ->
+        val pointKey = scanRequest.historyKey.takeUnless { paging.requiresIndexVerification }
+        val pointCreation = pointKey?.let { key ->
+            readCreationVersion(dbAccessor, historicColumnFamilies, defaultReadOptions, key.bytes, ULong.MAX_VALUE).also {
+                if (it == null) requireAbsentRecord(dbAccessor, historicColumnFamilies, key.bytes, sequentialReadOptions)
+            }
+        }
+        val pointPrefix = pointKey?.bytes?.let(::recordHistoryPrefix)
+        val historyFamily = if (pointPrefix == null) columnFamilies.updateHistory else columnFamilies.model
+        dbAccessor.getIterator(sequentialReadOptions, historyFamily).use { historyIterator ->
         val continuation = paging.continuation
         val upperBound = paging.toVersion
-        when {
+        if (pointPrefix != null) {
+            val start = when {
+                continuation != null -> pointPrefix + continuation.version.toReversedVersionBytes() + byteArrayOf(0)
+                upperBound != null -> pointPrefix + upperBound.toReversedVersionBytes()
+                else -> pointPrefix
+            }
+            historyIterator.seek(start)
+        } else when {
             continuation != null -> historyIterator.seek(
                 continuation.version.toReversedVersionBytes() + continuation.key.bytes + byteArrayOf(0)
             )
@@ -159,22 +175,31 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
 
         while (historyIterator.isValid() && updates.size.toUInt() < paging.scanLimit) {
             val historyKey = historyIterator.key()
-            if (historyKey.size != VERSION_BYTE_SIZE + keySize) {
+            if (pointPrefix != null && !pointPrefix.indices.all { it < historyKey.size && historyKey[it] == pointPrefix[it] }) break
+            if (historyKey.size != VERSION_BYTE_SIZE + (pointPrefix?.size ?: keySize)) {
                 historyIterator.next()
                 continue
             }
-            val version = historyKey.readReversedVersionBytes(0)
+            val version = historyKey.readReversedVersionBytes(pointPrefix?.size ?: 0)
             if (version < scanRequest.fromVersion) break
 
             var keyReadIndex = VERSION_BYTE_SIZE
-            val key = scanRequest.dataModel.key {
+            val key = pointKey ?: scanRequest.dataModel.key {
                 historyKey[keyReadIndex++]
             }
             if (!paging.accepts(version, key)) {
                 historyIterator.next()
                 continue
             }
-            val latestCreationVersion = readCreationVersion(
+            val historyValue = if (pointPrefix != null) {
+                // Point rows select candidates. The version-first row remains the source of truth.
+                dbAccessor.get(columnFamilies.updateHistory, defaultReadOptions, version.toReversedVersionBytes() + key.bytes)
+            } else null
+            if (pointPrefix != null && historyValue == null) {
+                historyIterator.next()
+                continue
+            }
+            val latestCreationVersion = if (pointKey != null) pointCreation else readCreationVersion(
                 dbAccessor,
                 historicColumnFamilies,
                 defaultReadOptions,
@@ -182,11 +207,11 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 ULong.MAX_VALUE
             )
             val creationVersion = latestCreationVersion?.takeIf { it <= version }
-            val isHardDelete = creationVersion == null && historyIterator.value().singleOrNull() == 1.toByte()
+            val isHardDelete = creationVersion == null && (historyValue ?: historyIterator.value()).singleOrNull() == 1.toByte()
             // A tombstone belongs to this event, even if the key now identifies a newer record.
             if (isHardDelete) {
                 if (scanRequest.where == null) {
-                    if (latestCreationVersion == null) {
+                    if (latestCreationVersion == null && pointKey == null) {
                         requireAbsentRecord(dbAccessor, historicColumnFamilies, key.bytes, sequentialReadOptions)
                     }
                     updates += RemovalUpdate(key = key, version = version, reason = HardDelete)

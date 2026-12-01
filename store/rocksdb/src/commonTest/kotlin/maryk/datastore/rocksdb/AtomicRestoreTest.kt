@@ -12,6 +12,10 @@ import maryk.datastore.test.AtomicRestoreBackup
 import kotlin.test.assertEquals
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.retainedRestoreDeletionKey
+import maryk.datastore.test.checkCompactedRestoreDeletion
+import maryk.datastore.test.compactedRestoreKey
+import maryk.datastore.test.seedCompactedRestoreDeletion
 import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
 import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
@@ -33,8 +37,33 @@ import kotlin.test.Test
 import kotlin.time.Duration.Companion.minutes
 import maryk.createTestDBFolder
 import maryk.deleteFolder
+import maryk.test.models.SimpleMarykModel
 
 class AtomicRestoreTest {
+    @Test
+    fun historyMergeRespectsCompactedLegacyDeletion() = runTest(timeout = 3.minutes) {
+        val sourcePath = createTestDBFolder("compacted-restore-source")
+        val targetPath = createTestDBFolder("compacted-restore-target")
+        suspend fun open(path: String) = RocksDBDataStore.open(relativePath = path,
+            dataModelsById = mapOf(1u to SimpleMarykModel), keepAllVersions = true, keepUpdateHistoryIndex = true)
+        val source = open(sourcePath)
+        var target = open(targetPath)
+        try {
+            seedCompactedRestoreDeletion(target)
+            val metadata = target.getColumnFamilies(1u).model
+            target.db.delete(metadata, RestoreDeletionBackfillKey)
+            target.db.delete(metadata, retainedRestoreDeletionKey(compactedRestoreKey.bytes))
+            target.close()
+            target = open(targetPath)
+            checkCompactedRestoreDeletion(source, target)
+        } finally {
+            source.close()
+            target.close()
+            deleteFolder(sourcePath)
+            deleteFolder(targetPath)
+        }
+    }
+
     @Test
     fun historyBackupRechecksTheExportedIntermediateRevisions() = runTest(timeout = 3.minutes) {
         for (replace in listOf(false, true)) {

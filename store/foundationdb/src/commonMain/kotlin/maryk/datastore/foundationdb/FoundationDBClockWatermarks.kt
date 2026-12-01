@@ -21,11 +21,15 @@ private const val CLOCK_BUCKET_COUNT = 64
 private val clockLayoutSuffix = "maryk.clock/layout".encodeToByteArray()
 private val clockCleanupSuffix = "maryk.clock/legacy-cleanup".encodeToByteArray()
 private val clockLayoutVersion = byteArrayOf(2)
+private val receiptFloorPrefix = "maryk.clock/transaction-receipt/".encodeToByteArray()
 private val legacyModelClockPrefix = byteArrayOf(12)
 private const val LEGACY_CLOCK_RECOVERED = 1
 private const val LEGACY_CLUSTER_PAGE_SIZE = 256
 
 private enum class ClockOpening { Ready, Migrate, CleanUp }
+
+internal fun transactionReceiptFloorKey(modelPrefix: ByteArray, recordKey: ByteArray): ByteArray =
+    packKey(modelPrefix, receiptFloorPrefix, recordKey)
 
 internal class FoundationDBClockWatermarks(private val metadataPrefix: ByteArray, bucketPrefix: ByteArray) {
     internal val layoutKey = metadataPrefix + clockLayoutSuffix
@@ -135,6 +139,10 @@ internal class FoundationDBClockWatermarks(private val metadataPrefix: ByteArray
 
     fun recordReceipt(transaction: Transaction, transactionId: String, version: ULong) =
         record(transaction, 0u, transactionId.encodeToByteArray(), HLC.toStorageBytes(HLC(version)))
+
+    fun recordAcknowledgedMutation(transaction: Transaction, modelPrefix: ByteArray, recordKey: ByteArray, version: ByteArray) {
+        transaction.mutate(MutationType.BYTE_MAX, transactionReceiptFloorKey(modelPrefix, recordKey), version)
+    }
 
     fun readMaximum(transaction: Transaction): ULong {
         val rows = transaction.getRange(bucketRange, CLOCK_BUCKET_COUNT + 1).asList().awaitResult()

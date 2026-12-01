@@ -180,6 +180,7 @@ import maryk.datastore.rocksdb.model.modelIndexTransitionKey
 import maryk.datastore.rocksdb.model.modelSecondaryIndexCoverageKey
 import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.rocksdb.processors.recordHardDelete
+import maryk.datastore.rocksdb.processors.retainRestoreDeletionVersion
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.model.modelTransactionHlcWatermarkRepairCompleteKey
 import maryk.datastore.rocksdb.model.modelReplicationTombstoneBackfillCompleteKey
@@ -238,6 +239,8 @@ import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.MigrationRuntimeDetails
 import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.mutationKeys
+import maryk.datastore.shared.readCommittedTransactionReceiptVersion
+import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
 import maryk.datastore.shared.requireSafeUpdateVersion
@@ -523,7 +526,7 @@ class RocksDBDataStore private constructor(
                     migrateStoredIndexKeyFormat()
                     indexKeyFormatReady.value = true
                 }
-                initializeDurableClockWatermark()
+                initializeDurableClockWatermark(persistReceiptRepair = false)
                 if (keepUpdateHistoryIndex) {
                     for ((index, _) in dataModelsById) {
                         ensureOpeningHistoryReady(index, getColumnFamilies(index))
@@ -564,6 +567,7 @@ class RocksDBDataStore private constructor(
             }
         }
         initializeDurableClockWatermark()
+        for (families in columnFamilyHandlesByDataModelIndex.values) backfillRetainedRestoreDeletions(families)
         // Compatible schemas can convert legacy index bytes before dependency version hooks
         // use the normal request API. Incompatible schemas must still backfill first.
         if (!indexKeyFormatReady.value && !hasRequiredModelMigration) {
@@ -1454,7 +1458,12 @@ class RocksDBDataStore private constructor(
                 if (key.size == families.keyByteSize && version != null) {
                     val creation = creationForDeletionEvidence(readAccessor, families, maintenanceReadOptions, key)
                     if (creation == null || creation > version) {
-                        db.put(updateHistory, version.toReversedVersionBytes() + key, byteArrayOf(1))
+                        val row = version.toReversedVersionBytes() + key
+                        WriteBatch().use { batch ->
+                            batch.put(updateHistory, row, byteArrayOf(1))
+                            batch.put(families.model, families.recordHistoryKey(row), EMPTY_ARRAY)
+                            db.write(defaultWriteOptions, batch)
+                        }
                     }
                 }
                 iterator.next()
@@ -1470,7 +1479,9 @@ class RocksDBDataStore private constructor(
             if (pending.isEmpty()) return
             WriteBatch().use { batch ->
                 for (key in pending) {
-                    batch.put(updateHistory, key.copyOfRange(prefix.size, key.size), byteArrayOf(1))
+                    val row = key.copyOfRange(prefix.size, key.size)
+                    batch.put(updateHistory, row, byteArrayOf(1))
+                    batch.put(families.model, families.recordHistoryKey(row), EMPTY_ARRAY)
                     batch.delete(families.model, key)
                 }
                 db.write(defaultWriteOptions, batch)
@@ -1530,11 +1541,16 @@ class RocksDBDataStore private constructor(
             context.ensureActive()
             val valid = if (scope != null && value.isEmpty()) db.keyExists(history, readOptions, row)
                 else db.get(history, readOptions, row)?.contentEquals(value) == true
+            val point = if (repair) families.recordHistoryKey(row) else null
+            if (point != null && valid && !db.keyExists(families.model, readOptions, point)) {
+                db.put(families.model, point, EMPTY_ARRAY)
+            }
             if (!valid && backupCutoff == null) {
                 complete = false
                 if (repair) {
                     WriteBatch().use { batch ->
                         batch.put(history, row, value)
+                        batch.put(families.model, requireNotNull(point), EMPTY_ARRAY)
                         batch.put(families.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                         db.write(defaultWriteOptions, batch)
                     }
@@ -1735,11 +1751,12 @@ class RocksDBDataStore private constructor(
         version: ULong,
     ) {
         val updateHistory = tableColumnFamilies.updateHistory ?: return
-        db.put(
-            updateHistory,
-            version.toReversedVersionBytes() + key.bytes,
-            EMPTY_ARRAY
-        )
+        val row = version.toReversedVersionBytes() + key.bytes
+        WriteBatch().use { batch ->
+            batch.put(updateHistory, row, EMPTY_ARRAY)
+            batch.put(tableColumnFamilies.model, tableColumnFamilies.recordHistoryKey(row), EMPTY_ARRAY)
+            db.write(defaultWriteOptions, batch)
+        }
     }
 
     private fun backfillReplicationTombstones(tableColumnFamilies: TableColumnFamilies) {
@@ -1770,18 +1787,20 @@ class RocksDBDataStore private constructor(
         db.put(tableColumnFamilies.model, modelReplicationTombstoneBackfillCompleteKey, byteArrayOf(1))
     }
 
-    private fun initializeDurableClockWatermark() {
+    private fun initializeDurableClockWatermark(persistReceiptRepair: Boolean = true) {
         var storeWatermark = db.get(transactionMetadataHandle, maintenanceReadOptions, SnapshotVersionWatermarkKey)?.let {
             it.readVersionBytesIfExact() ?: throw StorageException("Invalid RocksDB snapshot version watermark")
         } ?: 0uL
-        for (columnFamilies in columnFamilyHandlesByDataModelIndex.values) {
+        storeWatermark = maxOf(storeWatermark, readTransactionReceiptWatermark(persistReceiptRepair))
+        val retained = retainedColumnFamilyHandles.drop(1).associateBy { Bytes(it.getName()) }
+        for ((id, columnFamilies) in columnFamilyHandlesByDataModelIndex) {
             storeWatermark = maxOf(storeWatermark, readModelClockWatermark(
                 columnFamilies.model, columnFamilies.keys, columnFamilies.table, columnFamilies.replicationTombstones,
+                columnFamilies.updateHistory ?: retained[Bytes(UpdateHistory.getName(id))],
             ))
         }
         // The snapshot clock belongs to the whole store, including models
         // that are not configured in this open.
-        val retained = retainedColumnFamilyHandles.drop(1).associateBy { Bytes(it.getName()) }
         for ((name, model) in retained) {
             val nameBytes = name.bytes
             if (nameBytes.firstOrNull() != Model.byte) continue
@@ -1791,10 +1810,29 @@ class RocksDBDataStore private constructor(
                 retained[Bytes(Keys.getName(id))],
                 retained[Bytes(Table.getName(id))],
                 retained[Bytes(ReplicationTombstone.getName(id))],
+                retained[Bytes(UpdateHistory.getName(id))],
                 repair = false,
             ))
         }
         observeCommittedVersion(storeWatermark)
+    }
+
+    private fun readTransactionReceiptWatermark(persistRepair: Boolean): ULong {
+        db.get(transactionMetadataHandle, maintenanceReadOptions, TransactionReceiptWatermarkKey)?.let {
+            return it.readVersionBytesIfExact() ?: throw StorageException("Invalid RocksDB transaction receipt watermark")
+        }
+        var maximum = 0uL
+        DBIterator(db.newIterator(transactionMetadataHandle, maintenanceReadOptions)).use { iterator ->
+            iterator.seek(TransactionReceiptPrefix)
+            while (iterator.isValid() && iterator.key().hasPrefix(TransactionReceiptPrefix)) {
+                maximum = maxOf(maximum, readCommittedTransactionReceiptVersion(iterator.value()))
+                iterator.next()
+            }
+        }
+        if (persistRepair) {
+            db.put(transactionMetadataHandle, TransactionReceiptWatermarkKey, HLC.toStorageBytes(HLC(maximum)))
+        }
+        return maximum
     }
 
     private fun readModelClockWatermark(
@@ -1802,19 +1840,26 @@ class RocksDBDataStore private constructor(
         keys: ColumnFamilyHandle?,
         table: ColumnFamilyHandle?,
         replicationTombstones: ColumnFamilyHandle?,
+        updateHistory: ColumnFamilyHandle?,
         repair: Boolean = true,
     ): ULong {
         val storedWatermark = db.get(model, maintenanceReadOptions, modelHlcWatermarkKey)?.readVersionBytesIfExact()
         val maintenance = db.get(model, maintenanceReadOptions, StorageMaintenanceMetadataKey)
         val needsRepair = maintenance?.firstOrNull() != StorageFormat.CURRENT.toByte() ||
-            maintenance.getOrNull(1)?.toInt()?.and(1) != 1
+            maintenance.getOrNull(1)?.toInt()?.and(HISTORY_CLOCK_REPAIRED) != HISTORY_CLOCK_REPAIRED
         if (storedWatermark != null && !needsRepair) return storedWatermark
 
-        val version = maxOf(storedWatermark ?: 0uL, findMaximumStoredVersion(keys, table, replicationTombstones))
+        val primaryAlreadyRepaired = storedWatermark != null && maintenance?.firstOrNull() == StorageFormat.CURRENT.toByte() &&
+            maintenance.getOrNull(1)?.toInt()?.and(1) == 1
+        val version = maxOf(
+            storedWatermark ?: 0uL,
+            if (primaryAlreadyRepaired) 0uL else findMaximumStoredVersion(keys, table, replicationTombstones),
+            readRetainedHistoryWatermark(model, updateHistory),
+        )
         if (!repair) return version
         db.put(model, modelHlcWatermarkKey, HLC.toStorageBytes(HLC(version)))
         db.put(model, modelTransactionHlcWatermarkRepairCompleteKey, byteArrayOf(1))
-        val maintenanceFlags = (maintenance?.getOrNull(1)?.toInt() ?: 0) or 1
+        val maintenanceFlags = (maintenance?.getOrNull(1)?.toInt() ?: 0) or 1 or HISTORY_CLOCK_REPAIRED
         db.put(model, StorageMaintenanceMetadataKey, byteArrayOf(StorageFormat.CURRENT.toByte(), maintenanceFlags.toByte()))
         return version
     }
@@ -1846,6 +1891,69 @@ class RocksDBDataStore private constructor(
         table?.let { observeValues(it, exact = false) }
         replicationTombstones?.let { observeValues(it, exact = true) }
         return maximumVersion
+    }
+
+    private fun readRetainedHistoryWatermark(model: ColumnFamilyHandle, updateHistory: ColumnFamilyHandle?): ULong {
+        var maximumVersion = 0uL
+        // Both retained history forms sort newest first within their prefix.
+        updateHistory?.let { handle ->
+            DBIterator(db.newIterator(handle, maintenanceReadOptions)).use { iterator ->
+                iterator.seekToFirst()
+                if (iterator.isValid()) {
+                    val key = iterator.key()
+                    if (key.size > ULong.SIZE_BYTES) maximumVersion = maxOf(maximumVersion, key.readReversedVersionBytes())
+                }
+            }
+        }
+        DBIterator(db.newIterator(model, maintenanceReadOptions)).use { iterator ->
+            iterator.seek(modelPendingHistoryDeletePrefix)
+            if (iterator.isValid()) {
+                val key = iterator.key()
+                if (key.hasPrefix(modelPendingHistoryDeletePrefix) && key.size > modelPendingHistoryDeletePrefix.size + ULong.SIZE_BYTES) {
+                    maximumVersion = maxOf(maximumVersion, key.readReversedVersionBytes(modelPendingHistoryDeletePrefix.size))
+                }
+            }
+        }
+        return maximumVersion
+    }
+
+    private suspend fun backfillRetainedRestoreDeletions(families: TableColumnFamilies) {
+        if (db.keyExists(families.model, RestoreDeletionBackfillKey)) return
+        val context = currentCoroutineContext()
+        suspend fun backfill(table: ColumnFamilyHandle, prefix: ByteArray) {
+            val keyOffset = prefix.size + ULong.SIZE_BYTES
+            var start: ByteArray? = null
+            do {
+                context.ensureActive()
+                start = withTransaction { transaction ->
+                    var last: ByteArray? = null
+                    var scanned = 0
+                    transaction.getIterator(maintenanceReadOptions, table).use { rows ->
+                        start?.let(rows::seek) ?: if (prefix.isEmpty()) rows.seekToFirst() else rows.seek(prefix)
+                        while (rows.isValid() && scanned < 256) {
+                            val row = rows.key()
+                            if (!row.hasPrefix(prefix)) break
+                            last = row
+                            scanned++
+                            if (row.size == keyOffset + families.keyByteSize) {
+                                if (prefix.isEmpty()) transaction.put(families.model, families.recordHistoryKey(row), EMPTY_ARRAY)
+                                if (rows.value().singleOrNull() == 1.toByte()) {
+                                    transaction.retainRestoreDeletionVersion(
+                                        families.model, row.copyOfRange(keyOffset, row.size), row.readReversedVersionBytes(prefix.size),
+                                    )
+                                }
+                            }
+                            rows.next()
+                        }
+                    }
+                    transaction.commit()
+                    if (scanned == 256) last?.let { it + byteArrayOf(0) } else null
+                }
+            } while (start != null)
+        }
+        (families.updateHistory ?: retainedUpdateHistory(families.modelId))?.let { backfill(it, byteArrayOf()) }
+        backfill(families.model, modelPendingHistoryDeletePrefix)
+        db.put(families.model, RestoreDeletionBackfillKey, byteArrayOf(1))
     }
 
     private fun persistDurableClockWatermark(dataModelId: UInt, version: ULong) {
@@ -2172,8 +2280,10 @@ class RocksDBDataStore private constructor(
 
     private fun verifyAbsentRestoreKeys(accessor: DBAccessor, families: TableColumnFamilies, options: ReadOptions, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
         for (key in keys) {
+            val creation = creations[key] ?: continue
             val deletion = accessor.get(families.replicationTombstones, options, key.bytes)?.readReplicationTombstoneVersion()
-            checkRestoreCreationVersion(key, creations[key], deletion)
+            val retained = accessor.get(families.model, options, retainedRestoreDeletionKey(key.bytes))?.readReplicationTombstoneVersion()
+            checkRestoreCreationVersion(key, creation, deletion?.let { maxOf(it, retained ?: it) } ?: retained)
         }
         val tables = listOfNotNull(families.table, retainedPrimaryTable(families))
         for (table in tables) accessor.getIterator(options, table).use { rows ->
@@ -2196,7 +2306,9 @@ class RocksDBDataStore private constructor(
                             val getRequest = model.get(key, filterSoftDeleted = false)
                             processGetRequest(StoreAction(getRequest, response), Cache.forRequest(getRequest), readContext)
                             response.await().values.singleOrNull().also { current ->
-                                if (current == null) verifyAbsentRestoreKeys(transaction, getColumnFamilies(model), readContext.sequentialReadOptions, listOf(key))
+                                if (current == null) verifyAbsentRestoreKeys(transaction, getColumnFamilies(model),
+                                    readContext.sequentialReadOptions, listOf(key),
+                                    request.creationVersion(model, key)?.let { mapOf(key to it) }.orEmpty())
                             }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
@@ -2305,12 +2417,14 @@ class RocksDBDataStore private constructor(
             if (request.commit) {
                 transaction.put(transactionMetadataHandle, receiptKey, receipt)
                 val committedVersion = requireNotNull(result.version)
+                val watermark = HLC.toStorageBytes(HLC(committedVersion))
+                transaction.put(transactionMetadataHandle, TransactionReceiptWatermarkKey, watermark)
                 for ((model, keys) in request.mutationKeys()) {
                     if (keys.isEmpty()) continue
                     transaction.put(
                         getColumnFamilies(getDataModelId(model)).model,
                         modelHlcWatermarkKey,
-                        HLC.toStorageBytes(HLC(committedVersion)),
+                        watermark,
                     )
                 }
                 transaction.atomicOwner = false
@@ -2720,8 +2834,11 @@ class RocksDBDataStore private constructor(
 }
 
 private val SnapshotVersionWatermarkKey = "maryk.history/snapshot-watermark".encodeToByteArray()
+internal val TransactionReceiptWatermarkKey = "maryk.storage/transaction-receipt-watermark".encodeToByteArray()
+internal val RestoreDeletionBackfillKey = "maryk.history/restore-deletion-backfill-v1".encodeToByteArray()
 private const val INDEX_FORMAT_MIGRATION_DELETE_BATCH_SIZE = 1024
 private const val DEFAULT_MAX_CONCURRENT_READS = 4
 private const val REPLICATION_TOMBSTONES_BACKFILLED = 2
 private const val UPDATE_HISTORY_COVERAGE_VERIFIED = 8
 private const val UPDATE_HISTORY_COVERAGE_FLAGS = 4 or UPDATE_HISTORY_COVERAGE_VERIFIED
+private const val HISTORY_CLOCK_REPAIRED = 16

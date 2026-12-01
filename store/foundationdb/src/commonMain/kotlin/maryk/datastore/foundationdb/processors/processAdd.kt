@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.transactionReceiptFloorKey
+
 import kotlinx.coroutines.currentCoroutineContext
 import maryk.datastore.shared.RestoreCreationContext
 import maryk.foundationdb.FdbFuture
@@ -80,17 +82,23 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
         val tombstoneKey = packKey(tableDirs.replicationTombstonePrefix, keyBytes)
 
         val existingRead = if (initialState == null) tr.get(packedKey) else null
+        val receiptFloor = if (initialState == null && !ignoreIfVersionNotNewer) {
+            tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
+        } else null
         var tombstoneRead: FdbFuture<ByteArray?>? = null
         val existing: ByteArray?
         val tombstoneVersion: ULong?
+        val acknowledged: ULong
         try {
             tombstoneRead = if (initialState == null) tr.get(tombstoneKey) else null
             existing = if (initialState != null) initialState.existing else requireNotNull(existingRead).await()
             tombstoneVersion = if (initialState != null) initialState.tombstoneVersion
                 else requireNotNull(tombstoneRead).await()?.readReplicationTombstoneVersion()
+            acknowledged = receiptFloor?.await()?.readReplicationTombstoneVersion() ?: 0uL
         } finally {
             existingRead?.cancel()
             tombstoneRead?.cancel()
+            receiptFloor?.cancel()
         }
         checkRecordDirectory(keyBytes, existing != null, { initialState?.hasPrimaryRows ?: hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
             return@runRequestTransaction ServerFail(it)
@@ -109,8 +117,9 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
         if (existing != null) {
             AlreadyExists(key)
         } else {
-            val writeVersion = if (!ignoreIfVersionNotNewer && tombstoneVersion != null && version.timestamp <= tombstoneVersion) {
-                HLC(tombstoneVersion).increment()
+            val writeFloor = maxOf(tombstoneVersion ?: 0uL, acknowledged)
+            val writeVersion = if (!ignoreIfVersionNotNewer && version.timestamp <= writeFloor) {
+                HLC(writeFloor).increment()
             } else version
             requireSafeUpdateVersion(writeVersion.timestamp)
             val versionBytes = HLC.toStorageBytes(writeVersion)

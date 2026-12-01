@@ -33,9 +33,14 @@ interface IsValueItemsImpl : IsValueItems {
     override fun getValueItem(index: UInt) = list.getOrNull(list.searchItemByIndex(index))
     override fun iterator() = this.list.iterator()
 
-    override fun copyAdding(toAdd: Iterable<ValueItem>) = MutableValueItems(ArrayList(list)).also { items ->
-        for (addition in toAdd) {
-            items += addition
+    override fun copyAdding(toAdd: Iterable<ValueItem>): MutableValueItems {
+        if (list.isEmpty() && toAdd is MutableValueItems && toAdd.list.canCopyWithoutMerging()) {
+            return MutableValueItems(ArrayList(toAdd.list))
+        }
+        return MutableValueItems(ArrayList(list)).also { items ->
+            for (addition in toAdd) {
+                items += addition
+            }
         }
     }
 
@@ -80,6 +85,15 @@ interface IsValueItemsImpl : IsValueItems {
         prefix = "{",
         postfix = "}"
     ) { "${dataModel[it.index]?.name ?: it.index}=${it.value}" }
+}
+
+private fun List<ValueItem>.canCopyWithoutMerging(): Boolean {
+    for (index in indices) {
+        val item = this[index]
+        if (index > 0 && this[index - 1].index >= item.index) return false
+        if (item.value is Unit || (item.value as? TypedValue<*, *>)?.value is Unit) return false
+    }
+    return true
 }
 
 internal fun List<ValueItem>.searchItemByIndex(index: UInt) =

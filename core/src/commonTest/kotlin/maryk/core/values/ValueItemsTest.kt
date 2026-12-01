@@ -14,6 +14,22 @@ import kotlin.test.assertTrue
 
 class ValueItemsTest {
     @Test
+    fun copyingIntoEmptyItemsKeepsOwnedOrderAndOmitsDeletionMarkers() {
+        val source = MutableValueItems(ValueItem(2u, "two"), ValueItem(4u, "four"))
+        val target: IsValueItems = MutableValueItems()
+        val copied = target.copyAdding(source)
+        source[2u] = "changed"
+        assertEquals(listOf(ValueItem(2u, "two"), ValueItem(4u, "four")), copied.toList())
+
+        val markers = MutableValueItems(
+            ValueItem(2u, Unit),
+            ValueItem(3u, TypedValue(SimpleMarykTypeEnum.S3, Unit)),
+            ValueItem(4u, "four"),
+        )
+        assertEquals(listOf(ValueItem(4u, "four")), target.copyAdding(markers).toList())
+    }
+
+    @Test
     fun typedDeletionOfAnAbsentFieldDoesNotCreateAValue() {
         val items = MutableValueItems()
         items += ValueItem(2u, TypedValue(SimpleMarykTypeEnum.S3, Unit))

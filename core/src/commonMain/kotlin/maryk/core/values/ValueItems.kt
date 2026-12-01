@@ -13,6 +13,9 @@ import maryk.core.properties.graph.projectSelectionValue
 import maryk.core.properties.types.MutableTypedValue
 import maryk.core.properties.types.TypedValue
 import kotlin.jvm.JvmInline
+import kotlin.jvm.JvmName
+import kotlin.jvm.JvmStatic
+import kotlin.jvm.JvmSynthetic
 
 interface IsValueItems : Iterable<ValueItem> {
     val size: Int
@@ -198,6 +201,26 @@ value class MutableValueItems(
         dataModel.allWithDefaults
             .filter { this[it.index] == null }
             .forEach { this[it.index] = (it.definition as HasDefaultValueDefinition<*>).copyDefaultValue()!! }
+    }
+
+    companion object {
+        // Kotlin/JVM 2.4.21 can link concrete calls from a separate module to these names.
+        // Delegate to the same implementations as the existing interface methods.
+        @JvmStatic
+        @JvmSynthetic
+        @JvmName("copyAdding-FehYPOA")
+        internal fun copyAddingFromJvm(list: MutableList<ValueItem>, toAdd: Iterable<ValueItem>): MutableList<ValueItem> =
+            valueItemsView(list).copyAdding(toAdd).list
+
+        @JvmStatic
+        @JvmSynthetic
+        @JvmName("copySelecting-FehYPOA")
+        internal fun copySelectingFromJvm(list: MutableList<ValueItem>, select: IsPropRefGraph<*>): MutableList<ValueItem> =
+            valueItemsView(list).copySelecting(select).list
+
+        private fun valueItemsView(items: MutableList<ValueItem>): IsValueItemsImpl = object : IsValueItemsImpl {
+            override val list = items
+        }
     }
 
     override fun toString() = list.joinToString(separator = ", ", prefix = "{", postfix = "}")

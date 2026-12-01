@@ -61,7 +61,7 @@ object DataImportHeapProbe {
                 format = DataExportFormat.JSON,
                 folder = folder.toString(),
             )
-            val record = Files.readString(folder.resolve("${HeapImportModel.Meta.name}.1.json"))
+            val record = Files.readString(folder.resolve(rowDataExportFileName(HeapImportModel, "1", DataExportFormat.JSON, false)))
             val recordBytes = record.encodeToByteArray().size
             val path = folder.resolve("records.json")
             Files.newBufferedWriter(path).use { writer ->

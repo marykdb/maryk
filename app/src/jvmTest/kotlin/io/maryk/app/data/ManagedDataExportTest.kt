@@ -79,24 +79,48 @@ class ManagedDataExportTest {
         val models = mapOf(1u to UpperCaseExportModel, 2u to LowerCaseExportModel)
         val modelsByName = models.values.associateBy { it.Meta.name }
         val entries = models.map { (id, model) -> ModelEntry(model.Meta.name, id) }
-        val store = InMemoryDataStore.open(dataModelsById = models)
+        val upperStore = InMemoryDataStore.open(dataModelsById = mapOf(1u to UpperCaseExportModel))
+        val lowerStore = InMemoryDataStore.open(dataModelsById = mapOf(2u to LowerCaseExportModel))
         val folder = Files.createTempDirectory("maryk-case-distinct-models-")
         try {
             val upper = assertIs<AddSuccess<UpperCaseExportModel>>(
-                store.execute(UpperCaseExportModel.add(UpperCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
+                upperStore.execute(UpperCaseExportModel.add(UpperCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
             )
             val lower = assertIs<AddSuccess<LowerCaseExportModel>>(
-                store.execute(LowerCaseExportModel.add(LowerCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
+                lowerStore.execute(LowerCaseExportModel.add(LowerCaseExportModel.create { keyBytes with Bytes("aaaa") })).statuses.single(),
             )
-            exportRowDataToFolder(store, UpperCaseExportModel, upper.key, upper.key.toString(), DataExportFormat.JSON, folder.toString())
-            exportRowDataToFolder(store, LowerCaseExportModel, lower.key, lower.key.toString(), DataExportFormat.JSON, folder.toString())
+            exportRowDataToFolder(upperStore, UpperCaseExportModel, upper.key, upper.key.toString(), DataExportFormat.JSON, folder.toString())
+            exportRowDataToFolder(lowerStore, LowerCaseExportModel, lower.key, lower.key.toString(), DataExportFormat.JSON, folder.toString())
             for (model in models.values) {
                 exportModelToFolder(model, ModelExportFormat.JSON, folder.toString(), modelsByName)
-                exportModelDataToFolder(store, model, DataExportFormat.JSON, folder.toString())
+                exportModelDataToFolder(if (model == UpperCaseExportModel) upperStore else lowerStore,
+                    model, DataExportFormat.JSON, folder.toString())
             }
             val names = Files.list(folder).use { paths -> paths.toList().map { it.fileName.toString() } }
             assertEquals(6, names.map { it.lowercase() }.toSet().size)
             assertEquals(listOf(1u, 1u, 1u, 2u, 2u, 2u), names.mapNotNull { resolveModelIdFromImportPath(it, entries) }.sorted())
+        } finally {
+            upperStore.close()
+            lowerStore.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun longRowExportUsesAShortIndependentTemporaryFileName() = runBlocking {
+        val model = LongRowExportModel
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        val folder = Files.createTempDirectory("maryk-long-row-export-")
+        try {
+            val key = assertIs<AddSuccess<LongRowExportModel>>(
+                store.execute(model.add(model.create { id with Bytes(ByteArray(96)) })).statuses.single(),
+            ).key
+            for (history in listOf(false, true)) {
+                exportRowDataToFolder(store, model, key, key.toString(), DataExportFormat.JSON, folder.toString(), history)
+                val destination = folder.resolve(rowDataExportFileName(model, key.toString(), DataExportFormat.JSON, history))
+                assertTrue(Files.size(destination) > 0L)
+            }
+            assertEquals(2L, Files.list(folder).use { it.count() })
         } finally {
             store.close()
             folder.toFile().deleteRecursively()
@@ -308,8 +332,8 @@ class ManagedDataExportTest {
             val currentPath = folder.resolve(".maryk-export/current")
             val firstRevision = Files.readString(currentPath).trim()
             val revisionPath = folder.resolve(".maryk-export/revisions/$firstRevision")
-            assertTrue(Files.exists(revisionPath.resolve("${ManagedExportOne.Meta.name}.data.json")))
-            assertTrue(Files.exists(revisionPath.resolve("${ManagedExportTwo.Meta.name}.data.json")))
+            assertTrue(Files.exists(revisionPath.resolve(dataExportFileName(ManagedExportOne, DataExportFormat.JSON, false))))
+            assertTrue(Files.exists(revisionPath.resolve(dataExportFileName(ManagedExportTwo, DataExportFormat.JSON, false))))
 
             assertFailsWith<IllegalArgumentException> {
                 exportAllDataToManagedRevision(
@@ -364,3 +388,10 @@ private object LowerCaseExportModel : RootDataModel<LowerCaseExportModel>(
 private object DataNamedSchema : RootDataModel<DataNamedSchema>(name = "PortableRowExportModel.data")
 
 private object RowNamedSchema : RootDataModel<RowNamedSchema>(name = "PortableRowExportModel.aaaa")
+
+private object LongRowExportModel : RootDataModel<LongRowExportModel>(
+    name = "a".repeat(120),
+    keyDefinition = { LongRowExportModel.id.ref() },
+) {
+    val id by fixedBytes(1u, byteSize = 96, final = true)
+}

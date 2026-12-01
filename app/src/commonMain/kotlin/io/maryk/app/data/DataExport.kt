@@ -69,7 +69,6 @@ internal suspend fun exportRowDataToFolder(
     includeVersionHistory: Boolean = false,
     toVersion: ULong? = null,
 ) {
-    val modelFilePart = rowExportModelFileParts(dataStore.exportModelNames(model)).getValue(model.Meta.name)
     if (includeVersionHistory) {
         requirePortableHistoryForAllocations(model)
         val snapshotVersion = toVersion ?: dataStore.captureExportReadVersion()
@@ -80,12 +79,12 @@ internal suspend fun exportRowDataToFolder(
             when (format) {
                 DataExportFormat.JSON -> serializeVersionedToJson(change, requestContext).encodeToByteArray()
                 DataExportFormat.YAML -> serializeVersionedToYaml(change, requestContext).encodeToByteArray()
-                DataExportFormat.PROTO -> serializeVersionedToProto(change, requestContext)
+                DataExportFormat.PROTO -> protoDataHeader(model, DataImportScope.SINGLE, true) +
+                    serializeVersionedToProto(change, requestContext)
             }
         }
-        val fileName = buildRowFileName(modelFilePart, keyText, format, "versions")
-        val path = joinExportPath(folder, fileName)
-        exportToTemporaryPath(path) { temporaryPath ->
+        val fileName = rowDataExportFileName(model, keyText, format, true)
+        exportToTemporaryPath(folder, fileName) { temporaryPath ->
             File.writeBytes(temporaryPath, bytes)
         }
     } else {
@@ -97,14 +96,14 @@ internal suspend fun exportRowDataToFolder(
         if (response.dataModel != model || record.key != key) {
             throw RequestException("Export response did not match the requested ${model.Meta.name} record")
         }
-        val fileName = buildRowFileName(modelFilePart, keyText, format)
-        val path = joinExportPath(folder, fileName)
+        val fileName = rowDataExportFileName(model, keyText, format, false)
         val requestContext = buildRequestContext(model)
-        exportToTemporaryPath(path) { temporaryPath ->
+        exportToTemporaryPath(folder, fileName) { temporaryPath ->
             when (format) {
                 DataExportFormat.JSON -> File.writeText(temporaryPath, serializeRecordToJson(record, requestContext))
                 DataExportFormat.YAML -> File.writeText(temporaryPath, serializeRecordToYaml(record, requestContext))
-                DataExportFormat.PROTO -> File.writeBytes(temporaryPath, serializeRecordToProto(record, requestContext))
+                DataExportFormat.PROTO -> File.writeBytes(temporaryPath,
+                    protoDataHeader(model, DataImportScope.SINGLE, false) + serializeRecordToProto(record, requestContext))
             }
         }
     }
@@ -119,8 +118,8 @@ internal suspend fun exportModelDataToFolder(
     snapshotVersion: ULong? = null,
 ) {
     val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions }?.captureExportReadVersion()
-    val fileName = dataExportFileName(model, format, includeVersionHistory, dataStore.exportModelNames(model))
-    exportToTemporaryPath(joinExportPath(folder, fileName)) { temporaryPath ->
+    val fileName = dataExportFileName(model, format, includeVersionHistory)
+    exportToTemporaryPath(folder, fileName) { temporaryPath ->
         dataStore.withVerifiedRecordInventory {
             writeModelData(dataStore, model, format, temporaryPath, includeVersionHistory, readVersion)
         }
@@ -189,13 +188,14 @@ private fun serializeRecordToProto(
     return bytes
 }
 
-private fun buildRowFileName(
-    safeModel: String,
+internal fun rowDataExportFileName(
+    model: IsRootDataModel,
     keyText: String,
     format: DataExportFormat,
-    suffix: String? = null,
+    includeVersionHistory: Boolean,
 ): String {
-    val extra = suffix?.let { ".$it" }.orEmpty()
+    val safeModel = dataExportModelPart(model.Meta.name)
+    val extra = if (includeVersionHistory) ".versions" else ""
     // Reserve model and history markers. Base64 keys are case-sensitive, unlike some filesystems.
     val keySuffix = when {
         keyText == "data" || keyText == "versions" -> "~row"
@@ -207,19 +207,20 @@ private fun buildRowFileName(
     return "$safeModel.$safeKey$extra.${format.extension}"
 }
 
-private fun IsDataStore.exportModelNames(model: IsRootDataModel): List<String> =
-    dataModelsById.values.map { it.Meta.name } + model.Meta.name
+// The same model must get the same path even when exported from a different catalog.
+// The separator is unavailable to sanitized source names.
+private fun dataExportModelPart(name: String): String =
+    "${sanitizeFilePart(name, MAX_FILE_PART_LENGTH - 17)}~${name.fileNameHash()}"
 
 internal fun rowExportModelFileParts(modelNames: Iterable<String>): Map<String, String> =
-    portableFileNames(modelNames) { modelName -> "${sanitizeFilePart(modelName)}.row" }
-        .mapValues { (_, fileName) -> fileName.removeSuffix(".row") }
+    modelNames.associateWith(::dataExportModelPart)
 
 private fun buildModelFileName(
     modelName: String,
     format: DataExportFormat,
     suffix: String? = null,
 ): String {
-    val safeModel = sanitizeFilePart(modelName)
+    val safeModel = dataExportModelPart(modelName)
     val extra = suffix?.let { ".$it" }.orEmpty()
     return "$safeModel.data$extra.${format.extension}"
 }
@@ -228,14 +229,13 @@ internal fun dataExportFileName(
     model: IsRootDataModel,
     format: DataExportFormat,
     includeVersionHistory: Boolean,
-    modelNames: Iterable<String> = listOf(model.Meta.name),
-): String = dataExportFileNames(modelNames, format, includeVersionHistory).getValue(model.Meta.name)
+): String = buildModelFileName(model.Meta.name, format, if (includeVersionHistory) "versions" else null)
 
 internal fun dataExportFileNames(
     modelNames: Iterable<String>,
     format: DataExportFormat,
     includeVersionHistory: Boolean = false,
-): Map<String, String> = portableFileNames(modelNames) { modelName ->
+): Map<String, String> = modelNames.associateWith { modelName ->
     buildModelFileName(modelName, format, if (includeVersionHistory) "versions" else null)
 }
 
@@ -256,6 +256,7 @@ private suspend fun RecordInventoryCapture.writeModelData(
     writeBufferedFile(path) { append ->
         var hasAny = false
         if (format == DataExportFormat.JSON) append("[\n".encodeToByteArray())
+        if (format == DataExportFormat.PROTO) append(protoDataHeader(model, DataImportScope.MULTIPLE, includeVersionHistory))
 
         scanWithEvidence(model, readVersion, batchSize = 250u, filterSoftDeleted = !includeVersionHistory, select = selection,
             materialize = { record ->
@@ -300,16 +301,18 @@ private suspend fun RecordInventoryCapture.writeModelData(
         when (format) {
             DataExportFormat.JSON -> append("\n]\n".encodeToByteArray())
             DataExportFormat.YAML -> append((if (hasAny) "\n" else "[]\n").encodeToByteArray())
-            DataExportFormat.PROTO -> if (!hasAny) append(emptyProtoModelCorpusMarker(includeVersionHistory))
+            DataExportFormat.PROTO -> append(byteArrayOf(0))
         }
     }
 }
 
 private suspend fun exportToTemporaryPath(
-    path: String,
+    folder: String,
+    fileName: String,
     write: suspend (temporaryPath: String) -> Unit,
 ) {
-    val temporaryPath = "$path.${Uuid.random()}.tmp"
+    val path = joinExportPath(folder, fileName)
+    val temporaryPath = joinExportPath(folder, ".maryk-${Uuid.random()}.tmp")
     try {
         write(temporaryPath)
         currentCoroutineContext().ensureActive()

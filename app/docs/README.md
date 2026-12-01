@@ -179,12 +179,17 @@ The form editor provides:
     and exported contents before publishing. A failed verification leaves the
     previous export available. Cancellation observed before the final file or
     managed revision pointer is replaced also preserves the previous export.
-  - An empty Protobuf model export contains a marker for its current-state or
-    history mode. A zero-byte Protobuf file cannot be imported.
+  - Data filenames include a stable model-name suffix so exports from
+    separate catalogs stay distinct on case-insensitive filesystems.
+  - Protobuf exports describe their original schema, row or model scope,
+    and history mode. The import requires the exact source schema. Empty
+    model exports retain the same metadata.
 - Data import:
   - Auto-detect format/scope.
   - Expects Maryk export structures (metadata + versioned changes where applicable).
   - Rejects fields absent from the target schema before writing any records.
+    Re-export nonempty legacy Protobuf files from their original store to
+    attach the schema information required for import.
   - History imports require an empty target model in a store that retains full
     history and supports atomic version restore. Each record must start with its
     creation revision. The app replays all records in the file in source-version

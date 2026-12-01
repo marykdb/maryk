@@ -120,7 +120,7 @@ class DataExportVersionHistoryTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
         try {
             val key = model.key(model.create { id with 12u; number with 42u })
-            val destination = folder.resolve("${model.Meta.name}.12.yaml")
+            val destination = folder.resolve(rowDataExportFileName(model, "12", DataExportFormat.YAML, false))
             Files.writeString(destination, "previous row export")
             assertFailsWith<RequestException> {
                 exportRowDataToFolder(store, model, key, "12", DataExportFormat.YAML, folder.toString())
@@ -199,7 +199,7 @@ class DataExportVersionHistoryTest {
                 }
             }
             exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true)
-            val output = Files.readString(folder.resolve("${model.Meta.name}.data.versions.yaml"))
+            val output = Files.readString(folder.resolve(dataExportFileName(model, DataExportFormat.YAML, true)))
             assertTrue(output.contains("version: ${added.version}"))
             assertTrue(!output.contains("version: ${requireNotNull(boundary)}"), output)
         } finally {
@@ -229,7 +229,7 @@ class DataExportVersionHistoryTest {
                     return response
                 }
             }
-            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            val destination = folder.resolve(dataExportFileName(model, DataExportFormat.YAML, true))
             Files.writeString(destination, "previous export")
             assertFailsWith<StorageException> {
                 exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true, added.version)
@@ -290,7 +290,7 @@ class DataExportVersionHistoryTest {
                     return delegate.execute(request)
                 }
             }
-            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            val destination = folder.resolve(dataExportFileName(model, DataExportFormat.YAML, true))
             Files.writeString(destination, "previous export")
             assertFailsWith<RequestException> {
                 exportModelDataToFolder(store, model, DataExportFormat.YAML, folder.toString(), true, ULong.MAX_VALUE)
@@ -298,7 +298,7 @@ class DataExportVersionHistoryTest {
             assertEquals("previous export", Files.readString(destination))
 
             val key = model.key(model.create { id with 15u; number with 2u })
-            val rowDestination = folder.resolve("${model.Meta.name}.15.versions.yaml")
+            val rowDestination = folder.resolve(rowDataExportFileName(model, "15", DataExportFormat.YAML, true))
             Files.writeString(rowDestination, "previous row export")
             assertFailsWith<RequestException> {
                 exportRowDataToFolder(store, model, key, "15", DataExportFormat.YAML, folder.toString(), true, ULong.MAX_VALUE)
@@ -334,7 +334,7 @@ class DataExportVersionHistoryTest {
                     return response
                 }
             }
-            val destination = folder.resolve("${model.Meta.name}.data.versions.yaml")
+            val destination = folder.resolve(dataExportFileName(model, DataExportFormat.YAML, true))
             Files.writeString(destination, "previous export")
             assertFailsWith<RequestException> {
                 exportModelDataToFolder(missingRevision, model, DataExportFormat.YAML, folder.toString(), true, cutoff)
@@ -502,7 +502,7 @@ class DataExportVersionHistoryTest {
             override suspend fun closeAllListeners() = Unit
         }
         val folder = Files.createTempDirectory("maryk-export-preserve-destination-")
-        val destination = folder.resolve("${ExportHistoryModel.Meta.name}.data.json")
+        val destination = folder.resolve(dataExportFileName(ExportHistoryModel, DataExportFormat.JSON, false))
         try {
             Files.writeString(destination, "existing export\n")
 
@@ -681,7 +681,7 @@ class DataExportVersionHistoryTest {
             )
 
             val output = Files.readString(
-                folder.resolve("${ExportHistoryModel.Meta.name}.data.versions.yaml")
+                folder.resolve(dataExportFileName(ExportHistoryModel, DataExportFormat.YAML, true))
             )
             assertTrue(output.contains("!ObjectDelete"))
         } finally {
@@ -714,7 +714,7 @@ class DataExportVersionHistoryTest {
                 folder = folder.toString(),
             )
 
-            val output = Files.readString(folder.resolve("${ExportHistoryModel.Meta.name}.data.yaml"))
+            val output = Files.readString(folder.resolve(dataExportFileName(ExportHistoryModel, DataExportFormat.YAML, false)))
             assertTrue(output.contains("number: 17"))
         } finally {
             store.close()
@@ -807,7 +807,7 @@ class DataExportVersionHistoryTest {
                 )
             }
 
-            val output = Files.readString(folder.resolve("${ExportHistoryModel.Meta.name}.data.versions.yaml"))
+            val output = Files.readString(folder.resolve(dataExportFileName(ExportHistoryModel, DataExportFormat.YAML, true)))
             assertTrue(output.contains("changes:"))
             assertTrue(output.contains("!ObjectCreate"))
         } finally {
@@ -903,7 +903,7 @@ class DataExportVersionHistoryTest {
                 )
             }
 
-            val output = Files.readString(folder.resolve("${ExportHistoryModel.Meta.name}.data.versions.yaml"))
+            val output = Files.readString(folder.resolve(dataExportFileName(ExportHistoryModel, DataExportFormat.YAML, true)))
             assertTrue(output.contains("changes:"))
             assertTrue(output.contains("version: 1"))
             assertTrue(output.contains("version: 2"))

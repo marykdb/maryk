@@ -73,6 +73,15 @@ class DataImportProtoScopeTest {
                     importDataFromSnapshot(source, model, format, scope, snapshot, beforeWrite)
                 }
                 assertEquals(ImportResult(0, 0), result)
+                val legacyMarker = "\u0000Maryk-data".encodeToByteArray() + (if (history) 2 else 1).toByte()
+                Files.write(path, legacyMarker)
+                val legacySnapshot = ImportSnapshot.read(path.toString())
+                val legacyResult = if (history) {
+                    importVersionedDataFromSnapshot(source, model, format, scope, legacySnapshot, beforeWrite)
+                } else {
+                    importDataFromSnapshot(source, model, format, scope, legacySnapshot, beforeWrite)
+                }
+                assertEquals(ImportResult(0, 0), legacyResult)
             }
         } finally {
             source.close()
@@ -162,8 +171,8 @@ class DataImportProtoScopeTest {
             source.execute(model.add(model.create { id with 1u; number with 10u }, model.create { id with 2u; number with 20u }))
             for (history in listOf(false, true)) {
                 exportModelDataToFolder(source, model, DataExportFormat.YAML, folder.toString(), includeVersionHistory = history)
-                val suffix = if (history) ".versions" else ""
-                val path = folder.resolve("${model.Meta.name}.data$suffix.yaml").toString()
+
+                val path = folder.resolve(dataExportFileName(model, DataExportFormat.YAML, history)).toString()
                 val failure = assertFailsWith<IllegalArgumentException> {
                     if (history) importVersionedDataFromFile(target, model, DataExportFormat.YAML, DataImportScope.SINGLE, path)
                     else importDataFromFile(target, model, DataExportFormat.YAML, DataImportScope.SINGLE, path)
@@ -189,12 +198,12 @@ class DataImportProtoScopeTest {
             source.execute(sourceModel.add(sourceModel.create { id with 7u; number with 42u; label with "retain me" }))
             for (format in DataExportFormat.entries) {
                 exportModelDataToFolder(source, sourceModel, format, folder.toString())
-                val path = folder.resolve("${sourceModel.Meta.name}.data.${format.extension}")
+                val path = folder.resolve(dataExportFileName(sourceModel, format, false))
                 val failure = assertFailsWith<Exception>(format.label) {
                     importDataFromFile(target, targetModel, format, DataImportScope.MULTIPLE, path.toString())
                 }
                 assertTrue(generateSequence<Throwable>(failure) { it.cause }.any {
-                    it.message.orEmpty().contains("without data loss")
+                    it.message.orEmpty().contains(if (format == DataExportFormat.PROTO) "schema does not match" else "without data loss")
                 }, format.label)
                 assertTrue(target.execute(targetModel.scan(allowTableScan = true)).values.isEmpty(), format.label)
             }
@@ -319,8 +328,8 @@ class DataImportProtoScopeTest {
             source.execute(ProtoScopeModel.add(ProtoScopeModel.create { id with 7u; number with 42u }))
             for (format in DataExportFormat.entries) for (history in listOf(false, true)) {
                 exportModelDataToFolder(source, ProtoScopeModel, format, folder.toString(), includeVersionHistory = history)
-                val suffix = if (history) ".versions" else ""
-                val snapshot = ImportSnapshot.read(folder.resolve("${ProtoScopeModel.Meta.name}.data$suffix.${format.extension}").toString())
+
+                val snapshot = ImportSnapshot.read(folder.resolve(dataExportFileName(ProtoScopeModel, format, history)).toString())
                 var checks = 0
                 val beforeWrite = { checks += 1; error("Time travel mode active.") }
                 val failure = assertFailsWith<IllegalStateException> {
@@ -382,7 +391,7 @@ class DataImportProtoScopeTest {
                         folder = folder.toString(),
                         includeVersionHistory = true,
                     )
-                    val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.versions.${format.extension}")
+                    val path = folder.resolve(dataExportFileName(ProtoScopeModel, format, true))
 
                     assertEquals(
                         ImportResult(imported = 1, failed = 0),
@@ -427,7 +436,7 @@ class DataImportProtoScopeTest {
                 val destination = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
                 try {
                     exportModelDataToFolder(source, model, format, folder.toString(), includeVersionHistory = true, snapshotVersion = version)
-                    val path = folder.resolve("${model.Meta.name}.data.versions.${format.extension}")
+                    val path = folder.resolve(dataExportFileName(model, format, true))
                     assertEquals(ImportResult(1, 0), importVersionedDataFromFile(
                         destination, model, format, DataImportScope.MULTIPLE, path.toString(),
                     ))
@@ -451,7 +460,7 @@ class DataImportProtoScopeTest {
             val values = ProtoScopeModel.create { id with 1u; number with 1u }
             source.execute(ProtoScopeModel.add(values))
             exportModelDataToFolder(source, ProtoScopeModel, DataExportFormat.JSON, folder = folder.toString())
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.json").toString()
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.JSON, false)).toString()
             val interrupted = object : IsDataStore by destination {
                 override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
                     val response = destination.execute(request)
@@ -504,7 +513,7 @@ class DataImportProtoScopeTest {
                     if (versionedUpdates == 2) error("second version group reply lost")
                 }
             }
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.versions.json")
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.JSON, true))
 
             val failure = assertFailsWith<ImportPartialFailure> {
                 importVersionedDataFromFile(
@@ -540,7 +549,7 @@ class DataImportProtoScopeTest {
             source.execute(model.change(model.key(original).change(Change(model.name.ref() with "released"))))
             source.execute(model.add(next))
             exportModelDataToFolder(source, model, DataExportFormat.JSON, folder.toString(), includeVersionHistory = true)
-            val path = folder.resolve("${model.Meta.name}.data.versions.json")
+            val path = folder.resolve(dataExportFileName(model, DataExportFormat.JSON, true))
 
             assertEquals(ImportResult(2, 0), importVersionedDataFromFile(
                 destination, model, DataExportFormat.JSON, DataImportScope.MULTIPLE, path.toString(),
@@ -627,7 +636,7 @@ class DataImportProtoScopeTest {
                     return destination.execute(request)
                 }
             }
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.json")
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.JSON, false))
 
             val failure = assertFailsWith<ImportPartialFailure> {
                 importDataFromFile(
@@ -727,11 +736,11 @@ class DataImportProtoScopeTest {
                 includeVersionHistory = true,
             )
 
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.7.versions.proto")
+            val path = folder.resolve(rowDataExportFileName(ProtoScopeModel, "7", DataExportFormat.PROTO, true))
             val requestContext = buildRequestContext(ProtoScopeModel)
             val scope = detectImportScopeFromPath(path.toString(), DataExportFormat.PROTO)
 
-            assertEquals(10, Files.readAllBytes(path).first().toInt())
+            assertEquals(0, Files.readAllBytes(path).first().toInt())
             assertEquals(DataImportScope.SINGLE, scope)
             assertTrue(detectVersionedImport(path.toString(), DataExportFormat.PROTO, requestContext))
             assertEquals(
@@ -774,6 +783,9 @@ class DataImportProtoScopeTest {
             )
 
             assertEquals(DataImportScope.SINGLE, scope)
+            assertFailsWith<IllegalArgumentException> {
+                importDataFromFile(destination, AmbiguousProtoScopeModel, DataExportFormat.PROTO, scope, path.toString())
+            }
             assertEquals(
                 ImportResult(imported = 1, failed = 0),
                 importDataFromFile(
@@ -782,6 +794,7 @@ class DataImportProtoScopeTest {
                     format = DataExportFormat.PROTO,
                     scope = scope,
                     path = path.toString(),
+                    legacyProtoSource = AmbiguousProtoScopeModel,
                 ),
             )
         } finally {
@@ -812,7 +825,7 @@ class DataImportProtoScopeTest {
                 folder = folder.toString(),
             )
 
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.proto")
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.PROTO, false))
             val scope = detectImportScopeFromPath(path.toString(), DataExportFormat.PROTO)
             val result = importDataFromFile(
                 dataStore = destination,
@@ -822,7 +835,7 @@ class DataImportProtoScopeTest {
                 path = path.toString(),
             )
 
-            assertEquals(DataImportScope.SINGLE, scope)
+            assertEquals(DataImportScope.MULTIPLE, scope)
             assertEquals(ImportResult(imported = 1, failed = 0), result)
         } finally {
             source.close()
@@ -851,7 +864,7 @@ class DataImportProtoScopeTest {
                 format = DataExportFormat.PROTO,
                 folder = folder.toString(),
             )
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.proto")
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.PROTO, false))
             Files.write(path, Files.readAllBytes(path) + byteArrayOf(0x80.toByte()))
 
             assertFailsWith<IllegalArgumentException> {
@@ -902,10 +915,10 @@ class DataImportProtoScopeTest {
                 includeVersionHistory = true,
             )
 
-            val path = folder.resolve("${ProtoScopeModel.Meta.name}.data.versions.proto")
+            val path = folder.resolve(dataExportFileName(ProtoScopeModel, DataExportFormat.PROTO, true))
             val requestContext = buildRequestContext(ProtoScopeModel)
             val scope = detectImportScopeFromPath(path.toString(), DataExportFormat.PROTO)
-            assertEquals(DataImportScope.SINGLE, scope)
+            assertEquals(DataImportScope.MULTIPLE, scope)
             assertEquals(
                 true,
                 detectVersionedImport(path.toString(), DataExportFormat.PROTO, requestContext),
@@ -1084,6 +1097,46 @@ class DataImportProtoScopeTest {
             }
         }
     }
+
+    @Test
+    fun exportsBindTheExactSourceSchemaAndDisambiguateTwoFrames() = runBlocking {
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to BoundSource))
+        val target = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to BoundTarget))
+        val copy = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to BoundSource))
+        val folder = Files.createTempDirectory("maryk-bound-proto-")
+        val format = DataExportFormat.PROTO
+        try {
+            val version = 116931476998717442uL
+            for ((idValue, label) in listOf(336354442u to "A".repeat(323), 1327628889u to "B".repeat(324))) {
+                val values = BoundSource.create { id with idValue; employeeName with label }
+                source.processUpdate(UpdateResponse(BoundSource, AdditionUpdate(BoundSource.key(values), version, version, 0, false, values)))
+            }
+            for (history in listOf(true, false)) {
+                exportModelDataToFolder(source, BoundSource, format, folder.toString(), includeVersionHistory = history)
+                val snapshot = ImportSnapshot.read(folder.resolve(dataExportFileName(BoundSource, format, history)).toString())
+                val scope = detectImportScope(snapshot, format)
+                assertEquals(DataImportScope.MULTIPLE, scope)
+                assertEquals(history, detectVersionedImport(snapshot, format, buildRequestContext(BoundTarget)))
+                val error = assertFailsWith<IllegalArgumentException> {
+                    if (history) importVersionedDataFromSnapshot(target, BoundTarget, format, scope, snapshot)
+                    else importDataFromSnapshot(target, BoundTarget, format, scope, snapshot)
+                }
+                assertTrue(error.message.orEmpty().contains("schema does not match"))
+                assertTrue(target.execute(BoundTarget.scan(allowTableScan = true)).values.isEmpty())
+                if (history) {
+                    assertEquals(ImportResult(2, 0), importVersionedDataFromSnapshot(copy, BoundSource, format, scope, snapshot))
+                    assertEquals(2, copy.execute(BoundSource.scan(allowTableScan = true)).values.size)
+                } else {
+                    assertEquals(ImportResult(0, 2), importDataFromSnapshot(copy, BoundSource, format, scope, snapshot))
+                }
+            }
+        } finally {
+            source.close()
+            target.close()
+            copy.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
 }
 
 private fun serializeValuesWithMetaDataProto(
@@ -1133,4 +1186,14 @@ private object AmbiguousProtoScopeModel : RootDataModel<AmbiguousProtoScopeModel
     val id by number(index = 1u, type = UInt32, final = true)
     val number by number(index = 2u, type = UInt32)
     val label by string(index = 3u)
+}
+
+private object BoundSource : RootDataModel<BoundSource>(name = "Account", keyDefinition = { BoundSource.id.ref() }) {
+    val id by number(1u, UInt32, final = true)
+    val employeeName by string(2u)
+}
+
+private object BoundTarget : RootDataModel<BoundTarget>(name = "Account", keyDefinition = { BoundTarget.id.ref() }) {
+    val id by number(1u, UInt32, final = true)
+    val bankAccount by string(2u)
 }

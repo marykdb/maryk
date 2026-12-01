@@ -18,6 +18,7 @@ import io.maryk.app.data.DataImportScope
 import io.maryk.app.data.ImportSnapshot
 import io.maryk.app.data.ImportPartialFailure
 import io.maryk.app.data.ModelExportFormat
+import io.maryk.app.data.ProtoDataSchemaMismatch
 import io.maryk.app.data.ScanQueryParser
 import io.maryk.app.data.applyChanges
 import io.maryk.app.data.buildAggregations
@@ -1502,14 +1503,13 @@ class BrowserState(
                 runCatchingNonFatal {
                     val context = model.createRequestContext()
                     val snapshot = ImportSnapshot.read(filePath)
-                    val detectedScope = detectImportScope(snapshot, format, context)
                     val versioned = detectVersionedImport(snapshot, format, context)
                     if (versioned) {
                         importVersionedDataFromSnapshot(
                             dataStore = connection.dataStore,
                             model = model,
                             format = format,
-                            scope = detectedScope,
+                            scope = importScope,
                             snapshot = snapshot,
                             beforeWrite = { check(!timeTravelEnabled) { "Time travel mode active." } },
                         )
@@ -1518,7 +1518,7 @@ class BrowserState(
                             dataStore = connection.dataStore,
                             model = model,
                             format = format,
-                            scope = detectedScope,
+                            scope = importScope,
                             snapshot = snapshot,
                             beforeWrite = { check(!timeTravelEnabled) { "Time travel mode active." } },
                         )
@@ -1540,7 +1540,7 @@ class BrowserState(
                     isWorking = false
                     return@launch
                 }
-                if (allowRetryOnModelMismatch && error.hasDefNotFound()) {
+                if (allowRetryOnModelMismatch && (error is ProtoDataSchemaMismatch || error.hasDefNotFound())) {
                     dataImportModelDialog = ImportModelDialogRequest(
                         path = filePath,
                         format = format,

@@ -23,6 +23,7 @@ import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.restore
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requireMatchingAddAcknowledgements
+import maryk.datastore.shared.migration.migrationTargetIdentity
 import maryk.file.File
 import maryk.json.JsonReader
 import maryk.json.JsonToken
@@ -40,9 +41,6 @@ enum class DataImportScope {
 // A zero first byte is neither a valid raw Protobuf tag nor a positive frame length.
 private val emptyCurrentProtoCorpus = "\u0000Maryk-data\u0001".encodeToByteArray()
 private val emptyHistoryProtoCorpus = "\u0000Maryk-data\u0002".encodeToByteArray()
-
-internal fun emptyProtoModelCorpusMarker(includeVersionHistory: Boolean): ByteArray =
-    (if (includeVersionHistory) emptyHistoryProtoCorpus else emptyCurrentProtoCorpus).copyOf()
 
 private fun ByteArray.isEmptyProtoModelCorpus(scope: DataImportScope, includeVersionHistory: Boolean): Boolean {
     require(isNotEmpty()) { "Empty Protobuf input is missing a record or an empty model marker." }
@@ -71,9 +69,7 @@ internal class ImportPartialFailure(
     cause,
 )
 
-internal class ImportSnapshot private constructor(
-    private val bytes: ByteArray,
-) {
+internal class ImportSnapshot private constructor(private val bytes: ByteArray, val legacyProtoSource: IsRootDataModel?) {
     internal fun bytes(): ByteArray = bytes
     internal fun text(): String = bytes.decodeUtf8Strict()
 
@@ -97,14 +93,14 @@ internal class ImportSnapshot private constructor(
     }
 
     companion object {
-        fun read(path: String): ImportSnapshot {
+        fun read(path: String, legacyProtoSource: IsRootDataModel? = null): ImportSnapshot {
             val bytes = File.readBytes(path, MAX_IMPORT_FILE_BYTES.toInt()) ?: run {
                 if (File.size(path) != null) {
                     throw IllegalArgumentException("Import file exceeds max size: $MAX_IMPORT_FILE_BYTES bytes")
                 }
                 throw IllegalArgumentException("File not found: $path")
             }
-            return ImportSnapshot(bytes)
+            return ImportSnapshot(bytes, legacyProtoSource)
         }
     }
 }
@@ -115,7 +111,8 @@ internal suspend fun importDataFromFile(
     format: DataExportFormat,
     scope: DataImportScope,
     path: String,
-): ImportResult = importDataFromSnapshot(dataStore, model, format, scope, ImportSnapshot.read(path))
+    legacyProtoSource: IsRootDataModel? = null,
+): ImportResult = importDataFromSnapshot(dataStore, model, format, scope, ImportSnapshot.read(path, legacyProtoSource))
 
 internal suspend fun importDataFromSnapshot(
     dataStore: IsDataStore,
@@ -126,6 +123,7 @@ internal suspend fun importDataFromSnapshot(
     beforeWrite: () -> Unit = {},
 ): ImportResult {
     val requestContext = model.createImportRequestContext()
+    val protoEnvelope = if (format == DataExportFormat.PROTO) snapshot.requireProtoSchema(model, scope, false) else null
     var imported = 0
     var failed = 0
     var writeUnconfirmed = false
@@ -164,7 +162,7 @@ internal suspend fun importDataFromSnapshot(
         when (format) {
             DataExportFormat.JSON -> readJsonRecords(snapshot, requestContext, scope, onRecord)
             DataExportFormat.YAML -> readYamlRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.PROTO -> readProtoRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.PROTO -> readProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
         }
     }
 
@@ -193,7 +191,8 @@ internal suspend fun importVersionedDataFromFile(
     format: DataExportFormat,
     scope: DataImportScope,
     path: String,
-): ImportResult = importVersionedDataFromSnapshot(dataStore, model, format, scope, ImportSnapshot.read(path))
+    legacyProtoSource: IsRootDataModel? = null,
+): ImportResult = importVersionedDataFromSnapshot(dataStore, model, format, scope, ImportSnapshot.read(path, legacyProtoSource))
 
 internal suspend fun importVersionedDataFromSnapshot(
     dataStore: IsDataStore,
@@ -204,6 +203,7 @@ internal suspend fun importVersionedDataFromSnapshot(
     beforeWrite: () -> Unit = {},
 ): ImportResult {
     val requestContext = model.createImportRequestContext()
+    val protoEnvelope = if (format == DataExportFormat.PROTO) snapshot.requireProtoSchema(model, scope, true) else null
     var imported = 0
     var writeUnconfirmed = false
 
@@ -213,7 +213,7 @@ internal suspend fun importVersionedDataFromSnapshot(
         when (format) {
             DataExportFormat.JSON -> readVersionedJsonRecords(snapshot, requestContext, scope, onRecord)
             DataExportFormat.YAML -> readVersionedYamlRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.PROTO -> readVersionedProtoRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.PROTO -> readVersionedProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
         }
     }
 
@@ -273,6 +273,31 @@ internal suspend fun importVersionedDataFromSnapshot(
         throw e
     }
     return ImportResult(imported, 0)
+}
+
+private suspend fun ImportSnapshot.requireProtoSchema(
+    model: IsRootDataModel,
+    scope: DataImportScope,
+    includesHistory: Boolean,
+): ProtoDataEnvelope? {
+    val bytes = bytes()
+    val envelope = bytes.readProtoDataEnvelope()
+    if (envelope != null) {
+        require(envelope.scope == scope && envelope.includesHistory == includesHistory) {
+            "Maryk Protobuf export does not match the requested scope and history mode."
+        }
+        if (!envelope.schemaIdentity.contentEquals(migrationTargetIdentity(model))) {
+            throw ProtoDataSchemaMismatch(model.Meta.name)
+        }
+    } else if (!bytes.isEmptyProtoModelCorpus(scope, includesHistory)) {
+        val source = requireNotNull(legacyProtoSource) {
+            "Legacy Protobuf input has no source schema identity. Re-export it from its original store."
+        }
+        require(migrationTargetIdentity(source).contentEquals(migrationTargetIdentity(model))) {
+            "Legacy Protobuf source schema does not match ${model.Meta.name}."
+        }
+    }
+    return envelope
 }
 
 private fun IsRootDataModel.createImportRequestContext() = createRequestContext().also {
@@ -352,7 +377,7 @@ internal fun detectImportScope(
         }
         DataExportFormat.PROTO -> {
             val bytes = snapshot.bytes()
-            detectProtoScope(bytes, requestContext)
+            bytes.readProtoDataEnvelope()?.scope ?: detectProtoScope(bytes, requestContext)
         }
     }
 }
@@ -424,14 +449,16 @@ private suspend fun readProtoRecords(
     snapshot: ImportSnapshot,
     requestContext: RequestContext,
     scope: DataImportScope,
+    envelope: ProtoDataEnvelope?,
     onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
 ) {
     val bytes = snapshot.bytes()
-    if (bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = false)) return
+    if (envelope == null && bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = false)) return
     when (scope) {
         DataImportScope.SINGLE -> {
-            val values = readSingleProtoPayloadOrFrame(
+            val values = readSingleProtoRecord(
                 bytes = bytes,
+                envelope = envelope,
                 label = "record",
                 validate = ::validateProtoRecord,
             ) { length, reader ->
@@ -440,9 +467,7 @@ private suspend fun readProtoRecords(
             onRecord(values)
         }
         DataImportScope.MULTIPLE -> {
-            var index = 0
-            while (index < bytes.size) {
-                val frame = readLengthPrefixedFrame(bytes, index)
+            for (frame in bytes.protoDataFrames(envelope)) {
                 val values = readProtoPayload(
                     bytes = bytes,
                     start = frame.start,
@@ -452,7 +477,6 @@ private suspend fun readProtoRecords(
                     ValuesWithMetaData.Serializer.readProtoBuf(frame.length, reader = reader, context = requestContext)
                 }
                 onRecord(values)
-                index = frame.end
             }
         }
     }
@@ -511,14 +535,16 @@ private suspend fun readVersionedProtoRecords(
     snapshot: ImportSnapshot,
     requestContext: RequestContext,
     scope: DataImportScope,
+    envelope: ProtoDataEnvelope?,
     onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
 ) {
     val bytes = snapshot.bytes()
-    if (bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = true)) return
+    if (envelope == null && bytes.isEmptyProtoModelCorpus(scope, includeVersionHistory = true)) return
     when (scope) {
         DataImportScope.SINGLE -> {
-            val values = readSingleProtoPayloadOrFrame(
+            val values = readSingleProtoRecord(
                 bytes = bytes,
+                envelope = envelope,
                 label = "versioned record",
                 validate = ::validateVersionedProtoRecord,
             ) { length, reader ->
@@ -531,9 +557,7 @@ private suspend fun readVersionedProtoRecords(
             onRecord(values)
         }
         DataImportScope.MULTIPLE -> {
-            var index = 0
-            while (index < bytes.size) {
-                val frame = readLengthPrefixedFrame(bytes, index)
+            for (frame in bytes.protoDataFrames(envelope)) {
                 val values = readProtoPayload(
                     bytes = bytes,
                     start = frame.start,
@@ -547,9 +571,24 @@ private suspend fun readVersionedProtoRecords(
                     )
                 }
                 onRecord(values)
-                index = frame.end
             }
         }
+    }
+}
+
+private fun ByteArray.protoDataFrames(envelope: ProtoDataEnvelope?): Sequence<ProtoFrame> = sequence {
+    val end = if (envelope == null) size else {
+        require(size > envelope.payloadOffset && last() == 0.toByte()) {
+            "Maryk Protobuf export is missing its end marker."
+        }
+        lastIndex
+    }
+    var index = envelope?.payloadOffset ?: 0
+    while (index < end) {
+        val frame = readLengthPrefixedFrame(this@protoDataFrames, index)
+        require(frame.end <= end) { "Protobuf record crosses the export end marker." }
+        yield(frame)
+        index = frame.end
     }
 }
 
@@ -602,6 +641,7 @@ private fun hasExplicitVersionedChanges(reader: IsJsonLikeReader, requestContext
 
 private fun detectVersionedProto(snapshot: ImportSnapshot, requestContext: RequestContext): Boolean {
     val bytes = snapshot.bytes()
+    bytes.readProtoDataEnvelope()?.let { return it.includesHistory }
     if (bytes.firstOrNull() == 0.toByte()) return bytes.contentEquals(emptyHistoryProtoCorpus)
     if (isValidVersionedProtoPayload(bytes, 0, bytes.size, requestContext)) {
         return true
@@ -656,12 +696,19 @@ private fun isValidProtoRecordPayload(
     it.rethrowIfFatal()
 }.getOrDefault(false)
 
-private inline fun <T> readSingleProtoPayloadOrFrame(
+private inline fun <T> readSingleProtoRecord(
     bytes: ByteArray,
+    envelope: ProtoDataEnvelope?,
     label: String,
     validate: (T) -> Unit,
     read: (length: Int, reader: () -> Byte) -> T,
 ): T {
+    if (envelope != null) {
+        val length = bytes.size - envelope.payloadOffset
+        return readProtoPayload(bytes, envelope.payloadOffset, length, label) { reader ->
+            read(length, reader)
+        }.also(validate)
+    }
     val unframed = runCatching {
         readProtoPayload(
             bytes = bytes,

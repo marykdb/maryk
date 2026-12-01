@@ -29,4 +29,18 @@ class MarykYamlDocumentsTest {
         assertEquals(first.removeSuffix("...\n"), marykYamlDocumentBody(documents[0]))
         for (document in documents) assertIs<JsonToken.StartObject>(MarykYamlReader(document).nextToken())
     }
+
+    @Test
+    fun treatsUnicodeSeparatorsAsScalarContent() {
+        for (separator in listOf('\u0085', '\u2028', '\u2029')) {
+            val scalar = "label: East${separator}... # comment"
+            val quoted = "label: \"East${separator}--- West\""
+            assertEquals(scalar, marykYamlDocumentBody(scalar))
+            assertEquals(listOf(quoted), splitMarykYamlDocuments(quoted).toList())
+            val document = "$scalar\r\n...\r\n"
+            assertEquals("$scalar\r\n", marykYamlDocumentBody(document))
+            assertEquals(listOf("---$separator"), splitMarykYamlDocuments("---$separator").toList())
+            assertEquals(listOf(separator.toString()), splitMarykYamlDocuments(separator.toString()).toList())
+        }
+    }
 }

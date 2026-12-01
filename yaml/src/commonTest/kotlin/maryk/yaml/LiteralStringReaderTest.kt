@@ -4,6 +4,21 @@ import kotlin.test.Test
 
 class LiteralStringReaderTest {
     @Test
+    fun keepsSpacesBeyondExplicitIndentAtEndOfInput() {
+        for (marker in listOf("|", ">")) {
+            for (chomp in listOf("", "-", "+")) {
+                createYamlReader("${marker}2$chomp\n   ").assertValue(" ")
+                createYamlReader("text: ${marker}2$chomp\n   ").apply {
+                    assertStartObject()
+                    assertFieldName("text")
+                    assertValue(" ")
+                    assertEndObject()
+                }
+            }
+        }
+    }
+
+    @Test
     fun finalLiteralValueClosesItsMappingWithoutAnExtraNull() {
         for (suffix in listOf("", "\n")) {
             createYamlReader("text: |-\n  first\n  second$suffix").apply {

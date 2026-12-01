@@ -141,7 +141,12 @@ internal open class LiteralStringReader<P: IsYamlCharWithIndentsReader>(
             }
         } catch (end: ExceptionWhileReadingJson) {
             val indent = explicitIndent ?: emptyBlockIndent(blankLines, minimumContentIndent)
-            appendLeadingBlankLines(blankLines, indent, explicitIndent != null, hasContent = false)
+            val trailingSpaces = if (explicitIndent == null) 0 else maxOf(0, currentIndentCount - indent)
+            appendLeadingBlankLines(blankLines, indent, explicitIndent != null, hasContent = trailingSpaces > 0)
+            if (trailingSpaces > 0) {
+                storedValue += " ".repeat(trailingSpaces)
+                bodyEndedAtLineBreak = false
+            }
             throw end
         }
         val mayEndDocument = currentIndentCount == 0 && (lastChar == '-' || lastChar == '.' || lastChar == '#')

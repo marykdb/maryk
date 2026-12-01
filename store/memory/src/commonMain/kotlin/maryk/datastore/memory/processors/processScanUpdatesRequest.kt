@@ -25,7 +25,6 @@ import maryk.datastore.memory.IsStoreFetcher
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataRecordHistoricValues
 import maryk.datastore.memory.records.DataStore
-import maryk.datastore.memory.records.firstHistoryIndexAtOrBefore
 import maryk.datastore.shared.HardDeleteScanWindow
 import maryk.datastore.shared.canUseUpdateHistoryIndex
 import maryk.datastore.shared.includesHardDeletesInTableWindow
@@ -115,10 +114,7 @@ internal fun <DM : IsRootDataModel> processScanUpdatesRequest(
         if (scanRequest.orderedKeys != null) primaryViewKeys = matchingKeys.toList()
         val range = scanRequest.dataModel.createScanRange(null, scanRequest.startKey?.bytes, scanRequest.includeStart)
         val window = HardDeleteScanWindow(matchingKeys, range, dataFetchType.direction, scanRequest.limit.toInt())
-        val history = dataStore.updateHistory
-        val start = scanRequest.toVersion?.let(history::firstHistoryIndexAtOrBefore) ?: 0
-        for (index in start until history.size) {
-            val entry = history[index]
+        for (entry in dataStore.updateHistoryAtOrBefore(scanRequest.toVersion ?: ULong.MAX_VALUE)) {
             if (entry.version < scanRequest.fromVersion) break
             if (!entry.isHardDelete) continue
             if (dataStore.getByKeyAtVersion(entry.keyBytes, HLC(entry.version)) != null) continue
@@ -210,8 +206,7 @@ private fun <DM : IsRootDataModel> processScanUpdatesByUpdateHistory(
     var lastResponseVersion = 0uL
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
-    for (entry in dataStore.updateHistory) {
-        if (entry.version > toVersion) continue
+    for (entry in dataStore.updateHistoryAtOrBefore(toVersion)) {
         val key = Key<DM>(entry.keyBytes)
         if (!seenKeys.add(key)) continue
 

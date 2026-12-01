@@ -3,6 +3,37 @@ package maryk.datastore.memory.records
 import maryk.datastore.memory.records.DataStore.UpdateHistoryRecord
 import maryk.lib.extensions.compare.compareTo
 
+internal fun UpdateHistoryRecord.comparePosition(otherVersion: ULong, otherKey: ByteArray): Int =
+    if (version == otherVersion) keyBytes compareTo otherKey else version.compareTo(otherVersion)
+
+/** Merge the two bounded views without buffering a revision group or scanning an unopened page. */
+internal fun mergeUpdateHistory(
+    appended: Sequence<UpdateHistoryRecord>,
+    backdated: Sequence<UpdateHistoryRecord>,
+    firstComesBefore: (UpdateHistoryRecord, UpdateHistoryRecord) -> Boolean,
+): Sequence<UpdateHistoryRecord> = Sequence {
+    val first = appended.iterator()
+    val second = backdated.iterator()
+    object : Iterator<UpdateHistoryRecord> {
+        private var left = if (first.hasNext()) first.next() else null
+        private var right = if (second.hasNext()) second.next() else null
+
+        override fun hasNext() = left != null || right != null
+
+        override fun next(): UpdateHistoryRecord {
+            val appendedEntry = left
+            val backdatedEntry = right
+            if (appendedEntry != null && (backdatedEntry == null || firstComesBefore(appendedEntry, backdatedEntry))) {
+                left = if (first.hasNext()) first.next() else null
+                return appendedEntry
+            }
+            if (backdatedEntry == null) throw NoSuchElementException()
+            right = if (second.hasNext()) second.next() else null
+            return backdatedEntry
+        }
+    }
+}
+
 /** Seek a bounded version in the maintained descending index. */
 internal fun List<UpdateHistoryRecord>.firstHistoryIndexAtOrBefore(version: ULong): Int {
     var low = 0

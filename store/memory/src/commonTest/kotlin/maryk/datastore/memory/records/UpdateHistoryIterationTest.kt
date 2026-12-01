@@ -2,7 +2,6 @@ package maryk.datastore.memory.records
 
 import maryk.core.clock.HLC
 import maryk.datastore.memory.records.DataStore.UpdateHistoryRecord
-import maryk.lib.extensions.compare.compareTo
 import maryk.test.models.SimpleMarykModel
 import kotlin.random.Random
 import kotlin.test.Test
@@ -14,28 +13,59 @@ class UpdateHistoryIterationTest {
     fun lazyHistoryMatchesStableVersionAndUnsignedKeySortingWithCursorBounds() {
         val store = DataStore<SimpleMarykModel>(true, true)
         val random = Random(1234)
-        repeat(500) { index ->
-            store.addToUpdateHistory(HLC(random.nextInt(1, 10).toULong()),
-                byteArrayOf(random.nextInt(256).toByte()), isHardDelete = index % 2 == 0)
+        val expectedUpdates = mutableMapOf<Pair<ULong, Int>, Boolean>()
+        fun addHit(version: ULong, key: Int, isHardDelete: Boolean) {
+            expectedUpdates[version to key] = isHardDelete
+            store.addToUpdateHistory(HLC(version), byteArrayOf(key.toByte()), isHardDelete)
         }
-        // Repeated writes at the same key and revision update its single index entry.
-        store.addToUpdateHistory(HLC(5uL), byteArrayOf(127), false)
-        store.addToUpdateHistory(HLC(5uL), byteArrayOf(127), true)
-        assertTrue(store.updateHistory.single { it.version == 5uL && it.keyBytes.contentEquals(byteArrayOf(127)) }.isHardDelete)
-        val sorted = store.updateHistory.sortedWith(
-            compareByDescending<UpdateHistoryRecord> { it.version }
-                .thenComparator { first, second -> first.keyBytes compareTo second.keyBytes },
-        )
+        addHit(2uL, 15, false)
+        addHit(5uL, 127, false)
+        addHit(9uL, 127, false)
+        addHit(5uL, 255, false)
+        repeat(500) { index ->
+            addHit(random.nextInt(1, 10).toULong(), random.nextInt(256), isHardDelete = index % 2 == 0)
+        }
+        // Replace indexed entries in both the append vector and the backdated tree.
+        addHit(5uL, 127, true)
+        addHit(5uL, 255, true)
+        addHit(ULong.MAX_VALUE, 0, false)
+        addHit(ULong.MAX_VALUE, 255, true)
+        fun UpdateHistoryRecord.asExpectedEntry() = (version to keyBytes.single().toUByte().toInt()) to isHardDelete
+        val byVersion = compareByDescending<Pair<Pair<ULong, Int>, Boolean>> { it.first.first }
+        val descending = expectedUpdates.toList().sortedWith(byVersion.thenByDescending { it.first.second })
+        val sorted = expectedUpdates.toList().sortedWith(byVersion.thenBy { it.first.second })
         for (from in listOf(0uL, 4uL, 11uL)) {
             for (to in listOf(0uL, 5uL, ULong.MAX_VALUE)) {
-                for (after in listOf(null, byteArrayOf(0), byteArrayOf(127), byteArrayOf(255.toByte()))) {
-                    val expected = sorted.filter {
-                        it.version in from..to && (it.version != to || after == null || it.keyBytes > after)
+                assertEquals(descending.filter { it.first.first <= to },
+                    store.updateHistoryAtOrBefore(to).map { it.asExpectedEntry() }.toList())
+                for (after in listOf(null, 0, 127, 255)) {
+                    val expected = sorted.filter { (position) ->
+                        val (version, key) = position
+                        version in from..to && (version != to || after == null || key > after)
                     }
-                    assertEquals(expected, store.updateHistory.scanUpdateHistory(from, to, after).toList())
+                    val actual = store.scanUpdateHistory(from, to, after?.let { byteArrayOf(it.toByte()) })
+                    assertEquals(expected, actual.map { it.asExpectedEntry() }.toList())
                 }
             }
         }
+    }
+
+    @Test
+    fun backdatedUpdatesAreIsolatedWhenStagingAnAtomicChange() {
+        val store = DataStore<SimpleMarykModel>(true, true)
+        val key = byteArrayOf(127)
+        store.addToUpdateHistory(HLC(8uL), key)
+        store.addToUpdateHistory(HLC(5uL), key)
+        val copy = store.copyForAtomic(emptySet()) {}
+        val snapshot = copy.scanUpdateHistory(0uL, ULong.MAX_VALUE, null)
+        copy.addToUpdateHistory(HLC(5uL), key, true)
+        copy.addToUpdateHistory(HLC(4uL), key)
+        store.addToUpdateHistory(HLC(9uL), key)
+
+        fun Sequence<UpdateHistoryRecord>.versions() = map { it.version to it.isHardDelete }.toList()
+        assertEquals(listOf(9uL to false, 8uL to false, 5uL to false), store.updateHistoryAtOrBefore(9uL).versions())
+        assertEquals(listOf(8uL to false, 5uL to true, 4uL to false), copy.updateHistoryAtOrBefore(9uL).versions())
+        assertEquals(listOf(8uL to false, 5uL to false), snapshot.versions())
     }
 
     @Test

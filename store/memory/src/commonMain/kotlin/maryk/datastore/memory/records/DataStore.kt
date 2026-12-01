@@ -70,9 +70,9 @@ internal class DataStore<DM : IsRootDataModel>(
     }
 
     private var hardDeleteTombstones = persistentHashMapOf<Bytes, HLC>()
-    // Keep new local revisions append-only while exposing the established newest-first order.
+    // Keep the normal append path and avoid shifting the vector for replayed revisions.
     private var updateHistoryEntries = persistentListOf<UpdateHistoryRecord>()
-    val updateHistory: List<UpdateHistoryRecord> get() = updateHistoryEntries.asReversed()
+    private var backdatedUpdateHistory: PersistentRecordList<UpdateHistoryRecord>? = null
     var historyReplayRevision: Bytes? = null
         private set
 
@@ -106,6 +106,7 @@ internal class DataStore<DM : IsRootDataModel>(
         copy.archivedInApplyOrder = archivedInApplyOrder
         copy.hardDeleteTombstones = hardDeleteTombstones
         copy.updateHistoryEntries = updateHistoryEntries
+        copy.backdatedUpdateHistory = backdatedUpdateHistory?.fork()
         copy.historyReplayRevision = historyReplayRevision
         copy.hardDeleteHistoryByKey = hardDeleteHistoryByKey
         for (source in indexes) {
@@ -128,35 +129,67 @@ internal class DataStore<DM : IsRootDataModel>(
     }
 
     internal fun addToUpdateHistory(version: HLC, keyBytes: ByteArray, isHardDelete: Boolean = false) {
-        if (keepUpdateHistoryIndex) {
-            val revision = version.timestamp
-            val last = updateHistoryEntries.lastOrNull()
-            // Local writes usually advance the revision. Keep their append path
-            // independent of the number of retained history entries.
-            var low = if (last == null || last.version < revision ||
-                last.version == revision && (last.keyBytes compareTo keyBytes) < 0
-            ) updateHistoryEntries.size else 0
-            var high = updateHistoryEntries.size
-            while (low < high) {
-                val middle = low + (high - low) / 2
-                val entry = updateHistoryEntries[middle]
-                if (entry.version > revision ||
-                    entry.version == revision && (entry.keyBytes compareTo keyBytes) >= 0
-                ) high = middle else low = middle + 1
+        if (!keepUpdateHistoryIndex) return
+        val revision = version.timestamp
+        val last = updateHistoryEntries.lastOrNull()
+        val entry = if (last == null || last.version < revision ||
+            last.version == revision && (last.keyBytes compareTo keyBytes) < 0
+        ) {
+            UpdateHistoryRecord(revision, keyBytes.copyOf(), isHardDelete).also {
+                updateHistoryEntries = updateHistoryEntries.adding(it)
             }
-            val existing = updateHistoryEntries.getOrNull(low)
-            val sameEntry = existing?.version == revision && existing.keyBytes.contentEquals(keyBytes)
-            if (sameEntry && existing.isHardDelete == isHardDelete) return
-            val entry = UpdateHistoryRecord(revision, keyBytes.copyOf(), isHardDelete)
-            updateHistoryEntries = when {
-                low == updateHistoryEntries.size -> updateHistoryEntries.adding(entry)
-                sameEntry -> updateHistoryEntries.replacingAt(low, entry)
-                else -> updateHistoryEntries.addingAt(low, entry)
+        } else {
+            replaceOrInsertEarlierHistory(revision, keyBytes, isHardDelete) ?: return
+        }
+        if (isHardDelete) {
+            val key = Bytes(entry.keyBytes)
+            hardDeleteHistoryByKey = hardDeleteHistoryByKey.putting(key, HardDeleteRevision(revision, hardDeleteHistoryByKey[key]))
+        }
+    }
+
+    private fun replaceOrInsertEarlierHistory(revision: ULong, keyBytes: ByteArray, isHardDelete: Boolean): UpdateHistoryRecord? {
+        val appendedIndex = updateHistoryEntries.binarySearch { it.comparePosition(revision, keyBytes) }
+        if (appendedIndex >= 0) {
+            val existing = updateHistoryEntries[appendedIndex]
+            if (existing.isHardDelete == isHardDelete) return null
+            return existing.copy(isHardDelete = isHardDelete).also {
+                updateHistoryEntries = updateHistoryEntries.replacingAt(appendedIndex, it)
             }
-            if (isHardDelete) {
-                val key = Bytes(keyBytes)
-                hardDeleteHistoryByKey = hardDeleteHistoryByKey.putting(key, HardDeleteRevision(revision, hardDeleteHistoryByKey[key]))
-            }
+        }
+
+        val backdated = backdatedUpdateHistory
+            ?: PersistentRecordList<UpdateHistoryRecord>().also { backdatedUpdateHistory = it }
+        val index = backdated.binarySearch { it.comparePosition(revision, keyBytes) }
+        if (index < 0) {
+            return UpdateHistoryRecord(revision, keyBytes.copyOf(), isHardDelete).also { backdated.add(-index - 1, it) }
+        }
+        val existing = backdated[index]
+        if (existing.isHardDelete == isHardDelete) return null
+        return existing.copy(isHardDelete = isHardDelete).also { backdated[index] = it }
+    }
+
+    internal fun scanUpdateHistory(fromVersion: ULong, toVersion: ULong, afterKey: ByteArray?): Sequence<UpdateHistoryRecord> {
+        val appended = updateHistoryEntries.asReversed().scanUpdateHistory(fromVersion, toVersion, afterKey)
+        val backdated = backdatedUpdateHistory ?: return appended
+        if (backdated.last().version < fromVersion) return appended
+        val backdatedSnapshot = backdated.fork().asReversed()
+        return mergeUpdateHistory(
+            appended,
+            backdatedSnapshot.scanUpdateHistory(fromVersion, toVersion, afterKey),
+        ) { left, right ->
+            if (left.version == right.version) left.keyBytes <= right.keyBytes else left.version > right.version
+        }
+    }
+
+    internal fun updateHistoryAtOrBefore(toVersion: ULong): Sequence<UpdateHistoryRecord> {
+        val appended = updateHistoryEntries.asReversed()
+        val appendStart = if (toVersion == ULong.MAX_VALUE) 0 else appended.firstHistoryIndexAtOrBefore(toVersion)
+        val descending = Sequence { appended.listIterator(appendStart) }
+        val backdated = backdatedUpdateHistory?.fork() ?: return descending
+        val treeStart = if (toVersion == ULong.MAX_VALUE) backdated.lastIndex
+            else backdated.lastIndex - backdated.asReversed().firstHistoryIndexAtOrBefore(toVersion)
+        return mergeUpdateHistory(descending, Sequence { backdated.iterateFrom(treeStart, reverse = true) }) { left, right ->
+            left.comparePosition(right.version, right.keyBytes) >= 0
         }
     }
 

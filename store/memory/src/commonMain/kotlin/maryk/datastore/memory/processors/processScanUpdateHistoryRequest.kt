@@ -14,7 +14,6 @@ import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.memory.IsStoreFetcher
 import maryk.datastore.memory.records.DataRecord
-import maryk.datastore.memory.records.scanUpdateHistory
 import maryk.datastore.shared.UpdateHistoryPaging
 import maryk.datastore.shared.StoreAction
 
@@ -37,7 +36,7 @@ internal fun <DM : IsRootDataModel> processScanUpdateHistoryRequest(
     val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
 
-    val orderedHistory = dataStore.updateHistory.scanUpdateHistory(
+    val orderedHistory = dataStore.scanUpdateHistory(
         scanRequest.fromVersion,
         minOf(paging.toVersion ?: ULong.MAX_VALUE, paging.continuation?.version ?: ULong.MAX_VALUE),
         paging.continuation?.key?.bytes,

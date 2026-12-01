@@ -23,6 +23,7 @@ private fun archiveModelsByName(dataModelsById: Map<UInt, IsRootDataModel>): Map
 /**
  * Bounded binary state archive with chained SHA-256 checksums and a required completion frame.
  * [writeBytes] appends to private output. [publish] must durably finish and atomically publish it.
+ * [beforeChunk] and [beforeComplete] run before writing their corresponding frames.
  * Supply encryption/compression through the transport when needed. Checksums do not authenticate
  * an archive against deliberate replacement. A failed writer is single-use; discard its output.
  */
@@ -30,7 +31,15 @@ class StateBackupArchiveWriter(
     dataModelsById: Map<UInt, IsRootDataModel>,
     private val writeBytes: suspend (ByteArray) -> Unit,
     private val publish: suspend () -> Unit,
+    private val beforeChunk: suspend (String) -> Unit,
+    private val beforeComplete: suspend () -> Unit,
 ) : DataStoreStateBackupWriter {
+    constructor(
+        dataModelsById: Map<UInt, IsRootDataModel>,
+        writeBytes: suspend (ByteArray) -> Unit,
+        publish: suspend () -> Unit,
+    ) : this(dataModelsById, writeBytes, publish, {}, {})
+
     private val models = archiveModelsByName(dataModelsById)
     private val codec = StateBackupCodec(models)
     private var started = false
@@ -88,6 +97,7 @@ class StateBackupArchiveWriter(
     private suspend fun writeChunk(chunk: DataStoreStateBackupChunk, encoded: List<ByteArray>?) {
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
+            beforeChunk(chunk.modelName)
             order.startChunk(chunk.modelName)
             if (chunk.records.size > 1000) throw RequestException("Invalid state archive chunk")
             val fields = mutableListOf<ByteArray>()
@@ -121,6 +131,7 @@ class StateBackupArchiveWriter(
     override suspend fun complete() {
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
+            beforeComplete()
             frame(CompleteFrame, byteArrayOf())
             currentCoroutineContext().ensureActive()
             publish()

@@ -390,6 +390,33 @@ class RemoteStateBackupTest {
     }
 
     @Test
+    fun permissionRevokedAfterTheLastChunkPreventsArchiveCompletion() = runBoundedIntegrationTest<Unit> {
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
+        val permissionRevoked = CompletableDeferred<Unit>()
+        val config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer {
+            it.operation != RemoteStoreOperation.StateBackup || !permissionRevoked.isCompleted
+        })
+        val served = object : IsDataStore by source, StateBackupDataStore by source {
+            override suspend fun writeStateBackup(writer: DataStoreStateBackupWriter, options: DataStoreStateBackupOptions): DataStoreStateBackupManifest =
+                source.writeStateBackup(object : DataStoreStateBackupWriter by writer {
+                    override suspend fun complete() {
+                        permissionRevoked.complete(Unit)
+                        writer.complete()
+                    }
+                }, options)
+        }
+        try {
+            source.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "last visible record" }))
+            withRemote(served, config) { remote, _, _ ->
+                val fixture = SerializedStateBackup(remote)
+                assertFails { remote.backupState(fixture) }
+                assertTrue(permissionRevoked.isCompleted)
+                assertFalse(fixture.completed)
+            }
+        } finally { source.close() }
+    }
+
+    @Test
     fun validatesCompletionAndPermissionsBeforeAnyRemoteStateMutation() = runBoundedIntegrationTest<Unit> {
         val models = mapOf(1u to SimpleMarykModel)
         val source = InMemoryDataStore.open(dataModelsById = models)

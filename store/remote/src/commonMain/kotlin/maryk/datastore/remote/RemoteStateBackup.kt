@@ -154,22 +154,19 @@ internal suspend fun ByteWriteChannel.writeStateBackupStream(
         if (names.isEmpty()) authorize(null) else names.forEach { authorize(it) }
     }
     val stream = produce<ByteArray>(capacity = 0) {
-        val archive = StateBackupArchiveWriter(store.dataModelsById, { bytes ->
-            // Transport chunks stay small and do not depend on the archive's internal frame layout.
-            for (offset in bytes.indices step MAX_STATE_STREAM_FRAME_BYTES) {
-                send(bytes.copyOfRange(offset, minOf(bytes.size, offset + MAX_STATE_STREAM_FRAME_BYTES)))
-            }
-        }, {})
-        store.backupState(object : DataStoreStateBackupWriter by archive {
-            override suspend fun write(chunk: DataStoreStateBackupChunk) {
-                authorize(chunk.modelName)
-                archive.write(chunk)
-            }
-            override suspend fun complete() {
-                authorizeAll()
-                archive.complete()
-            }
-        }, options)
+        val archive = StateBackupArchiveWriter(
+            store.dataModelsById,
+            writeBytes = { bytes ->
+                // Transport chunks stay small and do not depend on the archive's internal frame layout.
+                for (offset in bytes.indices step MAX_STATE_STREAM_FRAME_BYTES) {
+                    send(bytes.copyOfRange(offset, minOf(bytes.size, offset + MAX_STATE_STREAM_FRAME_BYTES)))
+                }
+            },
+            publish = {},
+            beforeChunk = authorize,
+            beforeComplete = ::authorizeAll,
+        )
+        store.backupState(archive, options)
     }
     try {
         while (true) {

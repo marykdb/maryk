@@ -8,6 +8,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import maryk.core.clock.HLC
 import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
@@ -16,6 +17,7 @@ import maryk.core.models.migration.MigrationException
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.set
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
@@ -23,11 +25,14 @@ import maryk.core.query.requests.add
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scanUpdates
+import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
+import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.rocksdb.RocksDBDataStore
@@ -81,8 +86,32 @@ private suspend fun client(port: String, control: File) {
         val initial = remote.execute(scan).updates
         assertScanOpening(initial, revisions)
         val requestedOrder = listOf(secondKey, firstKey, secondKey)
-        val byKey = remote.execute(model.getUpdates(*requestedOrder.toTypedArray())).updates
+        val byKey = remote.execute(model.getUpdates(*requestedOrder.toTypedArray(), maxVersions = 10u)).updates
         assertEquals(requestedOrder, assertIs<OrderedKeysUpdate<Original>>(byKey.first()).keys)
+        val pointEvents = byKey.drop(1)
+        val changes = pointEvents.filterIsInstance<ChangeUpdate<Original>>()
+        assertEquals(listOf(revisions.allocated, revisions.updated), changes.map { it.version })
+        assertTrue(changes.all { it.key == firstKey && it.index == 1 })
+        val additions = pointEvents.filterIsInstance<AdditionUpdate<Original>>()
+        assertEquals(1, additions.count { it.key == firstKey && it.firstVersion == revisions.added })
+        for (requestedKey in requestedOrder.distinct()) {
+            var image = emptyList<ValuesWithMetaData<Original>>()
+            val perKey = pointEvents.mapNotNull { event ->
+                when {
+                    event is AdditionUpdate<Original> && event.key == requestedKey -> event.copy(insertionIndex = 0)
+                    event is ChangeUpdate<Original> && event.key == requestedKey -> event.copy(index = 0)
+                    else -> null
+                }
+            }.distinct()
+            for (normalized in perKey) image = processUpdateResponse(normalized, image)
+
+            val row = image.single()
+            assertEquals(requestedKey, row.key)
+            assertEquals(if (requestedKey == firstKey) "d" else "b", row.values { rank })
+            assertEquals(if (requestedKey == firstKey) mapOf(1u to "retained") else emptyMap(), row.values { entries })
+            assertEquals(if (requestedKey == firstKey) revisions.updated else revisions.added, row.lastVersion)
+        }
+        println("Mixed-version point replay validated for ${pointEvents.size} events")
         verify(remote, model, revisions, newIndex = false)
         coroutineScope {
             val events = Channel<IsUpdateResponse<Original>>(Channel.UNLIMITED)
@@ -130,10 +159,15 @@ private object UniqueSetRecord : RootDataModel<UniqueSetRecord>() {
     val details by embed(1u, dataModel = { UniqueSetDetails })
 }
 
+private object FutureClockRecord : RootDataModel<FutureClockRecord>() {
+    val label by string(1u)
+}
+
 private suspend fun storage(engine: String, phase: String, work: File) {
     val uniqueSetCase = phase.startsWith("unique-set-")
     suspend fun open(model: IsRootDataModel, pending: (suspend () -> Unit)? = null): IsDataStore {
-        val models = mapOf(1u to model)
+        val models = if (engine == "foundationdb" && phase == "seed")
+            mapOf(1u to model, 2u to FutureClockRecord) else mapOf(1u to model)
         val versionOnly = phase == "unique-set-check"
         return when (engine) {
             "rocksdb" -> RocksDBDataStore.open(
@@ -155,6 +189,7 @@ private suspend fun storage(engine: String, phase: String, work: File) {
 
     val manifest = File(work, "$engine-revisions")
     val allocation = File(work, "$engine-allocation")
+    val clock = File(work, "$engine-legacy-clock")
     when (phase) {
         "unique-set-seed" -> {
             val model = UniqueSetRecord
@@ -190,6 +225,15 @@ private suspend fun storage(engine: String, phase: String, work: File) {
             val store = open(Original)
             try {
                 manifest.writeText(seed(store).encode())
+                if (engine == "foundationdb") {
+                    val future = HLC(HLC().toPhysicalUnixTime() + 120_000uL, 3u).timestamp
+                    val key = FutureClockRecord.key(ByteArray(16) { 0x55 })
+                    store.processUpdate(UpdateResponse(FutureClockRecord, AdditionUpdate(
+                        key, future, future, 0, false, FutureClockRecord.create { label with "legacy-clock" },
+                    )))
+                    assertEquals(future, store.execute(FutureClockRecord.get(key)).values.single().lastVersion)
+                    clock.writeText(future.toString())
+                }
             } finally {
                 store.close()
             }
@@ -210,6 +254,11 @@ private suspend fun storage(engine: String, phase: String, work: File) {
                 val revisions = Revisions.decode(manifest.readText())
                 verify(store, Upgraded, revisions, newIndex = true)
                 val next = allocateAfterUpgrade(store)
+                if (engine == "foundationdb") {
+                    val historic = clock.readText().trim().toULong()
+                    assertTrue(next > historic, "First post-upgrade write $next did not exceed legacy clock $historic")
+                    println("First post-upgrade revision $next exceeded legacy omitted-model HLC $historic")
+                }
                 verify(store, Upgraded, revisions, newIndex = true, nextAllocation = next)
                 allocation.writeText(next.toString())
             } finally {

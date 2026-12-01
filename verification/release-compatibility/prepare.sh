@@ -46,7 +46,7 @@ PY
         cp "$probe/ReleaseRecords.kt" "$probe/BrowserProbe.kt" "$browser_sources/"
         (
             cd "$checkout"
-            ./gradlew --quiet --console=plain --max-workers=4 :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
+            ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
         )
         return
     fi
@@ -59,7 +59,7 @@ PY
     fi
     (
         cd "$checkout"
-        ./gradlew --quiet --console=plain --max-workers=4 :store:remote:releaseCompatibilityClasspath
+        ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict :store:remote:releaseCompatibilityClasspath
     )
 }
 

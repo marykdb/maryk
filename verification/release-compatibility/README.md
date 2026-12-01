@@ -22,3 +22,9 @@ The Remote probes check sorted unary and streaming openings, a duplicate-key ord
 The RocksDB and FoundationDB probes also check that version-only opening reports a required migration for a released store with a unique floating-point set, even when the application schema version is unchanged. The FoundationDB probe migrates the clock of the released store during opening and checks that data remains readable after reopening.
 
 The runners keep data and diagnostic files under the supplied temporary directory. The interruption case uses Unix process signals. It covers a single schema upgrade and interruption point.
+
+The main Build workflow runs both compatibility runners and the FoundationDB
+physical recovery drill before its result can be used as release provenance.
+The JVM runner reconstructs duplicate-key Remote point responses in both
+directions and checks that the first FoundationDB write advances beyond the
+legacy clock of a model omitted during upgrade.

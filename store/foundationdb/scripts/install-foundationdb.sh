@@ -12,6 +12,7 @@ set -euo pipefail
 #       - macOS: download .pkg from GitHub Releases and extract.
 #       - Linux: download .deb packages from GitHub Releases and extract.
 #       - Windows: reject bundling until release artifacts and checksums are pinned.
+# - FDB_INSTALL_RECOVERY_TOOLS=1 adds the Linux backup and restore programs.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -225,6 +226,15 @@ install_linux_from_deb() {
 
   extract_deb "$tmp/$clients_pkg"
   extract_deb "$tmp/$server_pkg"
+
+  if [[ "${FDB_INSTALL_RECOVERY_TOOLS:-0}" == "1" ]]; then
+    local backup="$tmp/root/usr/bin/fdbbackup"
+    local agent="$tmp/root/usr/lib/foundationdb/backup_agent/backup_agent"
+    [[ -x "$backup" && -x "$agent" && -x "$tmp/root/usr/bin/fdbrestore" ]] ||
+      err "Recovery programs are missing from the verified FoundationDB client package"
+    cp -f "$backup" "$agent" "$BIN_DIR/"
+    ln -sfn fdbbackup "$BIN_DIR/fdbrestore"
+  fi
 
   local server_found=0
   for candidate in \

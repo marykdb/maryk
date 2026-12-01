@@ -27,23 +27,23 @@ internal fun <DM : IsRootDataModel, T : Any> resolveIndexRecord(
     toVersion: HLC?,
     includeSoftDeleted: Boolean
 ): DataRecord<DM>? {
-    when (toVersion) {
-        null -> item.record?.let { return dataStore.getByKey(it.key) ?: it }
-        else -> item.recordAtVersion(toVersion)?.let { return it }
+    val owner = if (toVersion == null) item.owner else item.ownerAtVersion(toVersion)
+    if (owner != null) {
+        dataStore.getByKeyAtVersion(owner.key, toVersion)?.takeIf { it.indexOwner === owner }?.let { return it }
     }
 
     if (!includeSoftDeleted) return null
 
     val historicalItem = item as? HistoricalIndexValue<DM, T> ?: return null
     val deletedCandidate = when (toVersion) {
-        null -> historicalItem.records.lastOrNull { it.record != null }?.record
+        null -> historicalItem.records.lastOrNull { it.owner != null }?.owner
         else -> {
             val history = historicalItem.historyByVersion
             val lastIndex = history.lastVersionIndex(toVersion) { it.version }
-            (lastIndex downTo 0).firstNotNullOfOrNull { history[it].record }
+            (lastIndex downTo 0).firstNotNullOfOrNull { history[it].owner }
         }
     } ?: return null
 
-    val canonicalRecord = dataStore.getByKey(deletedCandidate.key) ?: return null
-    return canonicalRecord.takeIf { it.isDeleted(toVersion) }
+    val canonicalRecord = dataStore.getByKeyAtVersion(deletedCandidate.key, toVersion)
+    return canonicalRecord?.takeIf { it.indexOwner === deletedCandidate && it.isDeleted(toVersion) }
 }

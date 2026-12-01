@@ -22,7 +22,9 @@ import maryk.core.query.responses.DataFetchType
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
+import maryk.datastore.memory.records.PersistentRecordList
 import maryk.datastore.memory.records.index.AbstractIndexValues
+import maryk.datastore.memory.records.index.IsIndexItem
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.accepts
 import maryk.datastore.shared.canSeekOrderedSingleton
@@ -33,7 +35,6 @@ import maryk.datastore.shared.ScanType.IndexScan
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
-import kotlin.math.min
 
 internal fun <DM : IsRootDataModel> scanIndex(
     dataStore: DataStore<DM>,
@@ -90,7 +91,9 @@ internal fun <DM : IsRootDataModel> scanIndex(
         }
         val sortKey = candidate?.let { canonicalIndexEntry(it) }
         val position = sortKey?.let { sort -> index.indexValues.binarySearch { it.value compareTo sort } } ?: -1
-        if (position < 0) emptyList() else index.indexValues.subList(position, position + 1)
+        PersistentRecordList<IsIndexItem<DM, ByteArray>>().apply {
+            index.indexValues.getOrNull(position)?.let { add(it) }
+        }
     } else index.indexValues
 
     val frozenStart = scanRequest.frozenIndexStart
@@ -133,8 +136,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                     }
                 }
 
-                for (i in startIndex until indexValues.size) {
-                    val indexRecord = indexValues[i]
+                for (indexRecord in indexValues.iterateFrom(startIndex)) {
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
                     val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
@@ -205,8 +207,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                     }
                 } ?: indexValues.lastIndex
 
-                for (i in min(startIndex, indexValues.lastIndex) downTo 0) {
-                    val indexRecord = indexValues[i]
+                for (indexRecord in indexValues.iterateFrom(startIndex, reverse = true)) {
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
 
@@ -286,8 +287,7 @@ private fun <DM : IsRootDataModel> hasMatchingPrefixValue(
         if (valueIndex < 0) valueIndex * -1 - 1 else valueIndex
     }
 
-    for (i in startIndex until index.indexValues.size) {
-        val indexValue = index.indexValues[i]
+    for (indexValue in index.indexValues.iterateFrom(startIndex)) {
         if (!indexValue.value.matchesRangePart(0, prefix, length = prefix.size)) {
             return false
         }

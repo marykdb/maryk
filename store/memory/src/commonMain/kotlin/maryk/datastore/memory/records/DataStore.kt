@@ -4,11 +4,6 @@ import kotlinx.collections.immutable.PersistentList
 import kotlinx.collections.immutable.mutate
 import kotlinx.collections.immutable.persistentHashMapOf
 import kotlinx.collections.immutable.persistentListOf
-import maryk.datastore.memory.records.index.AbstractIndexValues
-import maryk.datastore.memory.records.index.HistoricalIndexValue
-import maryk.datastore.memory.records.index.IndexValue
-import maryk.datastore.memory.records.index.RecordAtVersion
-import maryk.datastore.memory.records.index.OwnedIndexRelease
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IsComparableDefinition
@@ -90,25 +85,21 @@ internal class DataStore<DM : IsRootDataModel>(
     private val indexes: MutableList<IndexValues<DM>> = mutableListOf()
     private val uniqueIndices: MutableList<UniqueIndexValues<DM, Comparable<Any>>> = mutableListOf()
 
-    /** Only targeted records are deep-copied. Untouched records and immutable history remain shared. */
+    private var chargeStaging: ((Int) -> Unit)? = null
+
+    /** Only targeted records are deep-copied. Index owners and unchanged entries are shared. */
     fun copyForAtomic(targetKeys: Set<Bytes>, budget: (Int) -> Unit): DataStore<DM> {
-        val copy = DataStore<DM>(keepAllVersions, keepUpdateHistoryIndex, dataModel)
-        val originals = targetKeys.mapNotNull { key -> getByKey(key)?.let { key to it } }.toMap()
-        val copies = mutableMapOf<Bytes, DataRecord<DM>>()
-        fun record(original: DataRecord<DM>): DataRecord<DM> {
-            if (originals[original.key] !== original) return original
-            return copies.getOrPut(original.key) {
-                budget(1 + original.values.size)
-                original.copy(values = original.values.map { node ->
-                    if (node is DataRecordHistoricValues<*>) node.copyForChange() else node
-                })
-            }
-        }
+        val copy = DataStore(keepAllVersions, keepUpdateHistoryIndex, dataModel)
+        copy.chargeStaging = budget
         copy.recordEntries = recordEntries.fork()
-        for (original in originals.values) {
-            val index = records.binarySearch { it.key compareTo original.key }
-            check(index >= 0)
-            copy.records[index] = record(original)
+        for (key in targetKeys) {
+            val index = records.binarySearch { it.key compareTo key }
+            if (index < 0) continue
+            val original = records[index]
+            budget(1 + original.values.size)
+            copy.records[index] = original.copy(values = original.values.map { node ->
+                if (node is DataRecordHistoricValues<*>) node.copyForChange() else node
+            })
         }
         copy.archivedByKey = archivedByKey
         copy.archivedKeys = archivedKeys.fork()
@@ -117,52 +108,23 @@ internal class DataStore<DM : IsRootDataModel>(
         copy.updateHistoryEntries = updateHistoryEntries
         copy.historyReplayRevision = historyReplayRevision
         copy.hardDeleteHistoryByKey = hardDeleteHistoryByKey
-        fun <T : Any> index(from: AbstractIndexValues<DM, T>, to: AbstractIndexValues<DM, T>) {
-            budget(from.indexValues.size)
-            for (item in from.indexValues) {
-                val copied = if (item is HistoricalIndexValue<DM, T>) {
-                    val history = if (item.records.any { entry ->
-                        entry.record?.let { originals[it.key] === it } == true
-                    }) {
-                        budget(item.records.size)
-                        item.records.map { entry ->
-                            val mapped = entry.record?.let(::record)
-                            val releasedOwner = entry.releasedOwner
-                            when {
-                                mapped === entry.record -> entry
-                                releasedOwner != null -> OwnedIndexRelease(mapped, entry.version, releasedOwner)
-                                else -> RecordAtVersion(mapped, entry.version)
-                            }
-                        }.toMutableList()
-                    } else AtomicHistoryList(item.records, budget)
-                    HistoricalIndexValue(item.value, history, item.orderedByVersion)
-                } else {
-                    val mapped = item.record?.let(::record)
-                    if (mapped === item.record) item else IndexValue(item.value, mapped, item.version)
-                }
-                to.indexValues.add(copied)
-            }
+        for (source in indexes) {
+            val staged = IndexValues<DM>(source.indexReference)
+            staged.stageFrom(source, budget)
+            copy.indexes.add(staged)
         }
-        indexes.forEach { from ->
-            IndexValues<DM>(from.indexReference).also { index(from, it); copy.indexes.add(it) }
-        }
-        uniqueIndices.forEach { from ->
-            UniqueIndexValues<DM, Comparable<Any>>(from.indexReference, from.numberType).also { index(from, it); copy.uniqueIndices.add(it) }
+        for (source in uniqueIndices) {
+            val staged = UniqueIndexValues<DM, Comparable<Any>>(source.indexReference, source.numberType)
+            staged.stageFrom(source, budget)
+            copy.uniqueIndices.add(staged)
         }
         return copy
     }
 
     fun finishAtomicCopy() {
-        fun <T : Any> finish(index: AbstractIndexValues<DM, T>) {
-            index.indexValues.forEachIndexed { i, item ->
-                if (item is HistoricalIndexValue<DM, T>) {
-                    val records = item.records as? AtomicHistoryList ?: return@forEachIndexed
-                    index.indexValues[i] = HistoricalIndexValue(item.value, records.committed(), item.orderedByVersion)
-                }
-            }
-        }
-        indexes.forEach(::finish)
-        uniqueIndices.forEach(::finish)
+        chargeStaging = null
+        indexes.forEach { it.chargeStaging = null }
+        uniqueIndices.forEach { it.chargeStaging = null }
     }
 
     internal fun addToUpdateHistory(version: HLC, keyBytes: ByteArray, isHardDelete: Boolean = false) {
@@ -278,7 +240,7 @@ internal class DataStore<DM : IsRootDataModel>(
     ) {
         getOrCreateUniqueIndex(dataRecordValue.reference, definition)[dataRecordValue.value]?.let {
             // if not deleted and not the given record it already exists.
-            if (it != dataRecord) {
+            if (it !== dataRecord.indexOwner) {
                 throw UniqueException(dataRecordValue.reference, it.key)
             }
         }
@@ -289,6 +251,7 @@ internal class DataStore<DM : IsRootDataModel>(
         val i = indexes.binarySearch { it.indexReference compareTo indexReference }
         return if (i < 0) {
             IndexValues<DM>(indexReference).also {
+                it.chargeStaging = chargeStaging
                 indexes.add(
                     i * -1 - 1,
                     it
@@ -310,6 +273,7 @@ internal class DataStore<DM : IsRootDataModel>(
             val valueDefinition = definition ?: dataModel?.getPropertyReferenceByStorageBytes(indexReference.size, { indexReference[offset++] })
                 ?.comparablePropertyDefinition
             UniqueIndexValues<DM, Comparable<Any>>(indexReference, (valueDefinition as? NumberDefinition<*>)?.type?.type).also {
+                it.chargeStaging = chargeStaging
                 uniqueIndices.add(
                     i * -1 - 1,
                     it

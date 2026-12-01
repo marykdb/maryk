@@ -3,6 +3,7 @@ package maryk.datastore.memory.records
 import maryk.core.clock.HLC
 import maryk.core.models.key
 import maryk.core.properties.types.Bytes
+import maryk.datastore.memory.processors.resolveRecordForValue
 import maryk.datastore.memory.records.index.UniqueIndexValues
 import maryk.datastore.shared.MAX_ATOMIC_STAGED_NODES
 import maryk.datastore.shared.rejectAtomicLimit
@@ -12,6 +13,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class AtomicStagingTest {
     private val reference = SimpleMarykModel.value.ref().toStorageByteArray()
@@ -43,13 +45,43 @@ class AtomicStagingTest {
         val changed = staged.getByKey(target.key.bytes)!!
         assertNotSame(target, changed)
         assertSame(unrelated, staged.getByKey(unrelated.key.bytes))
-        assertSame(changed, index(staged)["target"])
+        assertSame(changed, index(staged).resolveRecordForValue("target", null, false, staged))
         @Suppress("UNCHECKED_CAST")
         val history = changed.values.single() as DataRecordHistoricValues<String>
         history.add(DataRecordValue(reference, "haha-changed", HLC(3uL)))
         history.commit()
         assertEquals(2, (target.values.single() as DataRecordHistoricValues<*>).history.size)
         assertEquals(3, history.history.size)
+    }
+
+    @Test
+    fun stagingChargesForChangedPostingsWithoutCopyingAnEntireIndex() {
+        val store = DataStore<SimpleMarykModel>(true, false)
+        val target = record("haha-target")
+        store.records += target
+        val original = index(store)
+        repeat(2048) { original.addToIndex(target, "regular-$it", HLC(1uL)) }
+        var changedNodes = 0
+        val staged = store.copyForAtomic(setOf(target.key)) { changedNodes += it }
+        val next = index(staged)
+        val stagedRecord = checkNotNull(staged.getByKey(target.key))
+        assertTrue(next.removeFromIndex(stagedRecord, "regular-512", HLC(2uL), true))
+        assertNull(next["regular-512"])
+        assertSame(target.indexOwner, original["regular-512"])
+        assertSame(stagedRecord, next.resolveRecordForValue("regular-1536", null, false, staged))
+        assertEquals(3, changedNodes)
+    }
+
+    @Test
+    fun restoringACreationVersionKeepsTheSameIndexOwner() {
+        val store = DataStore<SimpleMarykModel>(false, false)
+        val target = record("haha-target").also { it.firstVersion = HLC(5uL) }
+        store.records += target
+        val index = index(store)
+        assertTrue(index.addToIndex(target, "restored", HLC(5uL)))
+        target.firstVersion = HLC(1uL)
+        assertSame(target, index.resolveRecordForValue("restored", null, false, store))
+        assertTrue(index.removeFromIndex(target, "restored", HLC(6uL), false))
     }
 
     @Test
@@ -85,12 +117,12 @@ class AtomicStagingTest {
         val changed = staged.getByKey(target.key.bytes)!!
         stagedIndex.addToIndex(changed, "free", HLC(3uL))
         assertNull(index["free"])
-        assertSame(old, index["free", HLC(1uL)])
+        assertSame(old, index.resolveRecordForValue("free", HLC(1uL), false, store))
         staged.finishAtomicCopy()
         finished = true
         stagedIndex.removeFromIndex(changed, "free", HLC(4uL), true)
         assertNull(stagedIndex["free"])
-        assertSame(changed, stagedIndex["free", HLC(3uL)])
+        assertSame(changed, stagedIndex.resolveRecordForValue("free", HLC(3uL), false, staged))
         assertNull(index["free"])
     }
 }

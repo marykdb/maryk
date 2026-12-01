@@ -38,6 +38,7 @@ import maryk.datastore.memory.processors.changers.getValue
 import maryk.datastore.memory.processors.changers.getValueAtIndex
 import maryk.datastore.memory.processors.objectSoftDeleteQualifier
 import maryk.datastore.memory.processors.recordToValueWithMeta
+import maryk.datastore.memory.records.index.IndexOwner
 import maryk.datastore.shared.helpers.readFuzzyValue
 import maryk.datastore.shared.helpers.readStoredSimpleTypeValue
 import maryk.datastore.shared.hasActiveStoredType
@@ -62,6 +63,7 @@ internal data class DataRecord<DM : IsRootDataModel>(
     var restoredAllocationHistory: HistoryBackupAllocations = emptyMap(),
     var replayWatermarks: List<ULong> = emptyList(),
     val dataModel: DM? = null,
+    val indexOwner: IndexOwner<DM> = IndexOwner(key),
 ) : IsValuesGetter {
     /** The committed cells can be newer than the record header after replay. */
     fun currentVersion(): HLC {

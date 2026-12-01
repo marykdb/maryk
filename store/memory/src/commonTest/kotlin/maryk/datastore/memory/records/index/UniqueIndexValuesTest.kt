@@ -43,33 +43,33 @@ class UniqueIndexValuesTest {
     @Test
     fun addToIndex() {
         uniqueIndex.addToIndex(dataRecord, "test", timestamp1)
-        expect(dataRecord) { uniqueIndex["test"] }
+        expect(dataRecord.indexOwner) { uniqueIndex["test"] }
     }
 
     @Test
     fun removeIndexAndAdd() {
         val value = "test2"
         uniqueIndex.addToIndex(dataRecord, value, timestamp1)
-        expect(dataRecord) { uniqueIndex[value] }
+        expect(dataRecord.indexOwner) { uniqueIndex[value] }
         uniqueIndex.removeFromIndex(dataRecord, value, timestamp2, false)
         expect(null) { uniqueIndex[value] }
         expect(0) { uniqueIndex.indexValues.size }
         uniqueIndex.addToIndex(dataRecord2, value, timestamp3)
-        expect(dataRecord2) { uniqueIndex[value] }
+        expect(dataRecord2.indexOwner) { uniqueIndex[value] }
     }
 
     @Test
     fun removeIndexAndAddHistorical() {
         val value = "test3"
         uniqueIndex.addToIndex(dataRecord, value, timestamp1)
-        expect(dataRecord) { uniqueIndex[value] }
+        expect(dataRecord.indexOwner) { uniqueIndex[value] }
         uniqueIndex.removeFromIndex(dataRecord, value, timestamp2, true)
         expect(null) { uniqueIndex[value] }
         uniqueIndex.addToIndex(dataRecord2, value, timestamp3)
-        expect(dataRecord2) { uniqueIndex[value] }
+        expect(dataRecord2.indexOwner) { uniqueIndex[value] }
 
-        expect(dataRecord) { uniqueIndex[value, timestamp1] }
+        expect(dataRecord.indexOwner) { uniqueIndex[value, timestamp1] }
         expect(null) { uniqueIndex[value, timestamp2] }
-        expect(dataRecord2) { uniqueIndex[value, timestamp3] }
+        expect(dataRecord2.indexOwner) { uniqueIndex[value, timestamp3] }
     }
 }

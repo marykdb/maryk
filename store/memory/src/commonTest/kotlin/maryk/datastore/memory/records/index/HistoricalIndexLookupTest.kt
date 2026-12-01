@@ -2,6 +2,7 @@ package maryk.datastore.memory.records.index
 
 import maryk.core.clock.HLC
 import maryk.core.properties.types.Key
+import maryk.datastore.memory.processors.resolveRecordForValue
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
 import maryk.test.models.SimpleMarykModel
@@ -28,8 +29,8 @@ class HistoricalIndexLookupTest {
             val ordered = HistoricalIndexValue("shared", item.records.toMutableList()).historyByVersion
             repeat(20) {
                 val at = HLC(random.nextInt(0, 140).toULong())
-                val expected = ordered.lastOrNull { it.version <= at }?.record
-                assertSame(expected, item.recordAtVersion(at), "iteration=$iteration at=$at")
+                val expected = ordered.lastOrNull { it.version <= at }?.owner
+                assertSame(expected, item.ownerAtVersion(at), "iteration=$iteration at=$at")
             }
         }
     }
@@ -45,13 +46,15 @@ class HistoricalIndexLookupTest {
         assertTrue(index.addToIndex(second, "shared", HLC(3uL)))
         val item = index.indexValues.single() as HistoricalIndexValue<SimpleMarykModel, String>
         val published = item.historyByVersion.single { it.version == HLC(4uL) }
-        assertSame(second, published.record)
+        assertSame(second.indexOwner, published.owner)
 
         assertTrue(index.removeFromIndex(second, "shared", HLC(7uL), true))
         assertTrue(index.addToIndex(third, "shared", HLC(3uL)))
-        assertSame(third, index["shared", HLC(5uL)])
-        assertSame(third, item.historyByVersion.single { it.version == HLC(4uL) }.record)
-        assertSame(second, published.record)
+        assertSame(third.indexOwner, index["shared", HLC(5uL)])
+        val updated = index.indexValues.single() as HistoricalIndexValue<SimpleMarykModel, String>
+        assertSame(third.indexOwner, updated.historyByVersion.single { it.version == HLC(4uL) }.owner)
+        assertSame(second.indexOwner, item.historyByVersion.single { it.version == HLC(4uL) }.owner)
+        assertSame(second.indexOwner, published.owner)
     }
 
     @Test
@@ -70,17 +73,17 @@ class HistoricalIndexLookupTest {
         history.removeFromIndex(second, "shared", HLC(6uL), keepAllVersions = true)
         val item = history.indexValues.single() as HistoricalIndexValue<SimpleMarykModel, String>
         assertEquals(listOf(1uL, 3uL, 4uL, 6uL), item.historyByVersion.map { it.version.timestamp })
-        assertSame(first, history["shared", HLC(2uL)])
-        assertSame(second, history["shared", HLC(3uL)])
-        assertSame(second, history["shared", HLC(5uL)])
+        assertSame(first.indexOwner, history["shared", HLC(2uL)])
+        assertSame(second.indexOwner, history["shared", HLC(3uL)])
+        assertSame(second.indexOwner, history["shared", HLC(5uL)])
         assertNull(history["shared", HLC(6uL)])
 
         val staged = store.copyForAtomic(setOf(second.key)) {}
         val stagedRecord = staged.getByKey(second.key)!!
-        assertSame(stagedRecord, index(staged)["shared", HLC(3uL)])
+        assertSame(stagedRecord, index(staged).resolveRecordForValue("shared", HLC(3uL), false, staged))
         staged.finishAtomicCopy()
-        assertSame(stagedRecord, index(staged)["shared", HLC(3uL)])
-        assertSame(second, history["shared", HLC(3uL)])
+        assertSame(stagedRecord, index(staged).resolveRecordForValue("shared", HLC(3uL), false, staged))
+        assertSame(second.indexOwner, history["shared", HLC(3uL)])
     }
 
     private fun record(key: Int, firstVersion: ULong) = DataRecord<SimpleMarykModel>(
@@ -95,15 +98,15 @@ class HistoricalIndexLookupTest {
         assertTrue(index.addToIndex(newer, "shared", HLC(10uL)))
         assertTrue(index.removeFromIndex(newer, "shared", HLC(20uL), true))
         assertTrue(index.addToIndex(older, "shared", HLC(3uL)))
-        assertSame(older, index["shared"])
+        assertSame(older.indexOwner, index["shared"])
         assertNull(index["shared", HLC(2uL)])
-        assertSame(older, index["shared", HLC(5uL)])
-        assertSame(newer, index["shared", HLC(15uL)])
+        assertSame(older.indexOwner, index["shared", HLC(5uL)])
+        assertSame(newer.indexOwner, index["shared", HLC(15uL)])
         assertNull(index["shared", HLC(25uL)])
         assertTrue(index.removeFromIndex(older, "shared", HLC(6uL), true))
         assertNull(index["shared"])
         assertNull(index["shared", HLC(7uL)])
-        assertSame(newer, index["shared", HLC(15uL)])
+        assertSame(newer.indexOwner, index["shared", HLC(15uL)])
     }
 
     @Test
@@ -114,7 +117,7 @@ class HistoricalIndexLookupTest {
         index.addToIndex(first, "shared", HLC(1uL))
         index.removeFromIndex(first, "shared", HLC(5uL), true)
         index.addToIndex(second, "shared", HLC(5uL))
-        assertSame(second, index["shared", HLC(5uL)])
+        assertSame(second.indexOwner, index["shared", HLC(5uL)])
         index.removeFromIndex(second, "shared", HLC(5uL), true)
         assertNull(index["shared", HLC(5uL)])
     }
@@ -127,11 +130,11 @@ class HistoricalIndexLookupTest {
         index.addToIndex(first, "shared", HLC(1uL))
         index.removeFromIndex(first, "shared", HLC(8uL), true)
         index.addToIndex(replacement, "shared", HLC(3uL))
-        assertSame(replacement, index["shared", HLC(8uL)])
+        assertSame(replacement.indexOwner, index["shared", HLC(8uL)])
     }
 
     @Test
-    fun reorderedHistoryEditsDetachAnUntouchedAtomicList() {
+    fun reorderedHistoryEditsKeepTheOriginalIndexUnchanged() {
         val store = DataStore<SimpleMarykModel>(true, false)
         val first = record(1, 1uL)
         val second = record(2, 3uL)
@@ -147,7 +150,7 @@ class HistoricalIndexLookupTest {
         index.addToIndex(second, "shared", HLC(3uL))
         staged.finishAtomicCopy()
         assertTrue(copiedNodes > 0)
-        assertSame(second, index["shared", HLC(8uL)])
+        assertSame(second.indexOwner, index["shared", HLC(8uL)])
         assertNull(source["shared", HLC(8uL)])
         assertNull(source["shared"])
     }
@@ -161,13 +164,13 @@ class HistoricalIndexLookupTest {
         index.addToIndex(first, "shared", HLC(1uL))
         index.removeFromIndex(first, "shared", HLC(4uL), true)
         index.addToIndex(second, "shared", HLC(3uL))
-        assertSame(second, index["shared", HLC(3uL)])
+        assertSame(second.indexOwner, index["shared", HLC(3uL)])
         assertTrue(index.deleteHardFromIndex(second.copy(), "shared"))
         assertNull(index["shared"])
-        assertSame(first, index["shared", HLC(3uL)])
+        assertSame(first.indexOwner, index["shared", HLC(3uL)])
         assertNull(index["shared", HLC(4uL)])
         index.addToIndex(third, "shared", HLC(2uL))
-        assertSame(third, index["shared", HLC(4uL)])
+        assertSame(third.indexOwner, index["shared", HLC(4uL)])
     }
 
     @Test
@@ -177,7 +180,7 @@ class HistoricalIndexLookupTest {
         index.addToIndex(owner, "shared", HLC(10uL))
         index.removeFromIndex(owner, "shared", HLC(5uL), true)
         assertNull(index["shared", HLC(7uL)])
-        assertSame(owner, index["shared", HLC(12uL)])
+        assertSame(owner.indexOwner, index["shared", HLC(12uL)])
         assertNull(index["shared"])
     }
 
@@ -201,7 +204,7 @@ class HistoricalIndexLookupTest {
                     if (!event.release) expected = event.owner
                     else if (expected === event.owner) expected = null
                 }
-                assertSame(expected, index["shared", HLC(at)], "iteration=$iteration version=$at")
+                assertSame(expected?.indexOwner, index["shared", HLC(at)], "iteration=$iteration version=$at")
             }
         }
     }

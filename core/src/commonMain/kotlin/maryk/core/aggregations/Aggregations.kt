@@ -1,5 +1,6 @@
 package maryk.core.aggregations
 
+import maryk.core.exceptions.RequestException
 import maryk.core.models.SingleValueDataModel
 import maryk.core.properties.definitions.MultiTypeDefinition
 import maryk.core.properties.definitions.StringDefinition
@@ -44,5 +45,16 @@ data class Aggregations internal constructor(
         override fun invoke(values: ObjectValues<Aggregations, Companion>) = Aggregations(
             namedAggregations = values(1u)
         )
+    }
+}
+
+/** Separate branches may reuse an aggregation, but a branch cannot contain itself. */
+internal inline fun <T> Aggregations.visitBranch(ancestors: MutableList<Aggregations>, visit: () -> T): T {
+    if (ancestors.any { it === this }) throw RequestException("Aggregations cannot contain themselves")
+    ancestors.add(this)
+    return try {
+        visit()
+    } finally {
+        ancestors.removeAt(ancestors.lastIndex)
     }
 }

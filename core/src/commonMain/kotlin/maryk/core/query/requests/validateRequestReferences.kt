@@ -4,6 +4,7 @@ import maryk.core.aggregations.Aggregations
 import maryk.core.aggregations.bucket.DateHistogram
 import maryk.core.aggregations.bucket.EnumValues
 import maryk.core.aggregations.bucket.Types
+import maryk.core.aggregations.visitBranch
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
@@ -99,18 +100,19 @@ private fun IsRootDataModel.validateReferencePart(part: AnyPropertyReference) {
     }
 }
 
-private fun Aggregations.validateReferences(model: IsRootDataModel) {
-    for (aggregation in namedAggregations.values) {
-        model.requireOwnReference(aggregation.reference)
-        val children = when (aggregation) {
-            is DateHistogram<*> -> aggregation.aggregations
-            is EnumValues<*> -> aggregation.aggregations
-            is Types<*> -> aggregation.aggregations
-            else -> null
+private fun Aggregations.validateReferences(model: IsRootDataModel, ancestors: MutableList<Aggregations> = mutableListOf()): Unit =
+    visitBranch(ancestors) {
+        for (aggregation in namedAggregations.values) {
+            model.requireOwnReference(aggregation.reference)
+            val children = when (aggregation) {
+                is DateHistogram<*> -> aggregation.aggregations
+                is EnumValues<*> -> aggregation.aggregations
+                is Types<*> -> aggregation.aggregations
+                else -> null
+            }
+            children?.validateReferences(model, ancestors)
         }
-        children?.validateReferences(model)
     }
-}
 
 private fun IsPropRefGraph<*>.validateProjection(model: IsValuesDataModel) {
     for (node in properties) {

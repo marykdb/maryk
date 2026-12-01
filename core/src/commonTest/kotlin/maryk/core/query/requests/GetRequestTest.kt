@@ -4,21 +4,69 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.IsAggregationRequest
+import maryk.core.aggregations.bucket.DateHistogram
+import maryk.core.aggregations.bucket.EnumValues
+import maryk.core.aggregations.bucket.Types
 import maryk.core.aggregations.metric.ValueCount
 import maryk.core.exceptions.RequestException
 import maryk.core.models.graph
+import maryk.core.models.key
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.types.DateUnit
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.Exists
 import maryk.core.yaml.MarykYamlReader
 import maryk.test.models.SimpleMarykModel
+import maryk.test.models.TestMarykModel
 import maryk.test.requests.getMaxRequest
 import maryk.test.requests.getRequest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.expect
 
 class GetRequestTest {
+    @Test
+    fun queuedReadsKeepTheirNamedAndNestedAggregations() {
+        val model = TestMarykModel
+        val count = ValueCount(model.ref { int })
+        val children = mutableMapOf<String, IsAggregationRequest<*, *, *>>("count" to count)
+        val tree = Aggregations(children)
+        val named = mutableMapOf<String, IsAggregationRequest<*, *, *>>(
+            "day" to DateHistogram(model.ref { dateTime }, DateUnit.Days, tree),
+            "enum" to EnumValues(model.ref { enum }, tree),
+            "type" to Types(model.ref { multi.type }, tree),
+        )
+        val input = Aggregations(named)
+        val key = model.key(ByteArray(model.Meta.keyByteSize))
+        val copiedGet = model.get(key, aggregations = input).copyWithOwnedFetch()
+        val copiedScan = model.scan(allowTableScan = true, aggregations = input).copyWithOwnedFetch()
+
+        children.clear()
+        named.clear()
+
+        val expectedChildren = Aggregations("count" to count)
+        val expected = Aggregations(
+            "day" to DateHistogram(model.ref { dateTime }, DateUnit.Days, expectedChildren),
+            "enum" to EnumValues(model.ref { enum }, expectedChildren),
+            "type" to Types(model.ref { multi.type }, expectedChildren),
+        )
+        assertEquals(expected, copiedGet.aggregations)
+        assertEquals(expected, copiedScan.aggregations)
+    }
+
+    @Test
+    fun rejectsCyclicAggregationRequests() {
+        val named = mutableMapOf<String, IsAggregationRequest<*, *, *>>()
+        val aggregations = Aggregations(named)
+        named["cycle"] = DateHistogram(TestMarykModel.ref { dateTime }, DateUnit.Days, aggregations)
+        val request = TestMarykModel.scan(allowTableScan = true, aggregations = aggregations)
+
+        assertFailsWith<RequestException> { request.copyWithOwnedFetch() }
+        assertFailsWith<RequestException> { request.validateRequestReferences() }
+    }
+
     @Test
     fun preservesEmptyProjectionAcrossTransport() {
         val request = SimpleMarykModel.get(

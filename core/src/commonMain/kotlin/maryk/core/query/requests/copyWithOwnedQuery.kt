@@ -1,5 +1,10 @@
 package maryk.core.query.requests
 
+import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.bucket.DateHistogram
+import maryk.core.aggregations.bucket.EnumValues
+import maryk.core.aggregations.bucket.Types
+import maryk.core.aggregations.visitBranch
 import maryk.core.models.IsDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
@@ -32,7 +37,8 @@ fun <RQ : IsFetchRequest<*, *>> RQ.copyWithOwnedFetch(): RQ = when (this) {
 }.also { it.validateRequestReferences() } as RQ
 
 private fun <DM : IsRootDataModel> GetRequest<DM>.copyGet() =
-    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
+    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection(),
+        aggregations = aggregations?.copyAggregationTree())
 
 private fun <DM : IsRootDataModel> GetChangesRequest<DM>.copyGetChanges() =
     copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
@@ -41,7 +47,8 @@ private fun <DM : IsRootDataModel> GetUpdatesRequest<DM>.copyGetUpdates() =
     copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
 
 private fun <DM : IsRootDataModel> ScanRequest<DM>.copyScan() =
-    copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())
+    copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection(),
+        aggregations = aggregations?.copyAggregationTree())
 
 private fun <DM : IsRootDataModel> ScanChangesRequest<DM>.copyScanChanges() =
     copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())
@@ -57,6 +64,18 @@ private fun <DM : IsRootDataModel> ScanUpdateHistoryRequest<DM>.copyHistoryScan(
     copy(where = where?.copyWithOwnedValues(), select = select?.copyProjection())
 
 private fun IsOrder.copyOrder(): IsOrder = if (this is Orders) copy(orders = orders.toList()) else this
+
+private fun Aggregations.copyAggregationTree(ancestors: MutableList<Aggregations> = mutableListOf()): Aggregations =
+    visitBranch(ancestors) {
+        copy(namedAggregations = namedAggregations.mapValues { (_, aggregation) ->
+            when (aggregation) {
+                is DateHistogram<*> -> aggregation.copy(aggregations = aggregation.aggregations?.copyAggregationTree(ancestors))
+                is EnumValues<*> -> aggregation.copy(aggregations = aggregation.aggregations?.copyAggregationTree(ancestors))
+                is Types<*> -> aggregation.copy(aggregations = aggregation.aggregations?.copyAggregationTree(ancestors))
+                else -> aggregation
+            }
+        })
+    }
 
 private fun <DM : IsRootDataModel> RootPropRefGraph<DM>.copyProjection() =
     copy(properties = properties.copyNodes())

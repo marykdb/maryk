@@ -68,6 +68,10 @@ incompatible source property definitions when the reader supplies them. Each
 group still commits separately. If any later group fails, discard the partial
 target and start again.
 
+The default restore requires empty target models. In Memory, retained
+hard-deleted lifetimes count as existing history even when current queries find
+no records.
+
 Each submitted group is copied for replay. Its keys and source version must
 match the original group. A change to the caller's copy after submission cannot
 change what the datastore replays.
@@ -91,7 +95,9 @@ A Remote merge needs Get permission for the archived models. It also needs
 GetChanges for archived allocation history, and Scan and GetChanges on models
 where the merge introduces or extends unique ownership.
 RocksDB, FoundationDB and IndexedDB check archived keys missing from the record
-directory against primary data and retained history before replay begins. Every
+directory against primary data and retained history before replay begins. Memory
+also checks the last hard deletion for a missing key. To recreate that key, the
+archived creation must be newer than the deletion. Every
 atomic restore group checks again before creating a record at an apparently
 unused key. Remote merge negotiates this check with the server and stops before
 replay if an archived key appears absent and the server cannot verify it.

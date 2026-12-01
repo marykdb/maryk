@@ -20,6 +20,8 @@ import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.InitialChangesUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.shared.transaction
 import maryk.datastore.shared.RestoreVersionRequest
 import maryk.datastore.shared.DataStoreBackupManifest
@@ -133,6 +135,33 @@ class SingleRecordRestoreTest {
             assertTrue(store.execute(UnindexedRestoreModel.get(key)).values.isEmpty())
             assertTrue(store.execute(UnindexedRestoreModel.getUpdateHistory(key)).updates.isEmpty())
         } finally { store.close() }
+    }
+
+    @Test
+    fun historyVersionGroupsCannotRecreateRecordsBeforeCompactedDeletion() = runTest {
+        for (size in listOf(1, 2)) {
+            val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to UnindexedRestoreModel), keepAllVersions = true)
+            val keys = (1..size).map(::key)
+            val deleted = keys.first()
+            try {
+                store.restoreVersion(request(creation(deleted, 10uL, listOf("old"))))
+                store.processUpdate(UpdateResponse(UnindexedRestoreModel, RemovalUpdate(deleted, 30uL, HardDelete)))
+                store.compactReplicationTombstones(30uL)
+
+                fun group(version: ULong) = request(*keys.map { creation(it, version, listOf("new")) }.toTypedArray())
+                for (version in listOf(20uL, 30uL)) {
+                    assertFailsWith<RequestException> { store.restoreVersion(group(version)) }
+                    assertTrue(store.execute(UnindexedRestoreModel.get(*keys.toTypedArray())).values.isEmpty())
+                }
+                repeat(2) { store.restoreVersion(group(31uL)) }
+                val current = store.execute(UnindexedRestoreModel.get(*keys.toTypedArray())).values
+                assertEquals(keys.toSet(), current.map { it.key }.toSet())
+                assertTrue(current.all { it.firstVersion == 31uL && it.values { entries } == listOf("new") })
+                val historic = store.execute(UnindexedRestoreModel.get(deleted, toVersion = 25uL)).values.single()
+                assertEquals(10uL, historic.firstVersion)
+                assertEquals(listOf("old"), historic.values { entries })
+            } finally { store.close() }
+        }
     }
 
     @Test

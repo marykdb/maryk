@@ -389,6 +389,34 @@ internal fun Application.remoteStoreModule(
             install(HttpRequestLifecycle) { cancelCallOnClose = true }
         }
 
+        get(RemoteStoreProtocol.retainedDeletedLifetimesPath) {
+            val principal = call.authenticate(config) ?: return@get
+            call.respondValidationErrors {
+                requireSchemaBinding(call)
+                val modelName = call.request.queryParameters["model"]
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Missing model")
+                if (!call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.Scan, modelName) ||
+                    !call.authorize(config, principal, RemoteStoreOperation.Execute, RequestType.GetChanges, modelName)
+                ) return@respondValidationErrors
+                val source = dataStore.retainedDeletedHistorySource?.takeIf { info.supportsRetainedDeletedLifetimes == true }
+                    ?: throw RequestValidationException(HttpStatusCode.NotImplemented, "Retained deletion history is unsupported")
+                val model = dataStore.dataModelIdsByString[modelName]?.let(dataStore.dataModelsById::get)
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Unknown retained history model")
+                val offset = call.request.queryParameters["offset"]?.let {
+                    it.toIntOrNull()?.takeIf { value -> value >= 0 }
+                        ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Invalid retained history offset")
+                } ?: 0
+                val lifetimes = RemoteRetainedDeletedLifetimes(source.retainedDeletedLifetimes(model, offset).map {
+                    RemoteRetainedDeletedLifetime(it.key, it.createdAt, it.deletedAt)
+                })
+                val bytes = RemoteStoreCodec.encode(RemoteRetainedDeletedLifetimes.Serializer, lifetimes, null, MAX_FRAME_SIZE_BYTES)
+                call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
+                call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
+
         post(RemoteStoreProtocol.executePath) {
             val principal = call.authenticate(config) ?: return@post
             call.respondValidationErrors {
@@ -1394,8 +1422,9 @@ private fun Exception.isRestoreTargetConflict() =
     this is StorageException || this is RemoteHttpStatusException && status == HttpStatusCode.Conflict
 
 private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
-    val definitions = RemoteDataStore.collectDefinitions(dataStore.dataModelsById.values)
-    val modelIds = dataStore.dataModelsById.map { (id, model) ->
+    val orderedModels = dataStore.dataModelsById.entries.sortedBy { it.key }
+    val definitions = RemoteDataStore.collectDefinitions(orderedModels.map { it.value })
+    val modelIds = orderedModels.map { (id, model) ->
         RemoteStoreModelId(id = id, name = model.Meta.name)
     }
     return RemoteStoreInfo(
@@ -1417,6 +1446,7 @@ private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
         supportsRestoreTargetCreation = dataStore.keepAllVersions &&
             (dataStore.restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)?.supportsRestoreTargetCreation == true,
         supportsRestoreTargetEmptiness = dataStore.supportsRestoreTargetEmptiness,
+        supportsRetainedDeletedLifetimes = dataStore.keepAllVersions && dataStore.retainedDeletedHistorySource != null,
         valueStorageFormat = if (dataStore.dataModelsById.values.any { it.hasLegacyTransportStorage() }) StorageFormat.CURRENT.toUInt() else 1u,
     )
 }

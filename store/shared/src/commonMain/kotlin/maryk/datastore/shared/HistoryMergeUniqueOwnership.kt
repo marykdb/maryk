@@ -5,6 +5,7 @@ import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
@@ -13,6 +14,32 @@ import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.requests.ScanCursor
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.responses.IsResponse
+
+/** Storage engines that retain a hard-deleted lifetime expose its bounds for merge preflight. */
+interface RetainedDeletedHistorySource {
+    /** Returns up to [RETAINED_DELETED_LIFETIME_PAGE_SIZE] entries in stable order on an isolated target. */
+    suspend fun retainedDeletedLifetimes(model: IsRootDataModel, offset: Int): List<RetainedDeletedLifetime>
+}
+
+const val RETAINED_DELETED_LIFETIME_PAGE_SIZE = 256
+
+data class RetainedDeletedLifetime(
+    val key: Key<IsRootDataModel>,
+    val createdAt: ULong,
+    val deletedAt: ULong,
+)
+
+class RetainedDeletedHistoryRequest(override val dataModel: IsRootDataModel, val offset: Int) :
+    IsStoreRequest<IsRootDataModel, RetainedDeletedHistoryResponse>
+
+class RetainedDeletedHistoryResponse(val lifetimes: List<RetainedDeletedLifetime>) : IsResponse
+
+class VerifyRestoreTargetEmptyRequest(override val dataModel: IsRootDataModel) :
+    IsStoreRequest<IsRootDataModel, VerifyRestoreTargetEmptyResponse>
+
+object VerifyRestoreTargetEmptyResponse : IsResponse
 
 /** Checks historical ownership on an isolated merge target before applying any archive group. */
 internal class HistoryMergeUniqueOwnership {
@@ -54,6 +81,7 @@ internal class HistoryMergeUniqueOwnership {
             }
             val identitiesOnly = model.graph { emptyList() }
             val uniqueRoots = model.uniqueOwnershipProjection()
+            verifyArchivedOwnership(target, model, history, uniqueRoots)
             var cursor: ScanCursor? = null
             do {
                 currentCoroutineContext().ensureActive()
@@ -65,24 +93,60 @@ internal class HistoryMergeUniqueOwnership {
                     if (cutover != null && cutover <= record.firstVersion) continue
                     val retained = target.readCompleteRecordHistory(
                         model, record.key, toVersion = cutover?.minus(1uL), maxHistoryVersions = UInt.MAX_VALUE, select = uniqueRoots,
+                        fromVersion = record.firstVersion,
                     ) ?: throw RequestException("History merge cannot verify retained ownership for " + model.Meta.name + "/" + record.key)
                     if (retained.changes.first().version != record.firstVersion) {
                         throw RequestException("History merge cannot verify the retained lifetime for " + model.Meta.name + "/" + record.key)
                     }
                     model.visitClaims(record.key, retained.changes, end = cutover) { claim, interval ->
-                        val imported = history.imported[claim]?.lastStartingBefore(interval.end) ?: return@visitClaims
-                        if (imported.end == null || interval.start < imported.end) {
-                            conflict(model, maxOf(interval.start, imported.start))
-                        }
-                        if (interval.end == cutover) {
-                            // The target's current claim remains installed until this
-                            // row's first incoming group, even for a backdated replay.
-                            throw RequestException("History restore would temporarily duplicate a current unique owner in " + model.Meta.name)
-                        }
+                        history.checkOwnership(model, claim, interval, currentOwner = interval.end == cutover)
                     }
                 }
                 cursor = page.nextCursor
             } while (cursor != null)
+        }
+    }
+
+    private suspend fun verifyArchivedOwnership(
+        target: IsDataStore,
+        model: IsRootDataModel,
+        history: ModelHistory,
+        uniqueRoots: RootPropRefGraph<IsRootDataModel>,
+    ) {
+        val source = target.retainedDeletedHistorySource ?: return
+        var offset = 0
+        do {
+            currentCoroutineContext().ensureActive()
+            val page = source.retainedDeletedLifetimes(model, offset)
+            if (page.size > RETAINED_DELETED_LIFETIME_PAGE_SIZE || offset > Int.MAX_VALUE - page.size) {
+                throw RequestException("Invalid retained deletion history page for " + model.Meta.name)
+            }
+            for ((key, createdAt, deletedAt) in page) {
+                currentCoroutineContext().ensureActive()
+                if (createdAt >= deletedAt) continue
+                val retained = target.readCompleteRecordHistory(
+                    model, key, toVersion = deletedAt - 1uL, maxHistoryVersions = UInt.MAX_VALUE, select = uniqueRoots,
+                    fromVersion = createdAt,
+                )
+                if (retained == null || retained.changes.firstOrNull()?.version != createdAt) {
+                    throw RequestException("History merge cannot verify the deleted lifetime for " + model.Meta.name + "/" + key)
+                }
+                model.visitClaims(key, retained.changes, end = deletedAt) { claim, interval ->
+                    history.checkOwnership(model, claim, interval)
+                }
+            }
+            offset += page.size
+        } while (page.size == RETAINED_DELETED_LIFETIME_PAGE_SIZE)
+    }
+
+    private fun ModelHistory.checkOwnership(model: IsRootDataModel, claim: Claim, interval: Interval, currentOwner: Boolean = false) {
+        val imported = imported[claim]?.lastStartingBefore(interval.end) ?: return
+        if (imported.end == null || interval.start < imported.end) {
+            conflict(model, maxOf(interval.start, imported.start))
+        }
+        if (currentOwner) {
+            // The target's current claim remains installed until its first incoming group.
+            throw RequestException("History restore would temporarily duplicate a current unique owner in " + model.Meta.name)
         }
     }
 

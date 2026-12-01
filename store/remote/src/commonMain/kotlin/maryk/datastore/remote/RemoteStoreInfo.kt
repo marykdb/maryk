@@ -49,6 +49,7 @@ internal data class RemoteStoreInfo(
     val supportsRestoreTargetAbsence: Boolean = false,
     val supportsRestoreTargetEmptiness: Boolean = false,
     val supportsRestoreTargetCreation: Boolean = false,
+    val supportsRetainedDeletedLifetimes: Boolean? = null,
 ) {
     init {
         require(!supportsAtomicRequests || atomicCapabilities != null) { "Atomic support requires capability metadata" }
@@ -134,6 +135,10 @@ internal data class RemoteStoreInfo(
             toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
         )
 
+        val supportsRetainedDeletedLifetimes by boolean(
+            19u, RemoteStoreInfo::supportsRetainedDeletedLifetimes, required = false,
+        )
+
         override fun invoke(values: ObjectValues<RemoteStoreInfo, IsObjectDataModel<RemoteStoreInfo>>) = RemoteStoreInfo(
             definitions = values(definitions.index),
             modelIds = values(modelIds.index),
@@ -153,6 +158,7 @@ internal data class RemoteStoreInfo(
             supportsRestoreTargetAbsence = values(supportsRestoreTargetAbsence.index),
             supportsRestoreTargetEmptiness = values(supportsRestoreTargetEmptiness.index),
             supportsRestoreTargetCreation = values(supportsRestoreTargetCreation.index),
+            supportsRetainedDeletedLifetimes = values(supportsRetainedDeletedLifetimes.index),
         )
     }
 }

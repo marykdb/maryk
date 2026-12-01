@@ -41,6 +41,7 @@ internal object RemoteStoreProtocol {
     const val processUpdatePath = "/v1/process-update"
     const val historyAllocationsPath = "/v1/history-allocations"
     const val historyBackupCoveragePath = "/v1/history-backup-coverage"
+    const val retainedDeletedLifetimesPath = "/v1/retained-deleted-lifetimes"
     const val snapshotVersionPath = "/v1/snapshot-version"
     const val migrationsPath = "/v1/admin/migrations"
 }

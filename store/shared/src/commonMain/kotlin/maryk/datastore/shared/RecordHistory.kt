@@ -33,6 +33,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     maxHistoryVersions: UInt,
     allowSingleVersionFallback: Boolean = false,
     select: RootPropRefGraph<IsRootDataModel>?,
+    fromVersion: ULong = 0uL,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
     val newestFirst = mutableListOf<VersionedChanges>()
@@ -46,7 +47,8 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     while (true) {
         currentCoroutineContext().ensureActive()
         val response = try {
-            execute(model.getChanges(key, toVersion = upperVersion, maxVersions = pageSize, select = select, filterSoftDeleted = false))
+            execute(model.getChanges(key, fromVersion = fromVersion, toVersion = upperVersion, maxVersions = pageSize,
+                select = select, filterSoftDeleted = false))
         } catch (error: Throwable) {
             error.rethrowIfFatal()
             if (!allowSingleVersionFallback || newestFirst.isNotEmpty() || pageSize == 1u) throw error

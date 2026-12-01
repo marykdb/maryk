@@ -14,6 +14,8 @@ import maryk.datastore.memory.processors.changers.getValue
 import maryk.datastore.memory.records.index.IndexValues
 import maryk.datastore.memory.records.index.UniqueIndexValues
 import maryk.datastore.shared.UniqueException
+import maryk.datastore.shared.RETAINED_DELETED_LIFETIME_PAGE_SIZE
+import maryk.datastore.shared.RetainedDeletedLifetime
 import maryk.datastore.shared.updates.FlowUpdateEmitter
 import kotlin.uuid.Uuid
 import maryk.lib.extensions.compare.compareTo
@@ -41,10 +43,22 @@ internal class DataStore<DM : IsRootDataModel>(
 
     val records: MutableList<DataRecord<DM>> = mutableListOf()
     private val archivedByKey = mutableMapOf<Bytes, MutableList<HardDeletedRecord<DM>>>()
+    // Keep an append order for restore cursors, including multiple lifetimes of one key.
+    private val archivedInApplyOrder = mutableListOf<HardDeletedRecord<DM>>()
     val hasArchivedRecords: Boolean get() = archivedByKey.isNotEmpty()
 
     fun archive(deleted: HardDeletedRecord<DM>) {
         archivedByKey.getOrPut(deleted.record.key) { ArrayList(1) }.add(deleted)
+        archivedInApplyOrder.add(deleted)
+    }
+
+    fun retainedDeletedLifetimes(offset: Int): List<RetainedDeletedLifetime> {
+        require(offset >= 0)
+        if (offset >= archivedInApplyOrder.size) return emptyList()
+        val pageSize = minOf(RETAINED_DELETED_LIFETIME_PAGE_SIZE, archivedInApplyOrder.size - offset)
+        return archivedInApplyOrder.subList(offset, offset + pageSize).map { (record, deletion) ->
+            RetainedDeletedLifetime(record.key, record.firstVersion.timestamp, deletion.timestamp)
+        }
     }
 
     private val hardDeleteTombstones = mutableMapOf<Bytes, HLC>()
@@ -85,7 +99,7 @@ internal class DataStore<DM : IsRootDataModel>(
             check(index >= 0)
             copy.records[index] = record(original)
         }
-        for (lifetimes in archivedByKey.values) for (deleted in lifetimes) {
+        for (deleted in archivedInApplyOrder) {
             val mapped = record(deleted.record)
             copy.archive(if (mapped === deleted.record) deleted else HardDeletedRecord(mapped, deleted.deletedAtVersion))
         }

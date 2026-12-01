@@ -17,8 +17,15 @@ import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.ProcessResponse
 import maryk.core.query.requests.get
 import maryk.core.exceptions.StorageException
-import maryk.core.models.graph
-import maryk.datastore.shared.RestoreTargetAbsenceVerifier
+import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.RetainedDeletedHistoryRequest
+import maryk.datastore.shared.RetainedDeletedHistoryResponse
+import maryk.datastore.shared.RetainedDeletedHistorySource
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceRequest
+import maryk.datastore.shared.VerifyRestoreTargetAbsenceResponse
+import maryk.datastore.shared.VerifyRestoreTargetEmptyRequest
+import maryk.datastore.shared.VerifyRestoreTargetEmptyResponse
+import maryk.datastore.shared.checkRestoreCreationVersion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -134,7 +141,7 @@ class InMemoryDataStore private constructor(
     override val keepAllVersions: Boolean = false,
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
-) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetAbsenceVerifier {
+) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
 
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxStagedNodes = MAX_ATOMIC_STAGED_NODES.toUInt())
     override val supportsAtomicRequests: Boolean = true
@@ -154,6 +161,9 @@ class InMemoryDataStore private constructor(
 
     override val supportsStateBackup = true
 
+    override suspend fun retainedDeletedLifetimes(model: IsRootDataModel, offset: Int) =
+        execute(RetainedDeletedHistoryRequest(model, offset)).lifetimes
+
     override suspend fun readHistoryAllocations(
         model: IsRootDataModel,
         key: Key<IsRootDataModel>,
@@ -165,10 +175,8 @@ class InMemoryDataStore private constructor(
     override val supportsVersionedRestore = true
     override val supportsRestoreTargetEmptiness = true
 
-    override suspend fun verifyRestoreTargetAbsence(model: IsRootDataModel, keys: List<Key<IsRootDataModel>>) {
-        // In-memory history is stored on the records themselves.
-        val existing = execute(model.get(*keys.toTypedArray(), select = model.graph { emptyList() }, filterSoftDeleted = false))
-        if (existing.values.isNotEmpty()) throw StorageException("Restore target key is no longer absent")
+    override suspend fun verifyEmptyRestoreTarget(model: IsRootDataModel) {
+        execute(VerifyRestoreTargetEmptyRequest(model))
     }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) {
@@ -198,7 +206,11 @@ class InMemoryDataStore private constructor(
             read = { model, key ->
                 val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                 processGetRequest(StoreAction(model.get(key, filterSoftDeleted = false), response), fetcher)
-                response.await().values.singleOrNull()
+                val record = response.await().values.singleOrNull()
+                if (record == null && request.stateCreationVersions.isEmpty()) {
+                    verifyHistoryRestoreCreation(fetcher(model), model, key, request.version)
+                }
+                record
             },
             clearUnique = { claims -> claims.forEach { claim ->
                 val data = fetcher(claim.model)
@@ -263,9 +275,7 @@ class InMemoryDataStore private constructor(
         val currentVersion = record?.currentVersion()?.timestamp
         val updates = mutableListOf<Update<*>>()
         if (currentVersion == null || currentVersion < request.version) {
-            if (record == null && data.lastAppliedVersion(key.bytes)?.let { it.timestamp >= request.version } == true) {
-                throw RequestException("History restore conflicts with a hard-delete tombstone for ${model.Meta.name}/$key")
-            }
+            if (record == null) verifyHistoryRestoreCreation(data, model, key, request.version)
             val response = CompletableDeferred<ProcessResponse<IsRootDataModel>>()
             processInitialChangesUpdate(StoreAction(request.updates.single(), response), { data }) { updates += it }
             val statuses = (response.await().result as? AddOrChangeResponse<*>)?.statuses
@@ -275,6 +285,17 @@ class InMemoryDataStore private constructor(
         }
         if (original == null) atomicDataStores[id] = data
         publishRestoredVersion(request.version, updates)
+    }
+
+    private fun verifyHistoryRestoreCreation(
+        data: DataStore<IsRootDataModel>,
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        version: ULong,
+    ) {
+        if (data.retainedHardDelete(key, version, null) != null) {
+            throw RequestException("History restore conflicts with a hard deletion for ${model.Meta.name}/$key")
+        }
     }
 
     private suspend fun publishRestoredVersion(version: ULong, updates: List<Update<*>>) {
@@ -397,6 +418,35 @@ class InMemoryDataStore private constructor(
 
                         @Suppress("UNCHECKED_CAST")
                         when (storeAction.request) {
+                            is VerifyRestoreTargetAbsenceRequest -> {
+                                val request = storeAction.request as VerifyRestoreTargetAbsenceRequest
+                                val store = dataStores[getDataModelId(request.dataModel)]
+                                if (store != null) {
+                                    for (key in request.keys) {
+                                        if (store.getByKey(key) != null) throw StorageException("Restore target key is no longer absent")
+                                        request.creations[key]?.let { creation ->
+                                            checkRestoreCreationVersion(key, creation, store.retainedHardDelete(key, creation, null))
+                                        }
+                                    }
+                                }
+                                (storeAction.response as CompletableDeferred<VerifyRestoreTargetAbsenceResponse>)
+                                    .complete(VerifyRestoreTargetAbsenceResponse)
+                            }
+                            is VerifyRestoreTargetEmptyRequest -> {
+                                val model = (storeAction.request as VerifyRestoreTargetEmptyRequest).dataModel
+                                val store = dataStores[getDataModelId(model)]
+                                if (store != null && (store.records.isNotEmpty() || store.hasArchivedRecords)) {
+                                    throw RequestException("Restore target model `${model.Meta.name}` is not empty")
+                                }
+                                (storeAction.response as CompletableDeferred<VerifyRestoreTargetEmptyResponse>)
+                                    .complete(VerifyRestoreTargetEmptyResponse)
+                            }
+                            is RetainedDeletedHistoryRequest -> {
+                                val request = storeAction.request as RetainedDeletedHistoryRequest
+                                val history = dataStores[getDataModelId(request.dataModel)]?.retainedDeletedLifetimes(request.offset).orEmpty()
+                                (storeAction.response as CompletableDeferred<RetainedDeletedHistoryResponse>)
+                                    .complete(RetainedDeletedHistoryResponse(history))
+                            }
                             is AddRequest<*> ->
                                 processAddRequest(clock, storeAction as AnyAddStoreAction, dataStoreFetcher) { update -> emitFlowUpdate(update) }
                             is ChangeRequest<*> ->

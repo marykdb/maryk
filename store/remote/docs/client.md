@@ -19,6 +19,9 @@ Notes:
 - For direct internet exposure, terminate TLS in a reverse proxy and forward to the loopback server.
 - Flow reconnect is opt-in to preserve legacy completion behavior. `Default` retries
   five times with bounded exponential backoff. A retry can repeat opening data.
+- After a server restart, read-only batches and flows with reconnect enabled can
+  refresh their route binding when the server advertises the same definitions
+  and capabilities. Create a fresh client before resuming writes or restore.
 - A `ScanUpdates` flow rebuilds the view on automatic reconnect after its first
   ordered header. Apply the retry's empty `InitialValuesUpdate` before the
   following snapshot rows. The query checkpoint stays at or above the previous
@@ -182,8 +185,10 @@ server that advertises restore target verification. An older server can still
 merge an archive whose keys all resolve in the record directory. Verification
 checks `Get` and `ProcessUpdate` with `Add` authorization for the model.
 When the merge introduces or extends unique ownership, the client also reads
-the target's retained ownership history. This uses `Scan`, `Get` and
-`GetChanges` on the affected models before sending any restore groups.
+the target's retained ownership history, including hard-deleted lifetimes on
+stores that retain them. This uses `Scan`, `Get` and `GetChanges` on the
+affected models before sending any restore groups. A client requires a server
+that advertises whether it retains hard-deleted lifetimes for this check.
 
 Follow the [history backup guide](../../shared/docs/history-backups.md) for source
 and target settings. A lost response can have a committed outcome; use an isolated,

@@ -11,7 +11,10 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.embeddedServer
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
 import maryk.datastore.shared.DataStoreStateBackupChunk
@@ -52,6 +55,55 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class RemoteRestoreSchemaTest {
+    @Test
+    fun restartRebindsReadsButKeepsTheOriginalWriteBinding() = runBoundedIntegrationTest<Unit> {
+        val model = SignedHistoryRecord
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val initial = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) { remoteStoreModule(store) }.start(wait = false)
+        val client = HttpClient(CIO) { defaultRequest { header(HttpHeaders.Connection, "close") } }
+        try {
+            val port = initial.engine.resolvedConnectors().single().port
+            val config = RemoteStoreConfig("http://127.0.0.1:$port", httpClient = client,
+                flowRetryPolicy = RemoteFlowRetryPolicy(maxReconnectAttempts = 20u))
+            val remote = RemoteDataStore.connect(config)
+            val reader = RemoteDataStore.connect(config)
+            try {
+                val values = model.create { value with -4 }
+                val key = model.key(values)
+                val updates = Channel<Any>(Channel.UNLIMITED)
+                val collecting = launch { remote.executeFlow(model.get(key)).collect { updates.send(it) } }
+                try {
+                    assertTrue(assertIs<InitialValuesUpdate<SignedHistoryRecord>>(updates.receive()).values.isEmpty())
+                    initial.stop(0, 1000)
+                    store.execute(model.add(key to values))
+                    val replacement = embeddedServer(ServerCIO, host = "127.0.0.1", port = port) {
+                        remoteStoreModule(store)
+                    }.start(wait = false)
+                    try {
+                        replacement.engine.resolvedConnectors()
+                        assertEquals(-4, reader.execute(model.get(key)).values.single().values { value })
+                        val resumed = assertIs<InitialValuesUpdate<SignedHistoryRecord>>(updates.receive())
+                        assertEquals(-4, resumed.values.single().values { value })
+                        val writeError = assertFailsWith<RemoteHttpStatusException> { reader.execute(model.add(values)) }
+                        assertEquals(HttpStatusCode.Conflict, writeError.status)
+                    } finally {
+                        replacement.stop(0, 1000)
+                    }
+                } finally {
+                    collecting.cancelAndJoin()
+                    updates.cancel()
+                }
+            } finally {
+                reader.close()
+                remote.close()
+            }
+        } finally {
+            client.close()
+            initial.stop(0, 1000)
+            store.close()
+        }
+    }
+
     @Test
     fun restartRejectsStaleSchemaAcrossRemoteDataRoutes() = runBoundedIntegrationTest<Unit> {
         val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedHistoryRecord), keepAllVersions = true)
@@ -99,6 +151,10 @@ class RemoteRestoreSchemaTest {
                         remote.executeFlow(SignedHistoryRecord.get(key)).first()
                     }
                     assertEquals(HttpStatusCode.Conflict, flowError.status)
+                    val readError = assertFailsWith<RemoteHttpStatusException> {
+                        remote.execute(SignedHistoryRecord.get(key))
+                    }
+                    assertEquals(HttpStatusCode.Conflict, readError.status)
                     val refreshed = RemoteDataStore.connect(RemoteStoreConfig("http://127.0.0.1:$port", httpClient = client))
                     try {
                         val opening = assertIs<InitialValuesUpdate<UnsignedHistoryRecord>>(

@@ -36,6 +36,8 @@ val Any.requestExecutionKind: RequestExecutionKind
         is StateBackupRequest,
         is HistoryBackupCoverageRequest,
         is VerifyRestoreTargetAbsenceRequest,
+        is VerifyRestoreTargetEmptyRequest,
+        is RetainedDeletedHistoryRequest,
         is HistoryAllocationsRequest,
         is GetRequest<*>,
         is GetChangesRequest<*>,

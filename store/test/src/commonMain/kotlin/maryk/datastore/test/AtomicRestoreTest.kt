@@ -27,6 +27,8 @@ import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.shared.DataStoreBackupChunk
 import maryk.datastore.shared.DataStoreBackupManifest
 import maryk.datastore.shared.DataStoreBackupReader
@@ -60,6 +62,85 @@ class AtomicRestoreBackup : DataStoreBackupReader, DataStoreBackupWriter {
 }
 
 val historyMergeUniqueBoundaries = listOf(10uL to 30uL, 22uL to 30uL, 10uL to 20uL)
+
+suspend fun checkHistoryRestoreRequiresEmptyTargetWithRetainedDeletes(source: IsDataStore, target: IsDataStore) {
+    val model = UniqueModel
+    val oldKey = model.key(ByteArray(model.Meta.keyByteSize) { 1 })
+    val newKey = model.key(ByteArray(model.Meta.keyByteSize) { 2 })
+    val shared = model.create { email with "shared@example.com" }
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(oldKey, 10uL, 10uL, 0, false, shared)))
+    target.processUpdate(UpdateResponse(model, RemovalUpdate(oldKey, 30uL, HardDelete)))
+    assertTrue(target.execute(model.scan(allowTableScan = true)).values.isEmpty())
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(newKey, 20uL, 20uL, 0, false, shared)))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = 21uL)
+
+    val error = assertFails { target.restore(archive) }
+    assertContains(error.message.orEmpty(), "is not empty")
+    val historicRows = target.execute(model.get(oldKey, newKey, toVersion = 25uL)).values
+    assertEquals(listOf(oldKey), historicRows.map { it.key })
+    assertTrue(target.execute(model.scan(allowTableScan = true)).values.isEmpty())
+}
+
+suspend fun checkHistoryMergeAgainstHardDeletedKey(
+    source: IsDataStore,
+    target: IsDataStore,
+    creationVersion: ULong,
+    expectedConflictMessage: String = "blocked by target deletion",
+    compactTarget: suspend (ULong) -> Unit = {},
+) {
+    val model = SimpleMarykModel
+    val deletedKey = model.key(ByteArray(model.Meta.keyByteSize) { 1 })
+    val unrelatedKey = model.key(ByteArray(model.Meta.keyByteSize) { 2 })
+    val prior = model.create { value with "ha deleted" }
+    val incoming = model.create { value with "ha restored" }
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(deletedKey, 10uL, 10uL, 0, false, prior)))
+    target.processUpdate(UpdateResponse(model, RemovalUpdate(deletedKey, 30uL, HardDelete)))
+    compactTarget(30uL)
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(unrelatedKey, 15uL, 15uL, 0, false, incoming)))
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(deletedKey, creationVersion, creationVersion, 0, false, incoming)))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = creationVersion + 1uL)
+
+    val emptyTargetError = assertFails { target.restore(archive) }
+    assertContains(emptyTargetError.message.orEmpty(), "is not empty")
+    if (creationVersion <= 30uL) {
+        val error = assertFails { target.restore(archive, requireEmpty = false) }
+        assertContains(error.message.orEmpty(), expectedConflictMessage)
+        assertTrue(target.execute(model.get(unrelatedKey, deletedKey)).values.isEmpty())
+    } else {
+        repeat(2) {
+            assertEquals(2uL, target.restore(archive, requireEmpty = false).records)
+            assertEquals(setOf(unrelatedKey, deletedKey), target.execute(model.get(unrelatedKey, deletedKey)).values.map { it.key }.toSet())
+        }
+    }
+    assertEquals("ha deleted", target.execute(model.get(deletedKey, toVersion = 25uL)).values.single().values { value })
+}
+
+suspend fun checkHistoryMergeAgainstHardDeletedOwner(source: IsDataStore, target: IsDataStore, incomingVersion: ULong) {
+    val model = UniqueModel
+    val oldKey = model.key(ByteArray(model.Meta.keyByteSize) { 1 })
+    val newKey = model.key(ByteArray(model.Meta.keyByteSize) { 2 })
+    val shared = model.create { email with "shared@example.com" }
+    val replacement = model.create { email with "another@example.com" }
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(oldKey, 10uL, 10uL, 0, false, shared)))
+    target.processUpdate(UpdateResponse(model, RemovalUpdate(oldKey, 30uL, HardDelete)))
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(oldKey, 35uL, 35uL, 0, false, replacement)))
+    target.processUpdate(UpdateResponse(model, RemovalUpdate(oldKey, 40uL, HardDelete)))
+    target.processUpdate(UpdateResponse(model, AdditionUpdate(oldKey, 45uL, 45uL, 0, false, replacement)))
+    source.processUpdate(UpdateResponse(model, AdditionUpdate(newKey, incomingVersion, incomingVersion, 0, false, shared)))
+    val archive = AtomicRestoreBackup()
+    source.backup(archive, snapshotVersion = incomingVersion + 1uL)
+
+    if (incomingVersion < 30uL) {
+        val error = assertFailsWith<RequestException> { target.restore(archive, requireEmpty = false) }
+        assertContains(error.message.orEmpty(), "overlap unique ownership")
+        assertTrue(target.execute(model.get(newKey)).values.isEmpty())
+    } else {
+        target.restore(archive, requireEmpty = false)
+        assertEquals(newKey, target.execute(model.get(newKey)).values.single().key)
+    }
+}
 
 suspend fun checkHistoryMergeUniqueOwnership(
     source: IsDataStore,

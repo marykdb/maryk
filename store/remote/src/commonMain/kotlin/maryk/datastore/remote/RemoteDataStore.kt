@@ -23,6 +23,8 @@ import maryk.datastore.shared.HistoryAllocationCollector
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupAllocations
 import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.datastore.shared.RetainedDeletedHistorySource
+import maryk.datastore.shared.RetainedDeletedLifetime
 import maryk.datastore.shared.validateRestoreVersion
 import io.ktor.client.HttpClient
 import io.ktor.client.request.headers
@@ -115,6 +117,7 @@ import maryk.datastore.shared.CommittedResponseShape
 import maryk.datastore.shared.requireMatchingAddAcknowledgements
 import maryk.core.query.requests.GetUpdatesRequest
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.IsTransportableRequest
 import maryk.core.query.requests.RequestType
 import maryk.core.query.requests.Requests
@@ -184,6 +187,7 @@ class RemoteDataStore private constructor(
     private val bearerToken: String?,
     private val flowRetryPolicy: RemoteFlowRetryPolicy,
     private val stateSchema: String?,
+    private val initialInfoBytes: ByteArray,
     override val dataModelsById: Map<UInt, IsRootDataModel>,
     override val keepAllVersions: Boolean,
     override val keepUpdateHistoryIndex: Boolean,
@@ -200,8 +204,11 @@ class RemoteDataStore private constructor(
     override val supportsRestoreTargetAbsence: Boolean = false,
     override val supportsRestoreTargetCreation: Boolean = false,
     override val supportsRestoreTargetEmptiness: Boolean = false,
-) : IsDataStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier {
+    private val supportsRetainedDeletedLifetimes: Boolean?,
+) : IsDataStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
     private val stateBackupRequests = RemoteStateBackupRequests()
+    private val readSchema = atomic(stateSchema)
+    private val readSchemaMutex = Mutex()
     private val definitionsMutex = Mutex()
     private val sshTunnelMutex = Mutex()
     private val localDataModelsByName = mutableMapOf<String, IsRootDataModel>()
@@ -293,6 +300,7 @@ class RemoteDataStore private constructor(
                     bearerToken = config.bearerToken,
                     flowRetryPolicy = config.flowRetryPolicy,
                     stateSchema = infoResult.stateSchema,
+                    initialInfoBytes = infoResult.bytes,
                     dataModelsById = modelMap,
                     keepAllVersions = infoResult.info.keepAllVersions,
                     keepUpdateHistoryIndex = infoResult.info.keepUpdateHistoryIndex,
@@ -312,6 +320,7 @@ class RemoteDataStore private constructor(
                     supportsRestoreTargetAbsence = infoResult.info.supportsRestoreTargetAbsence,
                     supportsRestoreTargetCreation = infoResult.info.supportsRestoreTargetCreation,
                     supportsRestoreTargetEmptiness = infoResult.info.supportsRestoreTargetEmptiness,
+                    supportsRetainedDeletedLifetimes = infoResult.info.supportsRetainedDeletedLifetimes,
                 )
             } catch (error: Throwable) {
                 if (ownsClient) {
@@ -385,7 +394,7 @@ class RemoteDataStore private constructor(
                     check(bytes.isNotEmpty()) { "Remote store info returned an empty payload" }
                     val definitionsContext = DefinitionsConversionContext()
                     val info = RemoteStoreCodec.decode(RemoteStoreInfo.Serializer, bytes, definitionsContext)
-                    InfoResult(info, definitionsContext, response.headers[RemoteStoreProtocol.stateSchemaHeader])
+                    InfoResult(info, definitionsContext, response.headers[RemoteStoreProtocol.stateSchemaHeader], bytes)
                 }
             }
 
@@ -512,17 +521,22 @@ class RemoteDataStore private constructor(
 
     private suspend fun executeBatchDirect(requests: Requests): List<IsResponse> {
         requireOpen()
-        require(requests.requests.isNotEmpty()) { "Remote execute request list cannot be empty" }
-        val descriptors = requests.requests.map(::batchRequestDescriptor)
+        val submitted = Requests(requests.requests.toList())
+        require(submitted.requests.isNotEmpty()) { "Remote execute request list cannot be empty" }
+        val descriptors = submitted.requests.map(::batchRequestDescriptor)
 
         val context = requestContext(descriptors.first().dataModel, descriptors.flatMap { it.models })
-        val payload = RemoteStoreCodec.encode(Requests.Serializer, requests, context, MAX_REQUEST_BODY_BYTES)
-        return executeEncodedBatch(payload, descriptors)
+        val payload = RemoteStoreCodec.encode(Requests.Serializer, submitted, context, MAX_REQUEST_BODY_BYTES)
+        val readOnly = submitted.requests.all {
+            it is IsFetchRequest<*, *> || it is CollectRequest<*, *> && it.request is IsFetchRequest<*, *>
+        }
+        return executeEncodedBatch(payload, descriptors, readOnly)
     }
 
     private suspend fun executeEncodedBatch(
         payload: ByteArray,
         descriptors: List<BatchRequestDescriptor>,
+        readOnly: Boolean = false,
     ): List<IsResponse> {
         val models = descriptors.flatMap { it.models }
         // Composite responses recover generated operands from the exact bytes sent on the wire.
@@ -536,38 +550,40 @@ class RemoteDataStore private constructor(
             }
         } else descriptors
         registerLocalDataModels(models)
-        return executeNonFlowRequest(request = {
-            httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.executePath)) {
-                headers {
-                    appendTypedRequestHeaders()
-                    append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
-                    append(RemoteStoreProtocol.orderedViewHeader, RemoteStoreProtocol.sharedOrderedViewVersion)
-                    append(
-                        RemoteStoreProtocol.executeProtocolHeader,
-                        RemoteStoreProtocol.batchExecuteProtocol,
-                    )
-                    appendStoreHeaders(bearerToken)
-                }
-                setBody(payload)
-            }
-        }) { statement ->
-            statement.execute { response ->
-                requireSuccess(response, "execute")
-                verifyTypedResponseSchema(response)
-                requireContentType(response, RemoteStoreProtocol.contentType, "execute")
-                if (responseDescriptors.size > 1) {
-                    val length = validateResponseLength(response, "execute", MAX_BATCH_RESPONSE_BODY_BYTES)
-                    if (length != null && length <= RemoteStoreProtocol.smallBatchResponseBytes) {
-                        val bytes = readResponseBytes(response, "execute", RemoteStoreProtocol.smallBatchResponseBytes)
-                        decodeFramedBatchResponse(bytes, responseDescriptors)
-                    } else {
-                        readExecuteFrames(response.bodyAsChannel(), responseDescriptors.size) { frame, index ->
-                            decodeResponse(frame, responseDescriptors[index])
-                        }
+        return withReadSchemaRetry(readOnly) { schema ->
+            executeNonFlowRequest(request = {
+                httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.executePath)) {
+                    headers {
+                        appendTypedRequestHeaders(schema)
+                        append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
+                        append(RemoteStoreProtocol.orderedViewHeader, RemoteStoreProtocol.sharedOrderedViewVersion)
+                        append(
+                            RemoteStoreProtocol.executeProtocolHeader,
+                            RemoteStoreProtocol.batchExecuteProtocol,
+                        )
+                        appendStoreHeaders(bearerToken)
                     }
-                } else {
-                    val bytes = readResponseBytes(response, "execute", MAX_BATCH_RESPONSE_BODY_BYTES)
-                    decodeSingleExecuteResponse(bytes, responseDescriptors)
+                    setBody(payload)
+                }
+            }) { statement ->
+                statement.execute { response ->
+                    requireSuccess(response, "execute")
+                    verifyResponseSchema(response, schema)
+                    requireContentType(response, RemoteStoreProtocol.contentType, "execute")
+                    if (responseDescriptors.size > 1) {
+                        val length = validateResponseLength(response, "execute", MAX_BATCH_RESPONSE_BODY_BYTES)
+                        if (length != null && length <= RemoteStoreProtocol.smallBatchResponseBytes) {
+                            val bytes = readResponseBytes(response, "execute", RemoteStoreProtocol.smallBatchResponseBytes)
+                            decodeFramedBatchResponse(bytes, responseDescriptors)
+                        } else {
+                            readExecuteFrames(response.bodyAsChannel(), responseDescriptors.size) { frame, index ->
+                                decodeResponse(frame, responseDescriptors[index])
+                            }
+                        }
+                    } else {
+                        val bytes = readResponseBytes(response, "execute", MAX_BATCH_RESPONSE_BODY_BYTES)
+                        decodeSingleExecuteResponse(bytes, responseDescriptors)
+                    }
                 }
             }
         }
@@ -793,6 +809,7 @@ class RemoteDataStore private constructor(
                 var openingCheckpoint: QueryCheckpoint? = null
                 var openingSupportsGapFrame = false
                 while (true) {
+                    val schema = readSchema.value
                     try {
                         if (reconnectAttempts > 0u) reopenInactiveSshTunnel()
                         var receivedFrame = false
@@ -803,7 +820,7 @@ class RemoteDataStore private constructor(
                         }
                         val statement = httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.flowPath)) {
                             headers {
-                                appendTypedRequestHeaders()
+                                appendTypedRequestHeaders(schema)
                                 append(HttpHeaders.Accept, RemoteStoreProtocol.streamContentType)
                                 append(RemoteStoreProtocol.flowGapHeader, RemoteStoreProtocol.flowGapVersion)
                                 appendStoreHeaders(bearerToken)
@@ -829,7 +846,7 @@ class RemoteDataStore private constructor(
                         }
                         suspend fun processResponse(response: HttpResponse) {
                             requireSuccess(response, "flow")
-                            verifyTypedResponseSchema(response)
+                            verifyResponseSchema(response, schema)
                             requireContentType(response, RemoteStoreProtocol.streamContentType, "flow")
                             val supportsGapFrame = response.headers[RemoteStoreProtocol.flowGapHeader] ==
                                 RemoteStoreProtocol.flowGapVersion
@@ -981,12 +998,8 @@ class RemoteDataStore private constructor(
                     } catch (error: Throwable) {
                         if (error is CancellationException) throw error
                         error.rethrowIfFatal()
-                        if (
-                            !isRetryableRemoteFlowFailure(error) ||
-                            reconnectAttempts >= flowRetryPolicy.maxReconnectAttempts
-                        ) {
-                            throw error
-                        }
+                        if (reconnectAttempts >= flowRetryPolicy.maxReconnectAttempts) throw error
+                        if (!isRetryableRemoteFlowFailure(error) && !refreshReadSchema(error, schema)) throw error
                         if (openingCheckpoint != null && !orderedScanStart(reconnectableScan, payload).canResume(openingSupportsGapFrame)) {
                             throw UpdateStreamGapException(
                                 "Remote store cannot preserve the interrupted scan's index start. Open a fresh subscription.",
@@ -1247,6 +1260,30 @@ class RemoteDataStore private constructor(
         }
     }
 
+    override suspend fun retainedDeletedLifetimes(model: IsRootDataModel, offset: Int): List<RetainedDeletedLifetime> {
+        requireOpen()
+        val retainsDeletedLifetimes = supportsRetainedDeletedLifetimes
+            ?: throw RequestException("Remote store cannot verify deleted record lifetimes. Upgrade the server before merging unique history.")
+        if (!retainsDeletedLifetimes) return emptyList()
+        val bytes = readNonFlowResponseBytes("retained deletion history", validateResponse = ::verifyTypedResponseSchema) {
+            httpClient.prepareGet(buildUrl(baseUrl, RemoteStoreProtocol.retainedDeletedLifetimesPath)) {
+                url.parameters.append("model", model.Meta.name)
+                url.parameters.append("offset", offset.toString())
+                headers {
+                    appendSchemaBinding()
+                    append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
+                    appendStoreHeaders(bearerToken)
+                }
+            }
+        }
+        return RemoteStoreCodec.decode(RemoteRetainedDeletedLifetimes.Serializer, bytes, null).entries.map {
+            if (it.key.size != model.Meta.keyByteSize || it.createdAt > it.deletedAt || it.deletedAt >= ULong.MAX_VALUE - 1uL) {
+                throw RequestException("Invalid remote retained record lifetime for ${model.Meta.name}")
+            }
+            RetainedDeletedLifetime(Key(it.key.bytes), it.createdAt, it.deletedAt)
+        }
+    }
+
     override suspend fun captureSnapshotVersion(): ULong {
         requireOpen()
         if (!supportsSnapshotVersion) {
@@ -1352,17 +1389,46 @@ class RemoteDataStore private constructor(
         check(!closed.value) { "Remote store is closed" }
     }
 
-    private fun HeadersBuilder.appendTypedRequestHeaders() {
-        append(HttpHeaders.ContentType, if (stateSchema == null) RemoteStoreProtocol.contentType else RemoteStoreProtocol.schemaBoundRequestContentType)
-        appendSchemaBinding()
+    private suspend fun <T> withReadSchemaRetry(readOnly: Boolean, execute: suspend (String?) -> T): T {
+        if (!readOnly) return execute(stateSchema)
+        val schema = readSchema.value
+        return try {
+            execute(schema)
+        } catch (error: RemoteHttpStatusException) {
+            if (!refreshReadSchema(error, schema)) throw error
+            execute(readSchema.value)
+        }
+    }
+
+    // Only reads can refresh the route binding automatically. The originally
+    // advertised definitions and capabilities must still match byte for byte.
+    private suspend fun refreshReadSchema(error: Throwable, attemptedSchema: String?): Boolean {
+        if (attemptedSchema == null || error !is RemoteHttpStatusException || error.status != HttpStatusCode.Conflict) return false
+        return readSchemaMutex.withLock {
+            if (readSchema.value != attemptedSchema) return@withLock true
+            val info = fetchInfo(httpClient, baseUrl, bearerToken)
+            val replacement = info.stateSchema
+            if (replacement == null || replacement == attemptedSchema || !info.bytes.contentEquals(initialInfoBytes)) {
+                return@withLock false
+            }
+            readSchema.value = replacement
+            true
+        }
+    }
+
+    private fun HeadersBuilder.appendTypedRequestHeaders(schema: String? = stateSchema) {
+        append(HttpHeaders.ContentType, if (schema == null) RemoteStoreProtocol.contentType else RemoteStoreProtocol.schemaBoundRequestContentType)
+        schema?.let { append(RemoteStoreProtocol.stateSchemaHeader, it) }
     }
 
     private fun HeadersBuilder.appendSchemaBinding() {
         stateSchema?.let { append(RemoteStoreProtocol.stateSchemaHeader, it) }
     }
 
-    private fun verifyTypedResponseSchema(response: HttpResponse) {
-        if (stateSchema != null && response.headers[RemoteStoreProtocol.stateSchemaHeader] != stateSchema) {
+    private fun verifyTypedResponseSchema(response: HttpResponse) = verifyResponseSchema(response, stateSchema)
+
+    private fun verifyResponseSchema(response: HttpResponse, schema: String?) {
+        if (schema != null && response.headers[RemoteStoreProtocol.stateSchemaHeader] != schema) {
             throw RequestException("Remote response schema binding is missing or stale; reconnect to refresh definitions")
         }
     }
@@ -1517,6 +1583,7 @@ private data class InfoResult(
     val info: RemoteStoreInfo,
     val definitionsContext: ContainsDefinitionsContext,
     val stateSchema: String?,
+    val bytes: ByteArray,
 )
 
 internal suspend fun requireSuccess(response: HttpResponse, operation: String) {

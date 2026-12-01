@@ -13,6 +13,8 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.IsRootDataModel
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.ReplicationTombstoneCompactor
+import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
 import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
@@ -23,9 +25,12 @@ import maryk.datastore.test.checkAtomicRestore
 import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
 import maryk.datastore.test.checkAtomicRestoreSwap
 import maryk.datastore.test.checkGroupedUniqueSwapHistory
+import maryk.datastore.test.checkHistoryMergeAgainstHardDeletedKey
+import maryk.datastore.test.checkHistoryMergeAgainstHardDeletedOwner
 import maryk.datastore.test.checkHistoryMergeContinuesExistingUniqueOwner
 import maryk.datastore.test.checkHistoryMergeUniqueOwnership
 import maryk.datastore.test.checkHistoryMergeRejectsTemporaryUniqueDuplicate
+import maryk.datastore.test.checkHistoryRestoreRequiresEmptyTargetWithRetainedDeletes
 import maryk.datastore.test.historyMergeUniqueBoundaries
 import maryk.datastore.test.checkInvalidAtomicRestore
 import kotlin.test.Test
@@ -50,6 +55,42 @@ class AtomicRestoreTest {
             runCase("merge-unique-$start-$end") { source, target -> checkHistoryMergeUniqueOwnership(source, target, start, end) }
         }
         runCase("merge-current-unique", check = ::checkHistoryMergeRejectsTemporaryUniqueDuplicate)
+    }
+
+    @Test
+    fun historyMergeChecksHardDeletedOwnersAndAllowsTouchingIntervals() = runTest {
+        for (incomingVersion in listOf(20uL, 30uL)) {
+            runCase("merge-deleted-$incomingVersion") { source, target ->
+                checkHistoryMergeAgainstHardDeletedOwner(source, target, incomingVersion)
+            }
+        }
+    }
+
+    @Test
+    fun delegatedHistoryMergeChecksHardDeletedOwners() = runTest {
+        runCase("merge-delegated-delete") { source, target ->
+            val versioned = target as VersionedRestoreDataStore
+            val delegated = object : IsDataStore by target, VersionedRestoreDataStore by versioned {}
+            checkHistoryMergeAgainstHardDeletedOwner(source, delegated, incomingVersion = 20uL)
+        }
+    }
+
+    @Test
+    fun historyRestoreRejectsTargetContainingOnlyHardDeletedRecords() = runTest {
+        runCase("restore-archived-history", check = ::checkHistoryRestoreRequiresEmptyTargetWithRetainedDeletes)
+    }
+
+    @Test
+    fun historyMergeVerifiesHardDeletedKeysBeforePublishingAnyGroup() = runTest {
+        for (compacted in listOf(false, true)) {
+            for (creationVersion in listOf(20uL, 30uL, 31uL)) {
+                runCase("merge-deleted-key-$creationVersion-compact-$compacted") { source, target ->
+                    checkHistoryMergeAgainstHardDeletedKey(source, target, creationVersion) { throughVersion ->
+                        if (compacted) (target as ReplicationTombstoneCompactor).compactReplicationTombstones(throughVersion)
+                    }
+                }
+            }
+        }
     }
 
     @Test

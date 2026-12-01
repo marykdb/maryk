@@ -4,13 +4,21 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.embeddedServer
+import java.util.concurrent.atomic.AtomicInteger
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.key
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.scan
+import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.RemovalReason.HardDelete
+import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RETAINED_DELETED_LIFETIME_PAGE_SIZE
+import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.VersionedRestoreDataStore
 import maryk.datastore.shared.backup
 import maryk.datastore.shared.restore
@@ -22,9 +30,12 @@ import maryk.datastore.test.checkAllocationOnlyRestoreGroup
 import maryk.datastore.test.checkAtomicRestore
 import maryk.datastore.test.checkCrossModelRestoreFailureAndRetry
 import maryk.datastore.test.checkGroupedUniqueSwapHistory
+import maryk.datastore.test.checkHistoryMergeAgainstHardDeletedKey
+import maryk.datastore.test.checkHistoryMergeAgainstHardDeletedOwner
 import maryk.datastore.test.checkHistoryMergeContinuesExistingUniqueOwner
 import maryk.datastore.test.checkHistoryMergeUniqueOwnership
 import maryk.datastore.test.checkHistoryMergeRejectsTemporaryUniqueDuplicate
+import maryk.datastore.test.checkHistoryRestoreRequiresEmptyTargetWithRetainedDeletes
 import maryk.datastore.test.historyMergeUniqueBoundaries
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
@@ -75,6 +86,52 @@ class RemoteAtomicRestoreTest {
     }
 
     @Test
+    fun historyMergeChecksHardDeletedOwnersAndAllowsTouchingIntervals() = runBoundedIntegrationTest {
+        for (incomingVersion in listOf(20uL, 30uL)) {
+            withRemote { source, target, _ -> checkHistoryMergeAgainstHardDeletedOwner(source, target, incomingVersion) }
+        }
+    }
+
+    @Test
+    fun delegatedRemoteHistoryMergeChecksHardDeletedOwnersBeyondFirstPage() = runBoundedIntegrationTest {
+        withRemote(delegateStore = true) { source, remote, target ->
+            val model = UniqueModel
+            repeat(RETAINED_DELETED_LIFETIME_PAGE_SIZE) { index ->
+                val key = model.key(ByteArray(model.Meta.keyByteSize).also { it[1] = index.toByte() })
+                val version = 100uL + index.toULong() * 2uL
+                val values = model.create { email with "filler-$index@example.com" }
+                target.processUpdate(UpdateResponse(model, AdditionUpdate(key, version, version, 0, false, values)))
+                target.processUpdate(UpdateResponse(model, RemovalUpdate(key, version + 1uL, HardDelete)))
+            }
+            val delegated = object : IsDataStore by remote, VersionedRestoreDataStore by remote {}
+            checkHistoryMergeAgainstHardDeletedOwner(source, delegated, incomingVersion = 20uL)
+        }
+    }
+
+    @Test
+    fun remoteHistoryRestoreRejectsTargetContainingOnlyHardDeletedRecords() = runBoundedIntegrationTest {
+        withRemote(delegateStore = true) { source, target, _ ->
+            checkHistoryRestoreRequiresEmptyTargetWithRetainedDeletes(source, target)
+        }
+    }
+
+    @Test
+    fun remoteHistoryMergeVerifiesHardDeletedKeysBeforePublishingAnyGroup() = runBoundedIntegrationTest {
+        for (compacted in listOf(false, true)) {
+            for (creationVersion in listOf(20uL, 30uL, 31uL)) {
+                withRemote(delegateStore = true) { source, remote, target ->
+                    assertTrue(remote.supportsRestoreTargetCreation)
+                    checkHistoryMergeAgainstHardDeletedKey(
+                        source, remote, creationVersion, "conflicting record data or deletion metadata",
+                    ) { throughVersion ->
+                        if (compacted) (target as ReplicationTombstoneCompactor).compactReplicationTombstones(throughVersion)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun populatedHistoryMergeContinuesAUniqueOwnerLifetime() = runBoundedIntegrationTest {
         withRemote { source, target, _ -> checkHistoryMergeContinuesExistingUniqueOwner(source, target) }
     }
@@ -98,14 +155,20 @@ class RemoteAtomicRestoreTest {
 
     @Test
     fun authorizesEveryModelBeforeReplayingTheGroup() = runBoundedIntegrationTest {
-        val config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { request ->
-            request.operation != RemoteStoreOperation.ProcessUpdate || request.modelName != SimpleMarykModel.Meta.name
-        })
-        withRemote(config) { source, remote, target ->
-            val error = assertFailsWith<IllegalStateException> { checkAtomicRestore(source, remote, receiverFirst = true, batchSize = 1u) }
-            assertTrue(error.message.orEmpty().contains("403"))
-            assertEquals("transfer@test.com", target.execute(UniqueModel.scan(allowTableScan = true)).values.single().values { email })
-            assertTrue(target.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+        for (allowCreationCheck in listOf(false, true)) {
+            val creationChecks = AtomicInteger()
+            val config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { request ->
+                // The first SimpleMarykModel process check verifies the archive's creation revision.
+                request.operation != RemoteStoreOperation.ProcessUpdate || request.modelName != SimpleMarykModel.Meta.name ||
+                    allowCreationCheck && creationChecks.getAndIncrement() == 0
+            })
+            withRemote(config) { source, remote, target ->
+                val error = assertFailsWith<IllegalStateException> { checkAtomicRestore(source, remote, receiverFirst = true, batchSize = 1u) }
+                assertTrue(error.message.orEmpty().contains("403"))
+                val owners = target.execute(UniqueModel.scan(allowTableScan = true)).values.map { it.values { email } }
+                assertEquals(if (allowCreationCheck) listOf("transfer@test.com") else emptyList(), owners)
+                assertTrue(target.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+            }
         }
     }
 
@@ -127,6 +190,7 @@ class RemoteAtomicRestoreTest {
         advertise: Boolean = true,
         advertiseAbsence: Boolean = true,
         models: Map<UInt, IsRootDataModel> = atomicRestoreModels,
+        delegateStore: Boolean = false,
         check: suspend (IsDataStore, RemoteDataStore, IsDataStore) -> Unit,
     ) {
         val source = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
@@ -137,6 +201,7 @@ class RemoteAtomicRestoreTest {
                 override val restoreTargetAbsenceVerifier get() = null
                 override val supportsRestoreTargetEmptiness = false
             }
+            delegateStore -> object : IsDataStore by target, VersionedRestoreDataStore by target {}
             else -> target
         }
         val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) { remoteStoreModule(served, config) }.start(wait = false)

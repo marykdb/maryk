@@ -28,6 +28,9 @@ interface IsDataStore {
     /** Resolves the merge verifier through store delegates, including remote proxies. */
     val restoreTargetAbsenceVerifier: RestoreTargetAbsenceVerifier? get() = this as? RestoreTargetAbsenceVerifier
 
+    /** Resolves retained deletion history through store delegates, including remote proxies. */
+    val retainedDeletedHistorySource: RetainedDeletedHistorySource? get() = this as? RetainedDeletedHistorySource
+
     /** Execute a single store [request] and retrieve response */
     suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
         request: RQ

@@ -13,12 +13,15 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.Application
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.response.ApplicationSendPipeline
+import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readBuffer
 import java.net.Socket
-import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -27,6 +30,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.io.readByteArray
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -260,14 +264,37 @@ class RemoteStoreServerTest {
     fun executeKeepsItsPermitUntilTheBatchWriterFinishesOrIsCancelled() = runBoundedIntegrationTest {
         val delegate = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
         val executions = AtomicInteger()
-        withServer(dataStore = LargeAddResponseStore(delegate, executions),
-            limits = RemoteStoreServerLimits(maxConcurrentCalls = 1)) { baseUrl, client ->
+        val writerBlocked = CompletableDeferred<Unit>()
+        val unblockWriter = CompletableDeferred<Unit>()
+        withServer(
+            dataStore = LargeAddResponseStore(delegate, executions, generatedValueSize = RemoteStoreProtocol.smallBatchResponseBytes),
+            limits = RemoteStoreServerLimits(maxConcurrentCalls = 1),
+            configureApplication = {
+                sendPipeline.intercept(ApplicationSendPipeline.After) {
+                    val writer = subject as? OutgoingContent.WriteChannelContent ?: return@intercept
+                    proceedWith(object : OutgoingContent.WriteChannelContent() {
+                        override val contentLength = writer.contentLength
+                        override val contentType = writer.contentType
+                        override val headers = writer.headers
+                        override val status = writer.status
+
+                        override suspend fun writeTo(channel: ByteWriteChannel) {
+                            writer.writeTo(object : ByteWriteChannel by channel {
+                                override val autoFlush = true
+
+                                override suspend fun flush() {
+                                    writerBlocked.complete(Unit)
+                                    unblockWriter.await()
+                                    channel.flush()
+                                }
+                            })
+                        }
+                    })
+                }
+            },
+        ) { baseUrl, client ->
             val port = baseUrl.substringAfterLast(':').toInt()
-            val socket = Socket().apply {
-                receiveBufferSize = 1024
-                soTimeout = 5000
-                connect(InetSocketAddress("127.0.0.1", port))
-            }
+            val socket = Socket("127.0.0.1", port).apply { soTimeout = 5000 }
             try {
                 val payload = RemoteStoreCodec.encode(Requests.Serializer, Requests(List(2) { index ->
                     SimpleMarykModel.add(SimpleMarykModel.create { value with "ha-writer$index" })
@@ -284,10 +311,13 @@ class RemoteStoreServerTest {
                 assertTrue(input.readLine().contains("200"))
                 val responseHeaders = generateSequence { input.readLine()?.takeIf { it.isNotEmpty() } }.toList()
                 assertTrue(responseHeaders.any { it.startsWith("Content-Length:", ignoreCase = true) })
+                // Socket buffering can let CIO's writer finish even when this client reads only headers.
+                withTimeout(5.seconds) { writerBlocked.await() }
                 assertEquals(2, executions.get())
                 assertEquals(HttpStatusCode.ServiceUnavailable,
                     client.get("$baseUrl${RemoteStoreProtocol.infoPath}").status)
                 socket.close()
+                unblockWriter.complete(Unit)
                 withTimeout(5.seconds) {
                     while (true) {
                         val status = client.get("$baseUrl${RemoteStoreProtocol.infoPath}").status
@@ -296,7 +326,10 @@ class RemoteStoreServerTest {
                         delay(10)
                     }
                 }
-            } finally { socket.close() }
+            } finally {
+                socket.close()
+                unblockWriter.complete(Unit)
+            }
         }
     }
 
@@ -1836,8 +1869,9 @@ private class MismatchedResponseStore(
 private class LargeAddResponseStore(
     private val delegate: IsDataStore,
     private val executions: AtomicInteger,
+    generatedValueSize: Int = 12 * 1024 * 1024,
 ) : IsDataStore by delegate {
-    private val generatedValue = "x".repeat(12 * 1024 * 1024)
+    private val generatedValue = "x".repeat(generatedValueSize)
 
     override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
         request: RQ,
@@ -1874,10 +1908,12 @@ private suspend fun withServer(
     limits: RemoteStoreServerLimits = RemoteStoreServerLimits(),
     dataModelsById: Map<UInt, IsRootDataModel> = mapOf(1u to SimpleMarykModel),
     dataStore: IsDataStore? = null,
+    configureApplication: Application.() -> Unit = {},
     block: suspend (String, HttpClient) -> Unit,
 ) {
     val store = dataStore ?: InMemoryDataStore.open(dataModelsById = dataModelsById)
     val (server, port) = startTestServer {
+        configureApplication()
         remoteStoreModule(store, config, limits)
     }
     val client = HttpClient(CIO) { expectSuccess = false }

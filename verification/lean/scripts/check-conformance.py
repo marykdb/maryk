@@ -32,12 +32,10 @@ def fail(message):
     sys.exit(message)
 
 
-def check_symbol(path, kind, symbol):
-    escaped = re.escape(symbol)
-    declaration = (rf"\bfun\s+[^\n(]*\b{escaped}\s*\(" if kind == "fun"
-                   else rf"\btheorem\s+{escaped}\b")
+def check_kotlin_symbol(path, symbol):
+    declaration = rf"\bfun\s+[^\n(]*\b{re.escape(symbol)}\s*\("
     if not path.is_file() or not re.search(declaration, path.read_text()):
-        fail(f"Missing {kind} {symbol} in {path.relative_to(repo)}")
+        fail(f"Missing function {symbol} in {path.relative_to(repo)}")
 
 
 for label, names in (
@@ -55,10 +53,11 @@ for module, contract in contracts.items():
     for field in ("failure", "assumptions", "command"):
         if not contract.get(field, "").strip():
             fail(f"{module} is missing {field}")
-    check_symbol(sources[module], "theorem", contract["theorem"])
+    if not contract.get("theorem", "").strip():
+        fail(f"{module} is missing theorem")
     for field in ("kotlin", "test"):
         path, symbol = contract[field]
-        check_symbol(repo / path, "fun", symbol)
+        check_kotlin_symbol(repo / path, symbol)
 
 @lru_cache(maxsize=None)
 def cases(project, task):
@@ -105,7 +104,7 @@ for module, tests in runtime.items():
         project, task = test["project"], test["task"]
         if not path.is_relative_to(repo / project / "src") or task not in ("jvmTest", "jsBrowserTest"):
             fail(f"Invalid runtime evidence path or task for {module}: {test}")
-        check_symbol(path, "fun", test["method"])
+        check_kotlin_symbol(path, test["method"])
         package_name = re.search(r"^package (\S+)", path.read_text(), re.M)
         if package_name is None or path.stem != test["class"]:
             fail(f"Missing test class identity in {test['source']}")

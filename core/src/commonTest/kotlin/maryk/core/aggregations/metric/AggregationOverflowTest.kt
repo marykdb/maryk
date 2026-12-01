@@ -52,7 +52,7 @@ class AggregationOverflowTest {
             floats.aggregate { Float.MAX_VALUE }
             doubles.aggregate { Double.MAX_VALUE }
         }
-        assertEquals(Float.MAX_VALUE, floats.toResponse().value)
+        assertEquals(Float.MAX_VALUE.toRawBits(), floats.toResponse().value?.toRawBits())
         assertEquals(Double.MAX_VALUE, doubles.toResponse().value)
     }
 

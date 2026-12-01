@@ -27,7 +27,9 @@ internal class ArithmeticAccumulator<T : Comparable<T>>(private val definition: 
                 else Decimal.fromUnscaled(value.toString(), 0u)
             exactSum = exactSum?.plus(decimal) ?: decimal
         } else if (floating) {
-            val number = (value as Number).toDouble()
+            val number = if (numericType == Float32) {
+                Float.fromBits((value as Float).toRawBits()).toDouble()
+            } else (value as Number).toDouble()
             floatingSum?.add(number) ?: run { floatingSum = CompensatedDoubleSum(number) }
         } else {
             sum = sum?.let { definition.add(it, value) } ?: value

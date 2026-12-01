@@ -267,6 +267,9 @@ abstract class AbstractDataStore(
     /** Validate an engine's export fence before the destination publishes its archive. */
     protected open suspend fun validateStateBackupSnapshot() {}
 
+    /** Whether a failed backup page may be retried with fewer records in the same capture. */
+    protected open fun isStateBackupReadLimitExceeded(error: RequestException): Boolean = false
+
     override suspend fun restoreStateVersion(model: IsRootDataModel, records: List<ValuesWithMetaData<IsRootDataModel>>, allocations: Map<Key<IsRootDataModel>, StateBackupAllocations>) {
         if (!supportsStateBackup || keepAllVersions) throw RequestException("State import requires a supporting store with history disabled")
         restoreVersion(RestoreVersionRequest.state(model, records, allocations))
@@ -620,7 +623,9 @@ abstract class AbstractDataStore(
                     var captured: StateBackupResponse? = null
                     withStateBackupReadLock {
                         verifyPrimaryData()
-                        captured = captureStateBackup(request, scan, readAllocations, ::validateStateBackupSnapshot)
+                        captured = captureStateBackup(
+                            request, scan, readAllocations, ::validateStateBackupSnapshot, ::isStateBackupReadLimitExceeded,
+                        )
                     }
                     requireNotNull(captured)
                 } finally {

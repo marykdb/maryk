@@ -838,6 +838,8 @@ class FoundationDBDataStore private constructor(
         }
     }
 
+    override fun isStateBackupReadLimitExceeded(error: RequestException): Boolean = error is FoundationDBReadLimitExceededException
+
     internal inline fun <T> runTransactionAsync(
         crossinline block: (Transaction) -> FdbFuture<T>
     ): FdbFuture<T> {

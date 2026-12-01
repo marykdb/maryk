@@ -92,7 +92,9 @@ same durable Maryk revision throughout the capture and before publication. This
 allows a quiescent export to span multiple native snapshot windows. An intervening
 Maryk mutation fails the export with `FoundationDBStateBackupChangedException`;
 discard the unfinished output and retry while writes are quiescent. Each page
-still has the normal read-byte and snapshot-age limits. Direct native writes
+still has the normal read-byte and snapshot-age limits. If a page reaches the
+read-byte limit, the capture retries with fewer records. A single record over
+the limit fails capture. Direct native writes
 outside Maryk's storage contract are not covered by the revision fence. Use
 [native FoundationDB backups](../../foundationdb/docs/backups.md) for online
 recovery while application writes continue.

@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.scan
@@ -16,6 +18,7 @@ import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupOptions
 import maryk.datastore.shared.DataStoreStateBackupWriter
 import maryk.datastore.shared.backupState
+import maryk.datastore.shared.restoreState
 import maryk.datastore.test.assertStateCaptureClosesCleanly
 import maryk.datastore.test.advancedStateBackupModels
 import maryk.datastore.test.assertAdvancedStateMatches
@@ -32,7 +35,39 @@ import kotlin.test.assertIs
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
+private object StateReadBudgetRecord : RootDataModel<StateReadBudgetRecord>(minimumKeyScanByteRange = 0u) {
+    val payload by string(1u)
+}
+
 class PortableStateBackupTest {
+    @Test
+    fun usesSmallerPagesWhenValidRecordsExceedTheRequestReadBudgetTogether() = runTest(timeout = 3.minutes) {
+        val prefix = listOf("maryk", "test", "state-read-budget", Uuid.random().toString())
+        val model = StateReadBudgetRecord
+        val models = mapOf(1u to model)
+        val source = FoundationDBDataStore.open(directoryPath = prefix + "source", dataModelsById = models,
+            keepAllVersions = false, transactionConfiguration = FoundationDBTransactionConfiguration(),
+            executionConfiguration = FoundationDBExecutionConfiguration(
+                maxRecordReadBytes = 32 * 1024, maxRequestReadBytes = 64 * 1024,
+            ))
+        val target = FoundationDBDataStore.open(directoryPath = prefix + "target", dataModelsById = models, keepAllVersions = false)
+        try {
+            val payloads = List(19) { "$it " + "large record ".repeat(1500) }
+            val values = payloads.map { model.create { payload with it } }
+            source.execute(model.add(*values.toTypedArray())).statuses.forEach { assertIs<AddSuccess<StateReadBudgetRecord>>(it) }
+            assertFailsWith<FoundationDBReadLimitExceededException> {
+                source.execute(model.scan(limit = 16u, allowTableScan = true))
+            }
+            val archive = SerializedStateBackup(source)
+            source.backupState(archive)
+            assertEquals(payloads.size.toULong(), target.restoreState(archive).records)
+            assertEquals(payloads.toSet(), target.execute(model.scan(allowTableScan = true)).values.map { it.values { payload } }.toSet())
+        } finally {
+            target.close()
+            source.close()
+        }
+    }
+
     @Test
     fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runTest {
         for (missingFooter in listOf(false, true)) {

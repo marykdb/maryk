@@ -122,6 +122,7 @@ internal suspend fun IsDataStore.captureStateBackup(
     scan: suspend (ScanRequest<IsRootDataModel>) -> ValuesResponse<IsRootDataModel>,
     readAllocations: suspend (IsRootDataModel, Key<IsRootDataModel>) -> StateBackupAllocations,
     validateSnapshot: suspend () -> Unit,
+    isReadLimitExceeded: (RequestException) -> Boolean = { false },
 ): StateBackupResponse {
     val models = dataModelsById.values.sortedBy { it.Meta.name }
     val manifest = DataStoreStateBackupManifest(models.map { it.Meta.name }, models.associate { it.Meta.name to it.Meta.version.major })
@@ -133,7 +134,7 @@ internal suspend fun IsDataStore.captureStateBackup(
         var cursor: ScanCursor? = null
         var previous: Key<IsRootDataModel>? = null
         var maximumRecordBytes = 0
-        val maxPageSize = minOf(request.options.batchSize, STATE_BACKUP_MAX_READ_PAGE_SIZE)
+        var maxPageSize = minOf(request.options.batchSize, STATE_BACKUP_MAX_READ_PAGE_SIZE)
         var pageSize = maxPageSize
         val records = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
         val allocations = mutableMapOf<Key<IsRootDataModel>, StateBackupAllocations>()
@@ -169,9 +170,17 @@ internal suspend fun IsDataStore.captureStateBackup(
             encodings?.clear()
             bytes = 0
         }
-        do {
+        while (true) {
             currentCoroutineContext().ensureActive()
-            val page = scan(model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true))
+            val page = try {
+                scan(model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true))
+            } catch (error: RequestException) {
+                if (pageSize == 1u || !isReadLimitExceeded(error)) throw error
+                // Retry from the same key. No records from a rejected page were emitted.
+                pageSize /= 2u
+                maxPageSize = pageSize
+                continue
+            }
             if (page.dataModel != model || page.values.size.toUInt() > pageSize) {
                 throw RequestException("State backup scan returned an unexpected model or page size")
             }
@@ -199,9 +208,9 @@ internal suspend fun IsDataStore.captureStateBackup(
             // separate read ceiling even while the output can pack many small records.
             val estimatedLimit = request.options.maxChunkBytes / maximumRecordBytes.coerceAtLeast(1)
             pageSize = minOf(maxPageSize, estimatedLimit.coerceAtLeast(1).toUInt())
-            cursor = page.nextCursor
-            if (page.values.isEmpty() && cursor != null) throw RequestException("State backup scan returned an empty continuation page")
-        } while (cursor != null)
+            cursor = page.nextCursor ?: break
+            if (page.values.isEmpty()) throw RequestException("State backup scan returned an empty continuation page")
+        }
         flush()
     }
     currentCoroutineContext().ensureActive()

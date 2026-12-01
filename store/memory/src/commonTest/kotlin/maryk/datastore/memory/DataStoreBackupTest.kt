@@ -23,6 +23,7 @@ import maryk.core.properties.types.numeric.SInt32
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.MAX_SCAN_LIMIT
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
@@ -70,6 +71,25 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class DataStoreBackupTest {
+    @Test
+    fun historyChunksCountPayloadBytesAndKeepCompleteRecords() = runTest {
+        val model = SimpleMarykModel
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            val keys = (1..3).map { model.key(validUuidV4Bytes(it)) }
+            val additions = keys.mapIndexed { index, key -> key to model.create { value with "ha$index${"x".repeat(700)}" } }
+            source.execute(model.add(*additions.toTypedArray())).statuses.forEach { assertIs<AddSuccess<SimpleMarykModel>>(it) }
+            for (batchSize in listOf(10u, MAX_SCAN_LIMIT + 1u)) {
+                val archive = CollectingBackup()
+                source.backup(archive, snapshotVersion = null, batchSize = batchSize, maxHistoryVersionsPerRecord = 10u,
+                    maxHistoryBytesPerRecord = 1200)
+                assertTrue(archive.completed)
+                assertEquals(keys.map { listOf(it) }, archive.chunks.map { chunk -> chunk.records.map { it.key } })
+                assertTrue(archive.chunks.all { it.records.single().changes.size == 1 })
+            }
+        } finally { source.close() }
+    }
+
     @Test
     fun directHistoryBackupRestoresAcrossCompatibleOptionalFieldAddition() = runTest {
         val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to SignedArchiveRecord))

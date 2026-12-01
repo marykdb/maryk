@@ -70,10 +70,14 @@ target and start again.
 
 The history exporter limits each record to 10,000 revisions and 64 MiB of
 serialized revision payload by default. Supply `maxHistoryVersionsPerRecord`
-and `maxHistoryBytesPerRecord` when a larger record must be exported. Restore
-merges the ordered revisions of staged records one source-version group at a
-time. It checks every group before applying the first one. The staging and
-atomic replay limits still apply.
+and `maxHistoryBytesPerRecord` when a larger record must be exported. Export
+chunks also target the smaller of 64 MiB and the configured record byte limit,
+using a conservative estimate that includes allocation evidence. A record that
+exceeds the chunk target is emitted by itself. The export can assemble one chunk
+from multiple bounded source pages. Restore merges the ordered
+revisions of staged records one source-version group at a time. It checks every
+group before applying the first one. The staging and atomic replay limits still
+apply.
 
 The default restore requires empty target models. In Memory, retained
 hard-deleted lifetimes count as existing history even when current queries find

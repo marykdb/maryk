@@ -33,6 +33,7 @@ const val DATA_STORE_BACKUP_FORMAT_VERSION = 4u
 /** Maximum complete version history retained for one record during backup or export. */
 const val DEFAULT_HISTORY_VERSIONS_PER_RECORD = 10_000u
 const val DEFAULT_HISTORY_BYTES_PER_RECORD = 64 * 1024 * 1024
+private const val HISTORY_BACKUP_SCAN_PAGE_SIZE = 250u
 
 /** Metadata written before the chunks of a portable logical backup. */
 data class DataStoreBackupManifest(
@@ -116,7 +117,7 @@ suspend fun IsDataStore.captureSnapshotVersion(): ULong {
 suspend fun IsDataStore.backup(
     writer: DataStoreBackupWriter,
     snapshotVersion: ULong? = null,
-    batchSize: UInt = 250u,
+    batchSize: UInt = HISTORY_BACKUP_SCAN_PAGE_SIZE,
 ): DataStoreBackupManifest = backup(
     writer,
     snapshotVersion,
@@ -175,6 +176,7 @@ suspend fun IsDataStore.backup(
     // The backup boundary is exclusive. Scan and GetChanges both take an inclusive end.
     val lastIncludedVersion = effectiveSnapshotVersion - 1uL
     val codec = RestoreCodec(models.associateBy { it.Meta.name })
+    val chunkByteTarget = minOf(maxHistoryBytesPerRecord, DEFAULT_HISTORY_BYTES_PER_RECORD).toLong()
     withVerifiedRecordInventory {
         currentCoroutineContext().ensureActive()
         writer.begin(manifest)
@@ -184,7 +186,6 @@ suspend fun IsDataStore.backup(
             val pending = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
             val pendingAllocations = mutableMapOf<Key<IsRootDataModel>, HistoryBackupAllocations>()
             var chunkBytes = 0L
-            var lastMeasuredBytes = 0
             suspend fun flush() {
                 if (pending.isEmpty()) return
                 val records = pending.toList()
@@ -194,7 +195,7 @@ suspend fun IsDataStore.backup(
                 pendingAllocations.clear()
                 chunkBytes = 0L
             }
-            scanWithEvidence(model, lastIncludedVersion, batchSize, filterSoftDeleted = false,
+            scanWithEvidence(model, lastIncludedVersion, minOf(batchSize, HISTORY_BACKUP_SCAN_PAGE_SIZE), filterSoftDeleted = false,
                 select = model.graph { emptyList() },
                 materialize = { value ->
                     val history = readCompleteRecordHistory(model, value.key, lastIncludedVersion, maxHistoryVersionsPerRecord,
@@ -209,18 +210,14 @@ suspend fun IsDataStore.backup(
                             model, record.key, record.changes.first().version, lastIncludedVersion, maxHistoryVersionsPerRecord,
                         )
                     } else null
-                    record to allocations
+                    codec.measureBackupHistory(model.Meta.name, record, allocations)
                 },
-                encodeEvidence = { (record, allocations) ->
-                    codec.historyBackupEvidence(model.Meta.name, record, allocations.orEmpty()).also {
-                        lastMeasuredBytes = it.size
-                    }
-                },
-                consumeRecord = { (record, allocations) ->
-                    if (pending.size.toUInt() >= batchSize || chunkBytes + lastMeasuredBytes > DEFAULT_HISTORY_BYTES_PER_RECORD) flush()
+                encodeEvidence = { it.digest },
+                consumeRecord = { (record, allocations, _, serializedBytes) ->
+                    if (pending.size.toUInt() >= batchSize || chunkBytes + serializedBytes > chunkByteTarget) flush()
                     pending += record
                     if (allocations != null) pendingAllocations[record.key] = allocations
-                    chunkBytes += lastMeasuredBytes
+                    chunkBytes += serializedBytes
                 },
             )
             flush()
@@ -230,20 +227,30 @@ suspend fun IsDataStore.backup(
     return manifest
 }
 
-private suspend fun RestoreCodec.historyBackupEvidence(
+private data class MeasuredHistoryBackupRecord(
+    val record: DataObjectVersionedChange<IsRootDataModel>,
+    val allocations: HistoryBackupAllocations?,
+    val digest: ByteArray,
+    val serializedBytes: Long,
+)
+
+private suspend fun RestoreCodec.measureBackupHistory(
     modelName: String,
     record: DataObjectVersionedChange<IsRootDataModel>,
-    allocations: HistoryBackupAllocations,
-): ByteArray {
+    allocations: HistoryBackupAllocations?,
+): MeasuredHistoryBackupRecord {
     val hasher = CryptographyProvider.Default.get(SHA256).hasher()
     var digest = ByteArray(32)
+    var serializedBytes = 0L
     // Serialize one revision at a time so a long history needs no second full copy.
     for (revision in record.changes) {
         currentCoroutineContext().ensureActive()
         val bytes = encode(modelName, record.copy(changes = listOf(revision)), Int.MAX_VALUE)
+        // The repeated record envelope conservatively covers a combined record.
+        serializedBytes += bytes.size
         digest = hasher.hash(combineToByteArray(digest, byteArrayOf(0), bytes))
     }
-    for ((version, entries) in allocations.entries.sortedBy { it.key }) {
+    for ((version, entries) in allocations.orEmpty().entries.sortedBy { it.key }) {
         val fields = mutableListOf(digest, byteArrayOf(1), version.toByteArray(), entries.size.toVarBytes())
         for ((reference, maximum) in entries.entries.sortedBy { it.key }) {
             fields += reference.size.toVarBytes()
@@ -251,9 +258,11 @@ private suspend fun RestoreCodec.historyBackupEvidence(
             fields += maximum.size.toVarBytes()
             fields += maximum.bytes
         }
-        digest = hasher.hash(combineToByteArray(*fields.toTypedArray()))
+        val evidence = combineToByteArray(*fields.toTypedArray())
+        serializedBytes += evidence.size - digest.size
+        digest = hasher.hash(evidence)
     }
-    return digest
+    return MeasuredHistoryBackupRecord(record, allocations, digest, serializedBytes)
 }
 
 /**

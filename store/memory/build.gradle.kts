@@ -13,6 +13,7 @@ kotlin {
                 api(projects.lib)
                 api(projects.core)
                 api(projects.store.shared)
+                implementation(libs.kotlinx.collections.immutable)
             }
         }
         commonTest {

@@ -4,13 +4,11 @@ import maryk.core.clock.HLC
 import maryk.core.models.key
 import maryk.core.properties.types.Bytes
 import maryk.datastore.memory.records.index.UniqueIndexValues
-import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_STAGED_NODES
 import maryk.datastore.shared.rejectAtomicLimit
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertNull
@@ -55,13 +53,20 @@ class AtomicStagingTest {
     }
 
     @Test
-    fun targetedLargeHistoryReportsItsBudgetWithoutMutatingOriginal() {
+    fun targetedLargeHistorySharesItsRevisionsWithoutMutatingOriginal() {
         val store = DataStore<SimpleMarykModel>(true, false)
         val target = record("haha-target", 100_001)
         store.records += target
-        val rejection = assertFailsWith<AtomicAbort> { store.copyForAtomic(setOf(Bytes(target.key.bytes)), budget()) }
-        assertEquals("stagedNodes", rejection.response.failure?.limit)
-        assertEquals(100_000uL, rejection.response.failure?.maximum)
+        val staged = store.copyForAtomic(setOf(Bytes(target.key.bytes)), budget())
+        val originalHistory = target.values.single() as DataRecordHistoricValues<*>
+        val stagedRecord = staged.records.single()
+        @Suppress("UNCHECKED_CAST")
+        val stagedHistory = stagedRecord.values.single() as DataRecordHistoricValues<String>
+        assertSame(originalHistory.history, stagedHistory.history)
+        stagedHistory.add(DataRecordValue(reference, "haha-next", HLC(100_002uL)))
+        stagedHistory.commit()
+        assertEquals(100_001, originalHistory.history.size)
+        assertEquals(100_002, stagedHistory.history.size)
         assertSame(target, store.records.single())
     }
 

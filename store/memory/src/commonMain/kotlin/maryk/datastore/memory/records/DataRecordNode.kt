@@ -1,5 +1,6 @@
 package maryk.datastore.memory.records
 
+import kotlinx.collections.immutable.toPersistentList
 import maryk.core.clock.HLC
 
 /** A sealed class for defines a node in a DataRecord at [reference] */
@@ -36,10 +37,13 @@ internal class DeletedValue<T : Any>(
 /** Defines a [history] for [reference] */
 internal class DataRecordHistoricValues<T : Any>(
     override val reference: ByteArray,
-    val history: List<IsDataRecordValue<T>>,
+    history: List<IsDataRecordValue<T>>,
     internal var toAdd: IsDataRecordValue<T>? = null
 ) : DataRecordNode() {
-    fun copyForChange() = DataRecordHistoricValues(reference, history.toMutableList(), toAdd)
+    var history = history.toPersistentList()
+        private set
+
+    fun copyForChange() = DataRecordHistoricValues(reference, history, toAdd)
 
     fun add(node: IsDataRecordValue<T>) {
         toAdd = node
@@ -49,9 +53,8 @@ internal class DataRecordHistoricValues<T : Any>(
 
     override fun commit() {
         toAdd?.let {
-            val revisions = history as MutableList<IsDataRecordValue<T>>
-            if (revisions.lastOrNull()?.version == it.version) revisions[revisions.lastIndex] = it
-            else revisions.add(it)
+            history = if (history.lastOrNull()?.version == it.version) history.replacingAt(history.lastIndex, it)
+                else history.adding(it)
             toAdd = null
         }
     }

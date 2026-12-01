@@ -1,5 +1,7 @@
 package maryk.datastore.memory.processors.changers
 
+import kotlinx.collections.immutable.persistentListOf
+
 import maryk.core.clock.HLC
 import maryk.datastore.memory.records.DataRecordHistoricValues
 import maryk.datastore.memory.records.DataRecordNode
@@ -40,7 +42,7 @@ internal fun <T : Any> setValueAtIndex(
                         (values as MutableList<DataRecordNode>)[valueIndex] =
                             DataRecordHistoricValues(
                                 reference,
-                                mutableListOf(matchedValue as IsDataRecordValue<T>),
+                                persistentListOf(matchedValue as IsDataRecordValue<T>),
                                 it
                             )
                     }

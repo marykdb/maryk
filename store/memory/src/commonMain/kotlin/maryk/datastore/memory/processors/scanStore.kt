@@ -13,7 +13,6 @@ import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
 import maryk.lib.extensions.compare.compareTo
-import kotlin.math.min
 
 internal fun <DM : IsRootDataModel> scanStore(
     dataStore: DataStore<DM>,
@@ -24,17 +23,29 @@ internal fun <DM : IsRootDataModel> scanStore(
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val toVersion = scanRequest.toVersion?.let(::HLC)
-    // The filter below already rejects records created after toVersion. Without archived
-    // incarnations, scan the maintained key order directly and stop at the request limit.
-    val scanRecords = if (!dataStore.hasArchivedRecords) dataStore.records
-        else dataStore.getRecordsAtVersion(toVersion)
+    val scanRecords = dataStore.records
+    val historical = toVersion?.takeIf { dataStore.hasArchivedRecords }
 
     var currentSize = 0u
+    fun include(record: DataRecord<DM>): Boolean =
+        scanRange.matchesPartials(record.key.bytes) &&
+            !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
+            processStoreValue(record, null) && ++currentSize == scanRequest.limit
 
     when (direction) {
         ASC -> {
             for (range in scanRange.ranges) {
                 val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
+                val inclusive = !range.keyBeforeStart(startKey) && !scanRange.keyBeforeStart(startKey)
+                if (historical != null) {
+                    for (record in dataStore.historicalRecordsFrom(historical, startKey, inclusive, reverse = false) { key ->
+                        !range.keyOutOfRange(key)
+                    }) {
+                        if (include(record)) break
+                    }
+                    if (currentSize == scanRequest.limit) break
+                    continue
+                }
 
                 val startIndex = scanRecords.binarySearch {
                     it.key.bytes compareTo startKey
@@ -42,28 +53,19 @@ internal fun <DM : IsRootDataModel> scanStore(
                     when {
                         index < 0 -> index * -1 - 1 // If negative start and thus not found at first entry point
                         // The start key has already advanced unless its bytes were at their maximum.
-                        range.keyBeforeStart(startKey) || scanRange.keyBeforeStart(startKey) -> index + 1
+                        !inclusive -> index + 1
                         else -> index
                     }
                 }
 
-                for (index in startIndex until scanRecords.size) {
-                    val record = scanRecords[index]
+                for (record in scanRecords.iterateFrom(startIndex)) {
                     val recordKey = record.key.bytes
 
                     if (range.keyOutOfRange(recordKey)) {
                         break
                     }
 
-                    if (!scanRange.matchesPartials(recordKey)) {
-                        continue
-                    }
-
-                    if (scanRequest.shouldBeFiltered(record, toVersion, recordFetcher)) {
-                        continue
-                    }
-
-                    if (processStoreValue(record, null) && ++currentSize == scanRequest.limit) break
+                    if (include(record)) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
@@ -71,6 +73,16 @@ internal fun <DM : IsRootDataModel> scanStore(
         DESC -> {
             for (range in scanRange.ranges.reversed()) {
                 val lastKey = range.getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
+                if (historical != null) {
+                    for (record in dataStore.historicalRecordsFrom(historical, lastKey, inclusive = true, reverse = true) { key ->
+                        !range.keyBeforeStart(key)
+                    }) {
+                        val key = record.key.bytes
+                        if (!range.keyOutOfRange(key) && !scanRange.keyAfterStart(key) && include(record)) break
+                    }
+                    if (currentSize == scanRequest.limit) break
+                    continue
+                }
 
                 val startIndex = lastKey?.let { endRange ->
                     scanRecords.binarySearch { it.key.bytes compareTo endRange }.let { index ->
@@ -81,8 +93,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                     }
                 } ?: scanRecords.lastIndex
 
-                for (index in min(startIndex, scanRecords.lastIndex) downTo 0) {
-                    val record = scanRecords[index]
+                for (record in scanRecords.iterateFrom(startIndex, reverse = true)) {
                     val recordKey = record.key.bytes
 
                     if (range.keyBeforeStart(recordKey)) {
@@ -93,15 +104,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                         continue
                     }
 
-                    if (!scanRange.matchesPartials(recordKey)) {
-                        continue
-                    }
-
-                    if (scanRequest.shouldBeFiltered(record, toVersion, recordFetcher)) {
-                        continue
-                    }
-
-                    if (processStoreValue(record, null) && ++currentSize == scanRequest.limit) break
+                    if (include(record)) break
                 }
                 if (currentSize == scanRequest.limit) break
             }

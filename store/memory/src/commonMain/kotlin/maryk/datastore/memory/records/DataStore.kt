@@ -1,5 +1,9 @@
 package maryk.datastore.memory.records
 
+import kotlinx.collections.immutable.PersistentList
+import kotlinx.collections.immutable.mutate
+import kotlinx.collections.immutable.persistentHashMapOf
+import kotlinx.collections.immutable.persistentListOf
 import maryk.datastore.memory.records.index.AbstractIndexValues
 import maryk.datastore.memory.records.index.HistoricalIndexValue
 import maryk.datastore.memory.records.index.IndexValue
@@ -41,15 +45,24 @@ internal class DataStore<DM : IsRootDataModel>(
 
     private class HardDeleteRevision(val version: ULong, val previous: HardDeleteRevision?)
 
-    val records: MutableList<DataRecord<DM>> = mutableListOf()
-    private val archivedByKey = mutableMapOf<Bytes, MutableList<HardDeletedRecord<DM>>>()
+    private var recordEntries = PersistentRecordList<DataRecord<DM>>()
+    val records get() = recordEntries
+    private var archivedByKey = persistentHashMapOf<Bytes, PersistentList<HardDeletedRecord<DM>>>()
+    private var archivedKeys = PersistentRecordList<Bytes>()
     // Keep an append order for restore cursors, including multiple lifetimes of one key.
-    private val archivedInApplyOrder = mutableListOf<HardDeletedRecord<DM>>()
+    private var archivedInApplyOrder = persistentListOf<HardDeletedRecord<DM>>()
     val hasArchivedRecords: Boolean get() = archivedByKey.isNotEmpty()
 
     fun archive(deleted: HardDeletedRecord<DM>) {
-        archivedByKey.getOrPut(deleted.record.key) { ArrayList(1) }.add(deleted)
-        archivedInApplyOrder.add(deleted)
+        val key = deleted.record.key
+        val lifetimes = archivedByKey[key] ?: run {
+            val index = archivedKeys.binarySearch { it compareTo key }
+            check(index < 0)
+            archivedKeys.add(-index - 1, key)
+            persistentListOf()
+        }
+        archivedByKey = archivedByKey.putting(key, lifetimes.adding(deleted))
+        archivedInApplyOrder = archivedInApplyOrder.adding(deleted)
     }
 
     fun retainedDeletedLifetimes(offset: Int): List<RetainedDeletedLifetime> {
@@ -61,9 +74,10 @@ internal class DataStore<DM : IsRootDataModel>(
         }
     }
 
-    private val hardDeleteTombstones = mutableMapOf<Bytes, HLC>()
-    private val updateHistoryEntries = mutableListOf<UpdateHistoryRecord>()
-    val updateHistory: List<UpdateHistoryRecord> get() = updateHistoryEntries
+    private var hardDeleteTombstones = persistentHashMapOf<Bytes, HLC>()
+    // Keep new local revisions append-only while exposing the established newest-first order.
+    private var updateHistoryEntries = persistentListOf<UpdateHistoryRecord>()
+    val updateHistory: List<UpdateHistoryRecord> get() = updateHistoryEntries.asReversed()
     var historyReplayRevision: Bytes? = null
         private set
 
@@ -72,7 +86,7 @@ internal class DataStore<DM : IsRootDataModel>(
         emit(update)
     }
     // Share immutable revision chains when staging a transaction.
-    private val hardDeleteHistoryByKey = mutableMapOf<Bytes, HardDeleteRevision>()
+    private var hardDeleteHistoryByKey = persistentHashMapOf<Bytes, HardDeleteRevision>()
     private val indexes: MutableList<IndexValues<DM>> = mutableListOf()
     private val uniqueIndices: MutableList<UniqueIndexValues<DM, Comparable<Any>>> = mutableListOf()
 
@@ -86,28 +100,25 @@ internal class DataStore<DM : IsRootDataModel>(
             return copies.getOrPut(original.key) {
                 budget(1 + original.values.size)
                 original.copy(values = original.values.map { node ->
-                    if (node is DataRecordHistoricValues<*>) {
-                        budget(node.history.size)
-                        node.copyForChange()
-                    } else node
+                    if (node is DataRecordHistoricValues<*>) node.copyForChange() else node
                 })
             }
         }
-        copy.records.addAll(records)
+        copy.recordEntries = recordEntries.fork()
         for (original in originals.values) {
             val index = records.binarySearch { it.key compareTo original.key }
             check(index >= 0)
             copy.records[index] = record(original)
         }
-        for (deleted in archivedInApplyOrder) {
-            val mapped = record(deleted.record)
-            copy.archive(if (mapped === deleted.record) deleted else HardDeletedRecord(mapped, deleted.deletedAtVersion))
-        }
-        copy.hardDeleteTombstones.putAll(hardDeleteTombstones)
-        copy.updateHistoryEntries.addAll(updateHistoryEntries)
+        copy.archivedByKey = archivedByKey
+        copy.archivedKeys = archivedKeys.fork()
+        copy.archivedInApplyOrder = archivedInApplyOrder
+        copy.hardDeleteTombstones = hardDeleteTombstones
+        copy.updateHistoryEntries = updateHistoryEntries
         copy.historyReplayRevision = historyReplayRevision
-        copy.hardDeleteHistoryByKey.putAll(hardDeleteHistoryByKey)
+        copy.hardDeleteHistoryByKey = hardDeleteHistoryByKey
         fun <T : Any> index(from: AbstractIndexValues<DM, T>, to: AbstractIndexValues<DM, T>) {
+            budget(from.indexValues.size)
             for (item in from.indexValues) {
                 val copied = if (item is HistoricalIndexValue<DM, T>) {
                     val history = if (item.records.any { entry ->
@@ -156,26 +167,25 @@ internal class DataStore<DM : IsRootDataModel>(
 
     internal fun addToUpdateHistory(version: HLC, keyBytes: ByteArray, isHardDelete: Boolean = false) {
         if (keepUpdateHistoryIndex) {
-            val historyRecord = UpdateHistoryRecord(version.timestamp, keyBytes.copyOf(), isHardDelete)
             var low = 0
             var high = updateHistoryEntries.size
             while (low < high) {
                 val middle = low + (high - low) / 2
                 val entry = updateHistoryEntries[middle]
-                if (entry.version < version.timestamp ||
-                    entry.version == version.timestamp && (entry.keyBytes compareTo keyBytes) <= 0
+                if (entry.version > version.timestamp ||
+                    entry.version == version.timestamp && (entry.keyBytes compareTo keyBytes) >= 0
                 ) high = middle else low = middle + 1
             }
             val existing = updateHistoryEntries.getOrNull(low)
             if (existing?.version == version.timestamp && existing.keyBytes.contentEquals(keyBytes)) {
                 if (existing.isHardDelete == isHardDelete) return
-                updateHistoryEntries[low] = historyRecord
+                updateHistoryEntries = updateHistoryEntries.replacingAt(low, UpdateHistoryRecord(version.timestamp, keyBytes.copyOf(), isHardDelete))
             } else {
-                updateHistoryEntries.add(low, historyRecord)
+                updateHistoryEntries = updateHistoryEntries.addingAt(low, UpdateHistoryRecord(version.timestamp, keyBytes.copyOf(), isHardDelete))
             }
             if (isHardDelete) {
                 val key = Bytes(keyBytes)
-                hardDeleteHistoryByKey[key] = HardDeleteRevision(version.timestamp, hardDeleteHistoryByKey[key])
+                hardDeleteHistoryByKey = hardDeleteHistoryByKey.putting(key, HardDeleteRevision(version.timestamp, hardDeleteHistoryByKey[key]))
             }
         }
     }
@@ -371,17 +381,17 @@ internal class DataStore<DM : IsRootDataModel>(
         val keyBytes = Bytes(key)
         val previous = hardDeleteTombstones[keyBytes]
         if (previous == null || version > previous) {
-            hardDeleteTombstones[keyBytes] = version
+            hardDeleteTombstones = hardDeleteTombstones.putting(keyBytes, version)
         }
     }
 
     internal fun clearHardDeleteTombstone(key: ByteArray) {
-        hardDeleteTombstones.remove(Bytes(key))
+        hardDeleteTombstones = hardDeleteTombstones.removing(Bytes(key))
     }
 
     internal fun compactHardDeleteTombstones(upToVersionInclusive: ULong) {
-        hardDeleteTombstones.entries.removeAll { (_, version) ->
-            version.timestamp <= upToVersionInclusive
+        hardDeleteTombstones = hardDeleteTombstones.mutate { entries ->
+            entries.entries.removeAll { (_, version) -> version.timestamp <= upToVersionInclusive }
         }
     }
 
@@ -429,31 +439,42 @@ internal class DataStore<DM : IsRootDataModel>(
 
     internal fun hasArchivedLifetime(key: Bytes) = key in archivedByKey
 
-    /** Get all records visible at [toVersion], sorted by key */
-    internal fun getRecordsAtVersion(toVersion: HLC?): List<DataRecord<DM>> {
-        if (toVersion == null) return records
-        // Current records are already ordered by key; only archived incarnations require merging.
-        if (!hasArchivedRecords) return records.filter { it.firstVersion <= toVersion }
-
-        val visibleRecords = mutableListOf<DataRecord<DM>>()
-        val visibleKeys = mutableSetOf<Bytes>()
-
-        for (record in records) {
-            if (record.firstVersion <= toVersion) {
-                visibleRecords += record
-                visibleKeys += record.key
+    /** Merge current and archived keys from a page's own boundary, resolving only visited lifetimes. */
+    internal fun historicalRecordsFrom(
+        toVersion: HLC,
+        start: ByteArray?,
+        inclusive: Boolean,
+        reverse: Boolean,
+        withinRange: (ByteArray) -> Boolean,
+    ): Sequence<DataRecord<DM>> = sequence {
+        fun <T> PersistentRecordList<T>.startIndex(key: (T) -> Bytes): Int {
+            if (start == null) return if (reverse) lastIndex else 0
+            val found = binarySearch { key(it).bytes compareTo start }
+            return when {
+                found < 0 -> -found - (if (reverse) 2 else 1)
+                inclusive -> found
+                reverse -> found - 1
+                else -> found + 1
             }
         }
-
-        for (lifetimes in archivedByKey.values) for (deletedRecord in lifetimes.asReversed()) {
-            if (deletedRecord.record.firstVersion > toVersion || toVersion >= deletedRecord.deletedAtVersion) continue
-            val key = deletedRecord.record.key
-            if (visibleKeys.add(key)) {
-                visibleRecords += deletedRecord.record
+        val step = if (reverse) -1 else 1
+        val currentRecords = records.iterateFrom(records.startIndex { it.key }, reverse)
+        val retainedKeys = archivedKeys.iterateFrom(archivedKeys.startIndex { it }, reverse)
+        var current = if (currentRecords.hasNext()) currentRecords.next() else null
+        var archived = if (retainedKeys.hasNext()) retainedKeys.next() else null
+        while (true) {
+            val comparison = if (current == null || archived == null) 0 else current.key.compareTo(archived) * step
+            val takeCurrent = current != null && (archived == null || comparison <= 0)
+            val takeArchived = archived != null && (current == null || comparison >= 0)
+            val key = if (takeCurrent) requireNotNull(current).key else archived ?: break
+            if (!withinRange(key.bytes)) break
+            if (takeCurrent && current.firstVersion <= toVersion) {
+                yield(current)
+            } else if (takeArchived) {
+                getHardDeletedRecordByKey(key, toVersion)?.let { yield(it) }
             }
+            if (takeCurrent) current = if (currentRecords.hasNext()) currentRecords.next() else null
+            if (takeArchived) archived = if (retainedKeys.hasNext()) retainedKeys.next() else null
         }
-
-        visibleRecords.sortBy { it.key }
-        return visibleRecords
     }
 }

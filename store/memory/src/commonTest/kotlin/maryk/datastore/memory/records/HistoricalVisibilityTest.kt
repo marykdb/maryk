@@ -5,12 +5,14 @@ import maryk.core.properties.types.Key
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertSame
 
 class HistoricalVisibilityTest {
     private fun record(keyByte: Int, version: ULong) = DataRecord<SimpleMarykModel>(
         Key(byteArrayOf(keyByte.toByte())), emptyList(), HLC(version), HLC(version),
     )
+
+    private fun DataStore<SimpleMarykModel>.recordsAt(version: HLC) =
+        historicalRecordsFrom(version, null, inclusive = true, reverse = false) { true }.toList()
 
     @Test
     fun currentOnlyHistoryExcludesLaterCreationsAndKeepsUnsignedKeyOrder() {
@@ -20,11 +22,10 @@ class HistoricalVisibilityTest {
         val last = record(255, 2uL)
         store.records.addAll(listOf(first, later, last))
 
-        assertSame(store.records, store.getRecordsAtVersion(null))
-        assertEquals(emptyList(), store.getRecordsAtVersion(HLC(0uL)))
-        assertEquals(listOf(first), store.getRecordsAtVersion(HLC(1uL)))
-        assertEquals(listOf(first, last), store.getRecordsAtVersion(HLC(2uL)))
-        assertEquals(listOf(first, later, last), store.getRecordsAtVersion(HLC(3uL)))
+        assertEquals(emptyList(), store.recordsAt(HLC(0uL)))
+        assertEquals(listOf(first), store.recordsAt(HLC(1uL)))
+        assertEquals(listOf(first, last), store.recordsAt(HLC(2uL)))
+        assertEquals(listOf(first, later, last), store.recordsAt(HLC(3uL)))
         assertEquals(listOf(first, later, last), store.records)
     }
 
@@ -45,12 +46,15 @@ class HistoricalVisibilityTest {
 
         assertEquals(listOf(oldest, previous, current), store.getRecordHistoryByKey(current.key.bytes, null))
         assertEquals(listOf(oldest, previous), store.getRecordHistoryByKey(current.key.bytes, HLC(3uL)))
-        assertEquals(listOf(first, oldest, last), store.getRecordsAtVersion(HLC(1uL)))
-        assertEquals(listOf(first, last), store.getRecordsAtVersion(HLC(2uL)))
-        assertEquals(listOf(first, previous, last), store.getRecordsAtVersion(HLC(3uL)))
-        assertEquals(listOf(first, last), store.getRecordsAtVersion(HLC(4uL)))
-        assertEquals(listOf(first, current, last), store.getRecordsAtVersion(HLC(5uL)))
-        assertEquals(listOf(first, current), store.getRecordsAtVersion(HLC(6uL)))
+        assertEquals(listOf(first, oldest, last), store.recordsAt(HLC(1uL)))
+        assertEquals(listOf(first, last), store.recordsAt(HLC(2uL)))
+        assertEquals(listOf(first, previous, last), store.recordsAt(HLC(3uL)))
+        assertEquals(listOf(previous, first), store.historicalRecordsFrom(
+            HLC(3uL), last.key.bytes, inclusive = false, reverse = true,
+        ) { true }.toList())
+        assertEquals(listOf(first, last), store.recordsAt(HLC(4uL)))
+        assertEquals(listOf(first, current, last), store.recordsAt(HLC(5uL)))
+        assertEquals(listOf(first, current), store.recordsAt(HLC(6uL)))
         assertEquals(listOf(first, current), store.records)
     }
 }

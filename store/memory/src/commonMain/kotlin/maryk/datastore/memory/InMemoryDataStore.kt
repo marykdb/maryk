@@ -268,8 +268,7 @@ class InMemoryDataStore private constructor(
         val data = original ?: DataStore(keepAllVersions, keepUpdateHistoryIndex, model)
         val record = data.getByKey(key)
         if (record != null) {
-            var nodes = 1L + record.values.size
-            for (node in record.values) if (node is DataRecordHistoricValues<*>) nodes += node.history.size
+            val nodes = 1L + record.values.size
             if (nodes > MAX_ATOMIC_STAGED_NODES) rejectAtomicLimit("stagedNodes", MAX_ATOMIC_STAGED_NODES.toULong(), nodes.toULong())
         }
         val currentVersion = record?.currentVersion()?.timestamp

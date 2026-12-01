@@ -131,9 +131,11 @@ internal suspend fun IsDataStore.captureStateBackup(
         val archive = (request.writer as? StateBackupArchiveWriter)?.takeIf { it.usesModel(model) }
         var cursor: ScanCursor? = null
         var previous: Key<IsRootDataModel>? = null
+        var maximumRecordBytes = 0
+        var pageSize = minOf(request.options.batchSize, 4u)
         do {
             currentCoroutineContext().ensureActive()
-            val page = scan(model.scan(cursor = cursor, limit = request.options.batchSize, filterSoftDeleted = false, allowTableScan = true))
+            val page = scan(model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true))
             val records = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
             val allocations = mutableMapOf<Key<IsRootDataModel>, StateBackupAllocations>()
             val encodings = archive?.let { mutableMapOf<Key<IsRootDataModel>, ByteArray>() }
@@ -177,6 +179,7 @@ internal suspend fun IsDataStore.captureStateBackup(
                     else emptyMap()
                 val allocationBytes = stateAllocationBytes(recordAllocations)
                 if (encoded.size.toLong() + allocationBytes > request.options.maxChunkBytes) throw RequestException("State record and allocation metadata exceed byte limit")
+                maximumRecordBytes = maxOf(maximumRecordBytes, encoded.size + allocationBytes)
                 if (bytes + encoded.size + allocationBytes > request.options.maxChunkBytes) flush()
                 // Detach the exported values from backend-owned mutable buffers.
                 val detached = codec.decode(model.Meta.name, encoded)
@@ -187,6 +190,10 @@ internal suspend fun IsDataStore.captureStateBackup(
                 bytes += encoded.size + allocationBytes
             }
             flush()
+            // Materializing a scan page can cost much more heap than writing a chunk.
+            // Grow gradually and size subsequent reads from the largest actual record.
+            val estimatedLimit = request.options.maxChunkBytes / maximumRecordBytes.coerceAtLeast(1)
+            pageSize = minOf(request.options.batchSize, pageSize * 2u, maxOf(1, estimatedLimit).toUInt())
             cursor = page.nextCursor
             if (page.values.isEmpty() && cursor != null) throw RequestException("State backup scan returned an empty continuation page")
         } while (cursor != null)

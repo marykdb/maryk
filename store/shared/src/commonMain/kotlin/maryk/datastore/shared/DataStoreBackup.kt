@@ -32,6 +32,7 @@ import maryk.lib.bytes.combineToByteArray
 const val DATA_STORE_BACKUP_FORMAT_VERSION = 4u
 /** Maximum complete version history retained for one record during backup or export. */
 const val DEFAULT_HISTORY_VERSIONS_PER_RECORD = 10_000u
+const val DEFAULT_HISTORY_BYTES_PER_RECORD = 64 * 1024 * 1024
 
 /** Metadata written before the chunks of a portable logical backup. */
 data class DataStoreBackupManifest(
@@ -136,9 +137,19 @@ suspend fun IsDataStore.backup(
     snapshotVersion: ULong?,
     batchSize: UInt,
     maxHistoryVersionsPerRecord: UInt,
+): DataStoreBackupManifest = backup(writer, snapshotVersion, batchSize, maxHistoryVersionsPerRecord, DEFAULT_HISTORY_BYTES_PER_RECORD)
+
+/** Also limits the materialized revision payload required for a single record. */
+suspend fun IsDataStore.backup(
+    writer: DataStoreBackupWriter,
+    snapshotVersion: ULong?,
+    batchSize: UInt,
+    maxHistoryVersionsPerRecord: UInt,
+    maxHistoryBytesPerRecord: Int,
 ): DataStoreBackupManifest {
     require(batchSize > 0u) { "Backup batch size must be at least 1" }
     require(maxHistoryVersionsPerRecord > 0u) { "Backup history limit must be at least 1" }
+    require(maxHistoryBytesPerRecord > 0) { "Backup history byte limit must be at least 1" }
     if (!keepAllVersions) {
         throw RequestException("Portable point-in-time backup requires keepAllVersions")
     }
@@ -170,10 +181,24 @@ suspend fun IsDataStore.backup(
         for (model in models) {
             verifyHistoryCoverage(model, lastIncludedVersion)
             val tracksAllocations = model.hasLegacyIncrementingMapStorage()
+            val pending = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
+            val pendingAllocations = mutableMapOf<Key<IsRootDataModel>, HistoryBackupAllocations>()
+            var chunkBytes = 0L
+            var lastMeasuredBytes = 0
+            suspend fun flush() {
+                if (pending.isEmpty()) return
+                val records = pending.toList()
+                validateBackupRecords(model.Meta.name, records, effectiveSnapshotVersion)
+                writer.write(DataStoreBackupChunk(model.Meta.name, records, pendingAllocations.toMap()))
+                pending.clear()
+                pendingAllocations.clear()
+                chunkBytes = 0L
+            }
             scanWithEvidence(model, lastIncludedVersion, batchSize, filterSoftDeleted = false,
                 select = model.graph { emptyList() },
                 materialize = { value ->
-                    val history = readCompleteRecordHistory(model, value.key, lastIncludedVersion, maxHistoryVersionsPerRecord)
+                    val history = readCompleteRecordHistory(model, value.key, lastIncludedVersion, maxHistoryVersionsPerRecord,
+                        select = null, maxHistoryBytes = maxHistoryBytesPerRecord)
                         ?: throw RequestException("Backup record ${value.key} is missing its history")
                     val record = verifyBackupHistoryAtCutoff(model, history, lastIncludedVersion, maxHistoryVersionsPerRecord)
                     if (record.changes.first().version != value.firstVersion) {
@@ -187,16 +212,18 @@ suspend fun IsDataStore.backup(
                     record to allocations
                 },
                 encodeEvidence = { (record, allocations) ->
-                    codec.historyBackupEvidence(model.Meta.name, record, allocations.orEmpty())
+                    codec.historyBackupEvidence(model.Meta.name, record, allocations.orEmpty()).also {
+                        lastMeasuredBytes = it.size
+                    }
                 },
-            ) { captured ->
-                val records = captured.map { it.first }
-                val allocations = buildMap {
-                    for ((record, evidence) in captured) if (evidence != null) put(record.key, evidence)
-                }
-                validateBackupRecords(model.Meta.name, records, effectiveSnapshotVersion)
-                writer.write(DataStoreBackupChunk(model.Meta.name, records, allocations))
-            }
+                consumeRecord = { (record, allocations) ->
+                    if (pending.size.toUInt() >= batchSize || chunkBytes + lastMeasuredBytes > DEFAULT_HISTORY_BYTES_PER_RECORD) flush()
+                    pending += record
+                    if (allocations != null) pendingAllocations[record.key] = allocations
+                    chunkBytes += lastMeasuredBytes
+                },
+            )
+            flush()
         }
     }
     writer.complete()
@@ -330,51 +357,72 @@ suspend fun IsDataStore.restore(
     }
     currentCoroutineContext().ensureActive()
     uniqueOwnership?.verify(this)
-    val groups = staged.orderedEvents().groupBy { it.version }.values.map { events ->
-        currentCoroutineContext().ensureActive()
-        val byModel = events.groupBy { it.modelName }
-        val updates = byModel.map { (name, records) ->
+    val orderedEvents = staged.orderedEvents()
+    fun updatesFor(byModel: Map<String, List<RestoreEvent>>, checkCreations: Boolean): List<UpdateResponse<IsRootDataModel>> =
+        byModel.map { (name, records) ->
             val model = models.getValue(name)
-            val changes = records.map { it.record }
-            for (record in changes) {
-                val revision = record.changes.single().changes
-                if (ObjectCreate in revision) {
-                    val values = model.fromReplicationChanges(null, normalizeReplicationChanges(revision))
-                    validateBackupRecord(record.key, values)
+            val changes = records.map(codec::decode)
+            if (checkCreations) {
+                for (record in changes) {
+                    val revision = record.changes.single().changes
+                    if (ObjectCreate in revision) {
+                        val values = model.fromReplicationChanges(null, normalizeReplicationChanges(revision))
+                        validateBackupRecord(record.key, values)
+                    }
                 }
             }
             UpdateResponse(model, InitialChangesUpdate(manifest.snapshotVersion, changes))
         }
-        val allocations = byModel.mapNotNull { (name, modelEvents) ->
-            val allocatedRecords = modelEvents.mapNotNull { event -> event.allocations?.let { event.record.key to it } }.toMap()
-            if (allocatedRecords.isEmpty()) null else models.getValue(name) to allocatedRecords
-        }.toMap()
+
+    fun allocationsFor(byModel: Map<String, List<RestoreEvent>>) = byModel.mapNotNull { (name, modelEvents) ->
+        val allocatedRecords = modelEvents.mapNotNull { event -> event.allocations?.let { event.key to it } }.toMap()
+        if (allocatedRecords.isEmpty()) null else models.getValue(name) to allocatedRecords
+    }.toMap()
+
+    data class ReplayGroup(val end: Int, val byteUpperBound: Long)
+    val groups = mutableListOf<ReplayGroup>()
+    var start = 0
+    while (start < orderedEvents.size) {
+        currentCoroutineContext().ensureActive()
+        var end = start + 1
+        val version = orderedEvents[start].version
+        while (end < orderedEvents.size && orderedEvents[end].version == version) end++
+        val events = orderedEvents.subList(start, end)
+        val capabilities = requireNotNull(target.restoreCapabilities)
+        if (events.size.toUInt() > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS)) {
+            throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
+        }
+        val byModel = events.groupBy { it.modelName }
+        val allocations = allocationsFor(byModel)
         val allocationBytes = allocations.values.sumOf { records ->
             records.entries.sumOf { (key, allocation) -> historyRestoreAllocationBytes(key, allocation) }
         }
         var upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
             byModel.entries.sumOf { (name, records) -> codec.replayByteUpperBound(name, records) }
         }
-        val records = events.size.toUInt()
-        val capabilities = requireNotNull(target.restoreCapabilities)
         val updateByteLimit = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong()) - allocationBytes
-        if (upperBound > updateByteLimit) {
-            upperBound = updates.sumOf { update ->
+        if (upperBound > updateByteLimit || events.any { it.createsRecord }) {
+            val updates = updatesFor(byModel, checkCreations = true)
+            if (upperBound > updateByteLimit) upperBound = updates.sumOf { update ->
                 val size = codec.replaySize(update.dataModel.Meta.name, manifest.snapshotVersion, (update.update as InitialChangesUpdate).changes)
                 if (size < 0) throw RequestException("Serialized restore group size exceeds the supported range")
                 size.toLong()
             }
         }
-        if (records > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS) || upperBound > updateByteLimit) {
+        if (upperBound > updateByteLimit) {
             throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
         }
-        Triple(updates, upperBound, allocations)
+        groups += ReplayGroup(end, upperBound)
+        start = end
     }
-    for ((updates, upperBound, allocations) in groups) {
+    start = 0
+    for (group in groups) {
         currentCoroutineContext().ensureActive()
-        target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(updates, upperBound).also {
-            it.setHistoryAllocations(allocations)
+        val byModel = orderedEvents.subList(start, group.end).groupBy { it.modelName }
+        target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(updatesFor(byModel, checkCreations = false), group.byteUpperBound).also {
+            it.setHistoryAllocations(allocationsFor(byModel))
         })
+        start = group.end
     }
 
     return DataStoreRestoreResult(models.size, restored)

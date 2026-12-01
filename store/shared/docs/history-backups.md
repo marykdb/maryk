@@ -68,6 +68,12 @@ incompatible source property definitions when the reader supplies them. Each
 group still commits separately. If any later group fails, discard the partial
 target and start again.
 
+The history exporter limits each record to 10,000 revisions and 64 MiB of
+serialized revision payload by default. Supply `maxHistoryVersionsPerRecord`
+and `maxHistoryBytesPerRecord` when a larger record must be exported. Restore
+sorts references to staged bytes and decodes each source-version group as
+needed. The staging and atomic replay limits still apply.
+
 The default restore requires empty target models. In Memory, retained
 hard-deleted lifetimes count as existing history even when current queries find
 no records.

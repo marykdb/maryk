@@ -29,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 private object BackupHistoryModel : RootDataModel<BackupHistoryModel>() {
     val dense by string(1u)
@@ -68,9 +69,9 @@ class DataStoreBackupHistoryTest {
 
     @Test
     fun aHistoryVersionRepeatedAcrossPagesMustHaveTheSameChanges() = runTest {
-        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, page ->
-            if (page == 1) changes else changes.map { change ->
-                if (change.version == 1004uL) VersionedChanges(1004uL,
+        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, toVersion ->
+            if (toVersion >= 2003uL) changes else changes.map { change ->
+                if (change.version == toVersion) VersionedChanges(toVersion,
                     listOf(Change(BackupHistoryModel.ref { dense } with "changed between pages"))) else change
             }
         }))
@@ -78,9 +79,28 @@ class DataStoreBackupHistoryTest {
 
     @Test
     fun eachWideHistoryPageMustStillContainItsStartingRevision() = runTest {
-        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, page ->
-            if (page == 1) changes else changes.filterNot { it.version == 1004uL }
+        assertSourceRejected(QualifierPagedHistoryStore(historyPage = { changes, toVersion ->
+            if (toVersion >= 2003uL) changes else changes.filterNot { it.version == toVersion }
         }))
+    }
+
+    @Test
+    fun historyByteLimitRejectsARecordBeforeWritingAChunk() = runTest {
+        val source = QualifierPagedHistoryStore()
+        var written = 0
+        var completed = false
+        val writer = object : DataStoreBackupWriter {
+            override suspend fun begin(manifest: DataStoreBackupManifest) = Unit
+            override suspend fun write(chunk: DataStoreBackupChunk) { written++ }
+            override suspend fun complete() { completed = true }
+        }
+        val failure = assertFailsWith<RequestException> {
+            source.backup(writer, snapshotVersion = 3000uL, batchSize = 100u,
+                maxHistoryVersionsPerRecord = DEFAULT_HISTORY_VERSIONS_PER_RECORD, maxHistoryBytesPerRecord = 128)
+        }
+        assertEquals(0, written)
+        assertFalse(completed)
+        assertTrue(failure.message.orEmpty().contains("configured byte limit of 128"))
     }
 
     @Test
@@ -186,7 +206,7 @@ private class QualifierPagedHistoryStore(
     private val headValue: String = "dense-2003",
     private val scanRecords: (ValuesWithMetaData<BackupHistoryModel>) -> List<ValuesWithMetaData<BackupHistoryModel>> = { listOf(it) },
     private val creationRead: (ValuesWithMetaData<BackupHistoryModel>) -> ValuesWithMetaData<BackupHistoryModel> = { it },
-    private val historyPage: (List<VersionedChanges>, Int) -> List<VersionedChanges> = { changes, _ -> changes },
+    private val historyPage: (List<VersionedChanges>, ULong) -> List<VersionedChanges> = { changes, _ -> changes },
 ) : IsDataStore {
     override val dataModelsById = mapOf(1u to BackupHistoryModel)
     override val dataModelIdsByString = mapOf(BackupHistoryModel.Meta.name to 1u)
@@ -206,7 +226,6 @@ private class QualifierPagedHistoryStore(
     }
     private val sparseChanges = listOf(VersionedChanges(sparseVersion,
         listOf(Change(BackupHistoryModel.ref { sparse } with "sparse-$sparseVersion"))))
-    private var page = 0
 
     @Suppress("UNCHECKED_CAST")
     override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP =
@@ -221,14 +240,15 @@ private class QualifierPagedHistoryStore(
                     else -> error("Unexpected backup version")
                 }))
             is GetChangesRequest<*> -> {
+                val toVersion = request.toVersion ?: ULong.MAX_VALUE
                 val changes = listOf(creation) + listOf(denseChanges, sparseChanges).flatMap { history ->
-                    history.filter { it.version <= (request.toVersion ?: ULong.MAX_VALUE) }.takeLast(request.maxVersions.toInt())
+                    history.filter { it.version <= toVersion }.takeLast(request.maxVersions.toInt())
                 }
                 val merged = changes.groupBy { it.version }.map { (version, versions) ->
                     VersionedChanges(version, versions.flatMap { it.changes })
                 }.sortedBy { it.version }
                 ChangesResponse(BackupHistoryModel, if (omitHistory) emptyList() else listOf(DataObjectVersionedChange(key,
-                    changes = historyPage(merged, ++page))))
+                    changes = historyPage(merged, toVersion))))
             }
             else -> error("Unexpected backup request")
         } as RP

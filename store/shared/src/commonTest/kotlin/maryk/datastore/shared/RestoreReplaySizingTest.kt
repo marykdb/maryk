@@ -53,7 +53,7 @@ class RestoreReplaySizingTest {
             for (events in staged.orderedEvents().groupBy { it.version }.values) {
                 val bound = codec.replayByteUpperBound(name, events)
                 for (snapshot in listOf(129uL, ULong.MAX_VALUE - 2uL)) {
-                    val exact = codec.replaySize(name, snapshot, events.map { it.record })
+                    val exact = codec.replaySize(name, snapshot, events.map(codec::decode))
                     assertTrue(bound >= exact, "count=$count, length=$length, snapshot=$snapshot: $bound < $exact")
                 }
             }
@@ -75,7 +75,7 @@ class RestoreReplaySizingTest {
         val staged = StagedBackupReader(codec, DataStoreRestoreOptions())
         staged.add(TestMarykModel, record, emptyMap(), 101uL)
         val event = staged.orderedEvents().single()
-        val addition = event.record.changes.single().changes.filterIsInstance<IncMapAddition>().single().additions.single()
+        val addition = codec.decode(event).changes.single().changes.filterIsInstance<IncMapAddition>().single().additions.single()
         assertEquals(listOf(value), addition.addedValues)
         assertEquals(-1, event.serializedRecordBytes)
         assertFailsWith<IllegalArgumentException> { codec.replayByteUpperBound(name, listOf(event)) }

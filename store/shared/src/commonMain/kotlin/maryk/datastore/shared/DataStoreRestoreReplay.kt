@@ -67,6 +67,18 @@ internal class RestoreCodec(private val models: Map<String, IsRootDataModel>) {
         return DataObjectVersionedChange.Serializer.readProtoBuf(bytes.size, { bytes[index++] }, context(modelName)).toDataObject()
     }
 
+    fun decode(event: RestoreEvent): DataObjectVersionedChange<IsRootDataModel> {
+        var index = event.changeOffset
+        val revision = if (index < 0) VersionedChanges(event.version, emptyList()) else
+            VersionedChanges.Serializer.readProtoBuf(event.changeLength, { event.bytes[index++] }, context(event.modelName)).toDataObject()
+        return DataObjectVersionedChange(event.key, event.sortingKey, listOf(revision))
+    }
+
+    fun historyRevisionSizer(modelName: String): (VersionedChanges) -> Int {
+        val context = context(modelName)
+        return { change -> VersionedChanges.Serializer.calculateObjectProtoBufLength(change, LengthOnlyWriteCache, context) }
+    }
+
     /** A version subset cannot exceed its staged record; only the replay envelope is added. */
     fun replayByteUpperBound(modelName: String, events: List<RestoreEvent>): Long {
         require(events.all { it.serializedRecordBytes >= 0 })
@@ -87,11 +99,16 @@ internal class RestoreCodec(private val models: Map<String, IsRootDataModel>) {
 internal data class RestoreEvent(
     val modelName: String,
     val ordinal: ULong,
-    val record: DataObjectVersionedChange<IsRootDataModel>,
+    val version: ULong,
+    val key: Key<IsRootDataModel>,
+    val sortingKey: Bytes?,
+    val bytes: ByteArray,
+    val changeOffset: Int,
+    val changeLength: Int,
+    val createsRecord: Boolean,
     val serializedRecordBytes: Int,
     val allocations: HistoryRestoreAllocation?,
 ) : Comparable<RestoreEvent> {
-    val version get() = record.changes.single().version
     override fun compareTo(other: RestoreEvent): Int =
         version.compareTo(other.version).takeIf { it != 0 } ?: ordinal.compareTo(other.ordinal)
 }
@@ -192,14 +209,22 @@ internal class StagedBackupReader(
         for ((modelName, bytes, allocations) in records) {
             val record = codec.decode(modelName, bytes)
             val serializedRecordBytes = if (record.hasStableStringPayload()) bytes.size else -1
-            val visibleChanges = record.changes.associateBy { it.version }
-            for (version in (visibleChanges.keys + allocations.keys).sorted()) {
-                val change = visibleChanges[version] ?: VersionedChanges(version, emptyList())
+            var changeIndex = 0
+            DataObjectVersionedChange.forEachVersionedChangeFrame(bytes) { offset, length ->
+                val change = record.changes[changeIndex++]
+                val version = change.version
                 val allocation = allocations[version]?.let { HistoryRestoreAllocation(record.changes.first().version, it) }
-                events += RestoreEvent(modelName, ordinal++, record.copy(changes = listOf(change)), serializedRecordBytes, allocation)
+                events += RestoreEvent(modelName, ordinal++, version, record.key, record.sortingKey,
+                    bytes, offset, length, ObjectCreate in change.changes, serializedRecordBytes, allocation)
+            }
+            check(changeIndex == record.changes.size) { "Staged versioned record did not preserve its change frames" }
+            for ((version, maxima) in allocations) {
+                if (record.changes.binarySearchBy(version) { it.version } >= 0) continue
+                events += RestoreEvent(modelName, ordinal++, version, record.key, record.sortingKey,
+                    bytes, -1, 0, false, serializedRecordBytes, HistoryRestoreAllocation(record.changes.first().version, maxima))
             }
         }
-        return events.sorted()
+        return events.apply { sort() }
     }
 }
 

@@ -34,6 +34,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     allowSingleVersionFallback: Boolean = false,
     select: RootPropRefGraph<IsRootDataModel>?,
     fromVersion: ULong = 0uL,
+    maxHistoryBytes: Int? = null,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
     val newestFirst = mutableListOf<VersionedChanges>()
@@ -41,8 +42,20 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     var sortingKey: Bytes? = null
     var upperVersion = toVersion
     var creationVersion: ULong? = null
-    var pageSize = HISTORY_PAGE_SIZE
+    var pageSize = if (maxHistoryBytes == null) HISTORY_PAGE_SIZE else 2u
     var expectedOverlap: VersionedChanges? = null
+    val revisionSize = maxHistoryBytes?.let { codec.historyRevisionSizer(model.Meta.name) }
+    var remainingBytes = maxHistoryBytes?.toLong() ?: Long.MAX_VALUE
+    var largestRevision = 1L
+    fun retain(change: VersionedChanges) {
+        val size = revisionSize?.invoke(change) ?: return
+        val framedSize = size.toLong() + 10 // Allow the enclosing field number and length.
+        if (size < 0 || framedSize > remainingBytes) {
+            throw RequestException("Record history for $key exceeds the configured byte limit of $maxHistoryBytes")
+        }
+        remainingBytes -= framedSize
+        largestRevision = maxOf(largestRevision, framedSize)
+    }
 
     while (true) {
         currentCoroutineContext().ensureActive()
@@ -103,7 +116,11 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
         if ((count - skip).toUInt() >= maxHistoryVersions - newestFirst.size.toUInt()) {
             throw RequestException("Record history exceeds the configured limit of $maxHistoryVersions versions")
         }
-        for (index in skip until count) newestFirst += changes[changes.lastIndex - index]
+        for (index in skip until count) {
+            val change = changes[changes.lastIndex - index]
+            retain(change)
+            newestFirst += change
+        }
         if (count < pageSize.toInt()) break
 
         val oldest = newestFirst.last()
@@ -111,6 +128,10 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
         if (pageSize > 1u) {
             expectedOverlap = oldest
             upperVersion = oldest.version
+            if (maxHistoryBytes != null) {
+                val estimated = (maxHistoryBytes / largestRevision).coerceIn(2L, HISTORY_PAGE_SIZE.toLong()).toUInt()
+                pageSize = minOf(pageSize * 2u, estimated)
+            }
         } else {
             // A single-version backend needs all of its one slot for progress.
             upperVersion = oldest.version - 1uL
@@ -131,5 +152,6 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
         addAll(creation.values.toChanges())
         if (creation.isDeleted) add(ObjectSoftDeleteChange(true))
     })
+    retain(initial)
     return DataObjectVersionedChange(key, sortingKey, listOf(initial) + newestFirst.asReversed())
 }

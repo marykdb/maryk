@@ -5,7 +5,8 @@ plugins {
 
 tasks.matching { it.name == "jsBrowserTest" || it.name == "wasmJsBrowserTest" }.configureEach {
     inputs.property("includeWebKit", providers.environmentVariable("MARYK_INDEXEDDB_WEBKIT").map { it == "1" }.orElse(false))
-    inputs.file(layout.projectDirectory.file("browser-smoke/karma-webkit.mjs"))
+    inputs.property("chromeExecutable", providers.environmentVariable("CHROME_BIN").orElse(""))
+    inputs.file(layout.projectDirectory.file("browser-smoke/karma-browser.mjs"))
 }
 
 kotlin {

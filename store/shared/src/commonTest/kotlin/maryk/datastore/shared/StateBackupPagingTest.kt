@@ -33,6 +33,8 @@ private object StateBackupPagingRecord : RootDataModel<StateBackupPagingRecord>(
     val payload by string(2u)
 }
 
+private object StateBackupEmptyRecord : RootDataModel<StateBackupEmptyRecord>()
+
 class StateBackupPagingTest {
     @Test
     fun cannotPublishWhileAnArchiveWriteIsSuspended() = runTest {
@@ -81,6 +83,41 @@ class StateBackupPagingTest {
         reader.read { restored += it.records }
         assertEquals(listOf(record), restored)
         assertFailsWith<IllegalStateException> { reader.read { error("Reader has already finished") } }
+    }
+
+    @Test
+    fun readerManifestCannotChangeTheValidatedModelOrder() = runTest {
+        val model = StateBackupPagingRecord
+        val empty = StateBackupEmptyRecord
+        val models = mapOf(1u to model, 2u to empty)
+        val names = listOf(empty.Meta.name, model.Meta.name)
+        val versions = models.values.associate { it.Meta.name to it.Meta.version.major }
+        val frames = mutableListOf<ByteArray>()
+        val writer = StateBackupArchiveWriter(models, { frames += it }, {})
+        writer.begin(DataStoreStateBackupManifest(names, versions))
+        @Suppress("UNCHECKED_CAST")
+        val values = model.create {
+            id with 5u
+            payload with "manifest row"
+        } as Values<IsRootDataModel>
+        val record = ValuesWithMetaData(model.key(values), values, 1uL, 1uL, false)
+        writer.write(DataStoreStateBackupChunk(model.Meta.name, listOf(record)))
+        writer.complete()
+
+        val archive = combineToByteArray(*frames.toTypedArray())
+        var offset = 0
+        val reader = openStateBackupArchive(models) { count ->
+            val end = minOf(archive.size, offset + count)
+            archive.copyOfRange(offset, end).also { offset = end }
+        }
+        val inspected = reader.manifest
+        (inspected.modelNames as MutableList).clear()
+        (inspected.modelMajorVersions as MutableMap).clear()
+
+        assertEquals(DataStoreStateBackupManifest(names, versions), reader.manifest)
+        val restored = mutableListOf<ValuesWithMetaData<IsRootDataModel>>()
+        reader.read { restored += it.records }
+        assertEquals(listOf(record), restored)
     }
 
     @Test

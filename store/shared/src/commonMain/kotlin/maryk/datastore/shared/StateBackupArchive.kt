@@ -190,7 +190,6 @@ suspend fun openStateBackupArchive(
         versions[name] = major.toUShort()
     }
     fields.end()
-    val manifest = DataStoreStateBackupManifest(names, versions, version.toUInt())
     for (name in names) {
         val model = models[name] ?: throw RequestException("State archive model `$name` is not registered")
         if (model.Meta.version.major != versions.getValue(name)) {
@@ -199,11 +198,12 @@ suspend fun openStateBackupArchive(
     }
     val codec = StateBackupCodec(models)
     return object : DataStoreStateBackupReader {
-        override val manifest = manifest
+        override val manifest: DataStoreStateBackupManifest
+            get() = DataStoreStateBackupManifest(names.toList(), versions.toMap(), version.toUInt())
         private val consumed = atomic(false)
         override suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit) {
             check(consumed.compareAndSet(false, true)) { "State archive reader is single-use" }
-            val order = StateBackupOrder(manifest.modelNames)
+            val order = StateBackupOrder(names)
             while (true) {
                 val (frameType, bytes) = input.frame()
                 if (frameType == CompleteFrame) {

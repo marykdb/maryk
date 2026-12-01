@@ -357,7 +357,10 @@ suspend fun IsDataStore.restore(
     }
     currentCoroutineContext().ensureActive()
     uniqueOwnership?.verify(this)
-    val orderedEvents = staged.orderedEvents()
+    val replay = staged.replay(currentCoroutineContext()::ensureActive)
+    val capabilities = requireNotNull(target.restoreCapabilities)
+    val maxMutations = minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS)
+    val maxUpdateBytes = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong())
     fun updatesFor(byModel: Map<String, List<RestoreEvent>>, checkCreations: Boolean): List<UpdateResponse<IsRootDataModel>> =
         byModel.map { (name, records) ->
             val model = models.getValue(name)
@@ -379,50 +382,51 @@ suspend fun IsDataStore.restore(
         if (allocatedRecords.isEmpty()) null else models.getValue(name) to allocatedRecords
     }.toMap()
 
-    data class ReplayGroup(val end: Int, val byteUpperBound: Long)
-    val groups = mutableListOf<ReplayGroup>()
-    var start = 0
-    while (start < orderedEvents.size) {
-        currentCoroutineContext().ensureActive()
-        var end = start + 1
-        val version = orderedEvents[start].version
-        while (end < orderedEvents.size && orderedEvents[end].version == version) end++
-        val events = orderedEvents.subList(start, end)
-        val capabilities = requireNotNull(target.restoreCapabilities)
-        if (events.size.toUInt() > minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS)) {
-            throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
-        }
+    data class ReplayGroup(
+        val byModel: Map<String, List<RestoreEvent>>,
+        val allocations: Map<IsRootDataModel, Map<Key<IsRootDataModel>, HistoryRestoreAllocation>>,
+        val updateByteLimit: Long,
+        val optimisticUpdateSize: Long,
+    )
+    fun planGroup(events: List<RestoreEvent>): ReplayGroup {
         val byModel = events.groupBy { it.modelName }
         val allocations = allocationsFor(byModel)
         val allocationBytes = allocations.values.sumOf { records ->
             records.entries.sumOf { (key, allocation) -> historyRestoreAllocationBytes(key, allocation) }
         }
-        var upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
+        val upperBound = if (events.any { it.serializedRecordBytes < 0 }) Long.MAX_VALUE else {
             byModel.entries.sumOf { (name, records) -> codec.replayByteUpperBound(name, records) }
         }
-        val updateByteLimit = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong()) - allocationBytes
-        if (upperBound > updateByteLimit || events.any { it.createsRecord }) {
-            val updates = updatesFor(byModel, checkCreations = true)
-            if (upperBound > updateByteLimit) upperBound = updates.sumOf { update ->
-                val size = codec.replaySize(update.dataModel.Meta.name, manifest.snapshotVersion, (update.update as InitialChangesUpdate).changes)
-                if (size < 0) throw RequestException("Serialized restore group size exceeds the supported range")
-                size.toLong()
-            }
+        return ReplayGroup(byModel, allocations, maxUpdateBytes - allocationBytes, upperBound)
+    }
+    fun ReplayGroup.checkedUpdateSize(updates: List<UpdateResponse<IsRootDataModel>>): Long {
+        if (optimisticUpdateSize <= updateByteLimit) return optimisticUpdateSize
+        val exact = updates.sumOf { update ->
+            val size = codec.replaySize(update.dataModel.Meta.name, manifest.snapshotVersion, (update.update as InitialChangesUpdate).changes)
+            if (size < 0) throw RequestException("Serialized restore group size exceeds the supported range")
+            size.toLong()
         }
-        if (upperBound > updateByteLimit) {
+        if (exact > updateByteLimit) {
             throw RequestException("One source version exceeds atomic restore limits; a version group cannot be split")
         }
-        groups += ReplayGroup(end, upperBound)
-        start = end
+        return exact
     }
-    start = 0
-    for (group in groups) {
+
+    // Validate every group before applying any; the second pass walks the same owned bytes.
+    for (events in replay.groups(maxMutations)) {
         currentCoroutineContext().ensureActive()
-        val byModel = orderedEvents.subList(start, group.end).groupBy { it.modelName }
-        target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(updatesFor(byModel, checkCreations = false), group.byteUpperBound).also {
-            it.setHistoryAllocations(allocationsFor(byModel))
+        val group = planGroup(events)
+        if (group.optimisticUpdateSize > group.updateByteLimit || events.any { it.createsRecord }) {
+            group.checkedUpdateSize(updatesFor(group.byModel, checkCreations = true))
+        }
+    }
+    for (events in replay.groups(maxMutations)) {
+        currentCoroutineContext().ensureActive()
+        val group = planGroup(events)
+        val updates = updatesFor(group.byModel, checkCreations = false)
+        target.restoreVersion(RestoreVersionRequest.stagedWithByteUpperBound(updates, group.checkedUpdateSize(updates)).also {
+            it.setHistoryAllocations(group.allocations)
         })
-        start = group.end
     }
 
     return DataStoreRestoreResult(models.size, restored)

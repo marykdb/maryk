@@ -98,7 +98,6 @@ internal class RestoreCodec(private val models: Map<String, IsRootDataModel>) {
 
 internal data class RestoreEvent(
     val modelName: String,
-    val ordinal: ULong,
     val version: ULong,
     val key: Key<IsRootDataModel>,
     val sortingKey: Bytes?,
@@ -108,10 +107,7 @@ internal data class RestoreEvent(
     val createsRecord: Boolean,
     val serializedRecordBytes: Int,
     val allocations: HistoryRestoreAllocation?,
-) : Comparable<RestoreEvent> {
-    override fun compareTo(other: RestoreEvent): Int =
-        version.compareTo(other.version).takeIf { it != 0 } ?: ordinal.compareTo(other.ordinal)
-}
+)
 
 /** Serialized staging bounds retained bytes and prevents a reader's mutable buffers being retained. */
 internal class StagedBackupReader(
@@ -203,29 +199,15 @@ internal class StagedBackupReader(
         return collector.snapshot()
     }
 
-    fun orderedEvents(): List<RestoreEvent> {
-        val events = mutableListOf<RestoreEvent>()
-        var ordinal = 0uL
-        for ((modelName, bytes, allocations) in records) {
+    fun replay(checkActive: () -> Unit = {}): StagedBackupReplay = StagedBackupReplay(
+        records.map { (modelName, bytes, allocations) ->
+            checkActive()
             val record = codec.decode(modelName, bytes)
-            val serializedRecordBytes = if (record.hasStableStringPayload()) bytes.size else -1
-            var changeIndex = 0
-            DataObjectVersionedChange.forEachVersionedChangeFrame(bytes) { offset, length ->
-                val change = record.changes[changeIndex++]
-                val version = change.version
-                val allocation = allocations[version]?.let { HistoryRestoreAllocation(record.changes.first().version, it) }
-                events += RestoreEvent(modelName, ordinal++, version, record.key, record.sortingKey,
-                    bytes, offset, length, ObjectCreate in change.changes, serializedRecordBytes, allocation)
-            }
-            check(changeIndex == record.changes.size) { "Staged versioned record did not preserve its change frames" }
-            for ((version, maxima) in allocations) {
-                if (record.changes.binarySearchBy(version) { it.version } >= 0) continue
-                events += RestoreEvent(modelName, ordinal++, version, record.key, record.sortingKey,
-                    bytes, -1, 0, false, serializedRecordBytes, HistoryRestoreAllocation(record.changes.first().version, maxima))
-            }
-        }
-        return events.apply { sort() }
-    }
+            StagedReplayRecord(modelName, record.key, record.sortingKey, bytes, record.changes.first().version,
+                record.changes.size, record.hasStableStringPayload(), allocations)
+        },
+        checkActive,
+    )
 }
 
 /** These concrete payloads round-trip without filling context-derived values or object defaults. */

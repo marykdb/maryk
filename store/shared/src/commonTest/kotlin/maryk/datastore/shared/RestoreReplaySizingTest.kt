@@ -33,6 +33,27 @@ private object RestoreOtherSizingModel : RootDataModel<RestoreOtherSizingModel>(
 
 class RestoreReplaySizingTest {
     @Test
+    fun replayMergesOrderedFramesAndKeepsArchiveOrderAtTies() {
+        val model = RestoreSizingModel
+        val staged = StagedBackupReader(RestoreCodec(mapOf(model.Meta.name to model)), DataStoreRestoreOptions())
+        val first = model.key(ByteArray(16) { 2 })
+        val second = model.key(ByteArray(16) { 1 })
+        staged.add(model, DataObjectVersionedChange(first, changes = listOf(
+            VersionedChanges(0uL, listOf(ObjectCreate)), VersionedChanges(8uL, emptyList()),
+            VersionedChanges(ULong.MAX_VALUE, emptyList()),
+        )), emptyMap(), ULong.MAX_VALUE)
+        staged.add(model, DataObjectVersionedChange(second, changes = listOf(
+            VersionedChanges(3uL, listOf(ObjectCreate)), VersionedChanges(8uL, emptyList()),
+        )), emptyMap(), 9uL)
+        val replay = staged.replay()
+        repeat(2) {
+            assertEquals(listOf(0uL, 3uL, 8uL, ULong.MAX_VALUE), replay.groups(2u).map { it.first().version }.toList())
+            assertEquals(listOf(listOf(first), listOf(second), listOf(first, second), listOf(first)),
+                replay.groups(2u).map { group -> group.map { it.key } }.toList())
+        }
+    }
+
+    @Test
     fun stagedStringBoundsCoverVersionSubsetsAndEnvelopeLengthBoundaries() {
         val name = RestoreSizingModel.Meta.name
         val codec = RestoreCodec(mapOf(name to RestoreSizingModel))
@@ -50,7 +71,7 @@ class RestoreReplaySizingTest {
                 )) as DataObjectVersionedChange<IsRootDataModel>
                 staged.add(RestoreSizingModel, record, emptyMap(), 129uL)
             }
-            for (events in staged.orderedEvents().groupBy { it.version }.values) {
+            for (events in staged.replay().groups(1000u)) {
                 val bound = codec.replayByteUpperBound(name, events)
                 for (snapshot in listOf(129uL, ULong.MAX_VALUE - 2uL)) {
                     val exact = codec.replaySize(name, snapshot, events.map(codec::decode))
@@ -74,7 +95,7 @@ class RestoreReplaySizingTest {
         )) as DataObjectVersionedChange<IsRootDataModel>
         val staged = StagedBackupReader(codec, DataStoreRestoreOptions())
         staged.add(TestMarykModel, record, emptyMap(), 101uL)
-        val event = staged.orderedEvents().single()
+        val event = staged.replay().events().single()
         val addition = codec.decode(event).changes.single().changes.filterIsInstance<IncMapAddition>().single().additions.single()
         assertEquals(listOf(value), addition.addedValues)
         assertEquals(-1, event.serializedRecordBytes)
@@ -91,7 +112,7 @@ class RestoreReplaySizingTest {
             VersionedChanges(100uL, listOf(ObjectCreate, Change(RestoreOtherSizingModel.ref { value } with 3))),
         )) as DataObjectVersionedChange<IsRootDataModel>
         staged.add(RestoreOtherSizingModel, record, emptyMap(), 101uL)
-        val events = staged.orderedEvents()
+        val events = staged.replay().events().toList()
         assertEquals(-1, events.single().serializedRecordBytes)
         assertFailsWith<IllegalArgumentException> { codec.replayByteUpperBound(name, events) }
     }

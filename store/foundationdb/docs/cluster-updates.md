@@ -48,11 +48,14 @@ Notes:
   region in the same transaction as deletion. If a consumer falls behind
   that key, affected active and opening subscriptions receive a storage error
   and must reopen to obtain a fresh snapshot. The tailer then resumes from
-  the recorded key. Remove old pruning binaries during the coordinated
+  the recorded key. Subscriptions that do not query or reference the affected
+  model stay active. Remove old pruning binaries during the coordinated
   upgrade so every subsequent prune participates in gap detection.
 - The durable store clock uses 64 shared `__updates__/v1/hlc_max/<shard>`
   buckets regardless of the configured journal shard count. Each mutation
   updates one bucket with atomic `BYTE_MAX` even if logging is disabled.
+  A committed transaction receipt also persists its reported revision, including
+  any space occupied by reads that followed its final write.
   Each node refreshes the maximum in the background. It watches journal heads
   when logging is enabled and also periodically reads the shared clock so it
   can observe writers with logging disabled.

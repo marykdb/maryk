@@ -42,6 +42,7 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.AlreadyExists
 import maryk.core.query.responses.statuses.ChangeSuccess
@@ -80,6 +81,28 @@ private object MaintenanceAfter : RootDataModel<MaintenanceAfter>(name = "Mainte
 }
 
 class FoundationDBRobustnessTest {
+    @Test
+    fun ambiguousExplicitCommitEmitsItsLocalUpdateOnce() = runBoundedIntegrationTest {
+        val store = openStore()
+        try {
+            val notifications = atomic(0)
+            store.beforeUpdateEmission.value = { notifications.incrementAndGet() }
+            store.afterTransactionPrepared.value = { transaction ->
+                transaction.commit().awaitResult()
+                throw injectedUnknownCommit()
+            }
+            val request = TransactionRequest("ambiguous-explicit-commit", listOf(
+                RobustRecord.add(RobustRecord.create { label with "ambiguous transaction" }),
+            ), commit = true)
+            val committed = store.executeTransaction(request)
+            assertEquals(TransactionStatus.Committed, committed.status)
+            assertEquals(1, notifications.value)
+            assertEquals(committed, store.executeTransaction(request))
+            assertEquals(1, notifications.value)
+        } finally {
+            store.close()
+        }
+    }
     @Test
     fun ambiguousCommitReplaysAnAllocationInsteadOfApplyingItTwice() = runBoundedIntegrationTest {
         val store = openStore()

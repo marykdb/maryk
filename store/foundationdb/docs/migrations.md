@@ -162,6 +162,15 @@ FoundationDBDataStore.open(
 
 Pending target recovery follows the [shared contract](../../shared/docs/migrations.md#target-identity-and-recovery).
 
+FoundationDB records the target of an additive schema change before running its
+version hook. After an interrupted hook, reopen with that target before selecting
+another schema. New-model startup reserves the schema of each new model before
+any version hook runs. A hook can seed another new model under its reserved
+schema, and a subsequent open can resume with the original schemas and hooks.
+During startup, a second opener with the same target waits for the current lease
+to expire or the target to be published, up to one lease lifetime and within the
+configured startup budget.
+
 
 Already-open instances also check persisted migration progress inside their native
 read and write transactions. They reject access while a transition is pending and
@@ -172,5 +181,6 @@ Synchronous phase callbacks can use the normal datastore request API. Encryption
 durable clocks and the cluster log are initialized before its actor starts, and
 failed or canceled startup closes that actor. Migration request access belongs to
 one store instance; calling another store from a callback does not bypass that
-store's migration guards. Cluster log readers check the same schema fence before
-decoding updates.
+store's migration guards. A hook writing to another model requires that model's
+configured schema to be published or reserved for first initialization. Cluster
+log readers check the same schema fence before decoding updates.

@@ -18,6 +18,7 @@ import maryk.core.clock.HLC
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.invoke
@@ -32,6 +33,9 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.ScanCursor
+import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.requests.scanUpdateHistory
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.responses.updates.AdditionUpdate
@@ -71,6 +75,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -82,6 +87,44 @@ private object ClockTargetModel : RootDataModel<ClockTargetModel>() {
 }
 
 class FoundationDBDataStoreTest {
+    @Test
+    fun committedReceiptWithTrailingReadsIsADurableHistoryCheckpoint() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "receipt-clock", Uuid.random().toString())
+        val model = SimpleMarykModel
+        suspend fun open() = FoundationDBDataStore.open(
+            directoryPath = path, dataModelsById = mapOf(1u to model), keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        fun key(value: Byte) = model.key(ByteArray(model.Meta.keyByteSize) { value })
+        val original = open()
+        val checkpoint = try {
+            val future = HLC(HLC().toPhysicalUnixTime() + 60_000uL, 0u).timestamp
+            original.processUpdate(UpdateResponse(model, AdditionUpdate(
+                key(1), future, future, 0, false, model.create { value with "haha future seed" },
+            )))
+            val add = model.add(key(2) to model.create { value with "haha transaction write" })
+            val request = TransactionRequest("ordered-clock", listOf(add) + List(20) { model.get(key(2)) }, commit = true)
+            val response = original.executeTransaction(request)
+            assertEquals(TransactionStatus.Committed, response.status)
+            val version = assertNotNull(response.version)
+            assertEquals(version, original.runTransaction { original.clockWatermarks.readMaximum(it) })
+            val sameConnection = assertIs<AddSuccess<*>>(
+                original.execute(model.add(key(3) to model.create { value with "haha immediate next write" })).statuses.single(),
+            )
+            assertTrue(sameConnection.version > version)
+            version
+        } finally {
+            original.close()
+        }
+        val reopened = open()
+        try {
+            val later = assertIs<AddSuccess<*>>(
+                reopened.execute(model.add(key(4) to model.create { value with "haha resumed next write" })).statuses.single(),
+            )
+            assertTrue(reopened.execute(model.scanUpdateHistory(fromVersion = checkpoint)).updates.any { it.version == later.version })
+        } finally {
+            reopened.close()
+        }
+    }
     @Test
     fun reopenWithFewerModelsAdvancesPastStoreClock() = runTest(timeout = 3.minutes) {
         for (logging in listOf(false, true)) {

@@ -63,6 +63,7 @@ import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
 import maryk.datastore.test.assertReferencedTargetRefillsLiveWindow
 import maryk.datastore.test.assertIncludedSoftDeletionIsMembershipOnly
 import maryk.datastore.test.assertReferencedTargetChangesLiveView
+import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
@@ -71,6 +72,79 @@ import kotlin.test.assertNotNull
 import kotlin.uuid.Uuid
 
 class ClusterSnapshotBoundaryTest {
+    @Test
+    fun retentionGapKeepsIndependentModelSubscriptionActive() = runBoundedIntegrationTest {
+        val directory = listOf("maryk", "isolated-retention-gap", Uuid.random().toString())
+        val firstModel = LaggedSnapshotRecord
+        val otherModel = SimpleMarykModel
+        suspend fun open(id: String) = FoundationDBDataStore.open(
+            directoryPath = directory, dataModelsById = mapOf(1u to firstModel, 2u to otherModel),
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true, clusterUpdateLogConsumerId = id, clusterUpdateLogShardCount = 1,
+            ),
+        )
+        val writer = open("writer")
+        val reader = open("reader")
+        val firstKey = firstModel.key(ByteArray(firstModel.Meta.keyByteSize) { 1 })
+        val otherKey = otherModel.key(ByteArray(otherModel.Meta.keyByteSize) { 2 })
+        val firstEvents = Channel<IsUpdateResponse<LaggedSnapshotRecord>>(8)
+        val otherEvents = Channel<IsUpdateResponse<SimpleMarykModel>>(8)
+        val firstFailure = CompletableDeferred<Throwable>()
+        val decoded = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val pauseOnce = AtomicBoolean(true)
+        val firstListener = launch {
+            try {
+                reader.executeFlow(firstModel.get(firstKey)).collect { firstEvents.send(it) }
+            } catch (error: ClusterLogRetentionGapException) {
+                firstFailure.complete(error)
+            }
+        }
+        val otherListener = launch {
+            try {
+                reader.executeFlow(otherModel.get(otherKey)).collect { otherEvents.send(it) }
+            } catch (error: ClusterLogRetentionGapException) {
+                otherEvents.close(error)
+            }
+        }
+        try {
+            assertIs<InitialValuesUpdate<*>>(firstEvents.receive())
+            assertIs<InitialValuesUpdate<*>>(otherEvents.receive())
+            assertIs<AddSuccess<*>>(writer.execute(firstModel.add(firstKey to firstModel.create {
+                enabled with "yes"
+                rank with "seed"
+                items with listOf("seed")
+            })).statuses.single())
+            assertIs<AdditionUpdate<*>>(firstEvents.receive())
+            reader.afterClusterTailBatch.value = { _, hasUpdates ->
+                if (hasUpdates && pauseOnce.compareAndSet(true, false)) {
+                    decoded.complete(Unit)
+                    check(release.await(15, TimeUnit.SECONDS))
+                }
+            }
+            suspend fun changeRank(value: String) {
+                assertIs<ChangeSuccess<*>>(writer.execute(firstModel.change(firstKey.change(Change(firstModel.rank.ref() with value)))).statuses.single())
+            }
+            changeRank("buffered")
+            decoded.await()
+            changeRank("pruned")
+            writer.runTransaction { transaction ->
+                requireNotNull(writer.clusterUpdateLog).clearBefore(transaction, 0, 1u, ULong.MAX_VALUE)
+            }
+            release.countDown()
+            assertIs<ClusterLogRetentionGapException>(firstFailure.await())
+            assertIs<AddSuccess<*>>(writer.execute(otherModel.add(otherKey to otherModel.create { value with "haha independent" })).statuses.single())
+            assertEquals(otherKey, assertIs<AdditionUpdate<*>>(otherEvents.receive()).key)
+        } finally {
+            release.countDown()
+            reader.afterClusterTailBatch.value = null
+            firstListener.cancelAndJoin()
+            otherListener.cancelAndJoin()
+            reader.close()
+            writer.close()
+        }
+    }
+
     @Test
     fun preparedWriteFailurePreservesPrimaryIndexAndHistory() = runBoundedIntegrationTest {
         val model = LaggedSnapshotRecord

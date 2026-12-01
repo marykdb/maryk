@@ -65,6 +65,7 @@ import maryk.datastore.shared.updates.ActivatePendingUpdateListenerAction
 import maryk.datastore.shared.updates.FlowSnapshotBoundary
 import maryk.datastore.shared.updates.FlowUpdate
 import maryk.datastore.shared.updates.FailAllUpdateListenersAction
+import maryk.datastore.shared.updates.FailModelUpdateListenersAction
 import maryk.datastore.shared.updates.IsUpdateAction
 import maryk.datastore.shared.updates.PendingUpdateListener
 import maryk.datastore.shared.updates.ReferencedView
@@ -831,22 +832,26 @@ abstract class AbstractDataStore(
                         processIndexMaintenanceAction(action, indexMaintenance)
                     } else if (restore != null) {
                         try {
-                            processRestoreVersionRequest(restore)
+                            action.withCapturedRequestContext { processRestoreVersionRequest(restore) }
                             @Suppress("UNCHECKED_CAST")
                             (action.response as CompletableDeferred<RestoreVersionResponse>).complete(RestoreVersionResponse)
                         } catch (error: Throwable) {
-                            error.rethrowIfFatal()
+                            action.rethrowIfFatalMutationFailure(error)
                             action.response.completeExceptionally(error)
                         }
                     } else if (transaction != null) {
                         @Suppress("UNCHECKED_CAST")
                         val response = action.response as CompletableDeferred<TransactionResponse>
-                        try { response.complete(processTransactionRequest(transaction.transaction, nextTransactionClock(HLC()))) }
+                        try {
+                            response.complete(action.withCapturedRequestContext {
+                                processTransactionRequest(transaction.transaction, nextTransactionClock(HLC()))
+                            })
+                        }
                         catch (abort: TransactionAbort) { response.complete(abort.response) }
                         catch (abort: AtomicAbort) { response.complete(abort.response.asTransactionResponse()) }
                         catch (error: Throwable) {
                             response.complete(TransactionResponse(if (transaction.transaction.commit) TransactionStatus.OutcomeUnknown else TransactionStatus.Aborted, message = error.message))
-                            error.rethrowIfFatal()
+                            action.rethrowIfFatalMutationFailure(error)
                         }
                     } else if (atomic == null) {
                         processAction(action, null)
@@ -854,18 +859,32 @@ abstract class AbstractDataStore(
                         @Suppress("UNCHECKED_CAST")
                         val response = action.response as CompletableDeferred<AtomicResponse>
                         try {
-                            response.complete(processAtomicRequest(atomic.atomic, nextTransactionClock(HLC())))
+                            response.complete(action.withCapturedRequestContext {
+                                processAtomicRequest(atomic.atomic, nextTransactionClock(HLC()))
+                            })
                         } catch (abort: AtomicAbort) {
                             response.complete(abort.response)
                         } catch (error: Throwable) {
                             response.complete(AtomicResponse(AtomicStatus.OutcomeUnknown, message = error.message))
-                            error.rethrowIfFatal()
+                            action.rethrowIfFatalMutationFailure(error)
                         }
                     }
                 }
             }
         }
         drainReads()
+    }
+
+    private suspend inline fun <T> StoreAction<*, *, *>.withCapturedRequestContext(crossinline block: suspend () -> T): T {
+        val context = executionContext as? CoroutineContext ?: return block()
+        return withContext(context) { block() }
+    }
+
+    private suspend fun StoreAction<*, *, *>.rethrowIfFatalMutationFailure(error: Throwable) {
+        if (error is CancellationException && executionContext is CoroutineContext) {
+            // A captured migration request can lose ownership while the store actor stays active.
+            currentCoroutineContext().ensureActive()
+        } else error.rethrowIfFatal()
     }
 
     /** Get [dataModel] id to identify it for storage */
@@ -901,6 +920,12 @@ abstract class AbstractDataStore(
     protected suspend fun failAllListeners(cause: Throwable) {
         if (isClosed) return
         updateSharedFlow.emit(FailAllUpdateListenersAction(cause))
+    }
+
+    /** Fail views whose incremental stream includes the affected model. */
+    protected suspend fun failModelListeners(modelId: UInt, cause: Throwable) {
+        if (isClosed) return
+        updateSharedFlow.emit(FailModelUpdateListenersAction(modelId, cause))
     }
 
     suspend fun use(block: suspend AbstractDataStore.() -> Unit) {

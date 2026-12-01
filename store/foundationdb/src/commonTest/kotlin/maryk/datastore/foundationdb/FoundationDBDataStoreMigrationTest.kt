@@ -58,6 +58,7 @@ import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.numeric.SInt32
+import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.orders.ascending
@@ -66,6 +67,8 @@ import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.ServerFail
@@ -87,6 +90,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
@@ -97,12 +101,166 @@ private object SeedWritingModel : RootDataModel<SeedWritingModel>(name = "SeedSc
 private object SeedIncorrectModel : RootDataModel<SeedIncorrectModel>(name = "SeedSchemaFence") {
     val value by number(1u, type = SInt32)
 }
+private object AdditiveSource : RootDataModel<AdditiveSource>(name = "AdditiveTransition", version = Version(1)) {
+    val value by string(1u)
+}
+private object AdditiveNumeric : RootDataModel<AdditiveNumeric>(name = "AdditiveTransition", version = Version(1, 2)) {
+    val value by string(1u)
+    val detail by number(2u, type = UInt32, required = false)
+}
+private object AdditiveText : RootDataModel<AdditiveText>(name = "AdditiveTransition", version = Version(1, 1)) {
+    val value by string(1u)
+    val detail by string(2u, required = false)
+}
 
 private class DirectoryBatchModel(name: String) : RootDataModel<DirectoryBatchModel>(name = name) {
     val value by string(1u)
 }
 
 class FoundationDBDataStoreMigrationTest {
+    @Test
+    fun interruptedInitializerCanRecoverSeedWrittenToAnotherNewModel() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "cross-model-initialization", Uuid.random().toString())
+        val models = mapOf(1u to SeedWritingModel, 2u to SimpleMarykModel)
+        val values = SimpleMarykModel.create { value with "haha cross-model seed" }
+        val key = SimpleMarykModel.key(values)
+        assertFailsWith<IllegalStateException> {
+            FoundationDBDataStore.open(directoryPath = path, dataModelsById = models, versionUpdateHandler = { store, _, target ->
+                if (target === SeedWritingModel) {
+                    assertIs<AddSuccess<*>>(store.execute(SimpleMarykModel.add(key to values)).statuses.single())
+                    error("Interrupted after writing another model's seed")
+                }
+            }).close()
+        }
+        FoundationDBDataStore.open(directoryPath = path, dataModelsById = models, versionUpdateHandler = { store, _, target ->
+            if (target === SimpleMarykModel) {
+                assertEquals("haha cross-model seed", store.execute(SimpleMarykModel.get(key)).values.single().values { value })
+            }
+        }).close()
+        val reopened = FoundationDBDataStore.open(directoryPath = path, dataModelsById = models)
+        try {
+            assertEquals("haha cross-model seed", reopened.execute(SimpleMarykModel.get(key)).values.single().values { value })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun compatibleTransitionPinsWritingSchemaBeforeTheCallback() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "compatible-target-pin", Uuid.random().toString())
+        val values = AdditiveNumeric.create { value with "seed"; detail with 314u }
+        val key = AdditiveNumeric.key(values)
+        FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to AdditiveSource)).close()
+        suspend fun openAlternate() = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to AdditiveText)).close()
+        assertFailsWith<IllegalStateException> {
+            FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to AdditiveNumeric), versionUpdateHandler = { store, _, _ ->
+                assertIs<AddSuccess<*>>(store.execute(AdditiveNumeric.add(key to values)).statuses.single())
+                assertFailsWith<StorageException> { openAlternate() }
+                error("Interrupted after writing with the compatible target")
+            }).close()
+        }
+        assertFailsWith<StorageException> { openAlternate() }
+        val resumed = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to AdditiveNumeric))
+        try {
+            assertEquals(314u, resumed.execute(AdditiveNumeric.get(key)).values.single().values { detail })
+        } finally {
+            resumed.close()
+        }
+    }
+
+    @Test
+    fun compatibleTransitionWaitsForAnAbandonedSameTargetLeaseWithinTheStartupBudget() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "compatible-target-lease-resume", Uuid.random().toString())
+        val source = FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(1u to AdditiveSource))
+        try {
+            val prefix = source.getTableDirs(1u).modelPrefix
+            beginModelSchemaRebuild(source.tc, prefix, AdditiveNumeric)
+            val expires = Clock.System.now().toEpochMilliseconds() + 1_500L
+            source.tc.run { transaction ->
+                transaction.set(packKey(prefix, modelMigrationLeaseKey),
+                    "v=1\nowner=abandoned\nmigration=schema:AdditiveTransition\nexpires=$expires\nfence=8\n".encodeToByteArray())
+            }
+        } finally {
+            source.close()
+        }
+        suspend fun resume(startupBudget: Long?) = FoundationDBDataStore.open(
+            directoryPath = path, dataModelsById = mapOf(1u to AdditiveNumeric),
+            migrationConfiguration = MigrationConfiguration(migrationStartupBudgetMs = startupBudget),
+            migrationLeaseConfiguration = FoundationDBMigrationLeaseConfiguration(2_000, 500),
+        )
+        withContext(Dispatchers.Default) {
+            assertFailsWith<MigrationException> { resume(startupBudget = 0).close() }
+            val resumed = resume(startupBudget = null)
+            try {
+                assertIs<AddSuccess<*>>(resumed.execute(AdditiveNumeric.add(AdditiveNumeric.create { value with "resumed" })).statuses.single())
+            } finally {
+                resumed.close()
+            }
+        }
+    }
+
+    @Test
+    fun ownershipReplacementFencesNewModelInitializerWriteToAnotherModel() = runTest(timeout = 3.minutes) {
+        val existingModels = mapOf(2u to SimpleMarykModel)
+        val values = SimpleMarykModel.create { value with "haha stale initializer" }
+        val key = SimpleMarykModel.key(values)
+        for (inTransaction in listOf(false, true)) {
+            val path = listOf("maryk", "initializer-write-fence", Uuid.random().toString())
+            FoundationDBDataStore.open(directoryPath = path, dataModelsById = existingModels).close()
+            assertFailsWith<FoundationDBMigrationLeaseLostException> {
+                FoundationDBDataStore.open(
+                    directoryPath = path,
+                    dataModelsById = mapOf(1u to SeedWritingModel) + existingModels,
+                    versionUpdateHandler = { store, _, _ ->
+                        val leaseKey = packKey(store.getTableDirs(1u).modelPrefix, modelMigrationLeaseKey)
+                        store.tc.run { transaction ->
+                            transaction.set(leaseKey, "v=1\nowner=contender\nmigration=initialize:SeedSchemaFence\nexpires=0\n".encodeToByteArray())
+                        }
+                        val add = SimpleMarykModel.add(key to values)
+                        if (inTransaction) {
+                            val committed = store.executeTransaction(TransactionRequest("stale-seed", listOf(add), commit = true))
+                            assertEquals(TransactionStatus.OutcomeUnknown, committed.status)
+                            val independentRead = async(Dispatchers.Default) { store.execute(SimpleMarykModel.get(key)) }
+                            val independent = withContext(Dispatchers.Default) {
+                                withTimeout(5_000.milliseconds) { independentRead.await() }
+                            }
+                            assertTrue(independent.values.isEmpty())
+                        } else {
+                            store.execute(add)
+                        }
+                    },
+                ).close()
+            }
+            val reopened = FoundationDBDataStore.open(directoryPath = path, dataModelsById = existingModels)
+            try {
+                assertTrue(reopened.execute(SimpleMarykModel.get(key)).values.isEmpty())
+            } finally {
+                reopened.close()
+            }
+        }
+    }
+
+    @Test
+    fun initializerCannotWriteAnotherModelsUnpublishedAdditiveSchema() = runTest(timeout = 3.minutes) {
+        val path = listOf("maryk", "cross-model-additive-target", Uuid.random().toString())
+        val source = DirectoryBatchModel("AInitializer")
+        FoundationDBDataStore.open(directoryPath = path, dataModelsById = mapOf(2u to AdditiveSource)).close()
+        val values = AdditiveNumeric.create { value with "seed"; detail with 314u }
+        val key = AdditiveNumeric.key(values)
+        val store = FoundationDBDataStore.open(
+            directoryPath = path, dataModelsById = mapOf(1u to source, 2u to AdditiveNumeric),
+            versionUpdateHandler = { opening, _, target ->
+                val response = opening.execute(AdditiveNumeric.add(key to values)).statuses.single()
+                if (target === source) assertIs<ServerFail<*>>(response)
+                else assertIs<AddSuccess<*>>(response)
+            },
+        )
+        try {
+            assertEquals(314u, store.execute(AdditiveNumeric.get(key)).values.single().values { detail })
+        } finally {
+            store.close()
+        }
+    }
     @Test
     fun startupBatchesExistingDirectoriesAlongsideDirectoryCreation() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "test", "fdb-directory-batch", Uuid.random().toString())

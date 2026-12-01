@@ -163,6 +163,7 @@ import maryk.datastore.foundationdb.model.modelMigrationStateKey
 import maryk.datastore.foundationdb.model.modelDefinitionKey
 import maryk.datastore.foundationdb.model.modelDependentsDefinitionKey
 import maryk.datastore.foundationdb.model.modelInitializationSchemaKey
+import maryk.datastore.foundationdb.model.modelVersionKey
 import maryk.datastore.foundationdb.model.modelSchemaStateKey
 import maryk.datastore.foundationdb.model.FoundationDBMigrationAuditLogStore
 import maryk.datastore.foundationdb.model.FoundationDBMigrationLease
@@ -170,8 +171,12 @@ import maryk.datastore.foundationdb.model.FoundationDBMigrationStateStore
 import maryk.datastore.foundationdb.model.FoundationDBSchemaState
 import maryk.datastore.foundationdb.model.FoundationDBSchemaFence
 import maryk.datastore.foundationdb.model.checkModelIfMigrationIsNeeded
+import maryk.datastore.foundationdb.model.isCompatibleRebuildTarget
+import maryk.datastore.foundationdb.model.modelSchemaTarget
+import maryk.datastore.foundationdb.model.readModelSchemaState
 import maryk.datastore.foundationdb.model.readStoredModelDefinition
 import maryk.datastore.foundationdb.model.readStoredModelDefinitionBatch
+import maryk.datastore.foundationdb.model.requireUnchangedModelDefinition
 import maryk.datastore.foundationdb.model.StoredModelDefinitionRecord
 import maryk.datastore.foundationdb.model.beginModelSchemaRebuild
 import maryk.datastore.foundationdb.model.encodeModelDefinition
@@ -264,6 +269,7 @@ import maryk.lib.extensions.compare.nextByteInSameLength
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
+import kotlin.time.TimeMark
 import kotlin.coroutines.EmptyCoroutineContext
 
 internal val StorageFormatDirectoryPath = listOf("__meta__", "storage_format")
@@ -356,6 +362,7 @@ class FoundationDBDataStore private constructor(
     internal val directoriesByDataModelIndex = mutableMapOf<UInt, IsTableDirectories>()
     private var dormantPrimaryTablePrefixes = emptyMap<UInt, ByteArray>()
     private val expectedSchemaEpochs = atomic<Map<UInt, ByteArray?>>(emptyMap())
+    private var reservedStartupIdentities = emptyMap<UInt, ByteArray>()
     internal val migrationTransactionGuards = atomic<Map<UInt, (Transaction) -> Unit>>(emptyMap())
     private val schemaRebuildTransactionGuards = atomic<Map<UInt, (Transaction) -> Unit>>(emptyMap())
     private val schemaFenceReady = atomic(false)
@@ -400,6 +407,7 @@ class FoundationDBDataStore private constructor(
         dataModelsById.mapValues { (_, model) -> collectUniqueReferences(model) }
 
     internal val afterOrdinaryMutationPrepared = atomic<((Transaction) -> Unit)?>(null)
+    internal val afterTransactionPrepared = atomic<((Transaction) -> Unit)?>(null)
     internal val beforeSecondaryIndexRepairFence = atomic<(() -> Unit)?>(null)
     internal val afterSecondaryIndexRepairFence = atomic<(() -> Unit)?>(null)
     internal val afterClusterTailBatch = atomic<((Int, Boolean) -> Unit)?>(null)
@@ -470,7 +478,10 @@ class FoundationDBDataStore private constructor(
                 ordinaryReceiptReplays.incrementAndGet()
                 requireNotNull(retained) { "Ordinary mutation receipt has no retained result" }.value
             } else {
-                dataModelId?.let { requireModelSchemaReadySuspending(tr, it, migrationRequest?.transactionGuard, false) }
+                dataModelId?.let {
+                    requireModelSchemaReadySuspending(tr, it, migrationRequest?.transactionGuard, false)
+                    requireCrossModelMutationTarget(tr, it, migrationRequest)
+                }
                 val mutationsBefore = tc.mutationCount(tr)
                 block(tr).also { value ->
                     retained = OrdinaryMutationResult(value)
@@ -500,6 +511,30 @@ class FoundationDBDataStore private constructor(
         }
         if (receiptPrepared) completedOrdinaryReceipts.offer(requireNotNull(receiptKey))
         return result
+    }
+
+    private fun requireCrossModelMutationTarget(
+        transaction: Transaction,
+        modelId: UInt,
+        migrationRequest: FoundationDBMigrationRequestContext?,
+    ) {
+        if (migrationRequest?.modelId == null || migrationRequest.modelId == modelId) return
+        val directories = getTableDirs(modelId)
+        val model = dataModelsById.getValue(modelId)
+        if (transaction.get(packKey(directories.modelPrefix, modelMigrationStateKey)).awaitResult() != null) {
+            throw RequestException("Cross-model migration write cannot enter pending migration for ${model.Meta.name}")
+        }
+        val active = transaction.get(packKey(directories.modelPrefix, modelDefinitionKey)).awaitResult()
+        val matches = if (active == null) {
+            val reserved = reservedStartupIdentities[modelId]
+            reserved != null && transaction.get(packKey(directories.modelPrefix, modelInitializationSchemaKey))
+                .awaitResult().contentEquals(reserved)
+        } else {
+            val expected = encodeModelDefinition(model)
+            active.contentEquals(expected.model) && transaction.get(packKey(directories.modelPrefix, modelDependentsDefinitionKey))
+                .awaitResult().contentEquals(expected.dependents)
+        }
+        if (!matches) throw RequestException("Cross-model migration write requires a published or reserved schema for ${model.Meta.name}")
     }
 
     private data class SensitiveTokenGeneration(
@@ -915,6 +950,7 @@ class FoundationDBDataStore private constructor(
             }
         }
         pendingTargets.forEach { validatePendingTarget(it) }
+        if (versionUpdateHandler != null) reservedStartupIdentities = reserveNewModelInitializations()
         val deferredMigrationReleaseCleanups = mutableListOf<suspend () -> Unit>()
         val modelIdsByName = dataModelsById.entries.associate { (modelId, model) -> model.Meta.name to modelId }
         val migrationDependenciesByModelId = dataModelsById.mapValues { (modelId, model) ->
@@ -934,7 +970,7 @@ class FoundationDBDataStore private constructor(
                 val indexes = dataModel.Meta.indexes.orEmpty()
                 val coverageKey = packKey(tableDirectories.modelPrefix, SecondaryIndexCoverageKey)
                 val targetCoverage = secondaryIndexCoverageStamp(keepAllVersions)
-                val (migrationStatus, repairCoverage) = checkModelIfMigrationIsNeeded(
+                val (migrationStatus, repairCoverage, sourceDefinition) = checkModelIfMigrationIsNeeded(
                     tc,
                     metadataPrefix,
                     index,
@@ -949,53 +985,53 @@ class FoundationDBDataStore private constructor(
                 }
                 fun indexesToBuild(added: List<IsIndexable>?) = if (repairCoverage != null) indexes else added.orEmpty()
                 fun coverageAfterBuild() = repairCoverage ?: if (!keepAllVersions) targetCoverage else null
+                val requireSource: (Transaction) -> Unit = { transaction ->
+                    transaction.requireUnchangedModelDefinition(tableDirectories.modelPrefix, requireNotNull(sourceDefinition))
+                }
+                suspend fun publishCompatibleChanges(storedModel: StoredRootDataModelDefinition, added: List<IsIndexable>?) {
+                    val leaseId = "schema:${dataModel.Meta.name}"
+                    val published = { schemaWasPublished(index, tableDirectories, dataModel) }
+                    if (!awaitStartupSchemaLease(effectiveMigrationLease, index, leaseId, startupStarted, published)) return
+                    try {
+                        if (published()) return
+                        rebuildIndexesAndPublish(
+                            index, dataModel, indexesToBuild(added), tableDirectories,
+                            transactionGuard = { transaction ->
+                                (effectiveMigrationLease as? FoundationDBMigrationLease)?.requireOwnership(transaction, index, leaseId)
+                            },
+                            secondaryIndexCoverage = coverageAfterBuild(),
+                            retiredIndexes = dataModel.retiredSecondaryIndexesFrom(storedModel),
+                            replaceAll = repairCoverage != null,
+                            beforeFence = requireSource,
+                            beforeDefinitionPublication = versionUpdateHandler?.let { handler ->
+                                { handler(this, storedModel, dataModel) }
+                            },
+                        )
+                    } finally {
+                        withContext(NonCancellable) { effectiveMigrationLease.release(index, leaseId) }
+                    }
+                }
                 when (migrationStatus) {
                     UpToDate, MigrationStatus.AlreadyProcessed -> if (repairCoverage != null) {
                         deferFinalization {
                             rebuildIndexesAndPublish(index, dataModel, indexes, tableDirectories,
-                                persistModelDefinition = false, secondaryIndexCoverage = repairCoverage, replaceAll = true)
+                                persistModelDefinition = false, secondaryIndexCoverage = repairCoverage, replaceAll = true,
+                                beforeFence = requireSource)
                         }
                     }
                     NewModel -> {
                         deferFinalization {
-                            initializeModelDefinition(index, tableDirectories, dataModel, effectiveMigrationLease, repairCoverage)
+                            initializeModelDefinition(index, tableDirectories, dataModel, effectiveMigrationLease, repairCoverage, startupStarted)
                         }
                     }
                     is OnlySafeAdds -> {
                         deferFinalization {
-                            val stored = migrationStatus.storedDataModel as StoredRootDataModelDefinition
-                            val retired = dataModel.retiredSecondaryIndexesFrom(stored)
-                            val updateVersion: suspend () -> Unit = {
-                                versionUpdateHandler?.invoke(this, stored, dataModel)
-                            }
-                            if (repairCoverage == null && retired.isEmpty()) {
-                                updateVersion()
-                                publishSchemaTransition(index, dataModel, tableDirectories)
-                            } else {
-                                rebuildIndexesAndPublish(index, dataModel, indexesToBuild(null), tableDirectories,
-                                    beforeDefinitionPublication = updateVersion, secondaryIndexCoverage = repairCoverage,
-                                    retiredIndexes = retired, replaceAll = repairCoverage != null)
-                            }
+                            publishCompatibleChanges(migrationStatus.storedDataModel as StoredRootDataModelDefinition, null)
                         }
                     }
                     is NewIndicesOnExistingProperties -> {
                         deferFinalization {
-                            rebuildIndexesAndPublish(
-                                index,
-                                dataModel,
-                                indexesToBuild(migrationStatus.indexesToIndex),
-                                tableDirectories,
-                                secondaryIndexCoverage = coverageAfterBuild(),
-                                retiredIndexes = dataModel.retiredSecondaryIndexesFrom(migrationStatus.storedDataModel as StoredRootDataModelDefinition),
-                                replaceAll = repairCoverage != null,
-                                beforeDefinitionPublication = {
-                                    versionUpdateHandler?.invoke(
-                                        this,
-                                        migrationStatus.storedDataModel as StoredRootDataModelDefinition,
-                                        dataModel,
-                                    )
-                                },
-                            )
+                            publishCompatibleChanges(migrationStatus.storedDataModel as StoredRootDataModelDefinition, migrationStatus.indexesToIndex)
                         }
                     }
                     is NeedsMigration -> handleRequiredMigration(
@@ -1259,30 +1295,27 @@ class FoundationDBDataStore private constructor(
                     }
                 }
 
-                fun recoverPrunedCursors() {
-                    for ((index, id) in modelIds.withIndex()) {
-                        if (activeUpdateListenersByModelId.getValue(id).value == 0) continue
-                        for (first in 0 until shardCount step RETENTION_CURSOR_BATCH_SIZE) {
-                            val repaired = runTransaction { tr ->
-                                buildList {
-                                    for (part in first until minOf(first + RETENTION_CURSOR_BATCH_SIZE, shardCount)) {
-                                        val position = idx(index, part)
-                                        val current = cursors[position] ?: log.readCursorKey(tr, part, id)
-                                        val resume = log.resumeAfterPruning(tr, part, id, current) ?: continue
-                                        log.writeCursorKey(tr, part, id, resume)
-                                        add(position to resume)
-                                    }
+                fun recoverPrunedCursors(index: Int, id: UInt) {
+                    for (first in 0 until shardCount step RETENTION_CURSOR_BATCH_SIZE) {
+                        val repaired = runTransaction { tr ->
+                            buildList {
+                                for (part in first until minOf(first + RETENTION_CURSOR_BATCH_SIZE, shardCount)) {
+                                    val position = idx(index, part)
+                                    val current = cursors[position] ?: log.readCursorKey(tr, part, id)
+                                    val resume = log.resumeAfterPruning(tr, part, id, current) ?: continue
+                                    log.writeCursorKey(tr, part, id, resume)
+                                    add(position to resume)
                                 }
                             }
-                            // A failed or retried native transaction must not advance the in-memory cursor.
-                            for ((position, resume) in repaired) cursors[position] = resume
                         }
+                        // A failed or retried native transaction must not advance the in-memory cursor.
+                        for ((position, resume) in repaired) cursors[position] = resume
                     }
                 }
 
                 while (isActive) {
+                    val modelId = modelIds[modelIndex]
                     try {
-                        val modelId = modelIds[modelIndex]
                         if ((activeUpdateListenersByModelId[modelId]?.value ?: 0) <= 0) {
                             advancePair()
                             idle++
@@ -1323,9 +1356,9 @@ class FoundationDBDataStore private constructor(
                             val gap = error.unwrapFdb() as? ClusterLogRetentionGapException ?: throw error
                             try {
                                 // One snapshot replaces the whole stream, even if several shards were pruned.
-                                recoverPrunedCursors()
+                                recoverPrunedCursors(modelIndex, modelId)
                             } finally {
-                                failAllListeners(gap)
+                                failModelListeners(modelId, gap)
                             }
                             clusterLogTailErrors.incrementAndGet()
                             advancePair()
@@ -1387,7 +1420,7 @@ class FoundationDBDataStore private constructor(
                         val cause = error.unwrapFdb()
                         if (cause is ClusterLogIntegrityException) {
                             // Keep the cursor at the last complete batch and tell listeners their view has a gap.
-                            failAllListeners(cause)
+                            failModelListeners(modelId, cause)
                             advancePair()
                         }
                         clusterLogCurrentBackoffMs.value = backoffMs
@@ -1904,6 +1937,7 @@ class FoundationDBDataStore private constructor(
         dataModel: IsRootDataModel,
         lease: MigrationLease,
         secondaryIndexCoverage: ByteArray?,
+        startupStarted: TimeMark,
     ) {
         val name = dataModel.Meta.name
         val handler = versionUpdateHandler
@@ -1912,10 +1946,18 @@ class FoundationDBDataStore private constructor(
         val activeKey = packKey(directories.modelPrefix, modelDefinitionKey)
         val identity = if (handler != null) migrationTargetIdentity(dataModel) else null
         val leaseId = "initialize:$name"
-        if (handler != null && !lease.tryAcquire(id, leaseId)) {
-            throw MigrationException("Another writer is initializing $name")
+        if (handler != null && !awaitStartupSchemaLease(lease, id, leaseId, startupStarted, {
+                schemaWasPublished(id, directories, dataModel)
+            })) {
+            return
         }
         try {
+            val requireInitializationOwnership: (Transaction) -> Unit = { transaction ->
+                (lease as? FoundationDBMigrationLease)?.requireOwnership(transaction, id, leaseId)
+                if (!transaction.get(pendingKey).awaitResult().contentEquals(identity)) {
+                    throw MigrationException("Pending initialization identity changed for $name")
+                }
+            }
             val needsHook = tc.run { transaction ->
                 (lease as? FoundationDBMigrationLease)?.takeIf { handler != null }
                     ?.requireOwnership(transaction, id, leaseId)
@@ -1927,42 +1969,19 @@ class FoundationDBDataStore private constructor(
                     }
                     return@run false
                 }
-                val pending = transaction.get(pendingKey).awaitResult()
-                if (pending == null) {
-                    val recordPrefixes = listOfNotNull(
-                        directories.keysPrefix, directories.tablePrefix, primaryHistoryPrefix(directories),
-                        directories.replicationTombstonePrefix,
-                    )
-                    val reads = recordPrefixes.map { prefix -> transaction.getRange(Range.startsWith(prefix), 1).asList() }
-                    val hasRetainedData = try {
-                        reads.any { it.awaitResult().isNotEmpty() }
-                    } finally {
-                        reads.forEach { it.cancel() }
-                    }
-                    if (hasRetainedData) {
-                        throw MigrationException(
-                            "Model $name has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
-                        )
-                    }
-                } else {
-                    if (identity == null) throw MigrationException("Resume initialization of $name with its original version update handler")
-                    if (!pending.contentEquals(identity)) throw MigrationException("Pending initialization schema changed for $name")
-                }
+                reserveModelInitialization(transaction, directories, name, identity)
                 if (identity == null) {
                     storeModelDefinition(transaction, metadataPrefix, id, directories.modelPrefix, name, definition)
                     secondaryIndexCoverage?.let { transaction.set(packKey(directories.modelPrefix, SecondaryIndexCoverageKey), it) }
-                } else {
-                    transaction.set(pendingKey, identity)
                 }
                 identity != null
             }
             if (needsHook) {
-                requireNotNull(handler).invoke(this, null, dataModel)
+                withContext(FoundationDBMigrationRequestContext(this, requireInitializationOwnership, id)) {
+                    requireNotNull(handler).invoke(this@FoundationDBDataStore, null, dataModel)
+                }
                 tc.run { transaction ->
-                    (lease as? FoundationDBMigrationLease)?.requireOwnership(transaction, id, leaseId)
-                    if (!transaction.get(pendingKey).awaitResult().contentEquals(identity)) {
-                        throw MigrationException("Pending initialization identity changed for $name")
-                    }
+                    requireInitializationOwnership(transaction)
                     storeModelDefinition(transaction, metadataPrefix, id, directories.modelPrefix, name, definition)
                     secondaryIndexCoverage?.let { transaction.set(packKey(directories.modelPrefix, SecondaryIndexCoverageKey), it) }
                 }
@@ -1970,6 +1989,97 @@ class FoundationDBDataStore private constructor(
         } finally {
             if (handler != null) withContext(NonCancellable) { lease.release(id, leaseId) }
         }
+    }
+
+    private suspend fun awaitStartupSchemaLease(
+        lease: MigrationLease,
+        id: UInt,
+        leaseId: String,
+        startupStarted: TimeMark,
+        published: () -> Boolean,
+    ): Boolean {
+        val waiting = TimeSource.Monotonic.markNow()
+        val poll = 250.milliseconds
+        val expiryWait = migrationLeaseConfiguration.migrationLeaseTimeoutMs.milliseconds + poll
+        val startupBudget = migrationConfiguration.migrationStartupBudgetMs?.milliseconds
+            ?.takeUnless { storeInitializationReady.isCompleted }
+        while (!lease.tryAcquire(id, leaseId)) {
+            if (published()) return false
+            val remaining = minOf(expiryWait - waiting.elapsedNow(), startupBudget?.let { it - startupStarted.elapsedNow() }
+                ?: expiryWait)
+            if (lease !is FoundationDBMigrationLease || remaining <= 0.milliseconds) {
+                throw MigrationException("Migration lease could not be acquired within the startup budget for $leaseId")
+            }
+            delay(minOf(poll, remaining))
+        }
+        return true
+    }
+
+    private fun schemaWasPublished(id: UInt, directories: IsTableDirectories, model: IsRootDataModel): Boolean {
+        val prefix = directories.modelPrefix
+        val definition = encodeModelDefinition(model)
+        val (published, epoch) = tc.run { transaction ->
+            val state = readModelSchemaState(transaction, prefix)
+            if (state is FoundationDBSchemaState.Rebuilding) {
+                val target = modelSchemaTarget(model)
+                if (!isCompatibleRebuildTarget(state.target, target)) {
+                    throw StorageException("Model ${model.Meta.name} is rebuilding for ${state.target}; cannot open $target")
+                }
+                return@run false to null
+            }
+            val actual = transaction.get(packKey(prefix, modelDefinitionKey)).awaitResult()
+            val matches = actual.contentEquals(definition.model) &&
+                transaction.get(packKey(prefix, modelDependentsDefinitionKey)).awaitResult().contentEquals(definition.dependents)
+            matches to (state as? FoundationDBSchemaState.Ready)?.epoch
+        }
+        if (published) expectedSchemaEpochs.update { it + (id to epoch) }
+        return published
+    }
+
+    private suspend fun reserveNewModelInitializations(): Map<UInt, ByteArray> {
+        val unversionedModels = tc.run { transaction ->
+            transaction.readStartupModelMetadata(modelVersionKey) { it == null }
+        }
+        val reserved = mutableMapOf<UInt, ByteArray>()
+        for ((id, absent) in unversionedModels) {
+            if (!absent) continue
+            val directories = directoriesByDataModelIndex.getValue(id)
+            val model = dataModelsById.getValue(id)
+            val identity = migrationTargetIdentity(model)
+            tc.run { transaction ->
+                if (transaction.get(packKey(directories.modelPrefix, modelDefinitionKey)).awaitResult() == null) {
+                    reserveModelInitialization(transaction, directories, model.Meta.name, identity)
+                }
+            }
+            reserved[id] = identity
+        }
+        return reserved
+    }
+
+    private fun reserveModelInitialization(transaction: Transaction, directories: IsTableDirectories, name: String, identity: ByteArray?) {
+        val pendingKey = packKey(directories.modelPrefix, modelInitializationSchemaKey)
+        val pending = transaction.get(pendingKey).awaitResult()
+        if (pending != null) {
+            if (identity == null) throw MigrationException("Resume initialization of $name with its original version update handler")
+            if (!pending.contentEquals(identity)) throw MigrationException("Pending initialization schema changed for $name")
+            return
+        }
+        val recordPrefixes = listOfNotNull(
+            directories.keysPrefix, directories.tablePrefix, primaryHistoryPrefix(directories),
+            directories.replicationTombstonePrefix,
+        )
+        val reads = recordPrefixes.map { prefix -> transaction.getRange(Range.startsWith(prefix), 1).asList() }
+        val hasRetainedData = try {
+            reads.any { it.awaitResult().isNotEmpty() }
+        } finally {
+            reads.forEach { it.cancel() }
+        }
+        if (hasRetainedData) {
+            throw MigrationException(
+                "Model $name has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
+            )
+        }
+        if (identity != null) transaction.set(pendingKey, identity)
     }
 
     internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
@@ -2106,7 +2216,9 @@ class FoundationDBDataStore private constructor(
         if (beforeDefinitionPublication != null) {
             schemaRebuildTransactionGuards.update { it + (dataModelId to guard) }
             try {
-                beforeDefinitionPublication()
+                withContext(FoundationDBMigrationRequestContext(this, guard, dataModelId)) {
+                    beforeDefinitionPublication()
+                }
             } finally {
                 schemaRebuildTransactionGuards.update { it - dataModelId }
             }
@@ -2777,12 +2889,18 @@ class FoundationDBDataStore private constructor(
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) = withContext(Dispatchers.IO) {
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
+        val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this@FoundationDBDataStore }
         var updates: List<Update<*>> = emptyList()
         tc.runConfigured(FoundationDBTransactionContext(FoundationDBTransactionKind.Atomic)) { transaction ->
             transaction.options().setTimeout(FOUNDATION_DB_TRANSACTION_TIMEOUT_MS)
             transaction.options().setRetryLimit(10)
             transaction.options().setSizeLimit(4_194_304)
-            request.targets.keys.forEach { requireModelSchemaReady(transaction, getDataModelId(it)) }
+            migrationRequest?.transactionGuard?.invoke(transaction)
+            request.targets.keys.forEach {
+                val modelId = getDataModelId(it)
+                requireModelSchemaReady(transaction, modelId)
+                requireCrossModelMutationTarget(transaction, modelId, migrationRequest)
+            }
             val atomic = AtomicMutationContext(this@FoundationDBDataStore, transaction)
             val readContext = FoundationDBReadContext(
                 transaction.getReadVersion().awaitResult(), transaction,
@@ -2790,7 +2908,9 @@ class FoundationDBDataStore private constructor(
             )
             atomicTransactions.update { it + transaction }
             try {
-                runBlocking(parentJob + atomic + FoundationDBRestoreContext(this@FoundationDBDataStore) + RestoreCreationContext(request)) {
+                runBlocking(parentJob + atomic + (migrationRequest ?: EmptyCoroutineContext) +
+                    FoundationDBRestoreContext(this@FoundationDBDataStore) + RestoreCreationContext(request)
+                ) {
                     applyRestoreVersion(request,
                         read = { model, key ->
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
@@ -2870,15 +2990,29 @@ class FoundationDBDataStore private constructor(
         val codec = AtomicReceiptCodec(dataModelsById)
         val fingerprints = codec.transactionFingerprints(request)
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
+        val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this@FoundationDBDataStore }
+        val mutationKeys = request.mutationKeys()
+        val localDeliveryReceipt = if (request.commit && clusterUpdateLog == null && mutationKeys.values.any { it.isNotEmpty() }) {
+            ordinaryReceiptKey()
+        } else null
         var updates: List<Update<*>> = emptyList()
+        var localDeliveryPrepared = false
         var committed = false
         try {
             val result = tc.runConfigured(FoundationDBTransactionContext(FoundationDBTransactionKind.Atomic)) { transaction ->
                 transaction.options().setTimeout(FOUNDATION_DB_TRANSACTION_TIMEOUT_MS)
                 transaction.options().setRetryLimit(10)
                 transaction.options().setSizeLimit(4_194_304)
+                readAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId)?.let { receipt ->
+                    // A retry can see a competitor's receipt. Keep local notifications only when
+                    // our own attempt committed the receipt and its updates together.
+                    localDeliveryPrepared = localDeliveryPrepared && transaction.get(requireNotNull(localDeliveryReceipt)).awaitResult() != null
+                    if (!localDeliveryPrepared) updates = emptyList()
+                    return@runConfigured codec.replayTransaction(receipt, fingerprints, request)
+                }
                 updates = emptyList()
-                readAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId)?.let { return@runConfigured codec.replayTransaction(it, fingerprints, request) }
+                localDeliveryPrepared = false
+                migrationRequest?.transactionGuard?.invoke(transaction)
                 // Only replayed scopes need a datastore-wide conflict fence. A request
                 // without an expected revision is protected by its native record/range reads.
                 val revision = transaction.readTransactionRevision(transactionRevisionKey, request.expectedRevision != null)
@@ -2892,9 +3026,10 @@ class FoundationDBDataStore private constructor(
                 val pendingReads = mutableListOf<FdbFuture<*>>()
                 val recordReads = mutableListOf<FoundationDBAtomicRecordReads>()
                 try {
-                    for ((model, keys) in request.mutationKeys()) {
+                    for ((model, keys) in mutationKeys) {
                         val id = getDataModelId(model)
                         requireModelSchemaReady(transaction, id)
+                        if (keys.isNotEmpty()) requireCrossModelMutationTarget(transaction, id, migrationRequest)
                         bulkAdd?.schemaCheckedModels?.add(id)
                         val dirs = getTableDirs(id)
                         for (key in keys) {
@@ -2930,7 +3065,7 @@ class FoundationDBDataStore private constructor(
                 )
                 atomicTransactions.update { it + transaction }
                 val result = try {
-                    runBlocking(parentJob + atomic + (bulkAdd ?: EmptyCoroutineContext)) {
+                    runBlocking(parentJob + atomic + (bulkAdd ?: EmptyCoroutineContext) + (migrationRequest ?: EmptyCoroutineContext)) {
                         applyTransactionMembers(request, revision, executionVersion) { member, memberVersion ->
                             val response = CompletableDeferred<IsResponse>()
                             val action = StoreAction(member, response)
@@ -2953,10 +3088,21 @@ class FoundationDBDataStore private constructor(
                 val receipt = codec.transactionReceipt(fingerprints.current, result)
                 if (!request.commit) throw TransactionPreview(result)
                 writeAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId, receipt)
+                result.version?.let { clockWatermarks.recordReceipt(transaction, request.transactionId, it) }
                 updates = atomic.updates.toList()
+                if (localDeliveryReceipt != null && updates.isNotEmpty()) {
+                    transaction.set(localDeliveryReceipt, ordinaryMutationReceiptValue)
+                    localDeliveryPrepared = true
+                }
+                afterTransactionPrepared.value?.invoke(transaction)
                 result
             }
             committed = true
+            if (localDeliveryPrepared) completedOrdinaryReceipts.offer(requireNotNull(localDeliveryReceipt))
+            result.version?.let { receiptVersion ->
+                durableVersionFloor.update { maxOf(it, receiptVersion) }
+                observeCommittedVersion(receiptVersion)
+            }
             val affectedIds = request.requests.map { getDataModelId(it.dataModel) }.toSet()
             uniqueIndicesByDataModelIndex.update { it - affectedIds }
             publishCommittedTransactionUpdates { updates.forEach { emitCommittedUpdate(it) } }

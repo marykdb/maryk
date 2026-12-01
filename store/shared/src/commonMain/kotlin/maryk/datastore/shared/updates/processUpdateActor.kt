@@ -191,6 +191,14 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                     removeAll(update.cause)
                     update.completion?.complete(Unit)
                 }
+                is FailModelUpdateListenersAction -> {
+                    val registrations = updateListeners[update.modelId]?.toList().orEmpty()
+                    registrations.forEach {
+                        remove(it)
+                        it.cancel(update.cause)
+                    }
+                    registrations.forEach { it.join() }
+                }
                 else -> throw RuntimeException("Unknown update listener action: $update")
             }
         }

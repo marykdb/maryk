@@ -133,6 +133,9 @@ internal class FoundationDBClockWatermarks(private val metadataPrefix: ByteArray
         transaction.mutate(MutationType.BYTE_MAX, bucketKeys[bucket], versionBytes)
     }
 
+    fun recordReceipt(transaction: Transaction, transactionId: String, version: ULong) =
+        record(transaction, 0u, transactionId.encodeToByteArray(), HLC.toStorageBytes(HLC(version)))
+
     fun readMaximum(transaction: Transaction): ULong {
         val rows = transaction.getRange(bucketRange, CLOCK_BUCKET_COUNT + 1).asList().awaitResult()
         if (rows.size > CLOCK_BUCKET_COUNT) throw StorageException("Too many FoundationDB clock buckets")

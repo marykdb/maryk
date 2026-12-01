@@ -1,6 +1,7 @@
 package maryk.datastore.foundationdb.model
 
 import maryk.core.models.RootDataModel
+import maryk.core.exceptions.StorageException
 import maryk.core.models.migration.StorageFormat
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
@@ -46,14 +47,14 @@ internal data class StoredModelDefinitionRecord(
         definition.decode(conversionContext, schemaStamp, storeFormat)
 }
 
-private fun Transaction.prepareStoredModelDefinition(prefix: ByteArray, includeGeneration: Boolean = false) = PendingStoredModelDefinition(
+internal fun Transaction.prepareStoredModelDefinition(prefix: ByteArray, includeGeneration: Boolean = false) = PendingStoredModelDefinition(
     model = get(packKey(prefix, modelDefinitionKey)),
     dependents = get(packKey(prefix, modelDependentsDefinitionKey)),
     stamp = get(packKey(prefix, sourceSchemaStorageFormatKey)),
     generation = if (includeGeneration) get(packKey(prefix, modelSchemaGenerationKey)) else null,
 )
 
-private class PendingStoredModelDefinition(
+internal class PendingStoredModelDefinition(
     val model: FdbFuture<ByteArray?>,
     val dependents: FdbFuture<ByteArray?>,
     val stamp: FdbFuture<ByteArray?>,
@@ -63,4 +64,18 @@ private class PendingStoredModelDefinition(
         val modelBytes = model.awaitResult() ?: return null
         return StoredModelDefinitionRecord(StoredModelDefinitionBytes(modelBytes, dependents.awaitResult()), stamp.awaitResult(), generation?.awaitResult())
     }
+}
+
+internal fun Transaction.requireUnchangedModelDefinition(prefix: ByteArray, expected: StoredModelDefinitionRecord) {
+    val generation = get(packKey(prefix, modelSchemaGenerationKey)).awaitResult()
+    val matches = if (expected.generation != null) {
+        generation.contentEquals(expected.generation)
+    } else {
+        val actual = prepareStoredModelDefinition(prefix).read()
+        generation == null && actual != null &&
+            actual.definition.model.contentEquals(expected.definition.model) &&
+            actual.definition.dependents.contentEquals(expected.definition.dependents) &&
+            actual.schemaStamp.contentEquals(expected.schemaStamp)
+    }
+    if (!matches) throw StorageException("Model schema changed while preparing a transition; reopen the datastore")
 }

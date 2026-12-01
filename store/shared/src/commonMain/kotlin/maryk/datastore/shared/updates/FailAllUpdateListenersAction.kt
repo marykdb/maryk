@@ -7,3 +7,6 @@ class FailAllUpdateListenersAction(
     val cause: Throwable,
     val completion: CompletableDeferred<Unit>? = null,
 ) : IsUpdateAction
+
+/** Terminates opening and active views that depend on the affected model. */
+internal class FailModelUpdateListenersAction(val modelId: UInt, val cause: Throwable) : IsUpdateAction

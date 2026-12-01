@@ -37,7 +37,7 @@ internal fun modelSchemaTarget(dataModel: IsRootDataModel): String {
 }
 
 /** A root-only checkpoint proves the complete target when the model has no dependencies. */
-private fun isCompatibleRebuildTarget(current: String, target: String): Boolean =
+internal fun isCompatibleRebuildTarget(current: String, target: String): Boolean =
     current == target || (target.endsWith(":none") && current == target.removeSuffix(":none"))
 
 internal fun readModelSchemaState(

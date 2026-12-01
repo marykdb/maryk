@@ -40,7 +40,7 @@ internal fun <T> checkModelIfMigrationIsNeeded(
     conversionContext: DefinitionsConversionContext,
     preloadedDefinition: StoredModelDefinitionRecord? = null,
     readExtraMetadata: (Transaction) -> T,
-): Pair<MigrationStatus, T> {
+): Triple<MigrationStatus, T, StoredModelDefinitionRecord?> {
     val nameKey = packKey(model, modelNameKey)
     val versionKey = packKey(model, modelVersionKey)
     val modelIdMetadataKey = packKey(metadataPrefix, modelId.toMetadataBytes())
@@ -50,6 +50,7 @@ internal fun <T> checkModelIfMigrationIsNeeded(
         val metadataFuture = tr.get(modelIdMetadataKey)
         val nameFuture = tr.get(nameKey)
         val versionFuture = tr.get(versionKey)
+        val schemaFuture = tr.get(packKey(model, modelSchemaStateKey))
         val generation = preloadedDefinition?.generation
         val generationFuture = if (generation?.size == 16) tr.get(packKey(model, modelSchemaGenerationKey)) else null
         val extra = readExtraMetadata(tr)
@@ -74,6 +75,7 @@ internal fun <T> checkModelIfMigrationIsNeeded(
         }
 
         val versionBytes = versionFuture.awaitResult()
+        val rebuilding = schemaFuture.awaitResult()?.let(::decodeSchemaState) as? FoundationDBSchemaState.Rebuilding
         val readVersion = versionBytes?.let { bytes ->
             var i = 0
             try {
@@ -84,24 +86,39 @@ internal fun <T> checkModelIfMigrationIsNeeded(
             }
         }
 
-        Triple(resolvedName, readVersion, extra to reused)
+        val definition = reused ?: readVersion?.let { tr.prepareStoredModelDefinition(model, includeGeneration = true).read() }
+        Triple(resolvedName, readVersion, Triple(extra, definition, rebuilding))
     }
 
-    val (extra, reusedDefinition) = snapshot
+    val (extra, definition, rebuilding) = snapshot
+    fun requireMatchingTarget() {
+        if (rebuilding != null) {
+            val target = modelSchemaTarget(dataModel)
+            if (!isCompatibleRebuildTarget(rebuilding.target, target)) {
+                throw StorageException("Model ${dataModel.Meta.name} is rebuilding for ${rebuilding.target}; cannot open $target")
+            }
+        }
+    }
     if (name != null && name != dataModel.Meta.name) {
         throw StorageException("Model id $modelId is mapped to stored model \"$name\" but configured as \"${dataModel.Meta.name}\"")
     }
-    if (name == null || version == null) return NewModel to extra
-    val storedDataModel = reusedDefinition?.decode(conversionContext, StorageFormat.CURRENT)
-        ?: readStoredModelDefinition(tc, model, conversionContext, storeFormat = StorageFormat.CURRENT)
-        ?: throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
+    if (name == null || version == null) {
+        requireMatchingTarget()
+        return Triple(NewModel, extra, null)
+    }
+    if (definition == null) throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
+    val storedDataModel = definition.decode(conversionContext, StorageFormat.CURRENT)
 
-    if (onlyCheckModelVersion && dataModel.Meta.version == version && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) {
-        return UpToDate to extra
+    if (rebuilding == null && onlyCheckModelVersion && dataModel.Meta.version == version && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) {
+        return Triple(UpToDate, extra, definition)
     }
 
     val reference = conversionContext.dataModels[storedDataModel.Meta.name] ?: DataModelReference(storedDataModel)
     conversionContext.dataModels[dataModel.Meta.name] =
         conversionContext.dataModels[dataModel.Meta.name] ?: reference
-    return dataModel.isMigrationNeeded(storedDataModel) to extra
+    val status = dataModel.isMigrationNeeded(storedDataModel)
+    // The published source can still open with its requests fenced. A different
+    // migration target must not start work while another target holds the fence.
+    if (status != UpToDate && status != MigrationStatus.AlreadyProcessed) requireMatchingTarget()
+    return Triple(status, extra, definition)
 }

@@ -14,6 +14,7 @@ import maryk.file.File
 import maryk.rocksdb.BackupEngine
 import maryk.rocksdb.BackupEngineOptions
 import maryk.rocksdb.BackupInfo
+import maryk.rocksdb.RocksDBException
 import maryk.rocksdb.RestoreOptions
 import maryk.rocksdb.getDefaultEnv
 import maryk.rocksdb.loadRocksDBLibrary
@@ -121,10 +122,21 @@ class RocksDBBackupRepository private constructor(
         val path = newRestorePath(destination)
         requireSeparateBackupDirectories(directory, path)
         require(!backupPathExists(path)) { "Restore destination must not exist: $path" }
+        onBoundary?.invoke(RestoreBoundary.DestinationChecked)
         val publicationGuard = restorePublicationGuard(path)
         createNewBackupDirectory(publicationGuard)
-        check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync restore publication guard" }
-        createNewBackupDirectory(path)
+        try {
+            check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync restore publication guard" }
+            createNewBackupDirectory(path)
+        } catch (error: Throwable) {
+            // We did not claim the destination. In particular, a normal open
+            // might already own it and must be able to open it again later.
+            runCatchingNonFatal {
+                removeBackupDirectory(publicationGuard)
+                check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync removal of unclaimed restore guard" }
+            }.exceptionOrNull()?.let(error::addSuppressed)
+            throw error
+        }
         onBoundary?.invoke(RestoreBoundary.DestinationCreated)
         // RocksDB removes ordinary files before restoring. A directory survives its DeleteFile pass.
         val incomplete = "$path/$INCOMPLETE_RESTORE_DIRECTORY"
@@ -257,7 +269,7 @@ private fun newRestorePath(path: String): String {
     return canonicalBackupDirectory(parent).trimEnd('/') + "/" + name
 }
 
-internal enum class RestoreBoundary { DestinationCreated, EngineRestored, MetadataPublished, Published }
+internal enum class RestoreBoundary { DestinationChecked, DestinationCreated, EngineRestored, MetadataPublished, Published }
 
 private fun restorePublicationGuard(path: String): String =
     "${path.substringBeforeLast('/')}/.${path.substringAfterLast('/')}-maryk-restore-incomplete"
@@ -270,8 +282,34 @@ internal fun hasIncompletePhysicalRestore(path: String): Boolean {
     return backupPathExists(restorePublicationGuard(canonical))
 }
 
+internal fun prepareRocksOpenPath(path: String, createIfMissing: Boolean): String {
+    if (!backupPathExists(path)) {
+        requireCompletePhysicalRestore(path)
+        if (!createIfMissing) throw RocksDBException("RocksDB database directory does not exist: $path")
+        // Reserve the directory before our final guard check. The restore
+        // engine runs only if its own exclusive creation of this path wins.
+        check(tryCreateRocksDirectory(path, privateDirectory = false) || backupPathExists(path)) {
+            "Cannot create RocksDB database directory: $path"
+        }
+    }
+    requireCompletePhysicalRestore(path)
+    return path
+}
+
+private fun requireCompletePhysicalRestore(path: String) {
+    check(!hasIncompletePhysicalRestore(path)) {
+        "Incomplete RocksDB restore guard at $path; use another absent path for restore"
+    }
+}
+
 internal expect fun canonicalBackupDirectory(path: String): String
-internal expect fun createNewBackupDirectory(path: String)
+internal expect fun tryCreateRocksDirectory(path: String, privateDirectory: Boolean): Boolean
+
+internal fun createNewBackupDirectory(path: String) {
+    require(tryCreateRocksDirectory(path, privateDirectory = true)) {
+        "Restore destination must not exist and its parent must be writable: $path"
+    }
+}
 
 internal expect fun removeBackupDirectory(path: String)
 internal expect fun backupPathExists(path: String): Boolean

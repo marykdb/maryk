@@ -84,10 +84,13 @@ checksums and the embedded Maryk metadata, then restores the matching
 Validate the recovered store before changing application configuration.
 
 Maryk creates a sibling guard named `.<destination>-maryk-restore-incomplete`
-before creating the destination directory. It may also leave a
-`.maryk-restore-incomplete` directory inside the destination. Either guard
-blocks normal opening. After a failed restore, retry into another absent path.
-The guarded destination and its sibling guard can be discarded together.
+before claiming the destination directory. If a normal open has already claimed
+the directory, the restore removes its guard and leaves the database available.
+Once the restore claims the directory, it keeps the guard and may also retain
+a `.maryk-restore-incomplete` directory inside the destination on failure.
+Either guard blocks normal opening. Retry a failed restore into another absent
+path. Confirm that a guarded destination contains only failed restore output
+before discarding it.
 
 ## Check recovery and keep an off-device copy
 

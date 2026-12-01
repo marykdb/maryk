@@ -9,15 +9,22 @@ import java.io.File
 
 internal actual fun canonicalBackupDirectory(path: String): String {
     require(path.isNotBlank() && '\u0000' !in path) { "Invalid backup directory" }
+    requireJniBackupPath(path)
     val file = File(path).canonicalFile
     requireJniBackupPath(file.path)
     require(file.isDirectory) { "Directory must already exist: $path" }
     return if (File.separatorChar == '\\') file.path.replace('\\', '/') else file.path
 }
 
-internal actual fun createNewBackupDirectory(path: String) {
+internal actual fun tryCreateRocksDirectory(path: String, privateDirectory: Boolean): Boolean {
     requireJniBackupPath(path)
-    require(File(path).mkdir()) { "Restore destination must not exist and its parent must be writable: $path" }
+    if (privateDirectory) return File(path).mkdir()
+    return try {
+        Os.mkdir(path, 0x1ED)
+        true
+    } catch (_: ErrnoException) {
+        false
+    }
 }
 
 internal actual fun removeBackupDirectory(path: String) {
@@ -25,6 +32,7 @@ internal actual fun removeBackupDirectory(path: String) {
 }
 
 internal actual fun backupPathExists(path: String): Boolean = try {
+    requireJniBackupPath(path)
     Os.lstat(path)
     true
 } catch (error: ErrnoException) {

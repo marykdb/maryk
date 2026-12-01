@@ -46,6 +46,7 @@ import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Version
 import maryk.core.properties.types.numeric.SInt32
+import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.orders.ascending
@@ -83,8 +84,97 @@ private object SeedWritingModel : RootDataModel<SeedWritingModel>(name = "SeedSc
 private object SeedIncorrectModel : RootDataModel<SeedIncorrectModel>(name = "SeedSchemaFence") {
     val value by number(1u, type = SInt32)
 }
+private object EarlySeedModel : RootDataModel<EarlySeedModel>(name = "EarlySeed") {
+    val value by string(1u)
+}
+private object CompatibleSeedSource : RootDataModel<CompatibleSeedSource>(name = "CompatibleSeed", version = Version(1)) {
+    val label by string(1u)
+}
+private object CompatibleSeedNumber : RootDataModel<CompatibleSeedNumber>(name = "CompatibleSeed", version = Version(1, 2)) {
+    val label by string(1u)
+    val added by number(2u, type = UInt32, required = false)
+}
+private object CompatibleSeedText : RootDataModel<CompatibleSeedText>(name = "CompatibleSeed", version = Version(1, 1)) {
+    val label by string(1u)
+    val added by string(2u, required = false)
+}
 
 class RocksDBDataStoreMigrationTest {
+    @Test
+    fun initializationCanWriteAnotherUnpublishedModelAndResumeAfterInterruption() = runTest {
+        for (interrupt in listOf(false, true)) {
+            val path = createTestDBFolder("crossModelSeed-$interrupt")
+            val target = SeedWritingModel
+            val models = mapOf(1u to EarlySeedModel, 2u to target)
+            val values = target.create { value with "cross-model seed" }
+            val key = target.key(values)
+            try {
+                suspend fun firstOpen() = RocksDBDataStore.open(
+                    relativePath = path,
+                    dataModelsById = models,
+                    versionUpdateHandler = { store, _, model ->
+                        if (model === EarlySeedModel) {
+                            assertIs<AddSuccess<*>>(store.execute(target.add(key to values)).statuses.single())
+                            if (interrupt) error("Interrupted after cross-model seed")
+                        }
+                    },
+                ).close()
+                if (interrupt) {
+                    assertFailsWith<IllegalStateException> { firstOpen() }
+                    assertFailsWith<MigrationException> {
+                        RocksDBDataStore.open(
+                            relativePath = path,
+                            dataModelsById = mapOf(1u to EarlySeedModel, 2u to SeedIncorrectModel),
+                            versionUpdateHandler = { _, _, _ -> error("An incompatible target must stop all hooks") },
+                        ).close()
+                    }
+                    RocksDBDataStore.open(
+                        relativePath = path,
+                        dataModelsById = models,
+                        versionUpdateHandler = { store, _, _ ->
+                            assertEquals("cross-model seed", store.execute(target.get(key)).values.single().values { value })
+                        },
+                    ).close()
+                } else {
+                    firstOpen()
+                }
+                val reopened = RocksDBDataStore.open(relativePath = path, dataModelsById = models)
+                try {
+                    assertEquals("cross-model seed", reopened.execute(target.get(key)).values.single().values { value })
+                } finally { reopened.close() }
+            } finally { deleteFolder(path) }
+        }
+    }
+
+    @Test
+    fun interruptedCompatibleHookRejectsAlternativeSchemaAndResumesOriginalTarget() = runTest {
+        val path = createTestDBFolder("compatibleSeedSchemaFence")
+        val target = CompatibleSeedNumber
+        val targetModels = mapOf(1u to target)
+        val values = target.create { label with "numeric seed"; added with 314u }
+        val key = target.key(values)
+        try {
+            RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to CompatibleSeedSource)).close()
+            assertFailsWith<IllegalStateException> {
+                RocksDBDataStore.open(
+                    relativePath = path,
+                    dataModelsById = targetModels,
+                    versionUpdateHandler = { store, _, _ ->
+                        assertIs<AddSuccess<*>>(store.execute(target.add(key to values)).statuses.single())
+                        error("Interrupted compatible hook")
+                    },
+                ).close()
+            }
+            assertFailsWith<MigrationException> {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to CompatibleSeedText)).close()
+            }
+            val reopened = RocksDBDataStore.open(relativePath = path, dataModelsById = targetModels)
+            try {
+                assertEquals(314u, reopened.execute(target.get(key)).values.single().values { added })
+            } finally { reopened.close() }
+        } finally { deleteFolder(path) }
+    }
+
     @Test
     fun missingDirectoryAndSchemaCannotBindSurvivingRecordsToAnotherSchema() = runTest {
         val path = createTestDBFolder("missingDirectoryAndSchema")

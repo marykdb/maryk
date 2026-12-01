@@ -35,9 +35,8 @@ internal actual fun canonicalBackupDirectory(path: String): String = memScoped {
     canonical
 }
 
-internal actual fun createNewBackupDirectory(path: String) {
-    require(mkdir(path, 0x1C0u) == 0) { "Restore destination must not exist and its parent must be writable: $path" }
-}
+internal actual fun tryCreateRocksDirectory(path: String, privateDirectory: Boolean): Boolean =
+    mkdir(path, if (privateDirectory) 0x1C0u else 0x1EDu) == 0
 
 internal actual fun removeBackupDirectory(path: String) {
     check(rmdir(path) == 0) { "Cannot remove restore completion guard: $path" }

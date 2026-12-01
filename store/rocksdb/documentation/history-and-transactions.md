@@ -48,7 +48,8 @@ ownership, replication ordering and scans that include deleted records.
 ## Snapshots and reopen
 
 Committed atomic requests and transactions persist their version watermark with
-their data and receipt, so snapshots remain current after reopening. See
+their data and receipt, so snapshots remain current after reopening, including
+when the configured models are a subset of the stored models. See
 [opening existing stores](migrations.md#opening-existing-stores) for the one-time
 watermark repair on older stores.
 

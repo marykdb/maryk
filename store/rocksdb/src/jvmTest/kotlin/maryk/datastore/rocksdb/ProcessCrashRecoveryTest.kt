@@ -61,6 +61,11 @@ class ProcessCrashRecoveryTest {
                         assertEquals("restored after process death", row.values { message })
                         store.verifyStorageChecksums()
                     } finally { store.close() }
+                } else if (boundary == RestoreBoundary.DestinationChecked) {
+                    val store = open()
+                    try {
+                        assertTrue(store.execute(Log.scan()).values.isEmpty())
+                    } finally { store.close() }
                 } else {
                     assertFailsWith<IllegalStateException> { open() }
                 }

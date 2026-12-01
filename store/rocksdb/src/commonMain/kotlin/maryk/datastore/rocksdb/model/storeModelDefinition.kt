@@ -34,6 +34,7 @@ internal fun storeModelDefinition(
         batch.putStoredDefinition(modelColumnFamily, definition)
         batch.delete(modelColumnFamily, modelInitializationSchemaKey)
         batch.delete(modelColumnFamily, modelInitializationNameKey)
+        batch.delete(modelColumnFamily, modelInitializationWithoutHandlerKey)
         batch.delete(modelColumnFamily, modelIndexTransitionKey)
         secondaryIndexCoverage?.let { batch.put(modelColumnFamily, modelSecondaryIndexCoverageKey, it) }
         WriteOptions().use { writeOptions ->

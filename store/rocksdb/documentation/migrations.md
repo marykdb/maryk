@@ -12,10 +12,13 @@ handled automatically; incompatible changes require the migration hooks below.
 Startup rejects incomplete model metadata, duplicate IDs, and model names bound
 to more than one ID before using the inventory.
 
-An interrupted first-time seed reserves its model name under the original ID
-before the callback writes any records. Resume with that ID, schema and
-callback. If an older interrupted seed recorded only its schema digest, finish
-that seed before registering another new model.
+Before running startup callbacks, RocksDB reserves the schemas of new and
+compatible models that those callbacks can write to. A callback can therefore
+write to a later model whose definition is still pending. If startup is
+interrupted, resume with the original IDs and target schemas. A new model
+whose initializer is pending also needs its version-update handler. If an
+older interrupted seed recorded only its schema digest, finish that seed
+before registering another new model.
 
 Opening can upgrade the supported released layout before application schema
 migrations. Stop old writers, retain a recoverable source copy, and follow the

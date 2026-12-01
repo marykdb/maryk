@@ -175,6 +175,7 @@ import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
 import maryk.datastore.rocksdb.model.modelHistoryGapKey
 import maryk.datastore.rocksdb.model.modelInitializationSchemaKey
 import maryk.datastore.rocksdb.model.modelInitializationNameKey
+import maryk.datastore.rocksdb.model.modelInitializationWithoutHandlerKey
 import maryk.datastore.rocksdb.model.modelIndexTransitionKey
 import maryk.datastore.rocksdb.model.modelSecondaryIndexCoverageKey
 import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
@@ -323,11 +324,7 @@ class RocksDBDataStore private constructor(
         }
     }
 
-    private val storePath: String = relativePath.also {
-        check(!hasIncompletePhysicalRestore(it)) {
-            "Incomplete RocksDB restore at $it; discard this destination and restore into a new path"
-        }
-    }
+    private val storePath = prepareRocksOpenPath(relativePath, rocksDBOptions?.createIfMissing() ?: true)
     private val defaultMigrationLease = RocksDBLocalMigrationLease(storePath)
     private var storeMeta: StoreMeta = readStoreMetaFile(storePath).also { meta ->
         val storedIdsByName = meta.models.entries.associate { (id, model) -> model.name to id }
@@ -500,6 +497,9 @@ class RocksDBDataStore private constructor(
         for ((index, dataModel) in dataModelsById) {
             val families = getColumnFamilies(index)
             db.get(families.model, modelIndexTransitionKey)?.let { requireMigrationTargetIdentity(it, dataModel) }
+            if (db.keyExists(families.model, modelInitializationSchemaKey)) {
+                validatePendingInitialization(families, dataModel)
+            }
             val (state, identity) = migrationStateStore.readProgress(index) ?: continue
             val storedModel = readStoredModelDefinition(db, families.model, storedDefinitionsContext)
             if (validatePendingModelMigration(state, storedModel, dataModel, identity)) {
@@ -570,6 +570,7 @@ class RocksDBDataStore private constructor(
             validateStoredIndexKeyFormat()
             indexKeyFormatReady.value = true
         }
+        reserveStartupSchemaTargets()
         startFlows()
 
         suspend fun processModelMigration(
@@ -766,42 +767,81 @@ class RocksDBDataStore private constructor(
         }
     }
 
+    /** A startup callback can write to another configured model before its finalizer runs. */
+    private suspend fun reserveStartupSchemaTargets() {
+        val hasVersionHandler = versionUpdateHandler != null
+        if (!hasVersionHandler && migrationConfiguration.migrationExpandHandler == null &&
+            migrationConfiguration.migrationHandler == null && migrationConfiguration.migrationVerifyHandler == null &&
+            migrationConfiguration.migrationContractHandler == null
+        ) return
+
+        var reservedNewModel = false
+        WriteBatch().use { batch ->
+            for ((id, model) in dataModelsById) {
+                val families = getColumnFamilies(id)
+                when (checkModelIfMigrationIsNeeded(
+                    db, modelMetas[id], id, families.model, model, onlyCheckModelVersion, storedDefinitionsContext,
+                )) {
+                    NewModel -> if (!validatePendingInitialization(families, model)) {
+                        batch.put(families.model, modelInitializationSchemaKey, migrationTargetIdentity(model))
+                        batch.put(families.model, modelInitializationNameKey, model.Meta.name.encodeToByteArray())
+                        if (!hasVersionHandler) {
+                            batch.put(families.model, modelInitializationWithoutHandlerKey, byteArrayOf(1))
+                        }
+                        reservedNewModel = true
+                    }
+                    is OnlySafeAdds, is NewIndicesOnExistingProperties -> {
+                        batch.put(families.model, modelIndexTransitionKey, migrationTargetIdentity(model))
+                    }
+                    else -> Unit
+                }
+            }
+            if (batch.count() > 0) WriteOptions().setSync(true).use { db.write(it, batch) }
+        }
+        if (reservedNewModel && storeMeta.models.isEmpty()) writeStoreMeta()
+    }
+
+    private suspend fun validatePendingInitialization(
+        families: TableColumnFamilies,
+        dataModel: IsRootDataModel,
+    ): Boolean {
+        val pending = db.get(families.model, modelInitializationSchemaKey)
+        if (pending != null) {
+            if (!pending.contentEquals(migrationTargetIdentity(dataModel))) {
+                throw MigrationException("Pending initialization schema changed for ${dataModel.Meta.name}")
+            }
+            if (versionUpdateHandler == null && !db.keyExists(families.model, modelInitializationWithoutHandlerKey)) {
+                throw MigrationException("Resume initialization of ${dataModel.Meta.name} with its original version update handler")
+            }
+            return true
+        }
+
+        val recordFamilies = listOfNotNull(families.keys, families.table, retainedPrimaryTable(families), families.replicationTombstones)
+        val hasRetainedData = recordFamilies.any { family ->
+            DBIterator(db.newIterator(family, maintenanceReadOptions)).use { iterator ->
+                iterator.seekToFirst()
+                iterator.isValid()
+            }
+        }
+        if (hasRetainedData) {
+            throw MigrationException(
+                "Model ${dataModel.Meta.name} has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
+            )
+        }
+        return false
+    }
+
     private suspend fun initializeModelDefinition(
         id: UInt,
         families: TableColumnFamilies,
         dataModel: IsRootDataModel,
         secondaryIndexCoverage: ByteArray?,
     ) {
-        val pending = db.get(families.model, modelInitializationSchemaKey)
-        val handler = versionUpdateHandler
-        if (pending == null) {
-            val recordFamilies = listOfNotNull(families.keys, families.table, retainedPrimaryTable(families), families.replicationTombstones)
-            val hasRetainedData = recordFamilies.any { family ->
-                DBIterator(db.newIterator(family, maintenanceReadOptions)).use { iterator ->
-                    iterator.seekToFirst()
-                    iterator.isValid()
-                }
-            }
-            if (hasRetainedData) {
-                throw MigrationException(
-                    "Model ${dataModel.Meta.name} has retained data without a published schema or initialization identity. Recover its writing schema before opening.",
-                )
-            }
-            if (handler != null) {
-                val identity = migrationTargetIdentity(dataModel)
-                WriteBatch().use { batch ->
-                    batch.put(families.model, modelInitializationSchemaKey, identity)
-                    batch.put(families.model, modelInitializationNameKey, dataModel.Meta.name.encodeToByteArray())
-                    WriteOptions().setSync(true).use { options -> db.write(options, batch) }
-                }
-            }
-        } else {
-            if (!pending.contentEquals(migrationTargetIdentity(dataModel))) {
-                throw MigrationException("Pending initialization schema changed for ${dataModel.Meta.name}")
-            }
-            if (handler == null) throw MigrationException("Resume initialization of ${dataModel.Meta.name} with its original version update handler")
+        val reserved = validatePendingInitialization(families, dataModel)
+        versionUpdateHandler?.let { handler ->
+            check(reserved) { "Startup schema target was not reserved for ${dataModel.Meta.name}" }
+            handler(this, null, dataModel)
         }
-        handler?.invoke(this, null, dataModel)
         storeDataModelDefinition(id, families.model, dataModel, secondaryIndexCoverage)
     }
 
@@ -1735,26 +1775,55 @@ class RocksDBDataStore private constructor(
             it.readVersionBytesIfExact() ?: throw StorageException("Invalid RocksDB snapshot version watermark")
         } ?: 0uL
         for (columnFamilies in columnFamilyHandlesByDataModelIndex.values) {
-            val storedWatermark = db.get(columnFamilies.model, maintenanceReadOptions, modelHlcWatermarkKey)
-                ?.readVersionBytesIfExact()
-            val maintenance = db.get(columnFamilies.model, maintenanceReadOptions, StorageMaintenanceMetadataKey)
-            val needsTransactionWatermarkRepair = maintenance?.firstOrNull() != StorageFormat.CURRENT.toByte() ||
-                maintenance.getOrNull(1)?.toInt()?.and(1) != 1
-            val modelWatermark = if (storedWatermark == null || needsTransactionWatermarkRepair) {
-                maxOf(storedWatermark ?: 0uL, findMaximumStoredVersion(columnFamilies)).also { version ->
-                    db.put(columnFamilies.model, modelHlcWatermarkKey, HLC.toStorageBytes(HLC(version)))
-                    db.put(columnFamilies.model, modelTransactionHlcWatermarkRepairCompleteKey, byteArrayOf(1))
-                    db.put(columnFamilies.model, StorageMaintenanceMetadataKey, byteArrayOf(StorageFormat.CURRENT.toByte(), ((maintenance?.getOrNull(1)?.toInt() ?: 0) or 1).toByte()))
-                }
-            } else {
-                storedWatermark
-            }
-            storeWatermark = maxOf(storeWatermark, modelWatermark)
+            storeWatermark = maxOf(storeWatermark, readModelClockWatermark(
+                columnFamilies.model, columnFamilies.keys, columnFamilies.table, columnFamilies.replicationTombstones,
+            ))
+        }
+        // The snapshot clock belongs to the whole store, including models
+        // that are not configured in this open.
+        val retained = retainedColumnFamilyHandles.drop(1).associateBy { Bytes(it.getName()) }
+        for ((name, model) in retained) {
+            val nameBytes = name.bytes
+            if (nameBytes.firstOrNull() != Model.byte) continue
+            val id = nameBytes.decodeVarUInt(startIndex = 1) ?: continue
+            storeWatermark = maxOf(storeWatermark, readModelClockWatermark(
+                model,
+                retained[Bytes(Keys.getName(id))],
+                retained[Bytes(Table.getName(id))],
+                retained[Bytes(ReplicationTombstone.getName(id))],
+                repair = false,
+            ))
         }
         observeCommittedVersion(storeWatermark)
     }
 
-    private fun findMaximumStoredVersion(columnFamilies: TableColumnFamilies): ULong {
+    private fun readModelClockWatermark(
+        model: ColumnFamilyHandle,
+        keys: ColumnFamilyHandle?,
+        table: ColumnFamilyHandle?,
+        replicationTombstones: ColumnFamilyHandle?,
+        repair: Boolean = true,
+    ): ULong {
+        val storedWatermark = db.get(model, maintenanceReadOptions, modelHlcWatermarkKey)?.readVersionBytesIfExact()
+        val maintenance = db.get(model, maintenanceReadOptions, StorageMaintenanceMetadataKey)
+        val needsRepair = maintenance?.firstOrNull() != StorageFormat.CURRENT.toByte() ||
+            maintenance.getOrNull(1)?.toInt()?.and(1) != 1
+        if (storedWatermark != null && !needsRepair) return storedWatermark
+
+        val version = maxOf(storedWatermark ?: 0uL, findMaximumStoredVersion(keys, table, replicationTombstones))
+        if (!repair) return version
+        db.put(model, modelHlcWatermarkKey, HLC.toStorageBytes(HLC(version)))
+        db.put(model, modelTransactionHlcWatermarkRepairCompleteKey, byteArrayOf(1))
+        val maintenanceFlags = (maintenance?.getOrNull(1)?.toInt() ?: 0) or 1
+        db.put(model, StorageMaintenanceMetadataKey, byteArrayOf(StorageFormat.CURRENT.toByte(), maintenanceFlags.toByte()))
+        return version
+    }
+
+    private fun findMaximumStoredVersion(
+        keys: ColumnFamilyHandle?,
+        table: ColumnFamilyHandle?,
+        replicationTombstones: ColumnFamilyHandle?,
+    ): ULong {
         var maximumVersion = 0uL
 
         fun observeValues(columnFamily: ColumnFamilyHandle, exact: Boolean) {
@@ -1773,9 +1842,9 @@ class RocksDBDataStore private constructor(
             }
         }
 
-        observeValues(columnFamilies.keys, exact = true)
-        observeValues(columnFamilies.table, exact = false)
-        observeValues(columnFamilies.replicationTombstones, exact = true)
+        keys?.let { observeValues(it, exact = true) }
+        table?.let { observeValues(it, exact = false) }
+        replicationTombstones?.let { observeValues(it, exact = true) }
         return maximumVersion
     }
 

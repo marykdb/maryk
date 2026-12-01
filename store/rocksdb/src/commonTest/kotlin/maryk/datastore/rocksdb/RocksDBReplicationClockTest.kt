@@ -30,6 +30,7 @@ import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
 import maryk.datastore.shared.executeTransaction
 import maryk.test.models.Log
+import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
@@ -38,6 +39,44 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RocksDBReplicationClockTest {
+    @Test
+    fun subsetReopenPreservesClockFromOmittedModelsAndLegacyRecords() = runTest {
+        for (removeLegacyWatermark in listOf(false, true)) {
+            val folder = createTestDBFolder("subset-clock-$removeLegacyWatermark")
+            val allModels = mapOf(1u to Log, 2u to SimpleMarykModel)
+            val replicated = Log("future source", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+            val future = HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp
+            suspend fun open(subset: Boolean = false) = RocksDBDataStore.open(
+                relativePath = folder,
+                dataModelsById = if (subset) allModels - 1u else allModels,
+            )
+            var store = open()
+            try {
+                val key = Log.key(replicated)
+                store.processUpdate(UpdateResponse(Log, AdditionUpdate(key, future, future, 0, false, replicated)))
+                if (removeLegacyWatermark) {
+                    val model = store.getColumnFamilies(1u).model
+                    store.db.delete(model, modelHlcWatermarkKey)
+                    store.db.delete(model, StorageMaintenanceMetadataKey)
+                }
+                store.close()
+                store = open(subset = true)
+                val next = assertIs<AddSuccess<SimpleMarykModel>>(store.execute(
+                    SimpleMarykModel.add(SimpleMarykModel.create { value with "haha after subset reopen" }),
+                ).statuses.single())
+                assertTrue(next.version > future)
+                val snapshot = store.captureSnapshotVersion()
+                assertTrue(snapshot > next.version)
+                store.close()
+                store = open()
+                assertEquals(future, store.execute(Log.get(key, toVersion = snapshot - 1uL)).values.single().lastVersion)
+            } finally {
+                store.close()
+                deleteFolder(folder)
+            }
+        }
+    }
+
     @Test
     fun exhaustedSnapshotRangeStillReturnsReceiptsAndRejectsNewWrites() = runTest {
         val folder = createTestDBFolder("exhausted-snapshot-transaction-range")

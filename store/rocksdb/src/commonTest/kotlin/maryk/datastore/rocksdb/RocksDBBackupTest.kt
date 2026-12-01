@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDateTime
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.string
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
@@ -50,6 +51,50 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
 class RocksDBBackupTest {
+    @Test
+    fun restoreLosingDestinationClaimKeepsAcknowledgedWriteAvailable() = runTest {
+        val sourcePath = createTestDBFolder("physical-claim-source")
+        val repositoryPath = createTestDBFolder("physical-claim-backups")
+        val destination = "$repositoryPath-restored"
+        suspend fun open(path: String) = RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to Log))
+        val source = open(sourcePath)
+        val repository = RocksDBBackupRepository.open(repositoryPath)
+        val archived = Log("archived", timestamp = LocalDateTime(2026, 2, 1, 0, 0))
+        val acknowledged = Log("acknowledged", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+        try {
+            assertIs<AddSuccess<Log>>(source.execute(Log.add(archived)).statuses.single())
+            val backup = repository.createBackup(source)
+            assertFailsWith<IllegalArgumentException> {
+                repository.restoreBackup(backup.id, destination) { boundary ->
+                    if (boundary == RestoreBoundary.DestinationChecked) {
+                        runBlocking {
+                            val writer = open(destination)
+                            try {
+                                assertIs<AddSuccess<Log>>(writer.execute(Log.add(acknowledged)).statuses.single())
+                            } finally {
+                                writer.close()
+                            }
+                        }
+                    }
+                }
+            }
+            assertFalse(hasIncompletePhysicalRestore(destination))
+            val reopened = open(destination)
+            try {
+                assertEquals("acknowledged", reopened.execute(Log.get(Log.key(acknowledged))).values.single().values { message })
+                assertTrue(reopened.execute(Log.get(Log.key(archived))).values.isEmpty())
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            source.close()
+            repository.close()
+            deleteFolder(sourcePath)
+            deleteFolder(repositoryPath)
+            deleteFolder(destination)
+        }
+    }
+
     @Test
     fun historyPagingRejectsErasureAfterNativeRestoreWithoutLifetimeMarker() = runTest {
         val sourcePath = createTestDBFolder("native-legacy-history-source")

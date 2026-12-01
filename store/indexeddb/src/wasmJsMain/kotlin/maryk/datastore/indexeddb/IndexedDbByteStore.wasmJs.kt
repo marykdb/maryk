@@ -471,7 +471,13 @@ private fun openIndexedDb(
                 db.onversionchange = () => db.close();
                 finishSuccess(db);
             };
-            request.onerror = () => finishError(request.error?.message ?? "IndexedDB open failed");
+            request.onerror = () => {
+                if (!cancelled && version === 1 && requestedVersion !== 1 && request.error?.name === "VersionError") {
+                    startOpen(1);
+                } else {
+                    finishError(request.error?.message ?? "IndexedDB open failed");
+                }
+            };
             request.onblocked = () => finishError("IndexedDB open blocked by another connection");
         };
 

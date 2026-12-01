@@ -15,24 +15,35 @@ internal actual suspend fun openPlatformIndexedDbByteStore(
     version: Int,
 ): IndexedDbByteStore {
     val requiredStoreNames = objectStoreNames + writeLeaseStoreName
-    var database = openDatabase(databaseName, requiredStoreNames, version)
-    var existingStoreNames = readObjectStoreNames(database)
-    val missingStoreNames = requiredStoreNames - existingStoreNames.toSet()
-    if (missingStoreNames.isNotEmpty()) {
-        if (version != 1) {
+    val automatic = version == 1
+    var requestedVersion = version.takeUnless { automatic }?.toDouble()
+    while (true) {
+        val database = try {
+            openDatabase(databaseName, requiredStoreNames, requestedVersion)
+        } catch (failure: IndexedDbVersionChanged) {
+            if (!automatic || requestedVersion == null) throw failure
+            // Another caller advanced the version before this request ran.
+            requestedVersion = null
+            continue
+        }
+        val existing = readObjectStoreNames(database)
+        val missing = requiredStoreNames - existing.toSet()
+        if (missing.isEmpty()) {
+            return BrowserIndexedDbByteStore(database, databaseName, "maryk-indexeddb:$databaseName",
+                existing.filterNot { it == writeLeaseStoreName })
+        }
+        if (!automatic) {
             database.close()
             throw IllegalStateException(
                 "IndexedDB database $databaseName at explicit version $version is missing object stores: " +
-                    missingStoreNames.sorted().joinToString(),
+                    missing.sorted().joinToString(),
             )
         }
-        val nextVersion = database.version.unsafeCast<Int>() + 1
+        // Opening an upgrade version can succeed after someone else's upgrade
+        // created only their stores. Recheck the version and inventory together.
+        requestedVersion = database.version.unsafeCast<Double>() + 1
         database.close()
-        database = openDatabase(databaseName, requiredStoreNames, nextVersion)
-        existingStoreNames = readObjectStoreNames(database)
     }
-    return BrowserIndexedDbByteStore(database, databaseName, "maryk-indexeddb:$databaseName",
-        existingStoreNames.filterNot { it == writeLeaseStoreName })
 }
 
 internal actual suspend fun <T> IndexedDbByteStore.withStartupWriteLock(
@@ -44,9 +55,9 @@ internal actual suspend fun <T> IndexedDbByteStore.withStartupWriteLock(
 private suspend fun openDatabase(
     databaseName: String,
     objectStoreNames: Set<String>,
-    version: Int,
+    version: Double?,
 ): dynamic {
-    val request = if (version == 1) {
+    val request = if (version == null) {
         indexedDB.open(databaseName)
     } else {
         indexedDB.open(databaseName, version)
@@ -601,6 +612,8 @@ private suspend fun awaitResult(request: dynamic): dynamic = suspendCancellableC
     }
 }
 
+private class IndexedDbVersionChanged(message: String) : IllegalStateException(message)
+
 private suspend fun awaitOpenResult(request: dynamic): dynamic = suspendCancellableCoroutine { continuation ->
     var completed = false
     var deliveredDatabase: dynamic = null
@@ -624,7 +637,10 @@ private suspend fun awaitOpenResult(request: dynamic): dynamic = suspendCancella
     request.onerror = { _: dynamic ->
         if (!completed) {
             completed = true
-            continuation.resumeWithException(IllegalStateException(request.error?.message?.unsafeCast<String>() ?: "IndexedDB open failed"))
+            val error = request.error
+            val message = error?.message?.unsafeCast<String>() ?: "IndexedDB open failed"
+            val failure = if (error?.name == "VersionError") IndexedDbVersionChanged(message) else IllegalStateException(message)
+            continuation.resumeWithException(failure)
         }
     }
     request.onblocked = { _: dynamic ->

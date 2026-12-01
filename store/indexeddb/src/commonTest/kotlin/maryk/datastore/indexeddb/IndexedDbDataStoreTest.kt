@@ -173,6 +173,30 @@ import kotlin.time.Duration.Companion.seconds
 class IndexedDbDataStoreTest {
 
     @Test
+    fun concurrentAutomaticUpgradesEachReturnTheirRequiredStores() = runTest {
+        installIndexedDbForTests()
+        val name = "maryk-indexeddb-concurrent-upgrades-${Random.nextInt()}"
+        openIndexedDbByteStore(name, setOf("base")).close()
+        val results = listOf("first", "second", "third").map { required ->
+            async {
+                val store = openIndexedDbByteStore(name, setOf("base", required))
+                try {
+                    assertTrue(store.dataObjectStoreNames().containsAll(setOf("base", required)))
+                } finally {
+                    store.close()
+                }
+            }
+        }
+        results.forEach { it.await() }
+        val reopened = openIndexedDbByteStore(name, setOf("base"))
+        try {
+            assertEquals(setOf("base", "first", "second", "third"), reopened.dataObjectStoreNames().toSet())
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
     fun historicIndexedScanUsesOneCommitAcrossSnapshotReads() = runTest {
         installIndexedDbForTests()
         for (fixedWidth in listOf(false, true)) assertHistoricIndexCommitBoundary(fixedWidth)

@@ -211,6 +211,14 @@ class IndexedDbDataStore private constructor(
         (nativeByteStore as? IndexedDbKeyReadStore)?.takeIf { currentAtomicContext(this) == null }
     // Startup callbacks run under the startup fence before this successful-open baseline is captured.
     private var schemaSnapshot: IndexedDbSchemaSnapshot? = null
+    internal val pendingStartupSchemaMigrations = mutableSetOf<UInt>()
+
+    override suspend fun assertRequestModelReady(dataModelId: UInt) {
+        if (dataModelId in pendingStartupSchemaMigrations) {
+            throw RequestException("IndexedDB schema migration must prepare model $dataModelId before it can be used")
+        }
+        super.assertRequestModelReady(dataModelId)
+    }
 
     private suspend fun isSchemaCurrent(): Boolean = schemaSnapshot?.matches(nativeByteStore) != false
 
@@ -662,12 +670,15 @@ class IndexedDbDataStore private constructor(
                     }
                     val receipt = codec.transactionReceipt(fingerprint, result)
                     if (!request.commit) return@withLock result
+                    val committedVersion = requireNotNull(result.version)
+                    val clockFloor = maxOf(persistedClock, mutationClock.timestamp, committedVersion)
                     staged.put("meta", receiptKey, receipt)
+                    staged.put("meta", CommitClockMetadataKey, clockFloor.toBigEndianBytes())
                     if (request.hasMutations) staged.put("meta", TransactionRevisionKey, Uuid.random().toByteArray())
                     nativeByteStore.writeBatch(staged.operations)
                     committed = true
                     staged.journalKey?.let { lastJournalKey = it }
-                    observeCommittedVersion(requireNotNull(result.version))
+                    observeCommittedVersion(clockFloor)
                     publishCommittedTransactionUpdates { atomic.updates.forEach { emitFlowUpdate(it) } }
                     nativeByteStore.signalCommittedUpdate()
                     result
@@ -2187,7 +2198,9 @@ class IndexedDbDataStore private constructor(
                             dataStore.migrateHardDeleteTombstones(sourceModels)
                             dataStore.migrateSensitiveChangeLogs(sourceModels, fieldEncryptionProvider)
                         }
-                        byteStore.checkLegacyModelInventory()
+                        // The next phase can only write model stores with a source schema.
+                        // Reuse the empty-store checks until this startup writer fence ends.
+                        val verifiedEmptyModelIds = byteStore.checkLegacyModelInventory()
                         byteStore.upgradeIndexedDbStorageFormat(
                             keepAllVersions,
                             keepUpdateHistoryIndex,
@@ -2211,6 +2224,7 @@ class IndexedDbDataStore private constructor(
                             dataModelsById = dataModelsById,
                             migrationConfiguration = migrationConfiguration,
                             versionUpdateHandler = versionUpdateHandler,
+                            verifiedEmptyModelIds = verifiedEmptyModelIds,
                             resumeLegacyPublication = prepareLegacyPublication,
                         )
                         dataStore.schemaSnapshot = byteStore.captureSchemaSnapshot(dataModelsById.keys)

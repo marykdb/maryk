@@ -3,6 +3,7 @@ package maryk.datastore.indexeddb
 import kotlinx.coroutines.test.runTest
 import maryk.core.exceptions.RequestException
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.MigrationException
 import maryk.core.models.migration.MigrationOutcome
@@ -44,7 +45,71 @@ private object PendingOtherTarget : RootDataModel<PendingOtherTarget>(name = "Pe
     val value by number(index = 1u, type = SInt64)
 }
 
+private object CrossSeedTarget : RootDataModel<CrossSeedTarget>() {
+    val value by string(1u)
+}
+
+private object CompatibleNumericTarget : RootDataModel<CompatibleNumericTarget>(name = "PendingRecord", version = Version(1, 2)) {
+    val value by string(1u)
+    val extra by number(2u, type = SInt32, required = false)
+}
+
+private object CompatibleTextTarget : RootDataModel<CompatibleTextTarget>(name = "PendingRecord", version = Version(1, 1)) {
+    val value by string(1u)
+    val extra by string(2u, required = false)
+}
+
 class PendingMigrationSchemaTest {
+    @Test
+    fun interruptedInitializerCanRecoverAWriteToALaterModel() = runTest {
+        installIndexedDbForTests()
+        val database = "indexeddb-cross-seed-${Random.nextInt()}"
+        val models = mapOf(1u to PendingSource, 2u to CrossSeedTarget)
+        val key = CrossSeedTarget.key(ByteArray(CrossSeedTarget.Meta.keyByteSize) { 1 })
+        assertFailsWith<IllegalStateException> {
+            IndexedDbDataStore.open(database, models, versionUpdateHandler = { store, _, model ->
+                if (model === PendingSource) {
+                    assertIs<AddSuccess<CrossSeedTarget>>(store.execute(
+                        CrossSeedTarget.add(key to CrossSeedTarget.create { value with "seed from model 1" }),
+                    ).statuses.single())
+                    error("Interrupted after the seed committed")
+                }
+            }).close()
+        }
+        IndexedDbDataStore.open(database, models, versionUpdateHandler = { _, _, _ -> }).close()
+        val reopened = IndexedDbDataStore.open(database, models)
+        try {
+            assertEquals("seed from model 1", reopened.execute(CrossSeedTarget.get(key)).values.single().values { value })
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun compatibleCallbackMustResumeWithItsOriginalSchema() = runTest {
+        installIndexedDbForTests()
+        val database = "indexeddb-compatible-target-${Random.nextInt()}"
+        val model = CompatibleNumericTarget
+        val key = model.key(ByteArray(model.Meta.keyByteSize) { 1 })
+        IndexedDbDataStore.open(database, mapOf(1u to PendingSource)).close()
+        assertFailsWith<IllegalStateException> {
+            IndexedDbDataStore.open(database, mapOf(1u to model), versionUpdateHandler = { store, _, _ ->
+                assertIs<AddSuccess<CompatibleNumericTarget>>(store.execute(
+                    model.add(key to model.create { value with "seed"; extra with 314 }),
+                ).statuses.single())
+                error("Interrupted after writing the new field")
+            }).close()
+        }
+        assertFailsWith<MigrationException> {
+            IndexedDbDataStore.open(database, mapOf(1u to CompatibleTextTarget)).close()
+        }
+        val reopened = IndexedDbDataStore.open(database, mapOf(1u to model))
+        try {
+            assertEquals(314, reopened.execute(model.get(key)).values.single().values { extra })
+        } finally {
+            reopened.close()
+        }
+    }
     @Test
     fun referencedReadsUseTheRegisteredSchema() = runTest {
         installIndexedDbForTests()

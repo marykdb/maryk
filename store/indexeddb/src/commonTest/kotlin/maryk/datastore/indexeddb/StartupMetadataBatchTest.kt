@@ -3,13 +3,16 @@ package maryk.datastore.indexeddb
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.RootDataModel
 import maryk.core.models.migration.MigrationException
+import maryk.core.models.migration.StorageFormat
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Version
+import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 private class StartupModel(name: String) : RootDataModel<StartupModel>(name = name) {
     val label by string(1u)
@@ -25,6 +28,36 @@ private object StartupUpdated : RootDataModel<StartupUpdated>(name = "StartupOri
 }
 
 class StartupMetadataBatchTest {
+    @Test
+    fun coldStartupStillRejectsRetainedRowsBeyondTheFirstInventoryBatch() = runTest {
+        installIndexedDbForTests()
+        val stores = (1..33).map { "k:$it" }.toSet() + "meta"
+        val marker = byteArrayOf(42)
+        for (currentFormat in listOf(false, true)) {
+            val database = "startup-metadata-unregistered-$currentFormat-${Random.nextInt()}"
+            val raw = openIndexedDbByteStore(database, stores)
+            try {
+                raw.put("k:33", marker, marker)
+                if (currentFormat) {
+                    raw.put("meta", StorageFormatMetadataKey, StorageFormat.CURRENT.toString().encodeToByteArray())
+                }
+            } finally {
+                raw.close()
+            }
+
+            val failure = assertFailsWith<MigrationException> {
+                IndexedDbDataStore.open(database, mapOf(1u to StartupOriginal)).close()
+            }
+            assertTrue(failure.message.orEmpty().contains("model 33 has retained data"))
+            val reopened = openIndexedDbByteStore(database, stores)
+            try {
+                assertContentEquals(marker, reopened.get("k:33", marker))
+            } finally {
+                reopened.close()
+            }
+        }
+    }
+
     @Test
     fun pendingMigrationInSecondBatchStopsEarlierVersionHooks() = runTest {
         installIndexedDbForTests()

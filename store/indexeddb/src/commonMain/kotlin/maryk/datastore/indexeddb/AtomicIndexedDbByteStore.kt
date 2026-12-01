@@ -31,7 +31,7 @@ internal class AtomicAwareIndexedDbByteStore(
         active().getPair(firstStore, firstKey, secondStore, secondKey)
     override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?, includeStart: Boolean, limit: Int?) =
         active().getAllKeys(storeName, startKey, endKey, includeStart, limit)
-    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?) =
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?) =
         active().hasAnyKeyInRange(stores, start, endExclusive)
     override suspend fun get(storeName: String, key: ByteArray) = active().get(storeName, key)
     override suspend fun put(storeName: String, key: ByteArray, value: ByteArray) =

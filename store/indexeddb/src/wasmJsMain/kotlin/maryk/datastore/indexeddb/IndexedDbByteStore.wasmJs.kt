@@ -82,7 +82,7 @@ private fun setIndexedDbVersionChangeListener(database: JsAny, listener: () -> U
 }
 
 internal actual fun IndexedDbByteStore.dataObjectStoreNames(): List<String> =
-    (this as WasmIndexedDbByteStore).dataObjectStoreNames()
+    (this as WasmIndexedDbByteStore).dataStoreNames
 
 private fun indexedDbObjectStoreNames(database: JsAny): JsArray<JsString> =
     js("Array.from(database.objectStoreNames)")
@@ -105,9 +105,9 @@ private class WasmIndexedDbByteStore(
         }
     }
 
-    fun dataObjectStoreNames(): List<String> {
+    val dataStoreNames by lazy {
         val names = indexedDbObjectStoreNames(database)
-        return List(names.length) { names[it]!!.toString() }.filterNot { it == writeLeaseStoreName }
+        List(names.length) { names[it]!!.toString() }.filterNot { it == writeLeaseStoreName }
     }
 
     override fun setCloseListener(listener: (() -> Unit)?) {
@@ -191,12 +191,12 @@ private class WasmIndexedDbByteStore(
         }
     }
 
-    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?): Boolean {
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?): Boolean {
         val nativeStores = JsArray<JsString>().also { array ->
             stores.forEachIndexed { index, name -> array[index] = name.toJsString() }
         }
         return suspendCancellableCoroutine { continuation ->
-            probeIndexedDbKeys(database, nativeStores, start.toIndexedDbKey(), endExclusive?.toIndexedDbKey(),
+            probeIndexedDbKeys(database, nativeStores, start?.toIndexedDbKey(), endExclusive?.toIndexedDbKey(),
                 onSuccess = { if (continuation.isActive) continuation.resume(it) },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
                 onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
@@ -415,24 +415,9 @@ private fun openIndexedDb(
 ): () -> Unit {
     js(
         """
-        const createMissingStores = (db) => {
-            for (let index = 0; index < storeNames.length; index++) {
-                const storeName = storeNames[index];
-                if (!db.objectStoreNames.contains(storeName)) {
-                    db.createObjectStore(storeName);
-                }
-            }
-        };
-
         const missingStores = (db) => {
-            const missing = [];
-            for (let index = 0; index < storeNames.length; index++) {
-                const storeName = storeNames[index];
-                if (!db.objectStoreNames.contains(storeName)) {
-                    missing.push(storeName);
-                }
-            }
-            return missing;
+            const existing = new Set(Array.from(db.objectStoreNames));
+            return storeNames.filter((name) => !existing.has(name));
         };
 
         let finished = false;
@@ -461,7 +446,10 @@ private fun openIndexedDb(
             const request = requestedVersion === 1
                 ? globalThis.indexedDB.open(databaseName)
                 : globalThis.indexedDB.open(databaseName, requestedVersion);
-            request.onupgradeneeded = () => createMissingStores(request.result);
+            request.onupgradeneeded = () => {
+                const db = request.result;
+                for (const name of missingStores(db)) db.createObjectStore(name);
+            };
             request.onsuccess = () => {
                 const db = request.result;
                 if (cancelled) {
@@ -593,7 +581,7 @@ private fun writeIndexedDbBatch(
 private fun probeIndexedDbKeys(
     database: JsAny,
     stores: JsArray<JsString>,
-    start: JsArray<JsNumber>,
+    start: JsArray<JsNumber>?,
     endExclusive: JsArray<JsNumber>?,
     onSuccess: (Boolean) -> Unit,
     onError: (String) -> Unit,
@@ -601,17 +589,21 @@ private fun probeIndexedDbKeys(
 ) {
     js(
         """
-        const range = endExclusive === null
-            ? globalThis.IDBKeyRange.lowerBound(start)
-            : globalThis.IDBKeyRange.bound(start, endExclusive, false, true);
+        const range = start == null
+            ? (endExclusive == null ? null : globalThis.IDBKeyRange.upperBound(endExclusive, true))
+            : (endExclusive == null ? globalThis.IDBKeyRange.lowerBound(start)
+                : globalThis.IDBKeyRange.bound(start, endExclusive, false, true));
         const transaction = database.transaction(stores, "readonly");
         onCancel(() => { try { transaction.abort(); } catch (_) {} });
         let found = false;
         transaction.oncomplete = () => onSuccess(found);
         transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB presence check aborted");
         for (const store of stores) {
-            const request = transaction.objectStore(store).getKey(range);
-            request.onsuccess = () => { if (request.result !== undefined) found = true; };
+            const objectStore = transaction.objectStore(store);
+            const request = range === null ? objectStore.getAllKeys(null, 1) : objectStore.getKey(range);
+            request.onsuccess = () => {
+                if (range === null ? request.result.length !== 0 : request.result !== undefined) found = true;
+            };
         }
         """
     )

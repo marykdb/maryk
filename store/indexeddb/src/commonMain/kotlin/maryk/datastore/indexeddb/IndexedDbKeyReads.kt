@@ -19,12 +19,13 @@ internal interface IndexedDbJournalPruneReadStore {
 internal data class JournalPrunePrefix(val keys: List<ByteArray>, val remaining: Int)
 
 internal interface IndexedDbKeyRangeProbe {
-    suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?): Boolean
+    suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?): Boolean
 }
 
 internal suspend fun IndexedDbByteStore.hasAnyKeyInRange(
-    stores: List<String>, start: ByteArray, endExclusive: ByteArray?,
-): Boolean = if (this is IndexedDbKeyRangeProbe) hasAnyKeyInRange(stores, start, endExclusive)
+    stores: List<String>, start: ByteArray?, endExclusive: ByteArray?,
+): Boolean = if (stores.isEmpty()) false
+else if (this is IndexedDbKeyRangeProbe) hasAnyKeyInRange(stores, start, endExclusive)
 else stores.any { scan(it, startKey = start, endKey = endExclusive, includeEnd = false, limit = 1u).isNotEmpty() }
 
 internal suspend fun IndexedDbByteStore.getAllKeys(

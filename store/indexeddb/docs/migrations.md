@@ -31,3 +31,9 @@ Target-schema matching and unfinished-checkpoint recovery follow the
 Existing browser contexts reject both reads and writes after a pending migration
 or schema change. Read responses are checked again before publication, and stale
 live listeners stop before decoding another schema's journal entries.
+
+Startup reserves all new model identities and pins compatible upgrade targets
+before application callbacks run. A handler can seed another new model without
+orphaning its schema on interruption. Reopen with the original definitions and
+handler to resume initialization. Models that require a migration must reach
+their own migration step before another callback can access them.

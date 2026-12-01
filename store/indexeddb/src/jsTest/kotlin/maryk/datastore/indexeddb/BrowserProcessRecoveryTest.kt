@@ -37,7 +37,8 @@ import kotlin.time.Duration.Companion.minutes
 class BrowserProcessRecoveryTest {
     @Test
     fun browserProfileRecovery() = runTest(timeout = 2.minutes) {
-        val phase = js("typeof location === 'undefined' ? '' : location.hash.slice(1)").unsafeCast<String>()
+        if (!js("typeof globalThis.armCrash === 'function'").unsafeCast<Boolean>()) return@runTest
+        val phase = js("location.hash.slice(1)").unsafeCast<String>()
         if (phase == "seed-conversion" || phase == "conversion" || phase == "recover-conversion") {
             checkStorageConversion(phase)
             return@runTest
@@ -46,7 +47,9 @@ class BrowserProcessRecoveryTest {
             checkSecondaryIndexRepair(phase)
             return@runTest
         }
-        if (phase !in setOf("seed", "pending", "recover-pending", "committed", "recover-committed")) return@runTest
+        require(phase in setOf("seed", "pending", "recover-pending", "committed", "recover-committed")) {
+            "Unknown IndexedDB browser recovery phase: $phase"
+        }
         val store = IndexedDbDataStore.open(
             "maryk-browser-process-recovery", interruptedAtomicModels,
             keepAllVersions = true, keepUpdateHistoryIndex = true,

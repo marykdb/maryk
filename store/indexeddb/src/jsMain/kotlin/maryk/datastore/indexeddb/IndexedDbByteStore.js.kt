@@ -16,20 +16,23 @@ internal actual suspend fun openPlatformIndexedDbByteStore(
 ): IndexedDbByteStore {
     val requiredStoreNames = objectStoreNames + writeLeaseStoreName
     var database = openDatabase(databaseName, requiredStoreNames, version)
-    val missingStoreNames = missingObjectStoreNames(database, requiredStoreNames)
+    var existingStoreNames = readObjectStoreNames(database)
+    val missingStoreNames = requiredStoreNames - existingStoreNames.toSet()
     if (missingStoreNames.isNotEmpty()) {
         if (version != 1) {
             database.close()
             throw IllegalStateException(
                 "IndexedDB database $databaseName at explicit version $version is missing object stores: " +
-                    missingStoreNames.joinToString(),
+                    missingStoreNames.sorted().joinToString(),
             )
         }
         val nextVersion = database.version.unsafeCast<Int>() + 1
         database.close()
         database = openDatabase(databaseName, requiredStoreNames, nextVersion)
+        existingStoreNames = readObjectStoreNames(database)
     }
-    return BrowserIndexedDbByteStore(database, databaseName, "maryk-indexeddb:$databaseName")
+    return BrowserIndexedDbByteStore(database, databaseName, "maryk-indexeddb:$databaseName",
+        existingStoreNames.filterNot { it == writeLeaseStoreName })
 }
 
 internal actual suspend fun <T> IndexedDbByteStore.withStartupWriteLock(
@@ -51,8 +54,9 @@ private suspend fun openDatabase(
 
     request.onupgradeneeded = {
         val database = request.result
+        val existingStoreNames = readObjectStoreNames(database).toSet()
         for (storeName in objectStoreNames.sorted()) {
-            if (!database.objectStoreNames.contains(storeName)) {
+            if (storeName !in existingStoreNames) {
                 database.createObjectStore(storeName)
             }
         }
@@ -65,21 +69,19 @@ private suspend fun openDatabase(
     return database
 }
 
-private fun missingObjectStoreNames(database: dynamic, objectStoreNames: Set<String>): List<String> =
-    objectStoreNames.sorted().filter { storeName ->
-        !objectStoreNamesContains(database, storeName)
-    }
-
-private fun objectStoreNamesContains(database: dynamic, storeName: String): Boolean =
-    database.objectStoreNames.contains(storeName).unsafeCast<Boolean>()
+private fun readObjectStoreNames(database: dynamic): List<String> {
+    val names = database.objectStoreNames
+    return List(names.length.unsafeCast<Int>()) { names.item(it).unsafeCast<String>() }
+}
 
 internal actual fun IndexedDbByteStore.dataObjectStoreNames(): List<String> =
-    (this as BrowserIndexedDbByteStore).dataObjectStoreNames()
+    (this as BrowserIndexedDbByteStore).dataStoreNames
 
 private class BrowserIndexedDbByteStore(
     private val database: dynamic,
     private val databaseName: String,
     private val lockName: String,
+    val dataStoreNames: List<String>,
 ) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore, IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
@@ -93,12 +95,6 @@ private class BrowserIndexedDbByteStore(
             database.close()
             closeListener?.invoke()
         }
-    }
-
-    fun dataObjectStoreNames(): List<String> {
-        val names = database.objectStoreNames
-        return List(names.length.unsafeCast<Int>()) { names.item(it).unsafeCast<String>() }
-            .filterNot { it == writeLeaseStoreName }
     }
 
     override fun setCloseListener(listener: (() -> Unit)?) {
@@ -236,7 +232,7 @@ private class BrowserIndexedDbByteStore(
         }
     }
 
-    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray, endExclusive: ByteArray?): Boolean =
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?): Boolean =
         suspendCancellableCoroutine { continuation ->
             val transaction = database.transaction(stores.toTypedArray(), "readonly")
             val range = createRange(start, true, endExclusive, false)
@@ -247,8 +243,13 @@ private class BrowserIndexedDbByteStore(
                 if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB presence check aborted"))
             }
             for (store in stores) {
-                val request = transaction.objectStore(store).getKey(range)
-                request.onsuccess = { _: dynamic -> if (request.result != null) found = true }
+                val objectStore = transaction.objectStore(store)
+                val request = if (range == null) objectStore.getAllKeys(null, 1) else objectStore.getKey(range)
+                request.onsuccess = { _: dynamic ->
+                    if (range == null) {
+                        if (request.result.length.unsafeCast<Int>() != 0) found = true
+                    } else if (request.result != null) found = true
+                }
             }
         }
 

@@ -99,30 +99,42 @@ class RocksDBBackupRepository private constructor(
         val candidates = engine.getBackupInfo().mapNotNull { it.readableInfo() }.sortedByDescending { it.id }
         if (candidates.size <= keep) return@access
         var verified = 0
-        // The multiplatform engine only exposes verification through restore.
-        // Leave checksum failures available for diagnosis without counting them.
-        for ((index, candidate) in candidates.withIndex()) {
-            if (index == candidates.lastIndex) break
-            if (!verifyForRetention(candidate.id)) continue
-            if (++verified == keep) {
-                for (older in candidates.subList(index + 1, candidates.size)) engine.deleteBackup(older.id)
-                break
+        var verifier: BackupEngine? = null
+        try {
+            // The multiplatform engine only exposes verification through restore.
+            // Leave checksum failures available for diagnosis without counting them.
+            for ((index, candidate) in candidates.withIndex()) {
+                if (index == candidates.lastIndex) break
+                val path = "$directory/.maryk-verify-${Uuid.random()}"
+                createNewBackupDirectory(path)
+                val valid = try {
+                    val active = verifier ?: openBackupEngine(getDefaultEnv(), options).also { verifier = it }
+                    try {
+                        restoreFiles(active, candidate.id, path)
+                        true
+                    } catch (error: Throwable) {
+                        // RocksDB can return on the first failure while other copy jobs still run.
+                        // Closing the dedicated engine drains its workers before removing the output.
+                        verifier = null
+                        active.close()
+                        if (error !is RocksDBException) throw error
+                        false
+                    }
+                } finally {
+                    removeBackupVerificationDirectory(path)
+                }
+                if (valid && ++verified == keep) {
+                    for (older in candidates.subList(index + 1, candidates.size)) engine.deleteBackup(older.id)
+                    break
+                }
             }
+        } finally {
+            verifier?.close()
         }
     }
 
-    private fun verifyForRetention(id: Int): Boolean {
-        val path = "$directory/.maryk-verify-${Uuid.random()}"
-        createNewBackupDirectory(path)
-        try {
-            RestoreOptions(false).use { engine.restoreDbFromBackup(id, path, path, it) }
-            return true
-        } catch (_: RocksDBException) {
-            return false
-        } finally {
-            removeBackupVerificationDirectory(path)
-        }
-    }
+    private fun restoreFiles(engine: BackupEngine, id: Int, path: String) =
+        RestoreOptions(false).use { engine.restoreDbFromBackup(id, path, path, it) }
 
     suspend fun deleteBackup(id: Int) = access {
         // RocksDB already collects unreferenced files and retries cleanup when needed.
@@ -131,7 +143,8 @@ class RocksDBBackupRepository private constructor(
 
     /**
      * Restores into an absent path whose parent exists. Never overwrites an existing directory.
-     * RocksDB verifies restored file checksums. A failure may leave a partial destination; do not open it.
+     * RocksDB verifies restored file checksums. A failure may leave a partial destination, with
+     * all copy workers stopped before the failure is returned.
      * On success reopen through Maryk with the returned settings and validate before publishing it.
      */
     suspend fun restoreBackup(id: Int, destination: String): RocksDBBackupInfo =
@@ -164,20 +177,15 @@ class RocksDBBackupRepository private constructor(
         val incomplete = "$path/$INCOMPLETE_RESTORE_DIRECTORY"
         createNewBackupDirectory(incomplete)
         check(syncBackupDirectoryEntry(incomplete)) { "Cannot sync restore guard" }
-        val restoreOptions = RestoreOptions(false)
-        try {
-            engine.restoreDbFromBackup(id, path, path, restoreOptions)
-            onBoundary?.invoke(RestoreBoundary.EngineRestored)
-            // This payload is part of the same engine backup, not a separately copied live sidecar.
-            File.writeText("$path/MARYK_META.yml", metadata.storeMeta)
-            check(File.syncFile("$path/MARYK_META.yml")) { "Cannot sync restored Maryk metadata" }
-            finishPhysicalRestore(path)
-            onBoundary?.invoke(RestoreBoundary.MetadataPublished)
-            finishPhysicalRestorePublication(path)
-            onBoundary?.invoke(RestoreBoundary.Published)
-        } finally {
-            restoreOptions.close()
-        }
+        openBackupEngine(getDefaultEnv(), options).use { restoreFiles(it, id, path) }
+        onBoundary?.invoke(RestoreBoundary.EngineRestored)
+        // This payload is part of the same engine backup, not a separately copied live sidecar.
+        File.writeText("$path/MARYK_META.yml", metadata.storeMeta)
+        check(File.syncFile("$path/MARYK_META.yml")) { "Cannot sync restored Maryk metadata" }
+        finishPhysicalRestore(path)
+        onBoundary?.invoke(RestoreBoundary.MetadataPublished)
+        finishPhysicalRestorePublication(path)
+        onBoundary?.invoke(RestoreBoundary.Published)
         backup.toMarykInfo()
     }
 

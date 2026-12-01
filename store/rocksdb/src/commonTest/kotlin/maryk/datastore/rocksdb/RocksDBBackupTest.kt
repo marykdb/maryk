@@ -338,10 +338,18 @@ class RocksDBBackupTest {
         val repositoryPath = createTestDBFolder("physical-corrupt-backups")
         val destination = "$repositoryPath-restored"
         val source = RocksDBDataStore.open(relativePath = sourcePath, dataModelsById = mapOf(1u to Log))
-        var repository = RocksDBBackupRepository.open(repositoryPath)
+        val options = RocksDBBackupOptions(maxBackgroundOperations = 4)
+        var repository = RocksDBBackupRepository.open(repositoryPath, options)
         try {
+            val oldest = repository.createBackup(source)
+            val retained = Log("healthy backup", timestamp = LocalDateTime(2026, 2, 1, 0, 0))
+            assertIs<AddSuccess<Log>>(source.execute(Log.add(retained)).statuses.single())
             val older = repository.createBackup(source)
-            source.execute(Log.add(Log("preserve checksum ".repeat(100))))
+            repeat(8) { index ->
+                val value = Log("$index ${"preserve checksum ".repeat(100)}", timestamp = LocalDateTime(2026, 2, 2, 0, index))
+                assertIs<AddSuccess<Log>>(source.execute(Log.add(value)).statuses.single())
+                FlushOptions().setWaitForFlush(true).use { source.db.flush(it, source.columnFamilyHandles) }
+            }
             val backup = repository.createBackup(source)
             repository.close()
             fun ssts(id: Int) = Regex("shared_checksum/[^\\s]+").findAll(
@@ -351,10 +359,11 @@ class RocksDBBackupTest {
             val bytes = assertNotNull(File.readBytes("$repositoryPath/$sst"))
             bytes[0] = (bytes[0].toInt() xor 1).toByte()
             File.writeBytes("$repositoryPath/$sst", bytes)
-            repository = RocksDBBackupRepository.open(repositoryPath)
+            repository = RocksDBBackupRepository.open(repositoryPath, options)
             assertFailsWith<RocksDBException> { repository.restoreBackup(backup.id, destination) }
             repository.purgeOldBackups(1)
             assertTrue(repository.backups().any { it.id == older.id })
+            assertFalse(repository.backups().any { it.id == oldest.id })
             assertTrue(backupPathExists("$destination/$INCOMPLETE_RESTORE_DIRECTORY"))
             assertFailsWith<IllegalStateException> {
                 RocksDBDataStore.open(relativePath = destination, dataModelsById = mapOf(1u to Log))

@@ -88,9 +88,9 @@ before claiming the destination directory. If a normal open has already claimed
 the directory, the restore removes its guard and leaves the database available.
 Once the restore claims the directory, it keeps the guard and may also retain
 a `.maryk-restore-incomplete` directory inside the destination on failure.
-Either guard blocks normal opening. Retry a failed restore into another absent
-path. Confirm that a guarded destination contains only failed restore output
-before discarding it.
+Either guard blocks normal opening. Restore waits for its copy workers to stop
+before it returns a failure. Retry into another absent path. Confirm that a
+guarded destination contains only failed restore output before discarding it.
 
 ## Check recovery and keep an off-device copy
 

@@ -245,10 +245,12 @@ private suspend fun RestoreCodec.measureBackupHistory(
     // Serialize one revision at a time so a long history needs no second full copy.
     for (revision in record.changes) {
         currentCoroutineContext().ensureActive()
-        val bytes = encode(modelName, record.copy(changes = listOf(revision)), Int.MAX_VALUE)
+        // Write the digest prefix and encoded properties in the same buffer.
+        val prefix = digest.copyOf(digest.size + 1)
+        val bytes = encode(modelName, record.copy(changes = listOf(revision)), Int.MAX_VALUE, prefix)
         // The repeated record envelope conservatively covers a combined record.
-        serializedBytes += bytes.size
-        digest = hasher.hash(combineToByteArray(digest, byteArrayOf(0), bytes))
+        serializedBytes += bytes.size - prefix.size
+        digest = hasher.hash(bytes)
     }
     for ((version, entries) in allocations.orEmpty().entries.sortedBy { it.key }) {
         val fields = mutableListOf(digest, byteArrayOf(1), version.toByteArray(), entries.size.toVarBytes())

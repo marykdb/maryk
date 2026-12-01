@@ -1,5 +1,6 @@
 package maryk.datastore.shared
 
+import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
@@ -19,6 +20,7 @@ import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.pairs.with
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -32,6 +34,21 @@ private object RestoreOtherSizingModel : RootDataModel<RestoreOtherSizingModel>(
 }
 
 class RestoreReplaySizingTest {
+    @Test
+    fun backupEvidencePrefixPreservesTheSerializedRecordAndPayloadLimit() {
+        val model = RestoreSizingModel
+        val name = model.Meta.name
+        val codec = RestoreCodec(mapOf(name to model))
+        val key = model.key(ByteArray(16))
+        val record = DataObjectVersionedChange<IsRootDataModel>(key, changes = listOf(
+            VersionedChanges(1uL, listOf(ObjectCreate, Change(model.entries.ref() with listOf("été".repeat(128))))),
+        ))
+        val payload = codec.encode(name, record, Int.MAX_VALUE)
+        val prefix = ByteArray(33) { it.toByte() }
+        assertContentEquals(prefix + payload, codec.encode(name, record, payload.size, prefix))
+        assertFailsWith<RequestException> { codec.encode(name, record, payload.size - 1, prefix) }
+    }
+
     @Test
     fun replayMergesOrderedFramesAndKeepsArchiveOrderAtTies() {
         val model = RestoreSizingModel

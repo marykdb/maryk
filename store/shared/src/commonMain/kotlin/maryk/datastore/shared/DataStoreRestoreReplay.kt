@@ -49,15 +49,25 @@ internal class RestoreCodec(private val models: Map<String, IsRootDataModel>) {
         models.getValue(modelName),
     ).also { it.rejectUnknownProtoBufFields = true }
 
-    fun encode(modelName: String, record: DataObjectVersionedChange<IsRootDataModel>, remainingBytes: Int): ByteArray {
+    fun encode(modelName: String, record: DataObjectVersionedChange<IsRootDataModel>, remainingBytes: Int): ByteArray =
+        encode(modelName, record, remainingBytes, null)
+
+    fun encode(
+        modelName: String,
+        record: DataObjectVersionedChange<IsRootDataModel>,
+        remainingBytes: Int,
+        prefix: ByteArray?,
+    ): ByteArray {
         val context = context(modelName)
         val cache = WriteCache()
         val size = DataObjectVersionedChange.Serializer.calculateObjectProtoBufLength(record, cache, context)
-        if (size < 0 || size > remainingBytes) {
+        val prefixSize = prefix?.size ?: 0
+        if (size < 0 || size > minOf(remainingBytes, Int.MAX_VALUE - prefixSize)) {
             throw RequestException("Serialized restore input exceeds the configured byte limit")
         }
-        var index = 0
-        return ByteArray(size).also { bytes ->
+        var index = prefixSize
+        return ByteArray(prefixSize + size).also { bytes ->
+            prefix?.copyInto(bytes)
             DataObjectVersionedChange.Serializer.writeObjectProtoBuf(record, cache, { bytes[index++] = it }, context)
         }
     }

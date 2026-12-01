@@ -91,6 +91,7 @@ import maryk.datastore.test.assertMalformedUpdateHistoryMarkersCannotForgeEvents
 import maryk.datastore.test.assertLiveReplicationUsesTheRecordRevision
 import maryk.datastore.test.assertBackfillRejectsHiddenRecord
 import maryk.datastore.test.assertTombstoneBackfillPreservesLiveReplication
+import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.test.assertTombstoneBackfillKeepsLiveScanOrder
 import maryk.datastore.test.assertStaleDeletionMarkersDoNotRankLiveRecords
 import maryk.datastore.test.assertScanUpdatesRejectsAStaleIndexEntryForTheLiveHead
@@ -732,12 +733,19 @@ class UpdateHistoryBackfillTest {
                     tr.clear(packKey(dirs.modelPrefix, modelUpdateHistoryCoverageKey))
                     tr.clear(packKey(dirs.modelPrefix, StorageMaintenanceMetadataKey))
                     tr.clear(packKey(dirs.modelPrefix, modelReplicationTombstoneBackfillCompleteKey))
+                    tr.clear(packKey(dirs.modelPrefix, RestoreDeletionBackfillKey))
+                    tr.clear(packKey(dirs.modelPrefix, retainedRestoreDeletionKey(erased.key.bytes)))
                     tr.clear(packKey(dirs.replicationTombstonePrefix, erased.key.bytes))
                     tr.set(packKey(requireNotNull(dirs.updateHistoryPrefix), falseDelete.toReversedVersionBytes(), live.bytes), byteArrayOf(1))
                 }
             },
             hasTombstone = { store, key ->
-                store.runTransaction { it.get(packKey(store.getTableDirs(1u).replicationTombstonePrefix, key.bytes)).awaitResult() != null }
+                val dirs = store.getTableDirs(1u)
+                store.runTransaction { transaction ->
+                    val pending = transaction.get(packKey(dirs.replicationTombstonePrefix, key.bytes)).awaitResult()
+                    assertContentEquals(pending, transaction.get(packKey(dirs.modelPrefix, retainedRestoreDeletionKey(key.bytes))).awaitResult())
+                    pending != null
+                }
             },
         )
     }

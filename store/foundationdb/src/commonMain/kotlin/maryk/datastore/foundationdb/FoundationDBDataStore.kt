@@ -2495,8 +2495,12 @@ class FoundationDBDataStore private constructor(
                             val row = rows.nextBlocking()
                             last = row.key
                             if (row.key.size == keyOffset + keySize && row.value.singleOrNull() == 1.toByte()) {
-                                transaction.retainRestoreDeletionVersion(dirs.modelPrefix,
-                                    row.key.copyOfRange(keyOffset, row.key.size), row.key.readReversedVersionBytes(prefix.size))
+                                val key = row.key.copyOfRange(keyOffset, row.key.size)
+                                val version = row.key.readReversedVersionBytes(prefix.size)
+                                val creation = creationForDeletionEvidence(transaction, dirs, key)
+                                if (creation == null || creation > version) {
+                                    transaction.retainRestoreDeletionVersion(dirs.modelPrefix, key, version)
+                                }
                             }
                         }
                         last?.let { it + nextKeySuffix }

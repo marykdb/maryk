@@ -94,6 +94,7 @@ import maryk.datastore.test.assertMalformedUpdateHistoryMarkersCannotForgeEvents
 import maryk.datastore.test.assertLiveReplicationUsesTheRecordRevision
 import maryk.datastore.test.assertBackfillRejectsHiddenRecord
 import maryk.datastore.test.assertTombstoneBackfillPreservesLiveReplication
+import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.test.assertTombstoneBackfillKeepsLiveScanOrder
 import maryk.datastore.test.assertStaleDeletionMarkersDoNotRankLiveRecords
 import maryk.datastore.test.assertScanUpdatesRejectsAStaleIndexEntryForTheLiveHead
@@ -702,10 +703,17 @@ class UpdateHistoryBackfillTest {
                     val families = store.getColumnFamilies(1u)
                     store.db.delete(families.model, StorageMaintenanceMetadataKey)
                     store.db.delete(families.model, modelReplicationTombstoneBackfillCompleteKey)
+                    store.db.delete(families.model, RestoreDeletionBackfillKey)
+                    store.db.delete(families.model, retainedRestoreDeletionKey(erased.key.bytes))
                     store.db.delete(families.replicationTombstones, erased.key.bytes)
                     store.db.put(requireNotNull(families.updateHistory), falseDelete.toReversedVersionBytes() + live.bytes, byteArrayOf(1))
                 },
-                hasTombstone = { store, key -> store.db.get(store.getColumnFamilies(1u).replicationTombstones, key.bytes) != null },
+                hasTombstone = { store, key ->
+                    val families = store.getColumnFamilies(1u)
+                    val pending = store.db.get(families.replicationTombstones, key.bytes)
+                    assertContentEquals(pending, store.db.get(families.model, retainedRestoreDeletionKey(key.bytes)))
+                    pending != null
+                },
             )
         } finally {
             deleteFolder(directory)

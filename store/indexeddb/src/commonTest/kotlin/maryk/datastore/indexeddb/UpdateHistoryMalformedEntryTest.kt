@@ -177,6 +177,28 @@ class UpdateHistoryMalformedEntryTest {
     }
 
     @Test
+    fun compactionDoesNotRetainADeletionContradictedByTheCurrentRecord() = runTest {
+        installIndexedDbForTests()
+        for (historyIndex in listOf(false, true)) {
+            val store = IndexedDbDataStore.open("contradictory-restore-deletion-${Random.nextInt()}", mapOf(1u to Log),
+                keepAllVersions = true, keepUpdateHistoryIndex = historyIndex)
+            try {
+                val add = assertIs<AddSuccess<Log>>(store.execute(Log.add(Log("still live"))).statuses.single())
+                val contradiction = add.version + 100uL
+                store.byteStore.put("hd:1", add.key.bytes, contradiction.toBigEndianBytes())
+
+                store.compactReplicationTombstones(contradiction)
+
+                assertNull(store.byteStore.get("hd:1", add.key.bytes))
+                assertNull(store.byteStore.get("meta", restoreDeletionKey(1u, add.key.bytes)))
+                assertEquals("still live", store.execute(Log.get(add.key)).values.single().values { message })
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
     fun repairsMissingKeyOrderedDeletionAfterTombstoneCompaction() = runTest {
         withHistoryMutationStore { reader, writer ->
             val erased = assertIs<AddSuccess<Log>>(writer.execute(Log.add(Log("erase me"))).statuses.single())

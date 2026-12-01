@@ -2088,14 +2088,16 @@ class IndexedDbDataStore private constructor(
                         if (version > upToVersionInclusive) continue
                         val creation = store.get("k:$modelId", key)?.let(::decodeRecordMeta)?.firstVersion
                         if (creation == null) requireAbsentRecord(store, modelId, key)
-                        if (keepUpdateHistoryIndex && !hasRetainedLifetimeAt(store, modelId, key, version, creation)) {
-                            val repairs = hardDeleteIndexRepairs(store, modelId, key, version)
-                            if (repairs.isNotEmpty() && store.get("c:$modelId", createChangeLogRowKey(key, version)) != null) {
-                                throw StorageException("IndexedDB change conflicts with a hard delete at version $version")
+                        if (retainsRestoreDeletions && !hasRetainedLifetimeAt(store, modelId, key, version, creation)) {
+                            if (keepUpdateHistoryIndex) {
+                                val repairs = hardDeleteIndexRepairs(store, modelId, key, version)
+                                if (repairs.isNotEmpty() && store.get("c:$modelId", createChangeLogRowKey(key, version)) != null) {
+                                    throw StorageException("IndexedDB change conflicts with a hard delete at version $version")
+                                }
+                                operations += repairs
                             }
-                            operations += repairs
+                            store.retainRestoreDeletion(operations, modelId, key, version)
                         }
-                        if (retainsRestoreDeletions) store.retainRestoreDeletion(operations, modelId, key, version)
                         operations += IndexedDbWriteOperation.Delete(storeName, key)
                     }
                     if (operations.isNotEmpty()) {

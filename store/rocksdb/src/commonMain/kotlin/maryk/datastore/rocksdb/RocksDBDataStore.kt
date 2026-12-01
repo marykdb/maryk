@@ -1936,9 +1936,12 @@ class RocksDBDataStore private constructor(
                             if (row.size == keyOffset + families.keyByteSize) {
                                 if (prefix.isEmpty()) transaction.put(families.model, families.recordHistoryKey(row), EMPTY_ARRAY)
                                 if (rows.value().singleOrNull() == 1.toByte()) {
-                                    transaction.retainRestoreDeletionVersion(
-                                        families.model, row.copyOfRange(keyOffset, row.size), row.readReversedVersionBytes(prefix.size),
-                                    )
+                                    val key = row.copyOfRange(keyOffset, row.size)
+                                    val version = row.readReversedVersionBytes(prefix.size)
+                                    val creation = creationForDeletionEvidence(transaction, families, maintenanceReadOptions, key)
+                                    if (creation == null || creation > version) {
+                                        transaction.retainRestoreDeletionVersion(families.model, key, version)
+                                    }
                                 }
                             }
                             rows.next()

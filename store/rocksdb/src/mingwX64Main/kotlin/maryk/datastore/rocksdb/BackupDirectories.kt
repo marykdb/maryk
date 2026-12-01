@@ -3,8 +3,10 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import platform.windows.FILE_ATTRIBUTE_DIRECTORY
 import platform.windows.FILE_ATTRIBUTE_NORMAL
@@ -16,6 +18,10 @@ import platform.windows.RemoveDirectoryW
 import platform.windows.CloseHandle
 import platform.windows.CreateDirectoryW
 import platform.windows.CreateFileW
+import platform.windows.DeleteFileW
+import platform.windows.FindClose
+import platform.windows.FindFirstFileW
+import platform.windows.FindNextFileW
 import platform.windows.FILE_FLAG_BACKUP_SEMANTICS
 import platform.windows.FILE_SHARE_DELETE
 import platform.windows.FILE_SHARE_READ
@@ -24,6 +30,7 @@ import platform.windows.GetFinalPathNameByHandleW
 import platform.windows.INVALID_HANDLE_VALUE
 import platform.windows.OPEN_EXISTING
 import platform.windows.WCHARVar
+import platform.windows.WIN32_FIND_DATAW
 
 internal actual fun canonicalBackupDirectory(path: String): String = memScoped {
     require(path.isNotBlank() && '\u0000' !in path) { "Invalid backup directory" }
@@ -50,6 +57,23 @@ internal actual fun tryCreateRocksDirectory(path: String, privateDirectory: Bool
 
 internal actual fun removeBackupDirectory(path: String) {
     check(RemoveDirectoryW(path) != 0) { "Cannot remove restore completion guard: $path" }
+}
+
+internal actual fun removeBackupVerificationDirectory(path: String) = memScoped {
+    val entry = alloc<WIN32_FIND_DATAW>()
+    val handle = FindFirstFileW("$path/*", entry.ptr)
+    if (handle != null && handle != INVALID_HANDLE_VALUE) {
+        try {
+            do {
+                val name = entry.cFileName.toKString()
+                if (name == "." || name == "..") continue
+                check(DeleteFileW("$path/$name") != 0) { "Cannot remove backup verification file: $path/$name" }
+            } while (FindNextFileW(handle, entry.ptr) != 0)
+        } finally {
+            FindClose(handle)
+        }
+    }
+    check(RemoveDirectoryW(path) != 0) { "Cannot remove backup verification directory: $path" }
 }
 
 internal actual fun backupPathExists(path: String): Boolean = GetFileAttributesW(path) != UInt.MAX_VALUE

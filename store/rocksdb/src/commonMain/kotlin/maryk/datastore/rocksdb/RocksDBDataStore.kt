@@ -1957,42 +1957,51 @@ class RocksDBDataStore private constructor(
         for (columnFamilies in columnFamilyHandlesByDataModelIndex.values) {
             var nextStart: ByteArray? = null
             while (true) {
-                val next = withTransaction { transaction ->
-                    val keysToDelete = mutableListOf<ByteArray>()
-                    var lastKey: ByteArray? = null
-                    var scanned = 0
-                    transaction.getIterator(maintenanceReadOptions, columnFamilies.replicationTombstones).use { iterator ->
-                        nextStart?.let(iterator::seek) ?: iterator.seekToFirst()
-                        while (iterator.isValid() && scanned < 256) {
-                            lastKey = iterator.key()
-                            scanned++
-                            if (lastKey.size == columnFamilies.keyByteSize &&
-                                iterator.value().readReplicationTombstoneVersion() <= upToVersionInclusive
-                            ) {
-                                keysToDelete += lastKey
-                            }
-                            iterator.next()
-                        }
-                    }
-                    for (key in keysToDelete) {
-                        val version = transaction.getForUpdate(defaultReadOptions, columnFamilies.replicationTombstones, key)
-                            ?.readReplicationTombstoneVersion() ?: continue
-                        if (version > upToVersionInclusive) continue
-                        val creation = readCreationVersion(transaction, columnFamilies, defaultReadOptions, key)
-                        if (creation == null) requireAbsentRecord(transaction, columnFamilies, key, defaultReadOptions)
-                        if ((columnFamilies.updateHistory != null || columnFamilies is HistoricTableColumnFamilies) &&
-                            (creation == null || creation > version)
-                        ) {
-                            transaction.recordHardDelete(columnFamilies, version, key, repair = true)
-                        }
-                        transaction.delete(columnFamilies.replicationTombstones, key)
-                    }
-                    transaction.commit()
-                    if (scanned == 256) lastKey?.let { it + byteArrayOf(0) } else null
+                currentCoroutineContext().ensureActive()
+                val next = withOpenNativeResources {
+                    compactReplicationTombstonePage(columnFamilies, nextStart, upToVersionInclusive)
                 }
                 nextStart = next ?: break
             }
         }
+    }
+
+    private suspend fun compactReplicationTombstonePage(
+        columnFamilies: TableColumnFamilies,
+        start: ByteArray?,
+        upToVersionInclusive: ULong,
+    ): ByteArray? = withTransaction { transaction ->
+        val keysToDelete = mutableListOf<ByteArray>()
+        var lastKey: ByteArray? = null
+        var scanned = 0
+        transaction.getIterator(maintenanceReadOptions, columnFamilies.replicationTombstones).use { iterator ->
+            start?.let(iterator::seek) ?: iterator.seekToFirst()
+            while (iterator.isValid() && scanned < 256) {
+                lastKey = iterator.key()
+                scanned++
+                if (lastKey.size == columnFamilies.keyByteSize &&
+                    iterator.value().readReplicationTombstoneVersion() <= upToVersionInclusive
+                ) {
+                    keysToDelete += lastKey
+                }
+                iterator.next()
+            }
+        }
+        for (key in keysToDelete) {
+            val version = transaction.getForUpdate(defaultReadOptions, columnFamilies.replicationTombstones, key)
+                ?.readReplicationTombstoneVersion() ?: continue
+            if (version > upToVersionInclusive) continue
+            val creation = readCreationVersion(transaction, columnFamilies, defaultReadOptions, key)
+            if (creation == null) requireAbsentRecord(transaction, columnFamilies, key, defaultReadOptions)
+            if ((columnFamilies.updateHistory != null || columnFamilies is HistoricTableColumnFamilies) &&
+                (creation == null || creation > version)
+            ) {
+                transaction.recordHardDelete(columnFamilies, version, key, repair = true)
+            }
+            transaction.delete(columnFamilies.replicationTombstones, key)
+        }
+        transaction.commit()
+        if (scanned == 256) lastKey?.let { it + byteArrayOf(0) } else null
     }
 
     override suspend fun close() {
@@ -2528,22 +2537,22 @@ class RocksDBDataStore private constructor(
 
     /** Samples disk inventories on the IO dispatcher without scanning application records. */
     suspend fun storageDiagnostics(): RocksDBStorageDiagnostics = withContext(Dispatchers.IO) {
-        check(!resourcesClosed.value) { "Datastore is closed" }
-        val files = db.getLiveFilesMetaData()
-        val logs = db.getSortedWalFiles()
-        RocksDBStorageDiagnostics(
-            liveSstFiles = files.size,
-            liveSstBytes = files.sumOf { it.size() },
-            liveSstBytesByLevel = files.groupBy { it.level() }.mapValues { (_, levelFiles) -> levelFiles.sumOf { it.size() } },
-            walFiles = logs.size,
-            walBytes = logs.sumOf { it.sizeFileBytes() },
-        )
+        withOpenNativeResources {
+            val files = db.getLiveFilesMetaData()
+            val logs = db.getSortedWalFiles()
+            RocksDBStorageDiagnostics(
+                liveSstFiles = files.size,
+                liveSstBytes = files.sumOf { it.size() },
+                liveSstBytesByLevel = files.groupBy { it.level() }.mapValues { (_, levelFiles) -> levelFiles.sumOf { it.size() } },
+                walFiles = logs.size,
+                walBytes = logs.sumOf { it.sizeFileBytes() },
+            )
+        }
     }
 
     /** Checks the SST files currently owned by RocksDB; corruption is reported as an exception. */
     suspend fun verifyStorageChecksums() = withContext(Dispatchers.IO) {
-        check(!resourcesClosed.value) { "Datastore is closed" }
-        db.verifyChecksum()
+        withOpenNativeResources { db.verifyChecksum() }
     }
 
     fun pendingMigrations(): Map<UInt, String> = pendingMigrationsInternal()

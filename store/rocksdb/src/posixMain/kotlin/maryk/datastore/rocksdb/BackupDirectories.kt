@@ -6,6 +6,7 @@ import kotlinx.cinterop.UnsafeNumber
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import platform.posix.F_SETLK
@@ -14,15 +15,19 @@ import platform.posix.O_CREAT
 import platform.posix.O_RDWR
 import platform.posix.SEEK_SET
 import platform.posix.close
+import platform.posix.closedir
 import platform.posix.fcntl
 import platform.posix.flock
 import platform.posix.lstat
 import platform.posix.open
+import platform.posix.opendir
+import platform.posix.readdir
 import platform.posix.rmdir
 import platform.posix.free
 import platform.posix.mkdir
 import platform.posix.realpath
 import platform.posix.stat
+import platform.posix.unlink
 
 internal actual fun canonicalBackupDirectory(path: String): String = memScoped {
     require(path.isNotBlank() && '\u0000' !in path) { "Invalid backup directory" }
@@ -40,6 +45,20 @@ internal actual fun tryCreateRocksDirectory(path: String, privateDirectory: Bool
 
 internal actual fun removeBackupDirectory(path: String) {
     check(rmdir(path) == 0) { "Cannot remove restore completion guard: $path" }
+}
+
+internal actual fun removeBackupVerificationDirectory(path: String) {
+    val directory = checkNotNull(opendir(path)) { "Cannot list backup verification directory: $path" }
+    try {
+        while (true) {
+            val entry = readdir(directory)?.pointed?.d_name?.toKString() ?: break
+            if (entry == "." || entry == "..") continue
+            check(unlink("$path/$entry") == 0) { "Cannot remove backup verification file: $path/$entry" }
+        }
+    } finally {
+        closedir(directory)
+    }
+    check(rmdir(path) == 0) { "Cannot remove backup verification directory: $path" }
 }
 
 internal actual fun backupPathExists(path: String): Boolean = memScoped {

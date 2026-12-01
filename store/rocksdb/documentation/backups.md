@@ -100,9 +100,11 @@ before discarding it.
 backup does not block healthy recovery. Empty error lists are not a full
 checksum verification: rehearse an actual restore and run `verifyStorageChecksums()`.
 
-Use `deleteBackup(id)` or `purgeOldBackups(keep)` for retention, rather than deleting
-shared files. If some metadata is unreadable, retention keeps the requested number
-of readable recovery points and leaves unreadable backups untouched.
+Use `deleteBackup(id)` or `purgeOldBackups(keep)` for retention. Purging
+checks the newest candidates with temporary restores before deleting older
+backups. Checksum failures and unreadable metadata are excluded from the
+requested number of recovery points. Leave room for one temporary restored
+database in the repository's filesystem.
 
 Copy the complete repository off-device while its owner is closed or quiescent.
 Keep shared files and metadata together. The API needs a writable local directory;

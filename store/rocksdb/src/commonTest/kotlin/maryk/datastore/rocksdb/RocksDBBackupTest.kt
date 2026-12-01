@@ -1,6 +1,7 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -299,7 +300,7 @@ class RocksDBBackupTest {
     }
 
     @Test
-    fun closeWaitsForBackupAndDirectResourceCloseFailsDuringBackup() = runTest {
+    fun nativeMaintenanceWaitsForBackupAndStopsWhenCloseWins() = runTest {
         val sourcePath = createTestDBFolder("physical-close-source")
         val source = RocksDBDataStore.open(relativePath = sourcePath, dataModelsById = mapOf(1u to Log))
         val entered = CompletableDeferred<Unit>()
@@ -313,11 +314,16 @@ class RocksDBBackupTest {
             }
             entered.await()
             assertFailsWith<IllegalStateException> { source.closeResources() }
-            val closing = async { source.close() }
+            val closing = async(start = CoroutineStart.UNDISPATCHED) { source.close() }
+            val compaction = async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching { source.compactReplicationTombstones(ULong.MAX_VALUE) }
+            }
             assertFalse(closing.isCompleted)
+            assertFalse(compaction.isCompleted)
             release.complete(Unit)
             backup.await()
             closing.await()
+            assertIs<IllegalStateException>(compaction.await().exceptionOrNull())
             assertFailsWith<IllegalStateException> { source.withPhysicalBackup { _, _, _ -> } }
         } finally {
             release.complete(Unit)
@@ -334,16 +340,21 @@ class RocksDBBackupTest {
         val source = RocksDBDataStore.open(relativePath = sourcePath, dataModelsById = mapOf(1u to Log))
         var repository = RocksDBBackupRepository.open(repositoryPath)
         try {
+            val older = repository.createBackup(source)
             source.execute(Log.add(Log("preserve checksum ".repeat(100))))
             val backup = repository.createBackup(source)
             repository.close()
-            val manifest = assertNotNull(File.readText("$repositoryPath/meta/${backup.id}"))
-            val sst = assertNotNull(Regex("shared_checksum/[^\\s]+").find(manifest)).value
+            fun ssts(id: Int) = Regex("shared_checksum/[^\\s]+").findAll(
+                assertNotNull(File.readText("$repositoryPath/meta/$id"))
+            ).map { it.value }.toSet()
+            val sst = (ssts(backup.id) - ssts(older.id)).first()
             val bytes = assertNotNull(File.readBytes("$repositoryPath/$sst"))
             bytes[0] = (bytes[0].toInt() xor 1).toByte()
             File.writeBytes("$repositoryPath/$sst", bytes)
             repository = RocksDBBackupRepository.open(repositoryPath)
             assertFailsWith<RocksDBException> { repository.restoreBackup(backup.id, destination) }
+            repository.purgeOldBackups(1)
+            assertTrue(repository.backups().any { it.id == older.id })
             assertTrue(backupPathExists("$destination/$INCOMPLETE_RESTORE_DIRECTORY"))
             assertFailsWith<IllegalStateException> {
                 RocksDBDataStore.open(relativePath = destination, dataModelsById = mapOf(1u to Log))
@@ -530,6 +541,23 @@ class RocksDBBackupTest {
                     RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to Log))
                 }
             } finally { deleteFolder(path) }
+        }
+    }
+
+    @Test
+    fun finalPublicationSyncFailureReinstatesTheSiblingGuard() = runTest {
+        val path = createTestDBFolder("physical-final-publication")
+        val guard = restorePublicationGuard(canonicalBackupDirectory(path))
+        try {
+            createNewBackupDirectory(guard)
+            var calls = 0
+            assertFailsWith<IllegalStateException> {
+                finishPhysicalRestorePublication(canonicalBackupDirectory(path)) { ++calls != 1 }
+            }
+            assertTrue(hasIncompletePhysicalRestore(path))
+        } finally {
+            if (backupPathExists(guard)) removeBackupDirectory(guard)
+            deleteFolder(path)
         }
     }
 

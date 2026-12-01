@@ -34,6 +34,13 @@ internal actual fun removeBackupDirectory(path: String) {
     check(File(path).delete()) { "Cannot remove restore completion guard: $path" }
 }
 
+internal actual fun removeBackupVerificationDirectory(path: String) {
+    Files.newDirectoryStream(jniPath(path)).use { entries ->
+        for (entry in entries) Files.delete(entry)
+    }
+    Files.delete(jniPath(path))
+}
+
 internal actual fun backupPathExists(path: String): Boolean = Files.exists(jniPath(path), NOFOLLOW_LINKS)
 
 internal actual fun lockBackupRepository(directory: String): AutoCloseable {

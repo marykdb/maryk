@@ -31,6 +31,13 @@ internal actual fun removeBackupDirectory(path: String) {
     check(File(path).delete()) { "Cannot remove restore completion guard: $path" }
 }
 
+internal actual fun removeBackupVerificationDirectory(path: String) {
+    val directory = File(path)
+    val entries = checkNotNull(directory.listFiles()) { "Cannot list backup verification directory: $path" }
+    for (entry in entries) check(entry.delete()) { "Cannot remove backup verification file: ${entry.path}" }
+    check(directory.delete()) { "Cannot remove backup verification directory: $path" }
+}
+
 internal actual fun backupPathExists(path: String): Boolean = try {
     requireJniBackupPath(path)
     Os.lstat(path)

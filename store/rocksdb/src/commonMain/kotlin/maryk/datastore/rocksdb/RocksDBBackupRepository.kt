@@ -19,6 +19,7 @@ import maryk.rocksdb.RestoreOptions
 import maryk.rocksdb.getDefaultEnv
 import maryk.rocksdb.loadRocksDBLibrary
 import maryk.rocksdb.openBackupEngine
+import kotlin.uuid.Uuid
 
 /** Copied information about a complete physical backup, including the settings needed to reopen it. */
 data class RocksDBBackupInfo(
@@ -92,14 +93,35 @@ class RocksDBBackupRepository private constructor(
     /** Structural corruption reported by the engine; an empty result is not a full checksum verification. */
     suspend fun corruptedBackupIds(): List<Int> = access { engine.getCorruptedBackups().toList() }
 
-    /** Retention is explicit and only runs when requested. */
+    /** Retains at least [keep] checksum-verified recovery points before deleting older backups. */
     suspend fun purgeOldBackups(keep: Int) = access {
         require(keep > 0) { "Retain at least one backup" }
-        // Unsupported/corrupted Maryk metadata must not displace usable recovery points.
-        val inventory = engine.getBackupInfo()
-        val usable = inventory.mapNotNull { it.readableInfo() }.sortedBy { it.id }
-        if (usable.size == inventory.size) engine.purgeOldBackups(keep)
-        else usable.dropLast(keep).forEach { engine.deleteBackup(it.id) }
+        val candidates = engine.getBackupInfo().mapNotNull { it.readableInfo() }.sortedByDescending { it.id }
+        if (candidates.size <= keep) return@access
+        var verified = 0
+        // The multiplatform engine only exposes verification through restore.
+        // Leave checksum failures available for diagnosis without counting them.
+        for ((index, candidate) in candidates.withIndex()) {
+            if (index == candidates.lastIndex) break
+            if (!verifyForRetention(candidate.id)) continue
+            if (++verified == keep) {
+                for (older in candidates.subList(index + 1, candidates.size)) engine.deleteBackup(older.id)
+                break
+            }
+        }
+    }
+
+    private fun verifyForRetention(id: Int): Boolean {
+        val path = "$directory/.maryk-verify-${Uuid.random()}"
+        createNewBackupDirectory(path)
+        try {
+            RestoreOptions(false).use { engine.restoreDbFromBackup(id, path, path, it) }
+            return true
+        } catch (_: RocksDBException) {
+            return false
+        } finally {
+            removeBackupVerificationDirectory(path)
+        }
     }
 
     suspend fun deleteBackup(id: Int) = access {
@@ -151,8 +173,7 @@ class RocksDBBackupRepository private constructor(
             check(File.syncFile("$path/MARYK_META.yml")) { "Cannot sync restored Maryk metadata" }
             finishPhysicalRestore(path)
             onBoundary?.invoke(RestoreBoundary.MetadataPublished)
-            removeBackupDirectory(publicationGuard)
-            check(syncBackupDirectoryEntry(publicationGuard)) { "Cannot sync restore publication" }
+            finishPhysicalRestorePublication(path)
             onBoundary?.invoke(RestoreBoundary.Published)
         } finally {
             restoreOptions.close()
@@ -271,7 +292,7 @@ private fun newRestorePath(path: String): String {
 
 internal enum class RestoreBoundary { DestinationChecked, DestinationCreated, EngineRestored, MetadataPublished, Published }
 
-private fun restorePublicationGuard(path: String): String =
+internal fun restorePublicationGuard(path: String): String =
     "${path.substringBeforeLast('/')}/.${path.substringAfterLast('/')}-maryk-restore-incomplete"
 
 internal fun hasIncompletePhysicalRestore(path: String): Boolean {
@@ -312,6 +333,7 @@ internal fun createNewBackupDirectory(path: String) {
 }
 
 internal expect fun removeBackupDirectory(path: String)
+internal expect fun removeBackupVerificationDirectory(path: String)
 internal expect fun backupPathExists(path: String): Boolean
 internal expect fun lockBackupRepository(directory: String): AutoCloseable
 
@@ -367,15 +389,21 @@ private fun syncBackupDirectoryEntry(path: String): Boolean =
 internal fun finishPhysicalRestore(path: String, syncEntry: (String) -> Boolean = ::syncBackupDirectoryEntry) {
     check(syncEntry("$path/MARYK_META.yml")) { "Cannot sync restored database metadata directory" }
     check(syncEntry(path)) { "Cannot sync restored database parent" }
-    val incomplete = "$path/$INCOMPLETE_RESTORE_DIRECTORY"
-    removeBackupDirectory(incomplete)
+    removeDurableRestoreGuard("$path/$INCOMPLETE_RESTORE_DIRECTORY", syncEntry)
+}
+
+internal fun finishPhysicalRestorePublication(path: String, syncEntry: (String) -> Boolean = ::syncBackupDirectoryEntry) =
+    removeDurableRestoreGuard(restorePublicationGuard(path), syncEntry)
+
+private fun removeDurableRestoreGuard(guard: String, syncEntry: (String) -> Boolean) {
+    removeBackupDirectory(guard)
     try {
-        check(syncEntry(incomplete)) { "Cannot sync restore completion" }
+        check(syncEntry(guard)) { "Cannot sync restore completion" }
     } catch (error: Exception) {
         // A failed completion must not leave an apparently publishable directory.
         runCatchingNonFatal {
-            createNewBackupDirectory(incomplete)
-            syncEntry(incomplete)
+            createNewBackupDirectory(guard)
+            check(syncEntry(guard)) { "Cannot sync reinstated restore guard" }
         }.exceptionOrNull()?.let(error::addSuppressed)
         throw error
     }

@@ -129,25 +129,33 @@ internal class DataStore<DM : IsRootDataModel>(
 
     internal fun addToUpdateHistory(version: HLC, keyBytes: ByteArray, isHardDelete: Boolean = false) {
         if (keepUpdateHistoryIndex) {
-            var low = 0
+            val revision = version.timestamp
+            val last = updateHistoryEntries.lastOrNull()
+            // Local writes usually advance the revision. Keep their append path
+            // independent of the number of retained history entries.
+            var low = if (last == null || last.version < revision ||
+                last.version == revision && (last.keyBytes compareTo keyBytes) < 0
+            ) updateHistoryEntries.size else 0
             var high = updateHistoryEntries.size
             while (low < high) {
                 val middle = low + (high - low) / 2
                 val entry = updateHistoryEntries[middle]
-                if (entry.version > version.timestamp ||
-                    entry.version == version.timestamp && (entry.keyBytes compareTo keyBytes) >= 0
+                if (entry.version > revision ||
+                    entry.version == revision && (entry.keyBytes compareTo keyBytes) >= 0
                 ) high = middle else low = middle + 1
             }
             val existing = updateHistoryEntries.getOrNull(low)
-            if (existing?.version == version.timestamp && existing.keyBytes.contentEquals(keyBytes)) {
-                if (existing.isHardDelete == isHardDelete) return
-                updateHistoryEntries = updateHistoryEntries.replacingAt(low, UpdateHistoryRecord(version.timestamp, keyBytes.copyOf(), isHardDelete))
-            } else {
-                updateHistoryEntries = updateHistoryEntries.addingAt(low, UpdateHistoryRecord(version.timestamp, keyBytes.copyOf(), isHardDelete))
+            val sameEntry = existing?.version == revision && existing.keyBytes.contentEquals(keyBytes)
+            if (sameEntry && existing.isHardDelete == isHardDelete) return
+            val entry = UpdateHistoryRecord(revision, keyBytes.copyOf(), isHardDelete)
+            updateHistoryEntries = when {
+                low == updateHistoryEntries.size -> updateHistoryEntries.adding(entry)
+                sameEntry -> updateHistoryEntries.replacingAt(low, entry)
+                else -> updateHistoryEntries.addingAt(low, entry)
             }
             if (isHardDelete) {
                 val key = Bytes(keyBytes)
-                hardDeleteHistoryByKey = hardDeleteHistoryByKey.putting(key, HardDeleteRevision(version.timestamp, hardDeleteHistoryByKey[key]))
+                hardDeleteHistoryByKey = hardDeleteHistoryByKey.putting(key, HardDeleteRevision(revision, hardDeleteHistoryByKey[key]))
             }
         }
     }

@@ -268,7 +268,6 @@ import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.openOptimisticTransactionDB
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
-import maryk.lib.extensions.compare.nextByteInSameLength
 import maryk.lib.recyclableByteArray
 import kotlin.time.TimeSource
 
@@ -1658,72 +1657,68 @@ class RocksDBDataStore private constructor(
 
                 if (keepAllVersions && tableColumnFamilies is HistoricTableColumnFamilies) {
                     val keySize = tableColumnFamilies.keyByteSize
-                    while (keyIterator.isValid()) {
-                        checkActive()
-                        val row = keyIterator.key()
-                        if (row.size < keySize || scope == null && row.size != keySize) {
-                            keyIterator.next()
-                            continue
-                        }
-                        val keyBytes = if (row.size == keySize) row else row.copyOf(keySize)
-                        if (scopedKey != null && !keyBytes.contentEquals(scopedKey)) break
-                        val key = Key<IsRootDataModel>(keyBytes)
-                        // During audit, the first row for an owner can be a retained qualifier whose anchor is gone.
-                        val creationVersion = if (row.size == keySize) keyIterator.value().readVersionBytesIfExact() else null
-                        val creation = creationVersion ?: if (scope == null) {
-                            dbAccessor.get(tableColumnFamilies.historic.table, readOptions, keyBytes)?.readVersionBytesIfExact()
-                        } else null
-                        if (creation == null && scope == null) {
-                            keyIterator.next()
-                            continue
-                        }
+                    fun visitHistoricRecords(historicIterator: DBIterator) {
+                        val sharesKeyIterator = historicIterator === keyIterator
+                        var nextRow: ByteArray? = null
+                        while (keyIterator.isValid()) {
+                            checkActive()
+                            val row = nextRow ?: keyIterator.key()
+                            nextRow = null
+                            if (row.size < keySize || !sharesKeyIterator && row.size != keySize) {
+                                keyIterator.next()
+                                continue
+                            }
+                            val keyBytes = if (row.size == keySize) row else row.copyOf(keySize)
+                            if (scopedKey != null && !keyBytes.contentEquals(scopedKey)) break
+                            val key = Key<IsRootDataModel>(keyBytes)
+                            // During audit the first retained qualifier can survive without its anchor.
+                            val anchorVersion = if (row.size == keySize) keyIterator.value().readVersionBytesIfExact() else null
+                            val creation = anchorVersion ?: if (!sharesKeyIterator) {
+                                dbAccessor.get(tableColumnFamilies.historic.table, readOptions, keyBytes)?.readVersionBytesIfExact()
+                            } else null
+                            if (!sharesKeyIterator && (creation == null || backupCutoff != null && creation > backupCutoff)) {
+                                keyIterator.next()
+                                continue
+                            }
+                            if (creation != null) visit(key, creation)
 
-                        if (backupCutoff != null && creation != null && creation > backupCutoff) {
-                            keyIterator.next()
-                            continue
-                        }
-                        if (creation != null) visit(key, creation)
+                            fun includeVersion(version: ULong): Boolean = scope?.includesRetainedVersion(keyBytes, version, creation)
+                                ?: (creation != null && version >= creation)
 
-                        fun includeVersion(version: ULong): Boolean = scope?.includesRetainedVersion(keyBytes, version, creation)
-                            ?: (creation != null && version >= creation)
-
-                        dbAccessor.getIterator(readOptions, tableColumnFamilies.historic.table).use { historicIterator ->
-                            historicIterator.seek(key.bytes)
+                            if (!sharesKeyIterator) historicIterator.seek(keyBytes)
+                            var historicKey = if (sharesKeyIterator) row else null
                             while (historicIterator.isValid()) {
                                 checkActive()
-                                val historicKey = historicIterator.key()
-                                if (!historicKey.matchesRangePart(0, key.bytes)) break
-
-                                val versionOffset = historicKey.size - ULong.SIZE_BYTES
-                                if (versionOffset <= key.bytes.size) {
-                                    historicIterator.next()
-                                    continue
+                                val current = historicKey ?: historicIterator.key()
+                                historicKey = null
+                                if (!current.matchesRangePart(0, keyBytes)) {
+                                    if (sharesKeyIterator) nextRow = current
+                                    break
                                 }
-
-                                val version = historicKey.readReversedVersionBytes(versionOffset)
-                                if (includeVersion(version)) visit(key, version)
+                                val versionOffset = current.size - ULong.SIZE_BYTES
+                                if (versionOffset > keySize) {
+                                    val version = current.readReversedVersionBytes(versionOffset)
+                                    if (includeVersion(version)) visit(key, version)
+                                }
                                 historicIterator.next()
                             }
-                        }
 
-                        val softDeleteQualifier = key.bytes + SOFT_DELETE_INDICATOR
-                        val softDeleteValueLength = dbAccessor.get(
-                            tableColumnFamilies.table,
-                            readOptions,
-                            softDeleteQualifier,
-                            recyclableByteArray
-                        )
-                        if (softDeleteValueLength == ULong.SIZE_BYTES + 1) {
-                            val version = recyclableByteArray.readVersionBytes()
-                            if (includeVersion(version)) visit(key, version)
-                        }
+                            val softDeleteValueLength = dbAccessor.get(
+                                tableColumnFamilies.table, readOptions, keyBytes + SOFT_DELETE_INDICATOR, recyclableByteArray,
+                            )
+                            if (softDeleteValueLength == ULong.SIZE_BYTES + 1) {
+                                val version = recyclableByteArray.readVersionBytes()
+                                if (includeVersion(version)) visit(key, version)
+                            }
 
-                        if (scopedKey != null) break
-                        if (scope != null) {
-                            val next = keyBytes.nextByteInSameLength()
-                            if (keyBytes.contentEquals(next)) break
-                            keyIterator.seek(next)
-                        } else keyIterator.next()
+                            if (scopedKey != null) break
+                            if (!sharesKeyIterator) keyIterator.next()
+                        }
+                    }
+                    if (scope != null) {
+                        visitHistoricRecords(keyIterator)
+                    } else {
+                        dbAccessor.getIterator(readOptions, tableColumnFamilies.historic.table).use(::visitHistoricRecords)
                     }
                 } else {
                     while (keyIterator.isValid()) {

@@ -836,19 +836,20 @@ class IndexedDbDataStore private constructor(
                 val journalKey = createCommitJournalKey(persistedVersion, journalSequence++)
                 val clockBytes = persistedVersion.toBigEndianBytes()
                 operations += IndexedDbWriteOperation.Put("meta", CommitClockMetadataKey, clockBytes)
-                operations += IndexedDbWriteOperation.Put(
-                    CommitJournalStoreName,
-                    journalKey,
-                    encodeCommitJournalEntry(getDataModelId(update.dataModel), update, journalPayload),
-                )
                 val acknowledgedAt = byteStore.currentEpochMillis()
                 operations += journalConsumerOperation(journalKey, acknowledgedAt)
                 val pruneWithCommit = preparation?.canPruneWithCommit == true
                 if (pruneWithCommit) {
                     // Preparation proved a sole consumer and an empty journal.
-                    // The request fence prevents a peer registering mid-batch.
-                    operations += IndexedDbWriteOperation.Delete(CommitJournalStoreName, journalKey)
+                    // The request fence prevents a peer registering mid-batch,
+                    // so only the floor needs to be persisted for this entry.
                     operations += IndexedDbWriteOperation.Put("meta", CommitJournalFloorMetadataKey, journalKey)
+                } else {
+                    operations += IndexedDbWriteOperation.Put(
+                        CommitJournalStoreName,
+                        journalKey,
+                        encodeCommitJournalEntry(getDataModelId(update.dataModel), update, journalPayload),
+                    )
                 }
                 byteStore.writeBatch(operations)
                 lastJournalKey = journalKey

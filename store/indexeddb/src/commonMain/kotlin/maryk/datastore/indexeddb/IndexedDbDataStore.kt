@@ -290,6 +290,8 @@ class IndexedDbDataStore private constructor(
 
     override val supportsStateBackup get() = supportsAtomicRequests
 
+    internal val retainsRestoreDeletions get() = keepAllVersions || keepUpdateHistoryIndex
+
     override suspend fun withStateBackupReadLock(block: suspend () -> Unit) =
         nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
             if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
@@ -519,7 +521,8 @@ class IndexedDbDataStore private constructor(
     private suspend fun verifyAbsentRestoreKeys(modelId: UInt, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
         for (key in keys) {
             creations[key]?.let { creation ->
-                checkRestoreCreationVersion(key, creation, byteStore.readRestoreDeletion(modelId, key.bytes, keepUpdateHistoryIndex))
+                checkRestoreCreationVersion(key, creation,
+                    byteStore.readRestoreDeletion(modelId, key.bytes, retainsRestoreDeletions, keepUpdateHistoryIndex))
             }
             requireAbsentRecord(byteStore, modelId, key.bytes)
         }
@@ -2090,7 +2093,7 @@ class IndexedDbDataStore private constructor(
                             }
                             operations += repairs
                         }
-                        store.retainRestoreDeletion(operations, modelId, key, version)
+                        if (retainsRestoreDeletions) store.retainRestoreDeletion(operations, modelId, key, version)
                         operations += IndexedDbWriteOperation.Delete(storeName, key)
                     }
                     if (operations.isNotEmpty()) {

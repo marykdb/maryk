@@ -22,9 +22,10 @@ internal suspend fun IndexedDbByteStore.retainRestoreDeletion(
 }
 
 internal suspend fun IndexedDbByteStore.readRestoreDeletion(
-    modelId: UInt, key: ByteArray, keepUpdateHistoryIndex: Boolean,
+    modelId: UInt, key: ByteArray, retainsRestoreDeletions: Boolean, keepUpdateHistoryIndex: Boolean,
 ): ULong? {
     val latest = get("hd:$modelId", key)?.readTombstoneVersion()
+    if (!retainsRestoreDeletions) return latest
     val retained = get("meta", restoreDeletionKey(modelId, key))?.readTombstoneVersion()
     val legacy = if (keepUpdateHistoryIndex) {
         firstRowOfSize("hdk:$modelId", key.size + ULong.SIZE_BYTES, startKey = key, endKey = keyPrefixUpperBound(key))

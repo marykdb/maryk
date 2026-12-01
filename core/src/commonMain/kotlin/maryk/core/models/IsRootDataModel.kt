@@ -26,6 +26,7 @@ import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.exceptions.RequiredException
 import maryk.core.properties.exceptions.InvalidValueException
 import maryk.core.properties.graph.IsPropRefGraphNode
+import maryk.core.properties.graph.FlatProjectionNodes
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.references.IsFixedBytesPropertyReference
@@ -164,7 +165,10 @@ fun <DM: IsRootDataModel> DM.key(bytes: ByteArray): Key<DM> {
  */
 fun <DM : IsRootDataModel> DM.graph(
     runner: DM.() -> List<IsPropRefGraphNode<DM>>
-) = RootPropRefGraph(runner(this).sortedBy { it.index })
+): RootPropRefGraph<DM> {
+    val nodes = runner(this).sortedBy { it.index }
+    return RootPropRefGraph(if (nodes.all { it is IsDefinitionWrapper<*, *, *, *> }) FlatProjectionNodes(nodes) else nodes)
+}
 
 /** Get Key based on [values] */
 fun <DM : IsRootDataModel> DM.key(values: Values<DM>): Key<DM> {

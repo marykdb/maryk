@@ -25,6 +25,14 @@ import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken
 import maryk.lib.exceptions.ParseException
 
+/** A flat projection owns its sorted list and contains only leaf definitions. */
+internal class FlatProjectionNodes<DM : IsRootDataModel>(
+    private val nodes: List<IsPropRefGraphNode<DM>>,
+) : AbstractList<IsPropRefGraphNode<DM>>(), RandomAccess {
+    override val size get() = nodes.size
+    override fun get(index: Int) = nodes[index]
+}
+
 /**
  * Create a Root graph with references to [properties]
  * [properties] should always be sorted by index so processing graphs is a lot easier

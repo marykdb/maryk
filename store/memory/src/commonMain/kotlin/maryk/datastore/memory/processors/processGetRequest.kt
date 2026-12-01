@@ -46,7 +46,7 @@ internal fun <DM : IsRootDataModel> processGetRequest(
         Aggregator(it)
     }
 
-    val recordFetcher = createStoreRecordFetcher(dataStoreFetcher, toVersion)
+    val recordFetcher = getRequest.where?.let { createStoreRecordFetcher(dataStoreFetcher, toVersion) }
     var projectionPrepared = false
     var projectedQualifiers: List<ByteArray>? = null
 
@@ -54,7 +54,12 @@ internal fun <DM : IsRootDataModel> processGetRequest(
         val record = dataStore.getByKeyAtVersion(key, toVersion)
             ?: continue
 
-        if (getRequest.shouldBeFiltered(record, toVersion, recordFetcher)) {
+        val filtered = if (recordFetcher == null) {
+            getRequest.filterSoftDeleted && record.isDeleted(toVersion)
+        } else {
+            getRequest.shouldBeFiltered(record, toVersion, recordFetcher)
+        }
+        if (filtered) {
             continue
         }
 

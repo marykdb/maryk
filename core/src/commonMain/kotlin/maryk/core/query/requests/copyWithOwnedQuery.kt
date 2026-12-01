@@ -8,6 +8,7 @@ import maryk.core.aggregations.visitBranch
 import maryk.core.models.IsDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
+import maryk.core.properties.graph.FlatProjectionNodes
 import maryk.core.properties.graph.GraphMapItem
 import maryk.core.properties.graph.IsPropRefGraphNode
 import maryk.core.properties.graph.PropRefGraph
@@ -36,9 +37,16 @@ fun <RQ : IsFetchRequest<*, *>> RQ.copyWithOwnedFetch(): RQ = when (this) {
     else -> this
 }.also { it.validateRequestReferences() } as RQ
 
-private fun <DM : IsRootDataModel> GetRequest<DM>.copyGet() =
-    copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection(),
-        aggregations = aggregations?.copyAggregationTree())
+private fun <DM : IsRootDataModel> GetRequest<DM>.copyGet(): GetRequest<DM> {
+    val ownedSelection = select?.copyProjection()
+    if (keys is SingleGetKey<*> && where == null && aggregations == null && ownedSelection === select) return this
+    return copy(
+        keys = if (keys is SingleGetKey<*>) keys else keys.toList(),
+        where = where?.copyWithOwnedValues(),
+        select = ownedSelection,
+        aggregations = aggregations?.copyAggregationTree(),
+    )
+}
 
 private fun <DM : IsRootDataModel> GetChangesRequest<DM>.copyGetChanges() =
     copy(keys = keys.toList(), where = where?.copyWithOwnedValues(), select = select?.copyProjection())
@@ -78,7 +86,7 @@ private fun Aggregations.copyAggregationTree(ancestors: MutableList<Aggregations
     }
 
 private fun <DM : IsRootDataModel> RootPropRefGraph<DM>.copyProjection() =
-    copy(properties = properties.copyNodes())
+    if (properties is FlatProjectionNodes<*>) this else copy(properties = properties.copyNodes())
 
 @Suppress("UNCHECKED_CAST")
 private fun <DM : IsDataModel> List<IsPropRefGraphNode<DM>>.copyNodes(): List<IsPropRefGraphNode<DM>> =

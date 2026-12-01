@@ -36,8 +36,8 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
     if (toVersion == null && select == null && record.values.size >= 32 && size <= 16) {
         readCurrentRootStringCollections(record)?.let { return it }
     }
-    if (toVersion == null && (select == null || select.properties.isNotEmpty()) && hasSimpleRootValues(record)) {
-        return readSimpleRootValues(select, record)
+    if (toVersion == null && record.values.size <= 15 && (select == null || select.properties.isNotEmpty())) {
+        readSimpleRootValues(select, record)?.let { return it }
     }
     var valueIndex = -1
     var maxVersion = if (toVersion == null) record.lastVersion else record.historicalVersionAt(toVersion)
@@ -116,10 +116,11 @@ internal fun DataRecordNode.visibleValue(cutoff: HLC?): IsDataRecordValue<*>? = 
         else history.getOrNull(history.lastVersionIndex(cutoff) { it.version })
 }
 
+/** The general reader owns nested, typed, deleted-object and custom-reference shapes. */
 private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     select: RootPropRefGraph<DM>?,
     record: DataRecord<DM>,
-): ValuesWithMetaData<DM> {
+): ValuesWithMetaData<DM>? {
     var maxVersion = record.lastVersion
     // The validated scalar qualifiers below have root indices 1 through 15.
     var selectedRoots = 0
@@ -127,14 +128,26 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
         if (property.index in 1u..15u) selectedRoots = selectedRoots or (1 shl property.index.toInt())
     }
     val items = ArrayList<ValueItem>(minOf(record.values.size, select?.properties?.size ?: record.values.size))
+    var previousIndex = 0
     for (node in record.values) {
-        val index = (node.reference[0].toInt() ushr 3).toUInt()
-        if (select != null && selectedRoots and (1 shl index.toInt()) == 0) continue
+        val qualifier = node.reference
+        if (qualifier.size != 1) return null
+        val byte = qualifier[0].toInt()
+        if (byte < 0 || byte and 7 != 1) return null
+        val index = byte ushr 3
+        if (index <= previousIndex) return null
+        previousIndex = index
+        val wrapper = this[index.toUInt()] ?: return null
+        if (wrapper !is FlexBytesDefinitionWrapper<*, *, *, *, *> &&
+            wrapper !is FixedBytesDefinitionWrapper<*, *, *, *, *>) return null
+        if (wrapper.definition !is IsSimpleValueDefinition<*, *>) return null
         val latest = node.visibleValue(null)
+        if (latest is DataRecordValue<*> && (latest.value is TypeEnum<*> || latest.value is TypedValue<*, *>)) return null
+        if (select != null && selectedRoots and (1 shl index) == 0) continue
         when (latest) {
             is DataRecordValue<*> -> {
                 if (latest.version > maxVersion) maxVersion = latest.version
-                items += ValueItem(index, latest.value)
+                items += ValueItem(index.toUInt(), latest.value)
             }
             is DeletedValue<*> -> if (latest.version > maxVersion) maxVersion = latest.version
             null -> Unit
@@ -144,29 +157,8 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     return ValuesWithMetaData(
         key = record.key,
         values = emptyValues().copy(MutableValueItems(items)),
-        isDeleted = record.isDeleted(null),
+        isDeleted = false, // A soft-delete marker would have selected the general reader.
         firstVersion = record.firstVersion.timestamp,
         lastVersion = maxVersion.timestamp,
     )
-}
-
-/** The general reader owns nested, typed, deleted-object and custom-reference shapes. */
-private fun IsRootDataModel.hasSimpleRootValues(record: DataRecord<*>): Boolean {
-    var previousIndex = 0
-    for (node in record.values) {
-        val qualifier = node.reference
-        if (qualifier.size != 1) return false
-        val byte = qualifier[0].toInt()
-        if (byte < 0 || byte and 7 != 1) return false
-        val index = byte ushr 3
-        if (index <= previousIndex) return false
-        previousIndex = index
-        val wrapper = this[index.toUInt()] ?: return false
-        if (wrapper !is FlexBytesDefinitionWrapper<*, *, *, *, *> &&
-            wrapper !is FixedBytesDefinitionWrapper<*, *, *, *, *>) return false
-        if (wrapper.definition !is IsSimpleValueDefinition<*, *>) return false
-        val latest = node.visibleValue(null)
-        if (latest is DataRecordValue<*> && (latest.value is TypeEnum<*> || latest.value is TypedValue<*, *>)) return false
-    }
-    return true
 }

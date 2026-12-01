@@ -201,11 +201,19 @@ internal data class DataRecord<DM : IsRootDataModel>(
     }
 
     fun isDeleted(toVersion: HLC?): Boolean =
-        getValue<Boolean>(this.values, objectSoftDeleteQualifier, toVersion)?.value == true
+        softDeleteValue(toVersion)?.value == true
 
     fun softDeletionRevision(fromVersion: ULong, toVersion: ULong?): ULong? =
-        getValue<Boolean>(values, objectSoftDeleteQualifier, toVersion?.let(::HLC))
+        softDeleteValue(toVersion?.let(::HLC))
             ?.takeIf { it.value && it.version.timestamp >= fromVersion }?.version?.timestamp
+
+    private fun softDeleteValue(toVersion: HLC?): DataRecordValue<Boolean>? {
+        val first = values.firstOrNull()?.reference ?: return null
+        // The zero qualifier precedes every other nonempty qualifier in storage order.
+        if (first.isEmpty()) return getValue(values, objectSoftDeleteQualifier, toVersion)
+        if (!first.contentEquals(objectSoftDeleteQualifier)) return null
+        return getValueAtIndex(values, 0, toVersion)
+    }
 
     fun <T : Any> matchQualifier(
         reference: IsPropertyReference<T, *, *>,

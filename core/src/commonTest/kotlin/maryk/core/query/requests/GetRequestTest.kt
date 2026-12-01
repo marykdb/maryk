@@ -13,6 +13,8 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.properties.graph.IsPropRefGraphNode
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.DateUnit
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.Exists
@@ -24,9 +26,34 @@ import maryk.test.requests.getRequest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.expect
 
 class GetRequestTest {
+    @Test
+    fun reusesOwnedPointInputsAndStillSnapshotsCallerLists() {
+        val model = SimpleMarykModel
+        val key = getRequest.keys.first()
+        val projection = model.graph { listOf(value) }
+        val point = model.get(key, select = projection)
+        assertSame(point, point.copyWithOwnedFetch())
+
+        val keys = mutableListOf(key)
+        val nodes = mutableListOf<IsPropRefGraphNode<SimpleMarykModel>>(model.value)
+        val callerRequest = GetRequest(
+            dataModel = model,
+            keys = keys,
+            select = RootPropRefGraph(nodes),
+            where = null,
+            toVersion = null,
+            filterSoftDeleted = true,
+        )
+        val owned = callerRequest.copyWithOwnedFetch()
+        keys.clear()
+        nodes.clear()
+        assertEquals(point, owned)
+    }
+
     @Test
     fun queuedReadsKeepTheirNamedAndNestedAggregations() {
         val model = TestMarykModel

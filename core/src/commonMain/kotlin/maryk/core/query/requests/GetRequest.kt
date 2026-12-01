@@ -32,8 +32,24 @@ fun <DM : IsRootDataModel> DM.get(
     toVersion: ULong? = null,
     filterSoftDeleted: Boolean = true,
     aggregations: Aggregations? = null
-) =
-    GetRequest(this, keys.toList(), select, where, toVersion, filterSoftDeleted, aggregations)
+) = GetRequest(
+    dataModel = this,
+    keys = if (keys.size == 1) SingleGetKey(keys[0]) else keys.toList(),
+    select = select,
+    where = where,
+    toVersion = toVersion,
+    filterSoftDeleted = filterSoftDeleted,
+    aggregations = aggregations,
+)
+
+/** A key is immutable and the request owns this list. */
+internal class SingleGetKey<DM : IsRootDataModel>(private val key: Key<DM>) : AbstractList<Key<DM>>(), RandomAccess {
+    override val size get() = 1
+    override fun get(index: Int): Key<DM> {
+        if (index != 0) throw IndexOutOfBoundsException("Get key index: $index")
+        return key
+    }
+}
 
 /**
  * A Request to get [select] values of DataObjects by [keys] and [where] filter for specific DataModel of type [DM].

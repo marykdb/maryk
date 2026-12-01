@@ -17,6 +17,8 @@ internal object RemoteStoreProtocol {
     val flowGapFrame = byteArrayOf(-1, -1, -1, -1)
     const val mutationOutcomeHeader = "X-Maryk-Mutation-Outcome"
     const val completedRequestCountHeader = "X-Maryk-Completed-Request-Count"
+    const val readBudgetExceededHeader = "X-Maryk-Read-Budget-Exceeded"
+    const val readBudgetExceededVersion = "1"
 
     const val infoPath = "/v1/info"
     const val executePath = "/v1/execute"

@@ -84,6 +84,13 @@ For batch responses up to 16 KiB, the server sends one bounded body and the clie
 
 The client accumulates large bodies and frames as bytes arrive, transferring channel buffers without an intermediate staging array. Allocations based only on a declared length remain bounded to 16 KiB. Decoding still requires one complete frame in memory.
 
+When a datastore reports a read budget failure on the first execute request,
+the HTTP 400 response carries `X-Maryk-Read-Budget-Exceeded: 1`. A history
+response that exceeds the wire frame limit before any batch member completes
+returns HTTP 413 with the same header. Complete-history readers retry a smaller
+page at the same cutoff and check the overlap. A completed-prefix
+acknowledgment takes precedence over the read-budget header.
+
 Clients can send `X-Maryk-Ordered-View: 1` on execute requests to allow finite
 update responses to share a snapshot row with an identical chronological
 addition. The current client sends this header and expands shared rows in the requested order,

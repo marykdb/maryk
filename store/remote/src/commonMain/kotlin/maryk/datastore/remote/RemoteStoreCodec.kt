@@ -20,7 +20,7 @@ internal object RemoteStoreCodec {
             throw IllegalStateException("Proto payload length is negative: $length")
         }
         if (maxBytes != null && length > maxBytes) {
-            throw IllegalStateException("Proto payload exceeds max size: $length > $maxBytes")
+            throw RemotePayloadLimitExceeded(length, maxBytes)
         }
         val bytes = ByteArray(length)
         var index = 0
@@ -150,3 +150,6 @@ internal object RemoteStoreCodec {
 
     data class LengthResult(val length: Int, val nextOffset: Int)
 }
+
+internal class RemotePayloadLimitExceeded(length: Int, limit: Int) :
+    IllegalStateException("Proto payload exceeds max size: $length > $limit")

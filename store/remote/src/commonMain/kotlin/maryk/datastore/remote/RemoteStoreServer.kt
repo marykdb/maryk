@@ -125,6 +125,7 @@ import maryk.core.query.responses.updates.ProcessResponse
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.ObjectValues
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.DataStoreReadBudgetExceeded
 import maryk.datastore.shared.supportsSnapshotVersion
 import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.migration.MigrationAdmin
@@ -539,6 +540,9 @@ internal fun Application.remoteStoreModule(
                         }
                         if (index > 0) {
                             throw PartialBatchRequestException(index, error)
+                        }
+                        if (executableRequest.requestType == RequestType.GetChanges && error is RemotePayloadLimitExceeded) {
+                            throw OversizedHistoryResponse(requireNotNull(error.message))
                         }
                         throw error
                     }
@@ -1544,6 +1548,8 @@ private class RequestValidationException(
 
 private class MutationOutcomeUnknownException(cause: Throwable) : IllegalStateException(cause)
 
+private class OversizedHistoryResponse(message: String) : RequestException(message), DataStoreReadBudgetExceeded
+
 private class PartialBatchRequestException(
     val completedRequestCount: Int,
     val failure: Throwable,
@@ -1608,7 +1614,11 @@ private suspend inline fun ApplicationCall.respondValidationErrors(
             )
         }
     } catch (error: RequestException) {
-        respondText(error.message ?: "Remote request is invalid", status = HttpStatusCode.BadRequest)
+        if (error is DataStoreReadBudgetExceeded) {
+            response.header(RemoteStoreProtocol.readBudgetExceededHeader, RemoteStoreProtocol.readBudgetExceededVersion)
+        }
+        val status = if (error is OversizedHistoryResponse) HttpStatusCode.PayloadTooLarge else HttpStatusCode.BadRequest
+        respondText(error.message ?: "Remote request is invalid", status = status)
     } catch (_: MutationOutcomeUnknownException) {
         response.header(RemoteStoreProtocol.mutationOutcomeHeader, "unknown")
         respondText(

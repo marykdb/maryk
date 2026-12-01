@@ -6,6 +6,7 @@ import maryk.core.query.ValuesWithMetaData
 
 import maryk.core.properties.types.Key
 import maryk.datastore.shared.StateBackupDataStore
+import maryk.datastore.shared.DataStoreReadBudgetExceeded
 import maryk.datastore.shared.DataStoreStateBackupWriter
 import maryk.datastore.shared.DataStoreStateBackupOptions
 import maryk.datastore.shared.DataStoreStateBackupManifest
@@ -1484,10 +1485,13 @@ internal fun isRetryableRemoteFlowFailure(error: Throwable): Boolean =
         error is IOException ||
         (error is RemoteHttpStatusException && error.status == HttpStatusCode.ServiceUnavailable)
 
-internal class RemoteHttpStatusException(
+internal open class RemoteHttpStatusException(
     val status: HttpStatusCode,
     message: String,
 ) : IllegalStateException(message)
+
+private class RemoteReadBudgetExceeded(status: HttpStatusCode, message: String) :
+    RemoteHttpStatusException(status, message), DataStoreReadBudgetExceeded
 
 /** The remote server reports that a mutation may have committed but its result is unavailable. */
 class RemoteMutationOutcomeUnknownException(message: String) : IllegalStateException(message)
@@ -1609,10 +1613,13 @@ internal suspend fun requireSuccess(response: HttpResponse, operation: String) {
             ?.replace(Regex("\\s+"), " ")
             ?.take(200)
         val suffix = if (bodyPreview.isNullOrBlank()) "" else ": $bodyPreview"
-        throw RemoteHttpStatusException(
-            response.status,
-            "Remote store $operation failed with HTTP ${response.status.value} ${response.status.description}$suffix"
-        )
+        val message = "Remote store $operation failed with HTTP ${response.status.value} ${response.status.description}$suffix"
+        if ((response.status == HttpStatusCode.BadRequest || response.status == HttpStatusCode.PayloadTooLarge) &&
+            response.headers[RemoteStoreProtocol.readBudgetExceededHeader] == RemoteStoreProtocol.readBudgetExceededVersion
+        ) {
+            throw RemoteReadBudgetExceeded(response.status, message)
+        }
+        throw RemoteHttpStatusException(response.status, message)
     }
 }
 

@@ -50,11 +50,17 @@ internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>
         }
     }
 
+    fun decode(name: String, bytes: ByteArray): ValuesWithMetaData<IsRootDataModel> = decode(name, bytes, 0, bytes.size)
+
     @Suppress("UNCHECKED_CAST")
-    fun decode(name: String, bytes: ByteArray): ValuesWithMetaData<IsRootDataModel> {
-        var index = 0
-        val record = ValuesWithMetaData.Serializer.readProtoBuf(bytes.size, { bytes[index++] }, context(name)).toDataObject() as ValuesWithMetaData<IsRootDataModel>
-        if (index != bytes.size) throw RequestException("State backup record contains trailing bytes")
+    fun decode(name: String, bytes: ByteArray, offset: Int, length: Int): ValuesWithMetaData<IsRootDataModel> {
+        var index = offset
+        val end = offset + length
+        val record = ValuesWithMetaData.Serializer.readProtoBuf(length, {
+            if (index >= end) throw RequestException("Truncated state backup record")
+            bytes[index++]
+        }, context(name)).toDataObject() as ValuesWithMetaData<IsRootDataModel>
+        if (index != end) throw RequestException("State backup record contains trailing bytes")
         return record
     }
 }

@@ -68,7 +68,7 @@ class StateBackupArchiveWriter(
             val fields = mutableListOf(archiveInt(manifest.formatVersion.toInt()), archiveInt(manifest.modelNames.size))
             for (name in manifest.modelNames) {
                 if (name.isEmpty() || models[name]?.Meta?.version?.major != manifest.modelMajorVersions.getValue(name)) throw RequestException("State archive model `$name` is not registered at its required version")
-                fields += archiveBytes(name.encodeToByteArray())
+                fields.addLengthPrefixed(name.encodeToByteArray())
                 fields += archiveInt(manifest.modelMajorVersions.getValue(name).toInt())
             }
             val payload = joinArchiveFields(fields)
@@ -90,7 +90,9 @@ class StateBackupArchiveWriter(
         try {
             order.startChunk(chunk.modelName)
             if (chunk.records.size > 1000) throw RequestException("Invalid state archive chunk")
-            val fields = mutableListOf(archiveBytes(chunk.modelName.encodeToByteArray()), archiveInt(chunk.records.size))
+            val fields = mutableListOf<ByteArray>()
+            fields.addLengthPrefixed(chunk.modelName.encodeToByteArray())
+            fields += archiveInt(chunk.records.size)
             if (encoded != null && encoded.size != chunk.records.size) throw RequestException("Invalid encoded state record count")
             if (chunk.allocations.isNotEmpty()) {
                 val keys = chunk.records.mapTo(HashSet(chunk.records.size)) { it.key }
@@ -105,11 +107,11 @@ class StateBackupArchiveWriter(
                 val bytes = encoded?.get(index) ?: codec.encode(chunk.modelName, record, remaining)
                 if (bytes.size > remaining) throw RequestException("Serialized state backup exceeds chunk byte limit")
                 remaining -= bytes.size
-                fields += archiveBytes(bytes)
+                fields.addLengthPrefixed(bytes)
                 fields += archiveInt(allocations.size)
                 for ((reference, maximum) in allocations.entries.sortedBy { it.key }) {
-                    fields += archiveBytes(reference.bytes)
-                    fields += archiveBytes(maximum.bytes)
+                    fields.addLengthPrefixed(reference.bytes)
+                    fields.addLengthPrefixed(maximum.bytes)
                 }
             }
             frame(RecordsFrame, joinArchiveFields(fields))
@@ -188,10 +190,11 @@ suspend fun openStateBackupArchive(
                 var remaining = MAX_ATOMIC_BYTES
                 val allocations = mutableMapOf<Key<IsRootDataModel>, StateBackupAllocations>()
                 val values = List(records) {
-                    val record = recordFields.bytes()
-                    if (record.size > remaining) throw RequestException("State archive chunk exceeds byte limit")
-                    remaining -= record.size
-                    val value = codec.decode(name, record)
+                    val value = recordFields.readSized { offset, length ->
+                        if (length > remaining) throw RequestException("State archive chunk exceeds byte limit")
+                        remaining -= length
+                        codec.decode(name, bytes, offset, length)
+                    }
                     order.acceptKey(value.key)
                     val count = recordFields.int()
                     if (count < 0 || count > remaining / 8) throw RequestException("Invalid state allocation count")
@@ -245,7 +248,10 @@ private class StateArchiveInput(private val read: suspend (Int) -> ByteArray) {
 }
 
 private fun archiveInt(value: Int): ByteArray = ByteArray(4) { (value ushr (24 - it * 8)).toByte() }
-private fun archiveBytes(bytes: ByteArray) = archiveInt(bytes.size) + bytes
+private fun MutableList<ByteArray>.addLengthPrefixed(bytes: ByteArray) {
+    add(archiveInt(bytes.size))
+    add(bytes)
+}
 private fun joinArchiveFields(fields: List<ByteArray>): ByteArray {
     val size = fields.sumOf { it.size.toLong() }
     if (size > MaximumArchiveFrameBytes) throw RequestException("State archive frame exceeds byte limit")
@@ -260,10 +266,13 @@ private class ArchiveFields(private val bytes: ByteArray) {
         repeat(4) { value = (value shl 8) or (bytes[offset++].toInt() and 255) }
         return value
     }
-    fun bytes(): ByteArray {
+    fun bytes(): ByteArray = readSized { start, length -> bytes.copyOfRange(start, start + length) }
+    fun <T> readSized(read: (start: Int, length: Int) -> T): T {
         val length = int()
         if (length < 0 || length > bytes.size - offset) throw RequestException("Invalid state archive field length")
-        return bytes.copyOfRange(offset, offset + length).also { offset += length }
+        val start = offset
+        offset += length
+        return read(start, length)
     }
     fun end() {
         if (offset != bytes.size) throw RequestException("Unexpected state archive fields")

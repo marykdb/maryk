@@ -293,6 +293,7 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
 
         @Suppress("UNCHECKED_CAST")
         val completedValue = embeddedValue?.toDataObject() as V? ?: value
+            ?: valueDefinition.emptyTransportCollection(context) as V?
         val completedKey = key ?: throw ParseException("Map entry is missing a key")
         if (strict && completedKey in map) throw ParseException("Duplicate value for map key `$completedKey`")
         map[completedKey] = completedValue ?: throw ParseException("Map entry is missing a value")

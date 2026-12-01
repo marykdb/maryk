@@ -81,16 +81,22 @@ message TestMarykModel {
   optional bool bool = 6;
   optional Option enum = 7;
   repeated sint32 list = 8;
+  optional bytes maryk_empty_32776 = 32776;
   repeated sint32 set = 9;
+  optional bytes maryk_empty_32777 = 32777;
   map<uint32, string> map = 10;
+  optional bytes maryk_empty_32778 = 32778;
   optional bytes valueObject = 11;
   EmbeddedMarykModel embeddedValues = 12;
   MultiType multi = 13;
   optional bytes reference = 14;
   repeated string listOfString = 15;
+  optional bytes maryk_empty_32783 = 32783;
   optional bytes selfReference = 16;
   repeated string setOfString = 17;
+  optional bytes maryk_empty_32785 = 32785;
   map<uint64, string> incMap = 18;
+  optional bytes maryk_empty_32786 = 32786;
 }
 """.trimIndent()
 
@@ -117,8 +123,11 @@ message CompleteMarykModel {
     optional sint32 t2 = 2;
     EmbeddedMarykModel t3 = 3;
     repeated string t4 = 4;
+    optional bytes maryk_empty_65540 = 65540;
     repeated string t5 = 5;
+    optional bytes maryk_empty_65541 = 65541;
     map<uint64, string> t6 = 6;
+    optional bytes maryk_empty_65542 = 65542;
     T7Type t7 = 7;
   }
   message MultiForKeyType {
@@ -141,14 +150,17 @@ message CompleteMarykModel {
   message MapWithListEntry {
     optional string key = 1;
     repeated string value = 2;
+    optional bytes maryk_empty_32770 = 32770;
   }
   message MapWithSetEntry {
     optional string key = 1;
     repeated string value = 2;
+    optional bytes maryk_empty_32770 = 32770;
   }
   message MapWithMapEntry {
     optional string key = 1;
     map<string, string> value = 2;
+    optional bytes maryk_empty_32770 = 32770;
   }
   optional string string = 1;
   optional uint64 number = 2;
@@ -163,18 +175,26 @@ message CompleteMarykModel {
   SimpleMarykModel subModel = 11;
   optional bytes valueModel = 12;
   repeated string list = 13;
+  optional bytes maryk_empty_32781 = 32781;
   repeated sint32 set = 14;
+  optional bytes maryk_empty_32782 = 32782;
   map<sint32, sint32> map = 15;
+  optional bytes maryk_empty_32783 = 32783;
   MultiType multi = 16;
   optional bool booleanForKey = 17;
   optional sint32 dateForKey = 18;
   MultiForKeyType multiForKey = 19;
   optional MarykEnumEmbedded enumEmbedded = 20;
   repeated MapWithEnumEntry mapWithEnum = 21;
+  optional bytes maryk_empty_32789 = 32789;
   repeated MapWithListEntry mapWithList = 22;
+  optional bytes maryk_empty_32790 = 32790;
   repeated MapWithSetEntry mapWithSet = 23;
+  optional bytes maryk_empty_32791 = 32791;
   repeated MapWithMapEntry mapWithMap = 24;
+  optional bytes maryk_empty_32792 = 32792;
   map<uint64, EmbeddedMarykModel> incMap = 25;
+  optional bytes maryk_empty_32793 = 32793;
   optional fixed64 location = 26;
 }
 """.trimIndent()

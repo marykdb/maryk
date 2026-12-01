@@ -3,6 +3,7 @@ package maryk.core.properties.definitions
 import kotlinx.datetime.LocalDateTime
 import maryk.checkProtoBufConversion
 import maryk.core.models.RootDataModel
+import maryk.core.models.migration.writeReleasedTransportForFingerprint
 import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.MultiTypeEnumDefinition
 import maryk.core.properties.types.TimePrecision.NANOS
@@ -14,11 +15,16 @@ import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.MigrationDefinitionsConversionContext
+import maryk.core.query.RequestContext
 import maryk.lib.exceptions.ParseException
 import maryk.test.models.MarykTypeEnum
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 private object NestedEmptyCollectionsModel : RootDataModel<NestedEmptyCollectionsModel>() {
     val lists by map(1u, keyDefinition = StringDefinition(), valueDefinition = ListDefinition(valueDefinition = StringDefinition()))
@@ -29,9 +35,43 @@ private object NestedEmptyCollectionsModel : RootDataModel<NestedEmptyCollection
     ))
     val typed by multiType(5u, typeEnum = MarykTypeEnum)
     val tail by number(6u, type = UInt32)
+    val numbers by list(7u, valueDefinition = NumberDefinition(type = UInt32))
 }
 
 class NestedEmptyCollectionsTransportTest {
+    @Test
+    fun packedEmptyCollectionsUsePresenceWithoutChangingLegacyBytes() {
+        val model = NestedEmptyCollectionsModel
+        val values = model.create(setDefaults = false) { numbers with emptyList() }
+        val context = RequestContext(DefinitionsContext())
+        val legacyBytes = byteArrayOf(58, 0)
+        val currentBytes = buildList {
+            ProtoBuf.writeKey(EMPTY_COLLECTION_TAG_OFFSET + 7u, LENGTH_DELIMITED, ::add)
+            add(0)
+        }.toByteArray()
+        fun encode(): ByteArray {
+            val cache = WriteCache()
+            val bytes = ByteArray(model.Serializer.calculateProtoBufLength(values, cache, context))
+            var offset = 0
+            model.Serializer.writeProtoBuf(values, cache, { bytes[offset++] = it }, context)
+            assertEquals(bytes.size, offset)
+            return bytes
+        }
+        assertContentEquals(currentBytes, encode())
+        assertContentEquals(legacyBytes, context.writeReleasedTransportForFingerprint(::encode))
+        for (bytes in listOf(currentBytes, legacyBytes)) {
+            var offset = 0
+            assertEquals(values, model.Serializer.readProtoBuf(bytes.size, { bytes[offset++] }, context))
+        }
+    }
+
+    @Test
+    fun packedEmptySchemaDefaultsKeepTheirMigrationIdentityEncoding() {
+        val numbers = ListDefinition(valueDefinition = NumberDefinition(type = UInt32), default = emptyList())
+        val context = ListDefinitionContext(MigrationDefinitionsConversionContext())
+        assertFalse(numbers.needsEmptyCollectionMarker(emptyList<UInt>(), context))
+    }
+
     @Test
     fun nestedMapValuesAndMultiTypeCasesRetainEmptyValues() {
         for (typed in listOf<TypedValue<MarykTypeEnum<out Any>, Any>>(

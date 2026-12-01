@@ -12,6 +12,12 @@ import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.FlexBytesDefinition
+import maryk.core.properties.definitions.ListDefinition
+import maryk.core.properties.definitions.MapDefinition
+import maryk.core.properties.definitions.NumberDefinition
+import maryk.core.properties.definitions.embed
+import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.ValueObjectDefinition
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.multiType
@@ -19,6 +25,7 @@ import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.IndexedEnumImpl
 import maryk.core.properties.types.invoke
 import maryk.core.protobuf.WriteCache
+import maryk.core.properties.types.numeric.UInt32
 import maryk.test.models.TestValueObject
 import maryk.test.models.SelectionIntegrityModel
 import maryk.test.models.MarykTypeEnum
@@ -71,7 +78,46 @@ private object PackedKeyExportProtoModel : RootDataModel<PackedKeyExportProtoMod
     val names by map(5u, keyDefinition = StringDefinition(), valueDefinition = StringDefinition())
 }
 
+private object RecursiveCollectionProtoModel : RootDataModel<RecursiveCollectionProtoModel>(name = "EntriesEntry") {
+    val label by string(1u, required = false)
+    val entries by map(2u, required = false, keyDefinition = FlexBytesDefinition(), valueDefinition = StringDefinition())
+    val self by embed(3u, required = false, dataModel = { RecursiveCollectionProtoModel })
+    val numbers by list(4u, required = false, valueDefinition = NumberDefinition(type = UInt32))
+    val nested by map(5u, required = false, keyDefinition = StringDefinition(),
+        valueDefinition = MapDefinition(keyDefinition = StringDefinition(), valueDefinition = ListDefinition(valueDefinition = StringDefinition())))
+}
+
 class ModelExportProtoCompilationTest {
+    @Test
+    fun standaloneProtoPreservesRecursiveMessagesAndEmptyNestedCollections() {
+        val model = RecursiveCollectionProtoModel
+        val values = model.create {
+            self with model.create { label with "recursive model" }
+            numbers with emptyList()
+            nested with mapOf("outer" to mapOf("empty" to emptyList(), "full" to listOf("label")))
+        }
+        val cache = WriteCache()
+        val bytes = ByteArray(model.Serializer.calculateProtoBufLength(values, cache))
+        var index = 0
+        model.Serializer.writeProtoBuf(values, cache, { bytes[index++] = it })
+        withProtoSources(serializeProtoModels(listOf(model))) { directory, sources ->
+            val decoded = protoc(directory, sources, "--decode=EntriesEntry", bytes)
+            val text = decoded.decodeToString()
+            assertTrue(text.contains("label: \"recursive model\""), text)
+            assertTrue(text.contains("maryk_empty_32772: \"\""), text)
+            val encoded = protoc(directory, sources, "--encode=EntriesEntry", decoded)
+            index = 0
+            assertEquals(values, model.Serializer.readProtoBuf(encoded.size, { encoded[index++] }))
+
+            val omittedList = protoc(directory, sources, "--encode=EntriesEntry",
+                """nested { key: "outer" value { key: "empty" } }""".encodeToByteArray())
+            index = 0
+            val decodedOmitted = model.Serializer.readProtoBuf(omittedList.size, { omittedList[index++] })
+            assertEquals(mapOf("outer" to mapOf("empty" to emptyList<String>())),
+                decodedOmitted { nested })
+        }
+    }
+
     @Test
     fun standaloneAndGroupedProtoExportsIncludeEmbeddedModels() {
         val root = SelectionIntegrityModel

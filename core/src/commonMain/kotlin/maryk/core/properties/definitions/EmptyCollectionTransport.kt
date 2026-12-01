@@ -2,10 +2,12 @@ package maryk.core.properties.definitions
 
 import maryk.core.properties.IsPropertyContext
 import maryk.core.models.migration.transportWireType
+import maryk.core.models.migration.writesReleasedTransportForFingerprint
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.protobuf.WireType.BIT_32
 import maryk.core.protobuf.WireType.BIT_64
 import maryk.core.protobuf.WireType.VAR_INT
+import maryk.core.query.writesMigrationSchemaIdentity
 
 internal const val EMPTY_COLLECTION_TAG_OFFSET = 32768u
 internal const val EMPTY_MULTI_TYPE_COLLECTION_TAG_OFFSET = 65536u
@@ -35,6 +37,12 @@ internal fun IsSerializablePropertyDefinition<*, *>.needsEmptyCollectionMarker(v
     val resolved = resolveTransportCollection(context) ?: return false
     // Let the injector decide what to write; the supplied placeholder may be empty.
     if (resolved.injectedOnWrite) return false
+    // Generated Protobuf clients discard an empty packed occurrence when they re-encode.
+    // Use the ordinary presence field for every data collection in the current codec.
+    // Persisted migration identities retain the original schema bytes.
+    if (!resolved.context.writesReleasedTransportForFingerprint() &&
+        !resolved.context.writesMigrationSchemaIdentity()
+    ) return true
     return when (val definition = resolved.definition) {
         is IsMapDefinition<*, *, *> -> true
         is IsCollectionDefinition<*, *, *, *> -> when ((definition.valueDefinition as? IsValueDefinition<*, *>)?.transportWireType(resolved.context)) {

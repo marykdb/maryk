@@ -39,12 +39,28 @@ import maryk.core.properties.types.numeric.NumberType.UInt64Type
 import maryk.core.properties.types.numeric.NumberType.UInt8Type
 import maryk.generator.kotlin.GenerationContext
 
+internal const val proto3EmptyCollectionOffset = 32768u
+
 fun <DM : IsStorableDataModel<*>> DM.generateProto3Schema(
     generationContext: GenerationContext,
     writer: (String) -> Unit
 ) {
     val modelName = Meta.name.requireProto3Identifier()
-    validateProto3GeneratedNames(modelName, generationContext)
+    val previousModelName = generationContext.containingProtoMessageName
+    val schema = try {
+        generationContext.containingProtoMessageName = modelName
+        generateModelProto3Schema(modelName, generationContext)
+    } finally {
+        generationContext.containingProtoMessageName = previousModelName
+    }
+    writer(schema)
+}
+
+private fun IsStorableDataModel<*>.generateModelProto3Schema(
+    modelName: String,
+    generationContext: GenerationContext,
+): String {
+    val occupiedNames = validateProto3GeneratedNames(modelName, generationContext)
     val subMessages = linkedSetOf<String>()
     val messageAdder: (String) -> Unit = { subMessages.add(it) }
 
@@ -60,24 +76,24 @@ fun <DM : IsStorableDataModel<*>> DM.generateProto3Schema(
         }
     }
 
-    val properties = this.generateSchemaForProperties(generationContext, messageAdder)
+    val properties = this.generateSchemaForProperties(generationContext, occupiedNames, messageAdder)
 
     val precedingMessages = if (subMessages.isNotEmpty()) {
         subMessages.joinToString("\n").plus("\n")
             .prependIndent().prependIndent("  ").trimStart().plus("  ")
     } else ""
 
-    val schema = """
+    return """
     message $modelName {
       $reservations$precedingMessages${properties.prependIndent().prependIndent("  ").trimStart()}
     }
     """.trimIndent()
 
-    writer(schema)
 }
 
 private fun IsStorableDataModel<*>.generateSchemaForProperties(
     generationContext: GenerationContext,
+    occupiedNames: MutableSet<String>,
     messageAdder: (String) -> Unit
 ): String {
     return buildString {
@@ -86,6 +102,9 @@ private fun IsStorableDataModel<*>.generateSchemaForProperties(
             val index = property.index.requireProto3FieldNumber()
             val type = property.definition.toProto3FieldType(name, generationContext, messageAdder)
             append(type).append(' ').append(name).append(" = ").append(index).append(";\n")
+            if (property.definition.isProto3Collection()) {
+                append(proto3EmptyCollectionField(proto3EmptyCollectionOffset + index, occupiedNames)).append('\n')
+            }
         }
     }.trimEnd()
 }
@@ -162,6 +181,7 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
             val multiTypeName = "${name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }}Type"
 
             val multiTypes = mutableListOf<String>()
+            val occupiedNames = this.typeEnum.cases().mapTo(mutableSetOf()) { it.name.replaceFirstChar { c -> c.lowercase() } }
             val canBeAOneOf = this.typeEnum.cases().firstOrNull {
                 it.definition is IsCollectionDefinition<*, *, *, *> || it.definition is IsMapDefinition<*, *, *>
             } == null
@@ -173,6 +193,9 @@ private fun IsSerializablePropertyDefinition<*, *>.toProtoBufType(
                 val type = if (canBeAOneOf) definition.toProtoBufType(typeCaseName, generationContext, messageAdder)
                 else definition.toProto3FieldType(typeCaseName, generationContext, messageAdder)
                 multiTypes += "$type ${typeCaseName.replaceFirstChar { it.lowercase() }} = $typeCaseIndex;"
+                if (definition.isProto3Collection()) {
+                    multiTypes += proto3EmptyCollectionField(65536u + typeCaseIndex, occupiedNames)
+                }
             }
 
             val properties = multiTypes.joinToString(separator = "\n    ").prependIndent().prependIndent().prependIndent()
@@ -228,13 +251,25 @@ private fun createEmbeddedMapModel(
     messageAdder: (String) -> Unit
 ): String {
     val keyType = keyDefinition.toProto3FieldType(name, generationContext, messageAdder)
-    val valueType = valueDefinition.toProto3FieldType(name, generationContext, messageAdder)
-    val entryObjectName = "${name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }}Entry"
-    messageAdder("""
-    message $entryObjectName {
-      $keyType key = 1;
-      $valueType value = 2;
-    }
-    """.trimIndent())
+    val valueType = valueDefinition.toProto3FieldType(valueDefinition.proto3MapValueName(name), generationContext, messageAdder)
+    val entryObjectName = generationContext.proto3MapEntryName(name)
+    messageAdder(buildString {
+        appendLine("message $entryObjectName {")
+        appendLine("  $keyType key = 1;")
+        appendLine("  $valueType value = 2;")
+        if (valueDefinition.isProto3Collection()) {
+            appendLine("  ${proto3EmptyCollectionField(proto3EmptyCollectionOffset + 2u, mutableSetOf())}")
+        }
+        append('}')
+    })
     return "repeated $entryObjectName"
+}
+
+internal fun IsSerializablePropertyDefinition<*, *>.isProto3Collection(): Boolean =
+    this is IsCollectionDefinition<*, *, *, *> || this is IsMapDefinition<*, *, *>
+
+private fun proto3EmptyCollectionField(index: UInt, occupiedNames: MutableSet<String>): String {
+    var name = "maryk_empty_$index"
+    while (!occupiedNames.add(name)) name += '_'
+    return "optional bytes $name = $index;"
 }

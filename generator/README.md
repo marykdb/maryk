@@ -57,6 +57,12 @@ Generated scalar fields outside standard maps and oneofs use explicit presence.
 Regenerate schemas when round-tripping explicitly set defaults such as zero,
 false, or an empty string through a Proto3 client.
 
+Generated collection fields have a companion optional bytes field named
+`maryk_empty_<tag>`. To send an explicitly empty collection, set that
+field to empty bytes and leave the collection field unset. Leave both
+unset to send an absent collection. The companion field preserves empty
+collection values through a generated client's binary round trip.
+
 The library APIs remain useful when the caller owns file discovery or output.
 The Gradle integration uses the same parser and Kotlin generator.
 

@@ -72,13 +72,14 @@ Scalar reference-pair encodings retain their existing tags and bytes.
 Transparent contextual wrappers around lists, sets and maps use the same envelope;
 wrapping an already complete value codec does not add another envelope.
 
-Ordinary model values need separate presence for empty nonpacked collections and
-maps: no ordinary entries would otherwise be indistinguishable from an absent
-property. The model serializer emits a zero-length, length-delimited field at
-`32768 + propertyIndex` for these empty values. Property transport indexes are
-limited to 1..32767, so the marker cannot collide with a supported property tag.
-Packed numeric collections retain their existing empty encoding. Contextual schema
-defaults use the same property marker after resolving their collection definition.
+Ordinary model values use a zero-length, length-delimited presence field at
+`32768 + propertyIndex` for explicitly empty lists, sets, and maps. Generated
+clients usually discard an empty packed occurrence when they re-encode, so the
+presence field also covers packed numeric collections. Existing empty packed
+occurrences remain readable. Property transport indexes are limited to
+1..32767, which keeps the presence fields separate. Released transaction
+fingerprints and persisted migration schema identities retain their prior
+encodings.
 An empty map-entry collection value uses tag `32768 + 2` inside that entry. An empty
 collection or map multi-type case uses tag `65536 + caseIndex` inside its envelope;
 this range cannot collide with supported enum case IDs through 65535. These nested
@@ -88,12 +89,11 @@ storage value formats are unchanged; no datastore value migration is required.
 Maryk-aware readers restore these markers to empty collections and reject malformed
 marker lengths or conflicting values in either order within one encoded message.
 An empty embedded fragment contributes no collection elements when merged with
-another fragment. Older Maryk readers and generated
-Proto3 clients skip the presence marker as an unknown field and still observe an
-absent property. Upgrade both transport endpoints when empty versus absent matters. Older readers
-cannot restore contextual empty defaults and reject the previously unsupported
-empty map-entry or multi-type collection values after skipping or failing to
-resolve their nested markers.
+another fragment. Regenerated Proto3 schemas expose the presence fields as
+optional bytes. Set the field to empty bytes to represent an explicitly empty
+collection. Readers that predate the presence fields can observe those values
+as absent, and can reject a map entry or multi-type value that uses only the
+presence field.
 Older scalar-only reference-pair codecs cannot read the new whole-collection
 envelopes; upgrade both endpoints before using these formerly unsupported requests.
 

@@ -9,4 +9,5 @@ class GenerationContext(
     internal val enums: MutableList<IsIndexedEnumDefinition<*>> = mutableListOf()
 ) {
     internal var qualifiedProtoMessageNames = false
+    internal var containingProtoMessageName: String? = null
 }

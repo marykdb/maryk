@@ -23,7 +23,7 @@ import maryk.generator.kotlin.GenerationContext
 internal fun IsStorableDataModel<*>.validateProto3GeneratedNames(
     modelName: String,
     generationContext: GenerationContext,
-) {
+): MutableSet<String> {
     val properties = toList()
     val meta = Meta
     if (meta is IsValuesDataModelDefinition) {
@@ -52,10 +52,17 @@ internal fun IsStorableDataModel<*>.validateProto3GeneratedNames(
         }
     }
 
+    val occupiedIndices = properties.mapTo(mutableSetOf()) { it.index }
+    if (meta is IsValuesDataModelDefinition) occupiedIndices.addAll(meta.reservedIndices.orEmpty())
     val nestedSymbols = mutableMapOf<String, Proto3NestedSymbol>()
     for (property in properties) {
         property.name.requireProto3Identifier()
         property.index.requireProto3FieldNumber()
+        if (property.definition.isProto3Collection()) {
+            require(property.index < proto3EmptyCollectionOffset && property.index + proto3EmptyCollectionOffset !in occupiedIndices) {
+                "Proto3 field ${property.name} collides with an empty collection presence field in model $modelName"
+            }
+        }
         val symbols = mutableListOf<Proto3NestedSymbol>()
         property.definition.collectNestedProto3Symbols(property.name, generationContext, symbols)
         for (symbol in symbols) {
@@ -78,6 +85,10 @@ internal fun IsStorableDataModel<*>.validateProto3GeneratedNames(
                     "property ${symbol.propertyName} in model $modelName",
             )
         }
+    }
+    return nestedSymbols.keys.toMutableSet().also { names ->
+        properties.mapTo(names) { it.name }
+        if (meta is IsValuesDataModelDefinition) names.addAll(meta.reservedNames.orEmpty())
     }
 }
 
@@ -146,9 +157,9 @@ private fun IsSerializablePropertyDefinition<*, *>.collectNestedProto3Symbols(
         }
         is IsMapDefinition<*, *, *> -> {
             keyDefinition.collectNestedProto3Symbols(propertyName, generationContext, output)
-            valueDefinition.collectNestedProto3Symbols(propertyName, generationContext, output)
+            valueDefinition.collectNestedProto3Symbols(valueDefinition.proto3MapValueName(propertyName), generationContext, output)
             if (requiresEmbeddedProto3MapEntry()) {
-                val helperName = "${propertyName.proto3Titlecase()}Entry".requireProto3Identifier()
+                val helperName = generationContext.proto3MapEntryName(propertyName)
                 output += Proto3NestedSymbol(helperName, propertyName, "map entry", this)
             }
         }
@@ -169,6 +180,15 @@ internal fun IsMapDefinition<*, *, *>.requiresEmbeddedProto3MapEntry(): Boolean 
         else -> false
     } || valueDefinition is IsMapDefinition<*, *, *> ||
         valueDefinition is IsCollectionDefinition<*, *, *, *>
+
+internal fun IsSerializablePropertyDefinition<*, *>.proto3MapValueName(name: String): String =
+    if (this is IsMapDefinition<*, *, *>) "${name}Value" else name
+
+internal fun GenerationContext.proto3MapEntryName(name: String): String {
+    val entry = "${name.proto3Titlecase()}Entry"
+    // An identically named nested type shadows the enclosing model in embedded fields.
+    return (if (entry == containingProtoMessageName) "${entry}_" else entry).requireProto3Identifier()
+}
 
 private fun String.proto3Titlecase(): String =
     replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }

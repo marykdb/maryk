@@ -25,7 +25,11 @@ kotlin {
     mingwX64()
 
     sourceSets {
-        val commonMain = getByName("commonMain")
+        val commonMain = getByName("commonMain") {
+            dependencies {
+                implementation(libs.kotlinx.coroutines.core)
+            }
+        }
         getByName("commonTest") {
             dependencies {
                 implementation(kotlin("test"))

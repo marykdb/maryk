@@ -1,5 +1,7 @@
 package maryk.file
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.random.Random
 
 /** One file in a managed export revision. [relativePath] is relative to that revision. */
@@ -81,6 +83,7 @@ suspend fun publishManagedRevisionStreaming(
     beforePublish: () -> Unit,
     write: suspend ManagedExportStaging.() -> Unit,
 ): ManagedExportRevision {
+    val context = currentCoroutineContext()
     require(revisionId.isSafeRevisionId()) { "Invalid export revision id: $revisionId" }
     val root = outputDirectory.managedExportRoot()
     val revisionDirectory = "$root/revisions/$revisionId"
@@ -88,8 +91,12 @@ suspend fun publishManagedRevisionStreaming(
     val staging = ManagedExportStaging("$root/revisions/.staging-${Random.nextLong().toString(16)}")
     try {
         staging.write()
+        context.ensureActive()
         return publishStagedRevision(root, revisionDirectory, revisionId, staging) { pointerRoot, id ->
-            File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n", beforeReplace = beforePublish)
+            File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n", beforeReplace = {
+                beforePublish()
+                context.ensureActive()
+            })
         }
     } catch (exception: Throwable) {
         staging.cleanup()

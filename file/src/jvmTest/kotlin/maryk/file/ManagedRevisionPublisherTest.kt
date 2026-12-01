@@ -1,6 +1,10 @@
 package maryk.file
 
 import java.nio.file.Files
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
@@ -284,6 +288,27 @@ class ManagedRevisionPublisherTest {
             assertEquals(previousManifest, Files.readString(revisions.resolve("$selected/manifest.sha256")))
             assertEquals(listOf(revisions.resolve(selected)), Files.list(revisions).use { it.toList() })
             assertEquals(setOf(current, revisions), Files.list(root).use { it.toList().toSet() })
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun defaultStreamingPublicationChecksTheJobAfterWriting() = runBlocking {
+        val output = Files.createTempDirectory("managed-export-canceled-job-")
+        try {
+            publishManagedRevision(output.toString(), revisionId = "previous") {
+                writeText("data.json", "[]")
+            }
+            launch {
+                publishManagedRevisionStreaming(output.toString(), revisionId = "canceled") {
+                    writeText("data.json", "[1]")
+                    currentCoroutineContext().cancel()
+                }
+            }.join()
+            val root = output.resolve(".maryk-export")
+            assertEquals("previous\n", Files.readString(root.resolve("current")))
+            assertTrue(Files.notExists(root.resolve("revisions/canceled")))
         } finally {
             output.toFile().deleteRecursively()
         }

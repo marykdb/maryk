@@ -31,6 +31,20 @@ tasks.register<JavaExec>("verifyOrderedReplayOracle") {
 }
 
 kotlin {
+    applyDefaultHierarchyTemplate {
+        common {
+            group("providerRandom") {
+                withJvm()
+                withCompilations { it.defaultSourceSet.name == "androidMain" }
+                withJs()
+                withWasmJs()
+                withApple()
+                withLinux()
+                withMingw()
+            }
+        }
+    }
+
     sourceSets {
         commonMain {
             dependencies {

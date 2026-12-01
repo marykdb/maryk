@@ -134,11 +134,8 @@ class AesGcmHmacSha256EncryptionProvider(
         return fullMac.copyOf(tokenSizeBytes)
     }
 
-    private suspend fun generateNonce(): ByteArray {
-        // Generate cryptographically secure bytes through provider key generation.
-        // The raw key bytes are random; first 12 bytes are used as AES-GCM nonce.
-        val random = nonceKeyGenerator.generateKey().encodeToByteArray(AES.Key.Format.RAW)
-        return random.copyOf(GCM_NONCE_SIZE_BYTES)
+    private suspend fun generateNonce(): ByteArray = secureRandomBytes(GCM_NONCE_SIZE_BYTES) {
+        nonceKeyGenerator.generateKey().encodeToByteArray(AES.Key.Format.RAW).copyOf(GCM_NONCE_SIZE_BYTES)
     }
 
     class KeyMaterial(
@@ -183,6 +180,7 @@ class AesGcmHmacSha256EncryptionProvider(
         private const val V1_PAYLOAD_HEADER: Byte = 1
         private const val GCM_NONCE_SIZE_BYTES = 12
         private const val GCM_TAG_SIZE_BYTES = 16
+        private const val SHA256_BLOCK_SIZE_BYTES = 64
         private val AES_KEY_SIZE_BYTES = setOf(16, 24, 32)
 
         suspend fun generateKeyMaterial(
@@ -193,12 +191,13 @@ class AesGcmHmacSha256EncryptionProvider(
             val aes = provider.get(AES.GCM)
             val hmac = provider.get(HMAC)
 
-            val encryptionKey = aes.keyGenerator(encryptionKeySize)
-                .generateKey()
-                .encodeToByteArray(AES.Key.Format.RAW)
-            val tokenKey = hmac.keyGenerator(SHA256)
-                .generateKey()
-                .encodeToByteArray(HMAC.Key.Format.RAW)
+            val encryptionKeyGenerator = aes.keyGenerator(encryptionKeySize)
+            val encryptionKey = secureRandomBytes(encryptionKeySize.inBytes) {
+                encryptionKeyGenerator.generateKey().encodeToByteArray(AES.Key.Format.RAW)
+            }
+            val tokenKey = secureRandomBytes(SHA256_BLOCK_SIZE_BYTES) {
+                hmac.keyGenerator(SHA256).generateKey().encodeToByteArray(HMAC.Key.Format.RAW)
+            }
 
             val requestedTokenKeyBytes = tokenKeySize.inBytes
             require(requestedTokenKeyBytes <= tokenKey.size) {
@@ -217,6 +216,8 @@ class AesGcmHmacSha256EncryptionProvider(
         }
     }
 }
+
+internal expect suspend fun secureRandomBytes(size: Int, providerBytes: suspend () -> ByteArray): ByteArray
 
 private val CONTEXT_AAD_DOMAIN = "maryk.field-aad.v1".encodeToByteArray()
 

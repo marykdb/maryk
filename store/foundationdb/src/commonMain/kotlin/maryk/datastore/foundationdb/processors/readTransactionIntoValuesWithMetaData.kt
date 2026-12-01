@@ -1,6 +1,5 @@
 package maryk.datastore.foundationdb.processors
 
-import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -60,6 +59,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     preparedRead: PreparedRecordRead? = null,
     readBudget: FoundationDBReadBudget? = null,
     stagedVersion: ULong? = null,
+    preparedHistoricalDeletion: HistoricalSoftDeleteState? = null,
 ): ValuesWithMetaData<DM>? {
     if (toVersion != null && creationVersion > toVersion) return null
     var maxVersion = creationVersion
@@ -157,6 +157,11 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         if (tableDirs !is HistoricTableDirectories) {
             throw RequestException("No historic table present so cannot use `toVersion` on get")
         }
+        // A legacy transition can be present in current storage only.
+        val deletion = preparedHistoricalDeletion
+            ?: tr.readHistoricalSoftDeleteState(tableDirs, key.bytes, creationVersion, toVersion)
+        isDeleted = deletion.isDeleted
+        maxVersion = maxOf(creationVersion, deletion.version)
 
         val prefixWithKeyRange = packKey(tableDirs.historicTablePrefix, key.bytes)
 
@@ -193,11 +198,6 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
         }
     }
 
-    // Reconcile legacy current-only transitions after reading older historic values.
-    if (toVersion != null) {
-        isDeleted = isSoftDeleted(tr, tableDirs, toVersion, key.bytes, decryptValue = decryptValue)
-    }
-
     // The existence marker, rather than the presence of property values, identifies the row.
 
     return ValuesWithMetaData(
@@ -221,19 +221,14 @@ private fun <DM : IsRootDataModel> DM.readHistoricStorageValues(
     currentKey: () -> ByteArray,
     currentValue: () -> ByteArray,
 ): Values<DM> = readStorageToValues(getQualifier, select) { storageType, reference ->
+    if (storageType == ObjectDelete) return@readStorageToValues null
     val storedKey = currentKey()
     val qualifierEnd = storedKey.size - VERSION_BYTE_SIZE - 1
     val qualifier = decodeZeroFreeUsing01OrNull(storedKey, prefixSize, qualifierEnd - prefixSize)
         ?: return@readStorageToValues false
-    if (storageType == ObjectDelete && qualifier.singleOrNull() == REPLAY_WATERMARK_INDICATOR) {
-        return@readStorageToValues null
-    }
     cachedRead(reference, currentVersion()) {
         val raw = currentValue()
         val value = decryptValue?.invoke(modelId, raw, 0, raw.size, key.bytes, qualifier) ?: raw
-        if (storageType == ObjectDelete) {
-            return@cachedRead if (value.isNotEmpty()) decodeStoredSoftDeleteFlag(value[0]) else true
-        }
         if (value.isHistoricDeleteMarker()) return@cachedRead null
         when (storageType) {
             Value -> {

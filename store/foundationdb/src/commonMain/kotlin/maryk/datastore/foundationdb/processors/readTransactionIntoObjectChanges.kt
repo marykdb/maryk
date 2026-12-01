@@ -1,6 +1,5 @@
 package maryk.datastore.foundationdb.processors
 
-import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -265,19 +264,18 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                             if (select == null) watermarks += currentVersion
                             return@readStorageToChanges
                         }
-                        val value = cachedRead(reference, currentVersion) {
+                        val value = if (storageType == ObjectDelete) {
+                            if (qualifier.singleOrNull() == SOFT_DELETE_INDICATOR) {
+                                (historyReader?.value() ?: iterator.current.value).requireHistoricSoftDeleteFlag()
+                            } else null
+                        } else cachedRead(reference, currentVersion) {
                             fun readPayload(): ByteArray {
                                 val stored = historyReader?.value() ?: iterator.current.value
                                 return decryptValue?.invoke(tableDirs.modelId, stored, 0, stored.size, key.bytes, qualifier)
                                     ?: stored
                             }
                             when (storageType) {
-                                ObjectDelete -> {
-                                    if (qualifier.singleOrNull() == SOFT_DELETE_INDICATOR) {
-                                        val v = readPayload()
-                                        if (v.isNotEmpty()) decodeStoredSoftDeleteFlag(v[0]) else true
-                                    } else null
-                                }
+                                ObjectDelete -> null
                                 Value -> {
                                     val v = readPayload()
                                     if (v.isHistoricDeleteMarker()) {

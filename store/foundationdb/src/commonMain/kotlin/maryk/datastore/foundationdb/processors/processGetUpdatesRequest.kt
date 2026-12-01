@@ -18,7 +18,6 @@ import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
 import maryk.datastore.foundationdb.HistoricTableDirectories
-import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
@@ -26,7 +25,6 @@ import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.findHardDeleteRevisions
 import maryk.datastore.shared.updates.buildPointUpdates
 import maryk.datastore.shared.checkToVersion
-import maryk.foundationdb.Transaction
 
 internal typealias GetUpdatesStoreAction<DM> = StoreAction<DM, GetUpdatesRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyGetUpdatesStoreAction = GetUpdatesStoreAction<IsRootDataModel>
@@ -96,7 +94,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
                                 cachedRead = cacheReader,
                                 decryptValue = valueDecryptor,
                                 readBudget = readContext.readBudget,
-                            )?.withSoftDeleteState(tr, tableDirs, key.bytes, readVersion)
+                            )
                         }
 
                         val snapshot = getSingleValues.invoke(getRequest.toVersion)
@@ -212,17 +210,3 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processGetUpdatesReque
 
 private fun GetUpdatesRequest<*>.needsSoftDeleteFallback() =
     toVersion != null || maxVersions > 1u || !filterSoftDeleted
-
-private fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.withSoftDeleteState(
-    tr: Transaction,
-    tableDirs: IsTableDirectories,
-    key: ByteArray,
-    toVersion: ULong?
-): ValuesWithMetaData<DM> {
-    if (toVersion == null) {
-        return this
-    }
-
-    val deleted = isSoftDeleted(tr, tableDirs, toVersion, key)
-    return if (isDeleted == deleted) this else copy(isDeleted = deleted)
-}

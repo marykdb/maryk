@@ -115,7 +115,7 @@ class SoftDeleteValueTest {
     }
 
     @Test
-    fun softDeleteFallbackIgnoresValueWithoutDeleteFlag() {
+    fun softDeleteFallbackRejectsMissingDeleteFlagInsideTheRequestedWindow() {
         runBoundedIntegrationTest {
             val store = FoundationDBDataStore.open(
                 directoryPath = listOf("maryk", "test", "soft-delete-fallback-missing-flag", Uuid.random().toString()),
@@ -139,18 +139,18 @@ class SoftDeleteValueTest {
                 }
 
                 val objectChange = DataObjectVersionedChange(key, changes = emptyList())
-                assertEquals(
-                    objectChange,
-                    store.runTransaction { tr ->
-                        addSoftDeleteChangeIfMissing(
-                            tr = tr,
-                            tableDirs = tableDirs,
-                            key = key,
-                            fromVersion = version,
-                            objectChange = objectChange,
-                        )
-                    }
-                )
+                suspend fun read(from: ULong, to: ULong?) = store.runTransaction { tr ->
+                    addSoftDeleteChangeIfMissing(
+                        tr = tr,
+                        tableDirs = tableDirs,
+                        key = key,
+                        fromVersion = from,
+                        objectChange = objectChange,
+                        toVersion = to,
+                    )
+                }
+                assertEquals(objectChange, read(0uL, version - 1uL))
+                assertFailsWith<StorageException> { read(version, null) }
             } finally {
                 store.close()
             }

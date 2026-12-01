@@ -457,7 +457,7 @@ internal fun countUnexpectedHistoricalIndexEntries(
             val deleted = tc.run { transaction ->
                 val creation = transaction.get(packKey(directories.keysPrefix, owner)).awaitResult()?.readHLCTimestampIfExact()
                 if (creation == null || creation > version) null
-                else isSoftDeleted(transaction, directories, version, owner, decryptValue = decryptValue)
+                else isSoftDeleted(transaction, directories, version, owner)
             }
             val active = row.value.isEmpty()
             if (deleted == null) {

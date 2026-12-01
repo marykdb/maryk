@@ -12,6 +12,7 @@ import maryk.core.query.responses.FetchByKey
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
+import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.cachedValueReader
@@ -93,11 +94,14 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processGetRequ
                                     record.creation?.await()?.readHLCTimestampIfExact()
                                 } else tr.readCreationVersion(tableDirs, keyBytes, getRequest.toVersion)
                                 val value = if (creationVersion == null) null else {
-                                    val preparedSoftDeleted = if (getRequest.toVersion == null && getRequest.filterSoftDeleted) {
-                                        record.currentSoftDeleted()
-                                    } else null
+                                    val toVersion = getRequest.toVersion
+                                    val historicalDeletion = if (getRequest.filterSoftDeleted && toVersion != null &&
+                                        tableDirs is HistoricTableDirectories && creationVersion <= toVersion
+                                    ) tr.readHistoricalSoftDeleteState(tableDirs, keyBytes, creationVersion, toVersion) else null
+                                    val preparedSoftDeleted = historicalDeletion?.isDeleted
+                                        ?: if (toVersion == null && getRequest.filterSoftDeleted) record.currentSoftDeleted() else null
                                     if (getRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, key.size, creationVersion,
-                                            getRequest.toVersion, valueDecryptor, preparedSoftDeleted = preparedSoftDeleted)) {
+                                            toVersion, valueDecryptor, preparedSoftDeleted = preparedSoftDeleted)) {
                                         null
                                     } else {
                                         record.read?.awaitRowsSuspending()
@@ -107,11 +111,12 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processGetRequ
                                             tableDirs = tableDirs,
                                             key = key,
                                             select = getRequest.select,
-                                            toVersion = getRequest.toVersion,
+                                            toVersion = toVersion,
                                             cachedRead = cache.cachedValueReader(dbIndex, key),
                                             decryptValue = valueDecryptor,
                                             preparedRead = record.read,
                                             readBudget = readContext.readBudget,
+                                            preparedHistoricalDeletion = historicalDeletion,
                                         )
                                     }
                                 }

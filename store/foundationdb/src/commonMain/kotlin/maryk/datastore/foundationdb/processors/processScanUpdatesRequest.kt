@@ -140,7 +140,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
             cachedRead = cacheReader,
             decryptValue = valueDecryptor,
             readBudget = readContext.readBudget,
-        )?.withSoftDeleteState(tr, tableDirs, key.bytes, readVersion)
+        )
     }
 
     fun selectSortingKey(getter: IsValuesGetter, index: IsIndexable, keyBytes: ByteArray): ByteArray? {
@@ -585,11 +585,6 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                             cachedRead = cacheReader,
                             decryptValue = valueDecryptor,
                             readBudget = readContext.readBudget,
-                        )?.withSoftDeleteState(
-                            tr,
-                            tableDirs,
-                            key.bytes,
-                            readChangeVersion
                         ))?.let { valuesWithMeta ->
                             AdditionUpdate(
                                 key = objectChange.key,
@@ -687,7 +682,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                     cachedRead = cacheReader,
                     decryptValue = valueDecryptor,
                     readBudget = readContext.readBudget,
-                )?.withSoftDeleteState(tr, tableDirs, key.bytes, scanRequest.toVersion) ?: continue
+                ) ?: continue
                 snapshots.add(row)
             }
             if (snapshots.size != matchingKeys.size) throw StorageException("Ordered scan lost a selected primary row")
@@ -737,20 +732,6 @@ private fun <DM : IsRootDataModel> DM.singleCreationValues(
 
 private fun ScanUpdatesRequest<*>.needsSoftDeleteFallback() =
     toVersion != null || maxVersions > 1u || !filterSoftDeleted
-
-private fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.withSoftDeleteState(
-    tr: Transaction,
-    tableDirs: IsTableDirectories,
-    key: ByteArray,
-    toVersion: ULong?
-): ValuesWithMetaData<DM> {
-    if (toVersion == null) {
-        return this
-    }
-
-    val deleted = isSoftDeleted(tr, tableDirs, toVersion, key)
-    return if (isDeleted == deleted) this else copy(isDeleted = deleted)
-}
 
 /** Simple getter to compute index values for current key within a single transaction */
 private class StoreValuesGetter(

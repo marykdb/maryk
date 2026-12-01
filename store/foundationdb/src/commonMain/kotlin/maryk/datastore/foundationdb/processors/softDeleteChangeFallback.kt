@@ -1,6 +1,5 @@
 package maryk.datastore.foundationdb.processors
 
-import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Bytes
@@ -13,7 +12,6 @@ import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeSuffixUsing01
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
-import maryk.datastore.foundationdb.processors.helpers.readVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
@@ -78,11 +76,7 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
         val requestedVersion = (toVersion ?: ULong.MAX_VALUE).toReversedVersionBytes()
         if (toVersion == fromVersion) {
             val value = get(packKey(prefix, byteArrayOf(0), requestedVersion)).awaitResult()
-            if (value != null) {
-                if (value.size != 1) throw StorageException("Invalid historic soft-delete marker size: ${value.size}")
-                // A current legacy marker cannot add a second state at this exact version.
-                return listOf(fromVersion to decodeStoredSoftDeleteFlag(value[0]))
-            }
+            if (value != null) states += fromVersion to value.requireHistoricSoftDeleteFlag()
         } else {
             val iterator = getRange(Range(
                 packKey(prefix, byteArrayOf(0), requestedVersion),
@@ -93,11 +87,9 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
                     val entry = iterator.nextBlocking()
                     val versionOffset = prefix.size + 1
                     if (entry.key.size != versionOffset + VERSION_BYTE_SIZE || entry.key[prefix.size] != 0.toByte()) continue
-                    // A zero payload represents an undelete, not a historic deletion marker.
-                    if (entry.value.size != 1) throw StorageException("Invalid historic soft-delete marker size: ${entry.value.size}")
                     val version = entry.key.readReversedVersionBytes(versionOffset)
                     if (version < fromVersion) break
-                    states += version to decodeStoredSoftDeleteFlag(entry.value.last())
+                    states += version to entry.value.requireHistoricSoftDeleteFlag()
                     if (states.size.toUInt() >= maxVersions) break
                 }
             } finally {
@@ -108,11 +100,14 @@ private fun <DM : IsRootDataModel> Transaction.readSoftDeleteStates(
     // Older stores may have a current marker without the matching historic row.
     // Its own timestamp must fit the requested snapshot; never project a later
     // delete or undelete into an earlier snapshot.
-    val current = if (currentStateCache == null) readCurrentSoftDeleteState(tableDirs, key) else currentStateCache.currentDeletionState(this, key)
+    val current = if (currentStateCache == null) readCurrentSoftDeleteMarker(tableDirs, key) else currentStateCache.currentDeletionMarker(this, key)
     if (current != null) {
-        val version = current.first
-        if (version >= fromVersion && (toVersion == null || version <= toVersion) && states.none { it.first == version }) {
-            states += current
+        val version = current.currentSoftDeleteVersion()
+        if (version >= fromVersion && (toVersion == null || version <= toVersion)) {
+            val isDeleted = current.requireCurrentSoftDeleteFlag()
+            val archived = states.firstOrNull { it.first == version }
+            if (archived == null) states += version to isDeleted
+            else if (archived.second != isDeleted) throw StorageException("Conflicting soft-delete states at revision $version")
         }
     }
     return states
@@ -125,7 +120,7 @@ internal fun <DM : IsRootDataModel> Transaction.softDeletionRevision(
 
 /** A pinned history query retains at most eight keys for each kind of record metadata. */
 internal class HistoryReadMetadataCache(private val tableDirs: HistoricTableDirectories) {
-    private val states = mutableMapOf<Bytes, Pair<ULong, Boolean>?>()
+    private val markers = mutableMapOf<Bytes, ByteArray?>()
     private val creations = mutableMapOf<Bytes, ULong?>()
 
     /** The creation marker is snapshot metadata; each event still checks its own visibility. */
@@ -137,21 +132,17 @@ internal class HistoryReadMetadataCache(private val tableDirs: HistoricTableDire
         return creations[key]?.takeIf { it <= eventVersion }
     }
 
-    fun currentDeletionState(transaction: Transaction, key: Key<*>): Pair<ULong, Boolean>? {
-        if (!states.containsKey(key)) {
-            if (states.size == 8) states.clear()
-            states[key] = transaction.readCurrentSoftDeleteState(tableDirs, key)
+    fun currentDeletionMarker(transaction: Transaction, key: Key<*>): ByteArray? {
+        if (!markers.containsKey(key)) {
+            if (markers.size == 8) markers.clear()
+            markers[key] = transaction.readCurrentSoftDeleteMarker(tableDirs, key)
         }
-        return states[key]
+        return markers[key]
     }
 }
 
-private fun Transaction.readCurrentSoftDeleteState(tableDirs: IsTableDirectories, key: Key<*>): Pair<ULong, Boolean>? {
-    val current = get(packKey(tableDirs.tablePrefix, key.bytes + SOFT_DELETE_INDICATOR)).awaitResult()
-    return if (current != null && current.size == VERSION_BYTE_SIZE + 1) {
-        current.readVersionBytes() to decodeStoredSoftDeleteFlag(current.last())
-    } else null
-}
+private fun Transaction.readCurrentSoftDeleteMarker(tableDirs: IsTableDirectories, key: Key<*>): ByteArray? =
+    get(packKey(tableDirs.tablePrefix, key.bytes + SOFT_DELETE_INDICATOR)).awaitResult()
 
 private fun addChangeVersion(
     changes: List<VersionedChanges>,

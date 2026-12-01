@@ -34,8 +34,8 @@ internal fun <DM : IsRootDataModel> IsFetchRequest<DM, *>.shouldBeFiltered(
     preparedSoftDeleted: Boolean? = null,
 ) = when {
     toVersion != null && createdVersion != null && createdVersion > toVersion -> true
-    this.filterSoftDeleted && (preparedSoftDeleted ?: isSoftDeleted(transaction, tableDirs, toVersion, key, keyOffset, keyLength, decryptValue,
-        preparedValues?.get(byteArrayOf(SOFT_DELETE_INDICATOR)))) -> true
+    this.filterSoftDeleted && (preparedSoftDeleted ?: isSoftDeleted(transaction, tableDirs, toVersion, key, keyOffset, keyLength,
+        preparedValues?.get(byteArrayOf(SOFT_DELETE_INDICATOR)), creationVersion = createdVersion)) -> true
     else -> where != null && !matchesFilterWithPresence(
         where,
         valueMatcher = { propertyReference, valueMatcher ->

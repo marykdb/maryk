@@ -11,6 +11,9 @@ import maryk.core.properties.types.Key
 
 private val StateArchiveMagic = "MARYK-STATE-2\n".encodeToByteArray()
 private const val MaximumArchiveFrameBytes = 2 * MAX_ATOMIC_BYTES
+private const val ArchiveChecksumBytes = 32
+private const val ArchiveHeaderBytes = 8
+private const val ArchivePayloadOffset = ArchiveChecksumBytes + ArchiveHeaderBytes
 private const val ManifestFrame = 1
 private const val RecordsFrame = 2
 private const val CompleteFrame = 3
@@ -45,18 +48,22 @@ class StateBackupArchiveWriter(
     private var started = false
     private var finished = false
     private var failed = false
-    private var checksum = ByteArray(32)
+    private var checksum = ByteArray(ArchiveChecksumBytes)
     private lateinit var order: StateBackupOrder
 
-    private suspend fun frame(type: Int, payload: ByteArray) {
-        if (payload.size > MaximumArchiveFrameBytes) throw RequestException("State archive frame exceeds byte limit")
-        val header = archiveInt(type) + archiveInt(payload.size)
-        val next = CryptographyProvider.Default.get(SHA256).hasher().hash(checksum + header + payload)
+    private suspend fun frame(type: Int, fields: List<ByteArray>, payloadSize: Int = archivePayloadSize(fields)) {
+        val header = archiveInt(type) + archiveInt(payloadSize)
+        val frame = checksumFrameBuffer(checksum, header, payloadSize)
+        var offset = ArchivePayloadOffset
+        for (field in fields) {
+            field.copyInto(frame, offset)
+            offset += field.size
+        }
+        val next = CryptographyProvider.Default.get(SHA256).hasher().hash(frame)
         try {
-            val frame = ByteArray(header.size + payload.size + next.size)
-            header.copyInto(frame)
-            payload.copyInto(frame, header.size)
-            next.copyInto(frame, header.size + payload.size)
+            // Replace the previous checksum prefix with the new checksum suffix in the same buffer.
+            frame.copyInto(frame, startIndex = ArchiveChecksumBytes)
+            next.copyInto(frame, ArchiveHeaderBytes + payloadSize)
             writeBytes(frame)
             checksum = next
         } catch (error: Throwable) {
@@ -80,10 +87,10 @@ class StateBackupArchiveWriter(
                 fields.addLengthPrefixed(name.encodeToByteArray())
                 fields += archiveInt(manifest.modelMajorVersions.getValue(name).toInt())
             }
-            val payload = joinArchiveFields(fields)
+            val payloadSize = archivePayloadSize(fields)
             writeBytes(StateArchiveMagic.copyOf())
             checksum = CryptographyProvider.Default.get(SHA256).hasher().hash(StateArchiveMagic)
-            frame(ManifestFrame, payload)
+            frame(ManifestFrame, fields, payloadSize)
         } catch (error: Throwable) { failed = true; throw error }
     }
 
@@ -124,7 +131,7 @@ class StateBackupArchiveWriter(
                     fields.addLengthPrefixed(maximum.bytes)
                 }
             }
-            frame(RecordsFrame, joinArchiveFields(fields))
+            frame(RecordsFrame, fields)
         } catch (error: Throwable) { failed = true; throw error }
     }
 
@@ -132,7 +139,7 @@ class StateBackupArchiveWriter(
         check(started && !finished && !failed) { "Archive writer is not active" }
         try {
             beforeComplete()
-            frame(CompleteFrame, byteArrayOf())
+            frame(CompleteFrame, emptyList())
             currentCoroutineContext().ensureActive()
             publish()
             finished = true
@@ -154,9 +161,9 @@ suspend fun openStateBackupArchive(
     val magic = input.exact(StateArchiveMagic.size)
     if (!magic.contentEquals(StateArchiveMagic)) throw RequestException("Invalid state archive signature")
     input.checksum = CryptographyProvider.Default.get(SHA256).hasher().hash(magic)
-    val (type, payload) = input.frame()
+    val (type, bytes) = input.frame()
     if (type != ManifestFrame) throw RequestException("State archive is missing its manifest")
-    val fields = ArchiveFields(payload)
+    val fields = ArchiveFields(bytes, ArchivePayloadOffset)
     val version = fields.int()
     if (version.toUInt() != DATA_STORE_STATE_BACKUP_FORMAT_VERSION) throw RequestException("Unsupported state archive format $version")
     val count = fields.int()
@@ -189,11 +196,11 @@ suspend fun openStateBackupArchive(
             while (true) {
                 val (frameType, bytes) = input.frame()
                 if (frameType == CompleteFrame) {
-                    if (bytes.isNotEmpty() || readBytes(1).isNotEmpty()) throw RequestException("State archive has trailing content")
+                    if (bytes.size != ArchivePayloadOffset || readBytes(1).isNotEmpty()) throw RequestException("State archive has trailing content")
                     return
                 }
                 if (frameType != RecordsFrame) throw RequestException("Unexpected state archive frame $frameType")
-                val recordFields = ArchiveFields(bytes)
+                val recordFields = ArchiveFields(bytes, ArchivePayloadOffset)
                 val name = recordFields.bytes().decodeToString(throwOnInvalidSequence = true)
                 order.startChunk(name)
                 val records = recordFields.int()
@@ -231,46 +238,54 @@ suspend fun openStateBackupArchive(
 }
 
 private class StateArchiveInput(private val read: suspend (Int) -> ByteArray) {
-    var checksum = ByteArray(32)
-    suspend fun exact(size: Int): ByteArray {
-        val result = ByteArray(size)
-        var position = 0
-        while (position < size) {
-            val bytes = read(size - position)
-            if (bytes.isEmpty() || bytes.size > size - position) throw RequestException("Truncated or invalid state archive stream")
+    var checksum = ByteArray(ArchiveChecksumBytes)
+
+    suspend fun exact(size: Int): ByteArray = ByteArray(size).also { fill(it, 0) }
+
+    private suspend fun fill(result: ByteArray, offset: Int) {
+        var position = offset
+        while (position < result.size) {
+            val remaining = result.size - position
+            val bytes = read(remaining)
+            if (bytes.isEmpty() || bytes.size > remaining) throw RequestException("Truncated or invalid state archive stream")
             bytes.copyInto(result, position)
             position += bytes.size
         }
-        return result
     }
+
     suspend fun frame(): Pair<Int, ByteArray> {
-        val header = exact(8)
+        val header = exact(ArchiveHeaderBytes)
         val fields = ArchiveFields(header)
         val type = fields.int()
         val length = fields.int()
         if (length !in 0..MaximumArchiveFrameBytes) throw RequestException("State archive frame length is out of bounds")
-        val payload = exact(length)
-        val expected = exact(32)
-        val actual = CryptographyProvider.Default.get(SHA256).hasher().hash(checksum + header + payload)
+        val frame = checksumFrameBuffer(checksum, header, length)
+        fill(frame, ArchivePayloadOffset)
+        val expected = exact(ArchiveChecksumBytes)
+        val actual = CryptographyProvider.Default.get(SHA256).hasher().hash(frame)
         if (!actual.contentEquals(expected)) throw RequestException("State archive checksum mismatch")
         checksum = actual
-        return type to payload
+        return type to frame
     }
 }
+
+private fun checksumFrameBuffer(checksum: ByteArray, header: ByteArray, payloadSize: Int): ByteArray =
+    ByteArray(ArchivePayloadOffset + payloadSize).also {
+        checksum.copyInto(it)
+        header.copyInto(it, ArchiveChecksumBytes)
+    }
 
 private fun archiveInt(value: Int): ByteArray = ByteArray(4) { (value ushr (24 - it * 8)).toByte() }
 private fun MutableList<ByteArray>.addLengthPrefixed(bytes: ByteArray) {
     add(archiveInt(bytes.size))
     add(bytes)
 }
-private fun joinArchiveFields(fields: List<ByteArray>): ByteArray {
+private fun archivePayloadSize(fields: List<ByteArray>): Int {
     val size = fields.sumOf { it.size.toLong() }
     if (size > MaximumArchiveFrameBytes) throw RequestException("State archive frame exceeds byte limit")
-    var offset = 0
-    return ByteArray(size.toInt()).also { result -> fields.forEach { it.copyInto(result, offset); offset += it.size } }
+    return size.toInt()
 }
-private class ArchiveFields(private val bytes: ByteArray) {
-    private var offset = 0
+private class ArchiveFields(private val bytes: ByteArray, private var offset: Int = 0) {
     fun int(): Int {
         if (bytes.size - offset < 4) throw RequestException("Truncated state archive field")
         var value = 0

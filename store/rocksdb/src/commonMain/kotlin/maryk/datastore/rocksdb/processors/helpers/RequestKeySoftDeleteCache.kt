@@ -24,9 +24,10 @@ internal class RequestKeySoftDeleteCache(
     fun get(
         key: ByteArray,
         keyOffset: Int = 0,
-        keyLength: Int = key.size
+        keyLength: Int = key.size,
+        creationVersion: ULong? = null,
     ): Boolean {
-        if (toVersion != null) return getHistoricalState(key, keyOffset, keyLength)?.isDeleted == true
+        if (toVersion != null) return getHistoricalState(key, keyOffset, keyLength, creationVersion)?.isDeleted == true
         val keyBytes = key.sliceKey(keyOffset, keyLength)
         val values = softDeletedByKey ?: mutableMapOf<Bytes, Boolean>().also { softDeletedByKey = it }
         return values.getOrPut(Bytes(keyBytes)) {
@@ -38,6 +39,7 @@ internal class RequestKeySoftDeleteCache(
         key: ByteArray,
         keyOffset: Int = 0,
         keyLength: Int = key.size,
+        creationVersion: ULong? = null,
     ): HistoricalSoftDeleteState? {
         val upper = requireNotNull(toVersion)
         val families = columnFamilies as HistoricTableColumnFamilies
@@ -45,14 +47,16 @@ internal class RequestKeySoftDeleteCache(
         val states = historicalStateByKey ?: mutableMapOf<Bytes, HistoricalSoftDeleteState?>().also { historicalStateByKey = it }
         val cacheKey = Bytes(keyBytes)
         if (cacheKey in states) return states[cacheKey]
-        return dbAccessor.historicalSoftDeleteState(families, readOptions, upper, keyBytes + SOFT_DELETE_INDICATOR, historicalReader)
-            .also { states[cacheKey] = it }
+        val lower = creationVersion ?: getCreationVersion(keyBytes) ?: return null
+        return dbAccessor.historicalSoftDeleteState(
+            families, readOptions, upper, keyBytes + SOFT_DELETE_INDICATOR, historicalReader, lower,
+        ).also { states[cacheKey] = it }
     }
 
-    fun getHistoricalState(key: ByteArray, version: ULong): HistoricalSoftDeleteState? =
-        if (version == toVersion) getHistoricalState(key)
+    fun getHistoricalState(key: ByteArray, version: ULong, creationVersion: ULong): HistoricalSoftDeleteState? =
+        if (version == toVersion) getHistoricalState(key, creationVersion = creationVersion)
         else dbAccessor.historicalSoftDeleteState(
-            columnFamilies as HistoricTableColumnFamilies, readOptions, version, key + SOFT_DELETE_INDICATOR, null,
+            columnFamilies as HistoricTableColumnFamilies, readOptions, version, key + SOFT_DELETE_INDICATOR, null, creationVersion,
         )
 
     fun getCreationVersion(

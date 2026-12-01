@@ -62,7 +62,7 @@ class SoftDeleteChangeFallbackTest {
     }
 
     @Test
-    fun ignoresSoftDeleteValueWithoutDeleteFlag() = runTest {
+    fun rejectsMissingDeleteFlagInsideTheRequestedWindow() = runTest {
         val folder = createTestDBFolder("soft-delete-missing-flag")
         val store = RocksDBDataStore.open(
             relativePath = folder,
@@ -86,19 +86,18 @@ class SoftDeleteChangeFallbackTest {
 
             DBAccessor(store).use { dbAccessor ->
                 val objectChange = DataObjectVersionedChange(key, changes = emptyList())
-                assertEquals(
-                    objectChange,
-                    addSoftDeleteChangeIfMissing(
-                        dbAccessor = dbAccessor,
-                        columnFamilies = columnFamilies,
-                        readOptions = store.defaultReadOptions,
-                        key = key,
-                        fromVersion = version,
-                        toVersion = null,
-                        maxVersions = 1u,
-                        objectChange = objectChange,
-                    )
+                fun read(from: ULong, to: ULong?) = addSoftDeleteChangeIfMissing(
+                    dbAccessor = dbAccessor,
+                    columnFamilies = columnFamilies,
+                    readOptions = store.defaultReadOptions,
+                    key = key,
+                    fromVersion = from,
+                    toVersion = to,
+                    maxVersions = 1u,
+                    objectChange = objectChange,
                 )
+                assertEquals(objectChange, read(0uL, version - 1uL))
+                assertFailsWith<StorageException> { read(version, null) }
             }
         } finally {
             store.close()

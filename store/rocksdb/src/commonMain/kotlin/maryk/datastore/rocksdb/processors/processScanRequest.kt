@@ -99,7 +99,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         if (scanRequest.toVersion == null) {
                             values
                         } else {
-                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes))
+                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, creationVersion = creationVersion))
                         }
                     }
                     if (valuesWithMeta.size.toUInt() < scanRequest.limit && valuesWithMetaData != null) {

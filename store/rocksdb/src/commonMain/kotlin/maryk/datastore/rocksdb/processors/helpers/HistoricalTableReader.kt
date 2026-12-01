@@ -20,19 +20,20 @@ internal class HistoricalTableReader(
     fun <T : Any> getValue(
         keyAndReference: ByteArray,
         handleResult: (ByteArray, Int, Int) -> T?
-    ): T? = readValue(keyAndReference) { result, _, _ ->
+    ): T? = readValue(keyAndReference, skipPropertyDeleteMarkers = true) { result, _, _ ->
         handleResult(result, 0, result.size)
     }
 
-    fun <T : Any> getVersionedValue(
+    fun <T : Any> getVersionedMetadata(
         keyAndReference: ByteArray,
         handleResult: (ByteArray, ULong) -> T?
-    ): T? = readValue(keyAndReference) { result, key, versionOffset ->
+    ): T? = readValue(keyAndReference, skipPropertyDeleteMarkers = false) { result, key, versionOffset ->
         handleResult(result, key.readReversedVersionBytes(versionOffset))
     }
 
     private inline fun <T : Any> readValue(
         keyAndReference: ByteArray,
+        skipPropertyDeleteMarkers: Boolean,
         handleResult: (ByteArray, ByteArray, Int) -> T?
     ): T? {
         val toSeek = keyAndReference + versionBytes
@@ -52,7 +53,7 @@ internal class HistoricalTableReader(
 
             if (versionBytes.compareToRange(key, versionOffset) <= 0) {
                 val result = iterator.value()
-                if (result.isHistoricDeleteMarker()) return null
+                if (skipPropertyDeleteMarkers && result.isHistoricDeleteMarker()) return null
                 return handleResult(result, key, versionOffset)
             }
             iterator.next()

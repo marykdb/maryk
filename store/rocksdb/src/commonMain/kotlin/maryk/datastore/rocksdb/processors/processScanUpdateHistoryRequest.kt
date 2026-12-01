@@ -143,7 +143,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 if (scanRequest.filterSoftDeleted) {
                     values
                 } else {
-                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, version))
+                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, version, values.firstVersion))
                 }
             }
 

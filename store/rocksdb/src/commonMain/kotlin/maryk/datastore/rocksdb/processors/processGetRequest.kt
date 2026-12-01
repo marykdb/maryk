@@ -129,7 +129,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetRequest(
                             if (getRequest.toVersion == null) {
                                 values
                             } else {
-                                values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes))
+                                values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, creationVersion = creationVersion))
                             }
                         }?.also { records?.put(key, it) }
                     }

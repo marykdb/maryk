@@ -250,7 +250,7 @@ private fun countUnexpectedHistoricalIndexRows(
                     rows.next()
                     continue
                 }
-                val deleted = isSoftDeleted(transaction, families, options, version, owner)
+                val deleted = isSoftDeleted(transaction, families, options, version, owner, creationVersion = creation)
                 val active = marker.isEmpty() || deletedMarker
                 if (deletedMarker && !deleted) {
                     unexpected++

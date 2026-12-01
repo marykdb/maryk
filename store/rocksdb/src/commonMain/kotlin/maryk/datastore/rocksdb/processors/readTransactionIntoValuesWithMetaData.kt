@@ -1,6 +1,5 @@
 package maryk.datastore.rocksdb.processors
 
-import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
@@ -206,16 +205,9 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
             select = select,
             processValue = { storageType, reference ->
                 if (storageType == ObjectDelete) {
-                    val cached = cachedRead(reference, currentVersion) {
-                        if (iterator.key()[key.size] == 0.toByte()) {
-                            val value = iterator.value()
-                            if (value.isNotEmpty()) decodeStoredSoftDeleteFlag(value[0]) else true
-                        } else null
-                    }
-                    if (cached is Boolean) {
-                        isDeleted = cached
-                    }
-                    cached
+                    if (currentVersion >= creationVersion && iterator.key()[key.size] == SOFT_DELETE_INDICATOR) {
+                        iterator.value().historicalSoftDeleteFlag().also { isDeleted = it }
+                    } else null
                 } else {
                     cachedRead(reference, currentVersion) {
                         when (storageType) {

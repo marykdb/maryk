@@ -151,7 +151,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
                 if (readVersion == null) {
                     values
                 } else {
-                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion))
+                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion, creationVersion))
                 }
             }
         }
@@ -534,7 +534,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         if (readVersion == null) {
                             values
                         } else {
-                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion))
+                            values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, readVersion, creationVersion))
                         }
                     }
                 }

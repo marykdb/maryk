@@ -10,19 +10,28 @@ import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
-import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
-import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
-import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
+import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfPresent
 import maryk.lib.recyclableByteArray
-import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.rocksDBNotFound
 
 internal fun ByteArray.currentSoftDeleteFlag(valueLength: Int = size): Boolean {
-    if (valueLength != VERSION_BYTE_SIZE + 1) {
-        throw StorageException("Invalid stored soft-delete marker length: $valueLength")
-    }
+    if (valueLength != VERSION_BYTE_SIZE + 1) invalidCurrentSoftDeleteLength(valueLength)
     return decodeStoredSoftDeleteFlag(this[VERSION_BYTE_SIZE])
+}
+
+private fun invalidCurrentSoftDeleteLength(length: Int): Nothing =
+    throw StorageException("Invalid stored soft-delete marker length: $length")
+
+internal fun ByteArray.currentSoftDeleteVersion(valueLength: Int = size): ULong =
+    readVersionBytesIfPresent(valueLength)
+        ?: throw StorageException("Missing version in stored soft-delete marker")
+
+internal fun ByteArray.historicalSoftDeleteFlag(): Boolean {
+    // Older RocksDB histories used an empty object-delete payload for a deletion.
+    if (isEmpty()) return true
+    if (size != 1) throw StorageException("Invalid historic soft-delete marker length: $size")
+    return decodeStoredSoftDeleteFlag(this[0])
 }
 
 internal fun DBAccessor.softDeletionRevision(
@@ -31,29 +40,12 @@ internal fun DBAccessor.softDeletionRevision(
     val upper = toVersion ?: ULong.MAX_VALUE
     if (fromVersion > upper) return null
     val qualifier = key + SOFT_DELETE_INDICATOR
-    val current = get(families.table, options, qualifier)
-    if (current != null) {
-        val deleted = current.currentSoftDeleteFlag()
-        val version = current.readVersionBytes()
-        if (version <= upper) {
-            return version.takeIf { it >= fromVersion && deleted }
-        }
+    if (families is HistoricTableColumnFamilies && toVersion != null) {
+        return historicalSoftDeleteState(families, options, upper, qualifier, reader = null, lower = fromVersion)
+            ?.takeIf { it.isDeleted }?.version
     }
-    if (families !is HistoricTableColumnFamilies || toVersion == null) return null
-    return getIterator(options, families.historic.table).use { iterator ->
-        iterator.seek(qualifier + upper.toReversedVersionBytes())
-        while (iterator.isValid()) {
-            val row = iterator.key()
-            if (!row.matchesRangePart(0, qualifier)) break
-            if (row.size == qualifier.size + ULong.SIZE_BYTES) {
-                val version = row.readReversedVersionBytes(qualifier.size)
-                val flag = iterator.value().singleOrNull() ?: return@use null
-                return@use version.takeIf { it >= fromVersion && decodeStoredSoftDeleteFlag(flag) }
-            }
-            iterator.next()
-        }
-        null
-    }
+    val current = get(families.table, options, qualifier) ?: return null
+    return current.currentSoftDeleteVersion().takeIf { it in fromVersion..upper && current.currentSoftDeleteFlag() }
 }
 
 /** Check if Object is soft deleted */
@@ -65,7 +57,8 @@ internal fun isSoftDeleted(
     key: ByteArray,
     keyOffset: Int = 0,
     keyLength: Int = key.size,
-    historicalTableReader: HistoricalTableReader? = null
+    historicalTableReader: HistoricalTableReader? = null,
+    creationVersion: ULong? = null,
 ): Boolean {
     val softDeleteQualifier = ByteArray(keyLength + 1)
     key.copyInto(softDeleteQualifier, 0, keyOffset, keyOffset + keyLength)
@@ -75,7 +68,8 @@ internal fun isSoftDeleted(
         val historicalFamilies = columnFamilies as? HistoricTableColumnFamilies
             ?: throw RequestException("Cannot use toVersion on a non historic table")
         return dbAccessor.historicalSoftDeleteState(
-            historicalFamilies, readOptions, toVersion, softDeleteQualifier, historicalTableReader
+            historicalFamilies, readOptions, toVersion, softDeleteQualifier, historicalTableReader,
+            lower = creationVersion ?: 0uL,
         )?.isDeleted == true
     }
 
@@ -93,23 +87,30 @@ internal fun DBAccessor.historicalSoftDeleteState(
     upper: ULong,
     qualifier: ByteArray,
     reader: HistoricalTableReader?,
+    lower: ULong = 0uL,
 ): HistoricalSoftDeleteState? {
     // Older stores can have the latest marker in the current table only.
     val buffer = recyclableByteArray
     val size = get(families.table, options, qualifier, buffer)
-    if (size != rocksDBNotFound) {
-        val deleted = buffer.currentSoftDeleteFlag(size)
-        val version = buffer.readVersionBytes()
-        if (version <= upper) {
-            return HistoricalSoftDeleteState(version, deleted)
-        }
+    val currentRevision = if (size == rocksDBNotFound) null
+        else buffer.currentSoftDeleteVersion(size).takeIf { it in lower..upper }
+    val currentFlag = if (size == VERSION_BYTE_SIZE + 1) buffer[VERSION_BYTE_SIZE] else null
+
+    fun currentState() = currentRevision?.let {
+        val flag = currentFlag ?: invalidCurrentSoftDeleteLength(size)
+        HistoricalSoftDeleteState(it, decodeStoredSoftDeleteFlag(flag))
     }
 
-    fun read(historic: HistoricalTableReader) = historic.getVersionedValue(qualifier) { bytes, version ->
-        bytes.singleOrNull()?.let { HistoricalSoftDeleteState(version, decodeStoredSoftDeleteFlag(it)) }
+    fun read(historic: HistoricalTableReader) = historic.getVersionedMetadata(qualifier) { bytes, version ->
+        if (version < lower || currentRevision != null && version < currentRevision) null
+        else HistoricalSoftDeleteState(version, bytes.historicalSoftDeleteFlag())
     }
-    return if (reader != null) read(reader)
-    else HistoricalTableReader(this, families, options, upper).use(::read)
+    val archived = (if (reader != null) read(reader)
+        else HistoricalTableReader(this, families, options, upper).use(::read)) ?: return currentState()
+    if (archived.version == currentRevision && archived.isDeleted != currentState()?.isDeleted) {
+        throw StorageException("Conflicting soft-delete states at revision $currentRevision")
+    }
+    return archived
 }
 
 internal fun <DM : IsRootDataModel> ValuesWithMetaData<DM>.withHistoricalSoftDelete(

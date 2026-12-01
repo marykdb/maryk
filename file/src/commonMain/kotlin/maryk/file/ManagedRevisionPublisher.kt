@@ -22,8 +22,9 @@ data class ManagedExportRevision(
  *
  * Files and their SHA-256 manifest are written below
  * `<output>/.maryk-export/revisions/<id>` before `current` is replaced. Readers
- * must resolve `current` before reading a revision. A write failure therefore
- * leaves the prior current revision selected.
+ * must resolve `current` before reading a revision. Failures before replacement
+ * leave the previous revision selected. If the directory sync after replacing
+ * `current` fails, both complete revisions remain available.
  */
 fun publishManagedRevision(
     outputDirectory: String,
@@ -51,14 +52,14 @@ fun publishManagedRevision(
 ): ManagedExportRevision {
     require(revisionId.isSafeRevisionId()) { "Invalid export revision id: $revisionId" }
     val root = outputDirectory.managedExportRoot()
+    val outputAncestors = missingManagedOutputAncestors(root)
     val revisionDirectory = "$root/revisions/$revisionId"
-    val manifestPath = "$revisionDirectory/manifest.sha256"
     require(!pathExists(revisionDirectory)) { "Managed export revision already exists: $revisionId" }
     val stagingDirectory = "$root/revisions/.staging-${Random.nextLong().toString(16)}"
     val staging = ManagedExportStaging(stagingDirectory)
     try {
         staging.write()
-        return publishStagedRevision(root, revisionDirectory, revisionId, staging)
+        return publishStagedRevision(root, revisionDirectory, revisionId, staging, outputAncestors)
     } catch (exception: Throwable) {
         staging.cleanup()
         throw exception
@@ -86,14 +87,15 @@ suspend fun publishManagedRevisionStreaming(
     val context = currentCoroutineContext()
     require(revisionId.isSafeRevisionId()) { "Invalid export revision id: $revisionId" }
     val root = outputDirectory.managedExportRoot()
+    val outputAncestors = missingManagedOutputAncestors(root)
     val revisionDirectory = "$root/revisions/$revisionId"
     require(!pathExists(revisionDirectory)) { "Managed export revision already exists: $revisionId" }
     val staging = ManagedExportStaging("$root/revisions/.staging-${Random.nextLong().toString(16)}")
     try {
         staging.write()
         context.ensureActive()
-        return publishStagedRevision(root, revisionDirectory, revisionId, staging) { pointerRoot, id ->
-            File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n", beforeReplace = {
+        return publishStagedRevision(root, revisionDirectory, revisionId, staging, outputAncestors) { pointerRoot, id ->
+            File.writeAtomically("$pointerRoot/current", "$id\n".encodeToByteArray(), syncDirectory = false, beforeReplace = {
                 beforePublish()
                 context.ensureActive()
             })
@@ -109,9 +111,10 @@ internal fun publishStagedRevision(
     revisionDirectory: String,
     revisionId: String,
     staging: ManagedExportStaging,
+    outputAncestors: List<String> = emptyList(),
     syncDirectoryEntry: (String) -> Unit = ::syncExportDirectoryEntry,
     publishCurrent: (String, String) -> Unit = { pointerRoot, id ->
-        File.writeTextViaTemporaryFile("$pointerRoot/current", "$id\n")
+        File.writeAtomically("$pointerRoot/current", "$id\n".encodeToByteArray(), syncDirectory = false)
     },
 ): ManagedExportRevision {
     require(staging.paths.isNotEmpty()) { "Managed export revision cannot be empty" }
@@ -136,17 +139,32 @@ internal fun publishStagedRevision(
     }
 
     var moved = false
+    var pointerReplaced = false
     try {
         File.moveReplace(staging.directory, revisionDirectory)
         moved = true
         syncDirectoryEntry(revisionDirectory)
         syncDirectoryEntry("$root/revisions")
         syncDirectoryEntry(root)
+        outputAncestors.forEach(syncDirectoryEntry)
         publishCurrent(root, revisionId)
+        pointerReplaced = true
+        syncDirectoryEntry("$root/current")
         return ManagedExportRevision(revisionId, revisionDirectory, "$revisionDirectory/manifest.sha256")
     } catch (exception: Throwable) {
-        if (moved) staging.cleanup(revisionDirectory)
+        if (moved && !pointerReplaced) staging.cleanup(revisionDirectory)
         throw exception
+    }
+}
+
+internal fun missingManagedOutputAncestors(root: String): List<String> {
+    if (!managedExportDirectorySyncRequired()) return emptyList()
+    return buildList {
+        var directory = root.substringBeforeLast('/')
+        while (directory.isNotEmpty() && !pathExists(directory)) {
+            add(directory)
+            directory = directory.substringBeforeLast('/', missingDelimiterValue = "")
+        }
     }
 }
 

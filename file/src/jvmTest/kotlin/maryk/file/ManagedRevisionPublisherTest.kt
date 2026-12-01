@@ -310,15 +310,72 @@ class ManagedRevisionPublisherTest {
             assertFailsWith<IllegalStateException> {
                 publishStagedRevision(root.toString(), target.toString(), "next", staging, syncDirectoryEntry = {
                     synced += it
-                    if (it == revisions.toString()) error("directory entry sync failed")
+                    if (it == "$root/revisions") error("directory entry sync failed")
                 })
             }
             assertEquals(
-                listOf("$stagedPath/a/b/.", "$stagedPath/a/.", "$stagedPath/.", target.toString(), revisions.toString()),
+                listOf("$stagedPath/a/b/.", "$stagedPath/a/.", "$stagedPath/.", target.toString(), "$root/revisions"),
                 synced,
             )
             assertEquals("previous\n", Files.readString(root.resolve("current")))
             assertTrue(Files.notExists(target))
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun keepsBothCompleteRevisionsIfTheCurrentDirectorySyncFails() {
+        val output = Files.createTempDirectory("managed-export-pointer-sync-")
+        val root = output.resolve(".maryk-export")
+        val revisions = root.resolve("revisions")
+        val target = revisions.resolve("next")
+        try {
+            publishManagedRevision(output.toString(), revisionId = "previous") {
+                writeText("data.json", "[]")
+            }
+            val current = root.resolve("current")
+            val staging = ManagedExportStaging(revisions.resolve(".staging-next").toString())
+            staging.writeText("data.json", "[1]")
+            assertFailsWith<IllegalStateException> {
+                publishStagedRevision(root.toString(), target.toString(), "next", staging, syncDirectoryEntry = {
+                    if (it == "$root/current") {
+                        assertEquals("next\n", Files.readString(current))
+                        error("current directory sync failed")
+                    }
+                })
+            }
+            assertEquals("next\n", Files.readString(current))
+            assertEquals("[]", Files.readString(revisions.resolve("previous/data.json")))
+            assertEquals("[1]", Files.readString(target.resolve("data.json")))
+            assertTrue(Files.isRegularFile(target.resolve("manifest.sha256")))
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun flushesNewOutputAncestorsBeforeUpdatingCurrent() {
+        val output = Files.createTempDirectory("managed-export-open-ancestors-")
+        val root = output.resolve("created/deeper/.maryk-export")
+        val revisions = root.resolve("revisions")
+        val target = revisions.resolve("next")
+        try {
+            val ancestors = missingManagedOutputAncestors(root.toString())
+            val expected = if (managedExportDirectorySyncRequired()) {
+                listOf(output.resolve("created/deeper").toString(), output.resolve("created").toString())
+            } else emptyList()
+            assertEquals(expected, ancestors)
+            val current = root.resolve("current")
+            val staging = ManagedExportStaging(revisions.resolve(".staging-next").toString())
+            staging.writeText("data.json", "[1]")
+            val entries = mutableListOf<String>()
+            publishStagedRevision(root.toString(), target.toString(), "next", staging, outputAncestors = ancestors, syncDirectoryEntry = {
+                if (it in ancestors) assertTrue(Files.notExists(current))
+                entries += it
+            })
+            assertEquals(expected + "$root/current", entries.takeLast(expected.size + 1))
+            assertEquals("next\n", Files.readString(current))
         } finally {
             output.toFile().deleteRecursively()
         }

@@ -23,10 +23,6 @@ internal fun File.writeTextViaTemporaryFile(path: String, contents: String, sync
     writeAtomically(path, contents.encodeToByteArray(), syncTemporaryFile)
 }
 
-internal fun File.writeTextViaTemporaryFile(path: String, contents: String, beforeReplace: () -> Unit) {
-    writeAtomically(path, contents.encodeToByteArray(), beforeReplace = beforeReplace)
-}
-
 /** See [writeTextViaTemporaryFile]. */
 fun File.writeBytesViaTemporaryFile(path: String, contents: ByteArray) {
     writeAtomically(path, contents)
@@ -38,6 +34,7 @@ internal fun File.writeAtomically(
     syncTemporaryFile: (String) -> Boolean = ::syncFile,
     beforeReplace: () -> Unit = {},
     temporaryPath: String = temporarySiblingPath(path),
+    syncDirectory: Boolean = true,
 ) {
     var ownsTemporaryFile = false
     try {
@@ -46,7 +43,7 @@ internal fun File.writeAtomically(
         beforeReplace()
         moveReplace(temporaryPath, path)
         ownsTemporaryFile = false
-        syncParentDirectory(path)
+        if (syncDirectory) syncParentDirectory(path)
     } finally {
         if (ownsTemporaryFile) delete(temporaryPath)
     }

@@ -42,6 +42,8 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.util.AttributeKey
 import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.io.readByteArray
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.buffer
@@ -153,6 +155,9 @@ class RemoteStoreServer(
     ): RemoteStoreServerHandle {
         validateRemoteStoreServerBinding(host, config, limits)
         val rootConfig = serverConfig {
+            parentCoroutineContext = CoroutineExceptionHandler { _, error ->
+                environment.log.error("Remote store server failed", error)
+            }
             module {
                 remoteStoreModule(dataStore, config, limits)
             }
@@ -164,7 +169,20 @@ class RemoteStoreServer(
             })
             connectionIdleTimeoutSeconds = limits.connectionIdleTimeoutSeconds
         }
-        engine.start(wait = wait)
+        try {
+            engine.start(wait = wait)
+        } catch (error: Throwable) {
+            // CIO can cancel its server job before the bind error reaches its startup waiter.
+            var cause = error
+            while (cause is CancellationException) {
+                val underlying = cause.cause ?: break
+                if (underlying === cause) break
+                cause = underlying
+            }
+            val failure = if (cause is Exception && cause !is CancellationException) cause else error
+            runCatching { engine.stop(0, 0) }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
         return KtorRemoteStoreServerHandle(engine)
     }
 }

@@ -21,6 +21,9 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readBuffer
+import java.net.BindException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -109,6 +112,22 @@ import maryk.test.models.CompleteMarykModel
 import maryk.test.models.SimpleMarykModel
 
 class RemoteStoreServerTest {
+    @Test
+    fun occupiedPortReportsBindFailureInBothStartupModes(): Unit = runBoundedIntegrationTest {
+        val host = "127.0.0.1"
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
+        try {
+            ServerSocket(0, 1, InetAddress.getByName(host)).use { occupied ->
+                val server = RemoteStoreServer(store)
+                repeat(6) { attempt ->
+                    assertFailsWith<BindException> { server.start(host, occupied.localPort, wait = attempt % 2 == 0) }
+                }
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun executePreservesTheFullOrderedViewForOlderClients() = runBoundedIntegrationTest {
         val model = SimpleMarykModel

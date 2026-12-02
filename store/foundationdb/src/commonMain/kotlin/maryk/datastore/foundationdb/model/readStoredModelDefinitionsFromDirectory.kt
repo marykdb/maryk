@@ -86,13 +86,14 @@ suspend fun readStoredModelDefinitionsFromDirectory(
 
             val conversionContext = StoredModelDefinitionsContext()
             val storedModelsByEntry = loadStoredModelDefinitions(storedNamesById.entries) { (_, modelName) ->
-                val modelPrefix = withTimeout(10_000.milliseconds) {
+                val storedDefinition = withTimeout(10_000.milliseconds) {
                     tc.runSuspend { tr ->
-                        rootDirectory.open(tr, listOf(modelName, "meta")).await().pack()
+                        val modelPrefix = rootDirectory.open(tr, listOf(modelName, "meta")).await().pack()
+                        tr.prepareStoredModelDefinition(modelPrefix).await()
                     }
                 }
 
-                readStoredModelDefinition(tc, modelPrefix, conversionContext, storeFormat)
+                storedDefinition?.decode(conversionContext, storeFormat)
             }
             storedModelsByEntry.mapKeys { (entry, _) -> entry.key }
         }

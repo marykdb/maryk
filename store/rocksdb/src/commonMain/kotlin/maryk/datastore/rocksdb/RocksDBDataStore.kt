@@ -171,7 +171,10 @@ import maryk.datastore.rocksdb.model.RocksDBLocalMigrationLease
 import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
 import maryk.datastore.rocksdb.model.RocksDBMigrationAuditLogStore
 import maryk.datastore.rocksdb.model.RocksDBMigrationStateStore
+import maryk.datastore.rocksdb.model.UPDATE_HISTORY_COVERAGE_FLAGS
+import maryk.datastore.rocksdb.model.UPDATE_HISTORY_COVERAGE_VERIFIED
 import maryk.datastore.rocksdb.model.checkModelIfMigrationIsNeeded
+import maryk.datastore.rocksdb.model.currentStorageMaintenanceFlags
 import maryk.datastore.rocksdb.model.readStoredModelDefinition
 import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
 import maryk.datastore.rocksdb.model.modelHistoryGapKey
@@ -1434,9 +1437,7 @@ class RocksDBDataStore private constructor(
 
     private fun ensureOpeningHistoryReady(dbIndex: UInt, families: TableColumnFamilies) {
         if (!keepUpdateHistoryIndex || families.updateHistory == null) return
-        val completed = db.get(families.model, StorageMaintenanceMetadataKey)
-            ?.takeIf { it.firstOrNull() == StorageFormat.CURRENT.toByte() }
-        val flags = completed?.getOrNull(1)?.toInt() ?: 0
+        val flags = db.get(families.model, StorageMaintenanceMetadataKey).currentStorageMaintenanceFlags()
         if (flags and UPDATE_HISTORY_COVERAGE_VERIFIED != 0) {
             updateHistoryReadyModelIds.value += dbIndex
             return
@@ -2846,6 +2847,4 @@ internal val RestoreDeletionBackfillKey = "maryk.history/restore-deletion-backfi
 private const val INDEX_FORMAT_MIGRATION_DELETE_BATCH_SIZE = 1024
 private const val DEFAULT_MAX_CONCURRENT_READS = 4
 private const val REPLICATION_TOMBSTONES_BACKFILLED = 2
-private const val UPDATE_HISTORY_COVERAGE_VERIFIED = 8
-private const val UPDATE_HISTORY_COVERAGE_FLAGS = 4 or UPDATE_HISTORY_COVERAGE_VERIFIED
 private const val HISTORY_CLOCK_REPAIRED = 16

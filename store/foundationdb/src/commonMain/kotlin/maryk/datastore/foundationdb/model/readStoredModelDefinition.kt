@@ -64,6 +64,13 @@ internal class PendingStoredModelDefinition(
         val modelBytes = model.awaitResult() ?: return null
         return StoredModelDefinitionRecord(StoredModelDefinitionBytes(modelBytes, dependents.awaitResult()), stamp.awaitResult(), generation?.awaitResult())
     }
+
+    suspend fun await(): StoredModelDefinitionRecord? {
+        val modelBytes = model.await() ?: return null
+        return StoredModelDefinitionRecord(
+            StoredModelDefinitionBytes(modelBytes, dependents.await()), stamp.await(), generation?.await(),
+        )
+    }
 }
 
 internal fun Transaction.requireUnchangedModelDefinition(prefix: ByteArray, expected: StoredModelDefinitionRecord) {

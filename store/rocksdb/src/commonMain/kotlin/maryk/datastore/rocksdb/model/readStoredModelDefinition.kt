@@ -10,6 +10,7 @@ import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.StoredModelDefinitionBytes
 import maryk.datastore.shared.loadStoredModelDefinitions
+import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
 import maryk.rocksdb.ColumnFamilyDescriptor
@@ -29,13 +30,26 @@ fun readStoredModelDefinitionsFromPath(
     path: String,
     listOptions: Options? = null,
     dbOptions: DBOptions? = null,
-): Map<UInt, RootDataModel<*>> {
+): Map<UInt, RootDataModel<*>> = inspectStoredRocksDbCatalog(path, listOptions, dbOptions).modelsById
+
+data class StoredRocksDbCatalog(
+    val modelsById: Map<UInt, RootDataModel<*>>,
+    val modelsWithFullHistory: Set<UInt>,
+    val modelsWithUpdateHistoryIndex: Set<UInt>,
+)
+
+/** Read the stored schemas, retained-history layout, and update-history indexes with verified coverage. */
+fun inspectStoredRocksDbCatalog(
+    path: String,
+    listOptions: Options? = null,
+    dbOptions: DBOptions? = null,
+): StoredRocksDbCatalog {
     val effectiveListOptions = listOptions ?: Options()
     val effectiveDbOptions = dbOptions ?: DBOptions()
 
     try {
         val listedNames = listColumnFamilies(effectiveListOptions, path)
-        if (listedNames.isEmpty()) return emptyMap()
+        if (listedNames.isEmpty()) return StoredRocksDbCatalog(emptyMap(), emptySet(), emptySet())
 
         val metas = readMetaFile(path)
 
@@ -86,11 +100,21 @@ fun readStoredModelDefinitionsFromPath(
             val storedModelsById = storedModelsByHandle.mapKeys { (identity, _) -> identity.first }
 
             // If metadata exists, keep only ids present there (for consistency) but fall back to discovered ones otherwise
-            return if (storedNamesById.isNotEmpty()) {
+            val models = if (storedNamesById.isNotEmpty()) {
                 storedModelsById.filterKeys { storedNamesById.containsKey(it) }
             } else {
                 storedModelsById
             }
+            val modelHandlesById = modelHandles.toMap()
+            val historicModels = cfNames.modelIdsFor(TableType.HistoricTable).intersect(models.keys)
+                .filterNotTo(mutableSetOf()) { id -> db.keyExists(modelHandlesById.getValue(id), modelHistoryGapKey) }
+            // Disabled indexes retain their column families. Only verified coverage establishes an enabled index.
+            val updateHistoryModels = cfNames.modelIdsFor(TableType.UpdateHistory).intersect(models.keys)
+                .filterTo(mutableSetOf()) { id ->
+                    val flags = db.get(modelHandlesById.getValue(id), StorageMaintenanceMetadataKey).currentStorageMaintenanceFlags()
+                    flags and UPDATE_HISTORY_COVERAGE_VERIFIED != 0
+                }
+            return StoredRocksDbCatalog(models, historicModels, updateHistoryModels)
         } finally {
             handles.forEach { it.close() }
             db.close()
@@ -100,6 +124,10 @@ fun readStoredModelDefinitionsFromPath(
         if (listOptions == null) effectiveListOptions.close()
         if (dbOptions == null) effectiveDbOptions.close()
     }
+}
+
+private fun List<ByteArray>.modelIdsFor(type: TableType): Set<UInt> = mapNotNullTo(mutableSetOf()) { name ->
+    if (name.firstOrNull() == type.byte) name.decodeVarUInt(startIndex = 1) else null
 }
 
 fun readStoredModelDefinition(

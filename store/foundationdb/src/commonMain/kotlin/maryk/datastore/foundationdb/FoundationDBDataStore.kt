@@ -189,6 +189,8 @@ import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.foundationdb.model.validateModelSchemaReady
 import maryk.datastore.foundationdb.model.requireModelSchemaRebuildOwner
 import maryk.datastore.foundationdb.model.modelUpdateHistoryCoverageKey
+import maryk.datastore.foundationdb.model.UPDATE_HISTORY_COVERAGE_READY
+import maryk.datastore.foundationdb.model.inspectStoredHistoryLayout
 import maryk.datastore.foundationdb.model.modelReplicationTombstoneBackfillCompleteKey
 import maryk.datastore.foundationdb.model.modelIndexRebuildScratchKey
 import maryk.datastore.foundationdb.model.modelHistoryGapKey
@@ -311,6 +313,7 @@ class FoundationDBDataStore private constructor(
     private val transactionConfiguration: FoundationDBTransactionConfiguration,
     internal val executionConfiguration: FoundationDBExecutionConfiguration,
     private val directoryLayer: DirectoryLayer,
+    private val preserveExistingHistoryLayout: Boolean = false,
 ) : AbstractDataStore(
     dataModelsById = dataModelsById,
     coroutineContext = Dispatchers.IO,
@@ -1629,7 +1632,12 @@ class FoundationDBDataStore private constructor(
 
     private fun openTableDirs(tr: Transaction, modelId: UInt, modelName: String, historic: Boolean): IsTableDirectories =
         tableDirectories(modelId, historic, tableDirectoryNames(historic).associateWith { directory ->
-            rootDirectory.createOrOpen(tr, listOf(modelName, directory)).awaitResult()
+            val path = listOf(modelName, directory)
+            if (preserveExistingHistoryLayout && (directory == "update_history" || directory in HistoricalModelDirectoryNames)) {
+                rootDirectory.open(tr, path).awaitResult()
+            } else {
+                rootDirectory.createOrOpen(tr, path).awaitResult()
+            }
         })
 
     private fun tableDirectories(modelId: UInt, historic: Boolean, dirs: Map<String, DirectorySubspace>): IsTableDirectories {
@@ -2337,9 +2345,15 @@ class FoundationDBDataStore private constructor(
                 buildSet {
                     for ((id, key, result) in reads) {
                         val coverage = result.awaitResult()
-                        if (directoriesByDataModelIndex.getValue(id).updateHistoryPrefix == null) {
+                        val indexed = directoriesByDataModelIndex.getValue(id).updateHistoryPrefix != null
+                        val coverageReady = coverage.contentEquals(UPDATE_HISTORY_COVERAGE_READY)
+                        val layoutMatches = if (indexed) coverageReady else coverage == null
+                        if (preserveExistingHistoryLayout && !layoutMatches) {
+                            throw StorageException("FoundationDB update-history mode changed while opening the store. Retry once it is ready.")
+                        }
+                        if (!indexed) {
                             if (coverage != null) transaction.clear(key)
-                        } else if (coverage.contentEquals(UPDATE_HISTORY_COVERAGE_READY)) {
+                        } else if (coverageReady) {
                             add(id)
                         }
                     }
@@ -3838,9 +3852,7 @@ class FoundationDBDataStore private constructor(
                 clusterUpdateLogConfiguration.validateCursorCapacity(dataModelsById.size)
             }
 
-            val db = openFoundationDatabase(fdbClusterFilePath)
-
-            val dataStore = try {
+            return openDatabase(fdbClusterFilePath) { db ->
                 FoundationDBDataStore(
                     db = db,
                     keepAllVersions = keepAllVersions,
@@ -3860,6 +3872,43 @@ class FoundationDBDataStore private constructor(
                     executionConfiguration = executionConfiguration,
                     directoryLayer = directoryLayer,
                 )
+            }
+        }
+
+        /** Open stored models without enabling, disabling or rebuilding their update-history indexes. */
+        suspend fun openExisting(
+            fdbClusterFilePath: String? = null,
+            directoryPath: List<String> = listOf("maryk"),
+            dataModelsById: Map<UInt, IsRootDataModel>,
+        ): FoundationDBDataStore {
+            orderMigrationModelIds(dataModelsById)
+            val directoryLayer = DirectoryLayer.getDefault()
+            return openDatabase(fdbClusterFilePath) { db ->
+                val layout = inspectStoredHistoryLayout(
+                    db, directoryLayer, directoryPath, dataModelsById.values.map { it.Meta.name },
+                )
+                FoundationDBDataStore(
+                    db = db,
+                    keepAllVersions = layout.keepAllVersions,
+                    keepUpdateHistoryIndex = layout.keepUpdateHistoryIndex,
+                    fdbClusterFilePath = fdbClusterFilePath,
+                    directoryRootPath = directoryPath,
+                    dataModelsById = dataModelsById,
+                    transactionConfiguration = FoundationDBTransactionConfiguration(),
+                    executionConfiguration = FoundationDBExecutionConfiguration(),
+                    directoryLayer = directoryLayer,
+                    preserveExistingHistoryLayout = true,
+                )
+            }
+        }
+
+        private suspend fun openDatabase(
+            clusterFilePath: String?,
+            createStore: suspend (Database) -> FoundationDBDataStore,
+        ): FoundationDBDataStore {
+            val db = openFoundationDatabase(clusterFilePath)
+            val dataStore = try {
+                createStore(db)
             } catch (e: Throwable) {
                 runCatchingNonFatal { db.close() }
                 throw e.unwrapFdb()
@@ -3920,5 +3969,4 @@ private val ordinaryMutationReceiptValue = byteArrayOf(1)
 
 private const val REPLICATION_TOMBSTONES_BACKFILLED = 2
 private const val HISTORY_GAP_MESSAGE = "Model has writes without retained history and requires a new history baseline"
-private val UPDATE_HISTORY_COVERAGE_READY = byteArrayOf(2)
 private val SecondaryIndexCoverageKey = "maryk.storage/secondary-index-coverage".encodeToByteArray()

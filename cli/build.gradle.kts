@@ -105,6 +105,11 @@ kotlin {
                         else -> error("Unsupported native CLI target family: $family")
                     }
                     val libOpts = listOf("-L$foundationDbLibDir", "-lfdb_c", "-Wl,-rpath,$runtimeLibraryPath")
+                    runTaskProvider?.configure {
+                        val variable = if (family == Family.OSX) "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH"
+                        val inherited = providers.environmentVariable(variable).orNull?.takeIf { it.isNotEmpty() }
+                        environment(variable, listOfNotNull(foundationDbLibDir, inherited).joinToString(":"))
+                    }
                     linkTaskProvider.configure {
                         dependsOn(installFoundationDB)
                         linkerOpts(libOpts)

@@ -1,9 +1,14 @@
 package io.maryk.app.data
 
+import maryk.core.definitions.Definitions
+import maryk.core.definitions.MarykPrimitive
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.IsTypedDataModel
 import maryk.core.properties.definitions.EnumDefinition
 import maryk.core.properties.definitions.IsCollectionDefinition
+import maryk.core.properties.definitions.IsDefinitionWithDataModel
 import maryk.core.properties.definitions.IsMapDefinition
+import maryk.core.properties.definitions.IsReferenceDefinition
 import maryk.core.properties.definitions.IsSerializablePropertyDefinition
 import maryk.core.properties.definitions.MultiTypeDefinition
 import maryk.core.properties.definitions.contextual.DataModelReference
@@ -12,12 +17,15 @@ import maryk.core.query.DefinitionsConversionContext
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.contextual.IsDataModelReference
 import maryk.core.properties.enum.IsIndexedEnumDefinition
+import maryk.core.properties.enum.MultiTypeEnumDefinition
+import maryk.datastore.shared.runCatchingNonFatal
 import maryk.generator.kotlin.GenerationContext
 import maryk.generator.kotlin.generateKotlin
 import maryk.generator.proto3.generateProto3BundleIfRequired
 import maryk.generator.proto3.generateProto3FileHeader
 import maryk.generator.proto3.generateProto3Schema
 import maryk.file.File
+import maryk.file.resolveFilePath
 import maryk.file.writeTextViaTemporaryFile
 import maryk.json.JsonWriter
 import maryk.yaml.YamlWriter
@@ -52,7 +60,7 @@ internal fun exportModelToFolder(
 ) {
     val content = serializeModel(model, format, allModels)
     val fileName = singleModelExportFileName(model.Meta.name, format)
-    val path = joinExportPath(folder, fileName)
+    val path = resolveFilePath(folder, fileName)
     File.writeTextViaTemporaryFile(path, content)
 }
 
@@ -84,17 +92,87 @@ internal fun serializeModel(
     }
 }
 
-internal fun serializeModels(
+internal fun serializeAllModelDefinitions(
     models: Iterable<IsRootDataModel>,
     format: ModelExportFormat,
-    allModels: Map<String, IsRootDataModel>,
-): List<Pair<IsRootDataModel, String>> {
-    val generationContext = when (format) {
-        ModelExportFormat.KOTLIN -> GenerationContext()
-        else -> null
+): List<Pair<String, String>> {
+    if (format == ModelExportFormat.PROTO) return serializeProtoModels(models)
+    val definitions = exportDefinitions(models)
+    return when (format) {
+        ModelExportFormat.JSON -> listOf("maryk_models.json" to definitions.asJson())
+        ModelExportFormat.YAML -> listOf("maryk_models.yaml" to buildString {
+            Definitions.Serializer.writeObjectAsJson(definitions, YamlWriter { append(it) }, DefinitionsConversionContext())
+        })
+        ModelExportFormat.KOTLIN -> {
+            val names = modelExportFileNames(definitions.definitions.map { it.Meta.name }, format)
+            val files = mutableMapOf<String, StringBuilder>()
+            definitions.generateKotlin(defaultExportPackage, outputName = { names.getValue(it) }) { name ->
+                val file = files.getOrPut(name, ::StringBuilder)
+                val write: (String) -> Unit = { file.append(it) }
+                write
+            }
+            files.map { (name, text) -> name to text.toString() }
+        }
+        ModelExportFormat.PROTO -> error("Protobuf uses its own schema generator")
     }
-    return models.map { model ->
-        model to serializeModel(model, format, allModels, generationContext)
+}
+
+private fun Definitions.asJson(): String = buildString {
+    val writer = JsonWriter(pretty = true) { append(it) }
+    Definitions.Serializer.writeObjectAsJson(this@asJson, writer, DefinitionsConversionContext())
+}
+
+private fun exportDefinitions(models: Iterable<IsRootDataModel>): Definitions {
+    val seen = mutableMapOf<String, MutableList<MarykPrimitive>>()
+    val ordered = mutableListOf<MarykPrimitive>()
+
+    fun visit(definition: MarykPrimitive) {
+        val name = definition.Meta.name
+        require(name.isNotBlank()) { "A schema definition has no name." }
+        val matches = seen.getOrPut(name, ::mutableListOf)
+        if (matches.any { it === definition }) return
+        val first = matches.firstOrNull()
+        require(first == null || Definitions(first).asJson() == Definitions(definition).asJson()) {
+            "Conflicting schema definitions named $name."
+        }
+        matches += definition
+        // Register before visiting children so recursive model references can point back to this definition.
+        when (definition) {
+            is IsTypedDataModel<*> -> definition.forEach { property ->
+                property.definition.exportDependencies("$name.${property.name}", ::visit)
+            }
+            is MultiTypeEnumDefinition<*> -> definition.cases().forEach { case ->
+                case.definition?.exportDependencies("$name.${case.name}", ::visit)
+            }
+        }
+        if (first == null) ordered += definition
+    }
+
+    models.sortedBy { it.Meta.name }.forEach { model ->
+        visit(model as? MarykPrimitive ?: error("Model ${model.Meta.name} has no serializable schema definition."))
+    }
+    return Definitions(ordered)
+}
+
+private fun IsSerializablePropertyDefinition<*, *>.exportDependencies(path: String, visit: (MarykPrimitive) -> Unit) {
+    fun resolveModel(model: () -> IsTypedDataModel<*>) {
+        val definition = runCatchingNonFatal {
+            model() as? MarykPrimitive ?: error("The referenced type has no serializable model definition.")
+        }.getOrElse { failure ->
+            throw IllegalArgumentException("Could not resolve the model for $path. ${failure.message.orEmpty()}", failure)
+        }
+        visit(definition)
+    }
+    when (this) {
+        is IsDefinitionWithDataModel<*> -> resolveModel { dataModel }
+        is IsReferenceDefinition<*, *> -> resolveModel { dataModel }
+        is IsCollectionDefinition<*, *, *, *> -> valueDefinition.exportDependencies(path, visit)
+        is IsMapDefinition<*, *, *> -> {
+            keyDefinition.exportDependencies(path, visit)
+            valueDefinition.exportDependencies(path, visit)
+        }
+        is MultiTypeDefinition<*, *> -> visit(typeEnum)
+        is EnumDefinition<*> -> visit(enum)
     }
 }
 

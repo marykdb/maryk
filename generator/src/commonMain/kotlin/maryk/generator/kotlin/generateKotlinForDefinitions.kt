@@ -12,22 +12,32 @@ import maryk.core.properties.enum.MultiTypeEnumDefinition
 fun Definitions.generateKotlin(
     packageName: String,
     writerConstructor: (String) -> ((String) -> Unit)
+) = generateKotlin(packageName, outputName = { it }, writerConstructor = writerConstructor)
+
+/** Generate sources using output names supplied by the caller, while preserving the Kotlin declaration names. */
+fun Definitions.generateKotlin(
+    packageName: String,
+    outputName: (definitionName: String) -> String,
+    writerConstructor: (outputName: String) -> ((String) -> Unit),
 ) {
-    val outputNames = definitions.map { it.Meta.name }
-    outputNames.groupBy { it }
+    val definitionNames = definitions.map { it.Meta.name }
+    definitionNames.groupBy { it }
         .entries
         .firstOrNull { it.value.size > 1 }
         ?.let { (name) ->
             throw IllegalArgumentException("Kotlin definitions generate duplicate output name $name")
         }
-    outputNames.groupBy { it.lowercase() }
+    val outputNames = definitionNames.associateWith(outputName)
+    outputNames.values.groupBy { it.lowercase() }
         .values
-        .firstOrNull { it.distinct().size > 1 }
+        .firstOrNull { it.size > 1 }
         ?.let { names ->
             throw IllegalArgumentException(
                 "Kotlin definitions output names ${names.distinct().joinToString()} collide after case normalization",
             )
         }
+
+    fun writerFor(name: String) = writerConstructor(outputNames.getValue(name))
 
     val kotlinGenerationContext = GenerationContext(
         enums = definitions.filterIsInstance<IsIndexedEnumDefinition<*>>().toMutableList(),
@@ -36,17 +46,17 @@ fun Definitions.generateKotlin(
     for (obj in this.definitions) {
         when (obj) {
             is IndexedEnumDefinition<*> -> {
-                val writer = writerConstructor(obj.name)
+                val writer = writerFor(obj.name)
                 obj.generateKotlin(packageName, writer)
                 kotlinGenerationContext.enums.add(obj)
             }
             is MultiTypeEnumDefinition<*> -> {
-                val writer = writerConstructor(obj.name)
+                val writer = writerFor(obj.name)
                 obj.generateKotlin(packageName, writer)
                 kotlinGenerationContext.enums.add(obj)
             }
             is IsValueDataModel<*, *> -> {
-                val writer = writerConstructor(obj.Meta.name)
+                val writer = writerFor(obj.Meta.name)
                 obj.generateKotlin(
                     packageName,
                     kotlinGenerationContext,
@@ -54,7 +64,7 @@ fun Definitions.generateKotlin(
                 )
             }
             is IsRootDataModel -> {
-                val writer = writerConstructor(obj.Meta.name)
+                val writer = writerFor(obj.Meta.name)
                 obj.generateKotlin(
                     packageName,
                     kotlinGenerationContext,
@@ -62,7 +72,7 @@ fun Definitions.generateKotlin(
                 )
             }
             is DataModel<*> -> {
-                val writer = writerConstructor(obj.Meta.name)
+                val writer = writerFor(obj.Meta.name)
                 obj.generateKotlin(packageName, kotlinGenerationContext, writer)
             }
             else -> throw TypeException("Unknown Maryk Primitive $obj")

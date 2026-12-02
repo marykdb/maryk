@@ -6,8 +6,11 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.maryk.app.config.AppPreferences
+import io.maryk.app.config.PinnedColumnsRepository
+import io.maryk.app.config.sharedPinnedColumns
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Key
+import maryk.datastore.shared.runCatchingNonFatal
 
 private const val keyCatalogOpen = "ui.catalog.open"
 private const val keyInspectorOpen = "ui.inspector.open"
@@ -15,7 +18,6 @@ private const val keyGridDensity = "ui.grid.density"
 private const val keyColumns = "ui.grid.columns"
 private const val keyLastModel = "ui.last.model"
 private const val keyResultsTab = "ui.results.tab"
-private const val keyPinned = "ui.model.pins"
 
 enum class GridDensity {
     COMPACT,
@@ -30,7 +32,11 @@ enum class ResultsTab(val label: String) {
 }
 
 @Stable
-class BrowserUiState {
+class BrowserUiState internal constructor(
+    private val pinnedColumns: PinnedColumnsRepository,
+    private val onPinSaveError: (String) -> Unit = {},
+) {
+    constructor() : this(sharedPinnedColumns)
     var showCatalog by mutableStateOf(AppPreferences.getBoolean(keyCatalogOpen, true))
         private set
 
@@ -49,14 +55,10 @@ class BrowserUiState {
     val selectedRowKeys = mutableStateMapOf<Key<IsRootDataModel>, Boolean>()
 
     val columnVisibility = mutableStateMapOf<String, Set<String>>()
-    val pinnedProperties = mutableStateMapOf<String, Set<String>>()
 
     init {
         readColumns().forEach { (key, value) ->
             columnVisibility[key] = value
-        }
-        readPinned().forEach { (key, value) ->
-            pinnedProperties[key] = value
         }
     }
 
@@ -101,8 +103,7 @@ class BrowserUiState {
     fun pinnedPaths(scopeKey: String?, modelId: UInt?): Set<String> {
         if (modelId == null) return emptySet()
         val scopedKey = pinnedKey(scopeKey, modelId)
-        pinnedProperties[scopedKey]?.let { return it }
-        return pinnedProperties[legacyPinnedKey(modelId)].orEmpty()
+        return pinnedColumns.columns[scopedKey] ?: pinnedColumns.columns[legacyPinnedKey(modelId)].orEmpty()
     }
 
     fun isPinned(scopeKey: String?, modelId: UInt?, path: String): Boolean {
@@ -113,42 +114,26 @@ class BrowserUiState {
     fun togglePinned(scopeKey: String?, modelId: UInt?, path: String) {
         if (modelId == null) return
         val key = pinnedKey(scopeKey, modelId)
-        val current = pinnedProperties[key]?.toMutableSet()
-            ?: pinnedProperties[legacyPinnedKey(modelId)]?.toMutableSet()
-            ?: mutableSetOf()
-        if (!current.add(path)) {
-            current.remove(path)
+        val legacyKey = legacyPinnedKey(modelId)
+        updatePins { pins ->
+            val current = (pins[key] ?: pins.remove(legacyKey)).orEmpty().toMutableSet()
+            if (!current.add(path)) current.remove(path)
+            pins[key] = current
         }
-        if (current.isEmpty()) {
-            pinnedProperties.remove(key)
-            pinnedProperties.remove(legacyPinnedKey(modelId))
-        } else {
-            pinnedProperties[key] = current
-            pinnedProperties.remove(legacyPinnedKey(modelId))
-        }
-        persistPinned()
     }
 
     fun ensureAutoPins(scopeKey: String?, modelId: UInt?, paths: Set<String>) {
         if (modelId == null) return
         val key = pinnedKey(scopeKey, modelId)
         val legacyKey = legacyPinnedKey(modelId)
-        if (pinnedProperties[key]?.isNotEmpty() == true) {
-            if (pinnedProperties.remove(legacyKey) != null) {
-                persistPinned()
+        if (!pinnedColumns.needsMigration && (key in pinnedColumns.columns ||
+            legacyKey !in pinnedColumns.columns && paths.isEmpty())) return
+        updatePins { pins ->
+            if (key !in pins) {
+                val legacy = pins.remove(legacyKey)
+                if (legacy != null || paths.isNotEmpty()) pins[key] = legacy ?: paths
             }
-            return
         }
-        val legacy = pinnedProperties[legacyKey]
-        if (legacy?.isNotEmpty() == true) {
-            pinnedProperties[key] = legacy
-            pinnedProperties.remove(legacyKey)
-            persistPinned()
-            return
-        }
-        if (paths.isEmpty()) return
-        pinnedProperties[key] = paths
-        persistPinned()
     }
 
     private fun readColumns(): Map<String, Set<String>> {
@@ -165,26 +150,10 @@ class BrowserUiState {
             .toMap()
     }
 
-    private fun readPinned(): Map<String, Set<String>> {
-        val raw = AppPreferences.getString(keyPinned, "")
-        if (raw.isBlank()) return emptyMap()
-        return raw.split(";")
-            .mapNotNull { entry ->
-                val parts = entry.split("=")
-                if (parts.size != 2) return@mapNotNull null
-                val key = parts[0]
-                val values = parts[1].split(",").filter { it.isNotBlank() }.toSet()
-                key to values
-            }
-            .toMap()
-    }
-
-    private fun persistPinned() {
-        val raw = pinnedProperties.entries.joinToString(";") { entry ->
-            val values = entry.value.joinToString(",")
-            "${entry.key}=$values"
+    private fun updatePins(change: (MutableMap<String, Set<String>>) -> Unit) {
+        runCatchingNonFatal { pinnedColumns.update(change) }.onFailure { failure ->
+            onPinSaveError("Could not save column pins. ${failure.message.orEmpty()}".trimEnd())
         }
-        AppPreferences.putString(keyPinned, raw)
     }
 
     private fun pinnedKey(scopeKey: String?, modelId: UInt): String {
@@ -229,4 +198,5 @@ class BrowserUiState {
         } catch (_: IllegalArgumentException) {
             default
         }
+
 }

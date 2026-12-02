@@ -2,15 +2,19 @@ package io.maryk.app.ui.catalog
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.VerticalScrollbar
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +28,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,15 +48,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import io.maryk.app.state.BrowserState
+import io.maryk.app.data.browserIndexColumns
+import io.maryk.app.ui.DesktopScrollColumn
 import io.maryk.app.state.BrowserUiState
 import io.maryk.app.state.ModelFieldRef
 import io.maryk.app.ui.copyToClipboard
 import io.maryk.app.ui.handPointer
+import io.maryk.app.ui.tableHeaderBand
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsTypedDataModel
 import maryk.core.models.IsValuesDataModel
@@ -77,6 +87,9 @@ import maryk.core.properties.definitions.index.UUIDv7Key
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsIndexablePropertyReference
+
+private val fieldDisclosureWidth = 18.dp
+private val fieldActionWidth = 28.dp
 
 private data class ModelNode(
     val path: String,
@@ -347,29 +360,59 @@ fun ModelTabPanel(
     }
     val nodes = remember(dataModel) { buildModelNodes(dataModel) }
     val refMap = remember(dataModel) { buildModelRefMap(dataModel) }
+    val indexPaths = remember(dataModel) { browserIndexColumns(dataModel).mapTo(hashSetOf()) { it.path } }
     val modelId = state.selectedModelId
     val scopeKey = state.activeConnection?.definition?.id
     LaunchedEffect(dataModel, modelId, scopeKey) {
-        val autoPins = collectAutoPinPaths(dataModel)
+        val autoPins = collectAutoPinPaths(dataModel) - indexPaths
         uiState.ensureAutoPins(scopeKey, modelId, autoPins)
     }
-    Column(
-        modifier = modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(12.dp),
+    DesktopScrollColumn(
+        scrollDescription = "Scroll model fields",
+        modifier = modifier.fillMaxHeight(),
+        contentModifier = Modifier.padding(12.dp),
+        scrollbarGutter = 0.dp,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         ModelKeyIndexSection(
             dataModel = dataModel,
             onSelect = { path -> refMap[path]?.let { state.selectModelField(it) } },
         )
-        nodes.forEach { node ->
-            ModelNodeView(
-                node = node,
-                uiState = uiState,
-                modelId = modelId,
-                scopeKey = scopeKey,
-                onSelect = { ref -> state.selectModelField(ref) },
-                selectedPath = state.selectedModelField?.path,
-            )
+        if (nodes.isNotEmpty()) {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val typeWidth = (maxWidth * 0.30f).coerceIn(88.dp, 208.dp)
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    color = MaterialTheme.colorScheme.surface,
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(32.dp).tableHeaderBand().padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Spacer(Modifier.width(fieldDisclosureWidth))
+                            Text("Field", Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                            Text("Type", Modifier.width(typeWidth), style = MaterialTheme.typography.labelMedium)
+                            Spacer(Modifier.width(fieldActionWidth))
+                        }
+                        nodes.forEach { node ->
+                            key(node.path) {
+                                ModelNodeView(
+                                    node = node,
+                                    uiState = uiState,
+                                    modelId = modelId,
+                                    scopeKey = scopeKey,
+                                    onSelect = state::selectModelField,
+                                    selectedPath = state.selectedModelField?.path,
+                                    indexPaths = indexPaths,
+                                    typeWidth = typeWidth,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -497,114 +540,83 @@ private fun ModelNodeView(
     scopeKey: String?,
     onSelect: (ModelFieldRef) -> Unit,
     selectedPath: String?,
+    indexPaths: Set<String>,
+    typeWidth: Dp,
 ) {
-    if (node.children.isEmpty()) {
-        ModelLeafRow(node, indent, uiState, modelId, scopeKey, onSelect, selected = node.path == selectedPath)
-        return
-    }
+    val hasChildren = node.children.isNotEmpty()
     var expanded by remember(node.path) { mutableStateOf(node.defaultExpanded) }
-        Surface(
-            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
-            shape = MaterialTheme.shapes.small,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = (indent * 12).dp)
-                .handPointer().clickable {
-                    node.wrapper?.let { onSelect(ModelFieldRef(node.path, it, definition = it.definition)) }
-                    node.subDefinition?.let { onSelect(ModelFieldRef(node.path, wrapper = null, definition = it)) }
-                    expanded = !expanded
-                },
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(node.label, style = MaterialTheme.typography.bodySmall)
-                Spacer(modifier = Modifier.weight(1f))
-                val definition = node.wrapper?.definition
-                val pinnable = definition?.let(::isPinnableDefinition) == true && modelId != null
-                if (pinnable) {
-                    val pinned = uiState.isPinned(scopeKey, modelId, node.path)
-                    IconButton(
-                        onClick = { uiState.togglePinned(scopeKey, modelId, node.path) },
-                        modifier = Modifier.size(20.dp).handPointer(),
-                    ) {
-                        Icon(
-                            if (pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                            contentDescription = if (pinned) "Unpin" else "Pin",
-                            modifier = Modifier.size(12.dp),
-                            tint = if (pinned) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                        )
-                    }
-                }
-                Text(node.type, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Icon(
-                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Collapse" else "Expand",
-                    modifier = Modifier.width(16.dp),
-                )
-        }
+    val selected = node.path == selectedPath
+    val colors = MaterialTheme.colorScheme
+    val rowColor = when {
+        selected -> colors.primaryContainer
+        hasChildren -> colors.surfaceContainerLow
+        else -> colors.surface
     }
-    if (expanded) {
-        node.children.forEach { child ->
-            ModelNodeView(child, indent + 1, uiState, modelId, scopeKey, onSelect, selectedPath)
-        }
-    }
-}
-
-@Composable
-private fun ModelLeafRow(
-    node: ModelNode,
-    indent: Int,
-    uiState: BrowserUiState,
-    modelId: UInt?,
-    scopeKey: String?,
-    onSelect: (ModelFieldRef) -> Unit,
-    selected: Boolean = false,
-) {
-    Surface(
-        color = if (selected) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
-        shape = MaterialTheme.shapes.small,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = (indent * 12).dp),
+            .heightIn(min = 30.dp)
+            .background(rowColor)
+            .handPointer()
+            .selectable(selected = selected) {
+                node.wrapper?.let { onSelect(ModelFieldRef(node.path, it, definition = it.definition)) }
+                node.subDefinition?.let { onSelect(ModelFieldRef(node.path, wrapper = null, definition = it)) }
+                if (hasChildren) expanded = !expanded
+            }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .handPointer().clickable {
-                    node.wrapper?.let { onSelect(ModelFieldRef(node.path, it, definition = it.definition)) }
-                    node.subDefinition?.let { onSelect(ModelFieldRef(node.path, wrapper = null, definition = it)) }
-                }
-                .padding(vertical = 3.dp, horizontal = 6.dp),
+            modifier = Modifier.weight(1f).padding(start = (indent.coerceAtMost(4) * 12).dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                node.label,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                ),
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            val definition = node.wrapper?.definition
-            val pinnable = definition?.let(::isPinnableDefinition) == true && modelId != null
-            if (pinnable) {
-                val pinned = uiState.isPinned(scopeKey, modelId, node.path)
-                IconButton(
-                    onClick = { uiState.togglePinned(scopeKey, modelId, node.path) },
-                    modifier = Modifier.size(20.dp).handPointer(),
-                ) {
+            Box(Modifier.width(fieldDisclosureWidth), contentAlignment = Alignment.CenterStart) {
+                if (hasChildren) {
                     Icon(
-                        if (pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                        contentDescription = if (pinned) "Unpin" else "Pin",
-                        modifier = Modifier.size(12.dp),
-                        tint = if (pinned) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        modifier = Modifier.size(15.dp),
+                        tint = colors.onSurfaceVariant,
                     )
                 }
             }
-            Text(node.type, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                node.label,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (selected || hasChildren) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Text(
+            node.type,
+            modifier = Modifier.width(typeWidth).padding(end = 4.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Box(Modifier.width(fieldActionWidth), contentAlignment = Alignment.Center) {
+            if (modelId != null && node.path !in indexPaths && node.wrapper?.definition?.let(::isPinnableDefinition) == true) {
+                val pinned = uiState.isPinned(scopeKey, modelId, node.path)
+                IconButton(
+                    onClick = { uiState.togglePinned(scopeKey, modelId, node.path) },
+                    modifier = Modifier.size(fieldActionWidth).handPointer(),
+                ) {
+                    Icon(
+                        if (pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                        contentDescription = "${if (pinned) "Unpin" else "Pin"} ${node.path} column",
+                        modifier = Modifier.size(13.dp),
+                        tint = if (pinned) colors.primary else colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+    if (expanded) {
+        node.children.forEach { child ->
+            key(child.path) { ModelNodeView(child, indent + 1, uiState, modelId, scopeKey, onSelect, selectedPath, indexPaths, typeWidth) }
         }
     }
 }
@@ -618,30 +630,27 @@ private fun isPinnableDefinition(definition: IsPropertyDefinition<*>): Boolean {
     }
 }
 
-private fun collectAutoPinPaths(
+internal fun collectPinnableColumnPaths(model: IsTypedDataModel<*>): List<String> =
+    collectPinnableColumnPaths(model, "") { true }
+
+private fun collectPinnableColumnPaths(
     model: IsTypedDataModel<*>,
-    prefix: String = "",
-): Set<String> {
-    val result = mutableSetOf<String>()
+    prefix: String,
+    include: (String) -> Boolean,
+): List<String> = buildList {
     model.forEach { wrapper ->
         val label = wrapper.name
         val path = if (prefix.isBlank()) label else "$prefix.$label"
-        val definition = wrapper.definition
-        if (definition is IsEmbeddedDefinition<*>) {
-            result += collectAutoPinPaths(definition.dataModel, path)
-            return@forEach
-        }
-        if (definition is ValueObjectDefinition<*, *>) {
-            result += collectAutoPinPaths(definition.dataModel, path)
-            return@forEach
-        }
-        if (!isPinnableDefinition(definition)) return@forEach
-        if (matchesAutoPin(label)) {
-            result.add(path)
+        when (val definition = wrapper.definition) {
+            is IsEmbeddedDefinition<*> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, include))
+            is ValueObjectDefinition<*, *> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, include))
+            else -> if (isPinnableDefinition(definition) && include(label)) add(path)
         }
     }
-    return result
 }
+
+private fun collectAutoPinPaths(model: IsTypedDataModel<*>): Set<String> =
+    collectPinnableColumnPaths(model, "", ::matchesAutoPin).toSet()
 
 private fun matchesAutoPin(label: String): Boolean {
     val lower = label.lowercase()

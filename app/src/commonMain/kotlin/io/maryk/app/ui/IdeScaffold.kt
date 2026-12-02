@@ -4,7 +4,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,7 +16,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -26,19 +28,16 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TimeInput
-import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,25 +48,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import io.maryk.app.data.parseTimeTravelDate
+import io.maryk.app.data.parseTimeTravelTime
+import io.maryk.app.data.travelLabel
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
 import kotlinx.coroutines.delay
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atStartOfDayIn
+import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Instant
 
-private val topBarHeight = 60.dp
+private val topBarHeight = 56.dp
 
 @Composable
 fun AppScaffold(
@@ -81,17 +83,9 @@ fun AppScaffold(
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 2.dp,
-            shadowElevation = 1.dp,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Column {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                        .background(MaterialTheme.colorScheme.tertiary),
-                )
                 Row(
                     modifier = Modifier.fillMaxWidth().height(topBarHeight).padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -106,20 +100,34 @@ fun AppScaffold(
                         Icon(
                             icon,
                             contentDescription = "Toggle catalog",
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.scale(scaleX = -1f, scaleY = 1f),
                         )
                     }
-                    StoreChrome(state = state)
-                    Spacer(modifier = Modifier.weight(1f))
-                    TextButton(onClick = onOpenSql, enabled = state.activeConnection != null, modifier = Modifier.handPointer()) {
-                        Text("SQL")
+                    StoreChrome(state = state, modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = onOpenSql,
+                        enabled = state.activeConnection != null,
+                        modifier = Modifier.height(30.dp).handPointer(),
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+                    ) {
+                        Text("SQL", style = MaterialTheme.typography.labelMedium)
                     }
-                    IconButton(onClick = { state.toggleTimeTravel() }, modifier = Modifier.size(32.dp).handPointer()) {
+                    IconButton(
+                        onClick = state::toggleTimeTravel,
+                        enabled = state.hasRetainedHistory,
+                        modifier = Modifier.size(32.dp).handPointer(state.hasRetainedHistory),
+                    ) {
                         Icon(
                             Icons.Default.History,
                             contentDescription = "Toggle time travel",
-                            tint = if (state.timeTravelEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = when {
+                                !state.hasRetainedHistory -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                state.timeTravelEnabled -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                         )
                     }
                     IconButton(onClick = onToggleInspector, modifier = Modifier.size(32.dp).handPointer()) {
@@ -131,18 +139,21 @@ fun AppScaffold(
                         Icon(
                             icon,
                             contentDescription = "Toggle inspector",
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (state.timeTravelEnabled) {
                     TimeTravelBar(
                         dateValue = state.timeTravelDate,
                         timeValue = state.timeTravelTime,
                         errorMessage = state.timeTravelInputError,
+                        offsets = state.timeTravelOffsets,
+                        selectedOffset = state.timeTravelOffset,
                         onDateChange = state::updateTimeTravelDate,
                         onTimeChange = state::updateTimeTravelTime,
+                        onOffsetChange = state::chooseTimeTravelOffset,
                         onClose = { state.updateTimeTravelEnabled(false) },
                     )
                 }
@@ -150,35 +161,28 @@ fun AppScaffold(
         }
         Box(modifier = Modifier.weight(1f)) {
             content()
-            state.lastActionMessage?.let { message ->
-                val isError = message.contains("failed", ignoreCase = true) || message.contains("error", ignoreCase = true)
-                if (isError) {
-                    LaunchedEffect(message) {
-                        System.err.println(message)
+            Column(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                state.actionNotice?.let { (message, isError) ->
+                    if (isError) {
+                        ErrorBanner(message = message, onDismiss = state::clearLastActionMessage)
+                    } else {
+                        SuccessToast(message = message, onDismiss = state::clearLastActionMessage)
                     }
-                    ErrorBanner(
+                }
+                state.exportToastMessage?.let { message ->
+                    LaunchedEffect(message) {
+                        delay(2800.milliseconds)
+                        state.clearExportToast()
+                    }
+                    ExportToast(
                         message = message,
-                        onDismiss = { state.clearLastActionMessage() },
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
-                    )
-                } else {
-                    SuccessToast(
-                        message = message,
-                        onDismiss = { state.clearLastActionMessage() },
-                        modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+                        onDismiss = state::clearExportToast,
                     )
                 }
-            }
-            state.exportToastMessage?.let { message ->
-                LaunchedEffect(message) {
-                    delay(2800.milliseconds)
-                    state.clearExportToast()
-                }
-                ExportToast(
-                    message = message,
-                    onDismiss = { state.clearExportToast() },
-                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
-                )
             }
         }
         bottomBar()
@@ -189,14 +193,15 @@ fun AppScaffold(
 @Composable
 private fun StoreChrome(
     state: BrowserState,
+    modifier: Modifier = Modifier,
 ) {
     val connection = state.activeConnection
-    val storeName = connection?.definition?.name ?: "No store"
-    val definition = connection?.definition
+    val definition = connection?.definition ?: state.requestedStore
+    val storeName = definition?.name ?: "No store"
     val location = definition?.displayLocation() ?: "Not connected"
     val envLabel = definition?.type?.label ?: "Env"
     Column(
-        modifier = Modifier.width(520.dp),
+        modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(
@@ -207,13 +212,13 @@ private fun StoreChrome(
         )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(5.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.extraSmall,
             ) {
                 Text(
                     envLabel,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -224,10 +229,11 @@ private fun StoreChrome(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontFamily = FontFamily.SansSerif,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f, fill = false),
             )
             IconButton(
                 onClick = { copyToClipboard(location) },
+                enabled = definition != null,
                 modifier = Modifier.size(20.dp).handPointer(),
             ) {
                 Icon(
@@ -245,65 +251,106 @@ private fun TimeTravelBar(
     dateValue: String,
     timeValue: String,
     errorMessage: String?,
+    offsets: List<UtcOffset>,
+    selectedOffset: UtcOffset?,
     onDateChange: (String) -> Unit,
     onTimeChange: (String) -> Unit,
+    onOffsetChange: (UtcOffset) -> Unit,
     onClose: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.History,
-                contentDescription = "Time travel",
-                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                "Time travel",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.align(Alignment.CenterVertically).offset(y = (-1.5).dp),
-            )
-            TimeTravelDateField(
-                value = dateValue,
-                onValueChange = onDateChange,
-                modifier = Modifier.width(140.dp),
-            )
-            TimeTravelTimeField(
-                value = timeValue,
-                onValueChange = onTimeChange,
-                modifier = Modifier.width(90.dp),
-            )
-            errorMessage?.let { message ->
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            val compact = maxWidth < 420.dp
+            val dateAndTime: @Composable () -> Unit = {
+                TimeTravelDateField(
+                    value = dateValue,
+                    onValueChange = onDateChange,
+                    modifier = Modifier.width(140.dp),
+                )
+                TimeTravelTimeField(
+                    value = timeValue,
+                    onValueChange = onTimeChange,
+                    modifier = Modifier.width(90.dp),
                 )
             }
-            Spacer(modifier = Modifier.weight(1f))
-            IconButton(onClick = onClose, modifier = Modifier.size(28.dp).handPointer()) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Close time travel",
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(16.dp),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        "Time travel",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = (if (compact) Modifier.weight(1f) else Modifier).offset(y = (-1.5).dp),
+                        maxLines = 1,
+                    )
+                    if (!compact) {
+                        dateAndTime()
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                    IconButton(onClick = onClose, modifier = Modifier.size(28.dp).handPointer()) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close time travel",
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                if (compact) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        dateAndTime()
+                    }
+                }
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 6.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                if (offsets.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        offsets.forEachIndexed { index, offset ->
+                            val occurrence = if (index == 0) "first" else "second"
+                            FilterChip(
+                                selected = offset == selectedOffset,
+                                onClick = { onOffsetChange(offset) },
+                                label = { Text("${offset.travelLabel()} ($occurrence)") },
+                                modifier = Modifier.handPointer(),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
+@Suppress("DEPRECATION") // Update the historical read boundary synchronously with the edit.
 private fun TimeTravelField(
     value: String,
     onValueChange: (String) -> Unit,
+    label: String,
     placeholder: String,
     trailingContent: @Composable (() -> Unit)?,
     isValid: Boolean,
@@ -331,7 +378,7 @@ private fun TimeTravelField(
                     onValueChange = onValueChange,
                     singleLine = true,
                     textStyle = MaterialTheme.typography.labelSmall.copy(color = textColor),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
                 )
                 if (value.isBlank()) {
                     Text(
@@ -346,7 +393,6 @@ private fun TimeTravelField(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TimeTravelDateField(
     value: String,
@@ -355,22 +401,12 @@ private fun TimeTravelDateField(
 ) {
     val parsedDate = remember(value) { parseTimeTravelDate(value) }
     val isValid = remember(value, parsedDate) { value.isBlank() || parsedDate != null }
-    val initialMillis = parsedDate
-        ?.atStartOfDayIn(TimeZone.currentSystemDefault())
-        ?.toEpochMilliseconds()
-    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
     var showPicker by remember { mutableStateOf(false) }
-
-    LaunchedEffect(parsedDate) {
-        if (parsedDate != null) {
-            datePickerState.selectedDateMillis =
-                parsedDate.atStartOfDayIn(TimeZone.currentSystemDefault()).toEpochMilliseconds()
-        }
-    }
 
     TimeTravelField(
         value = value,
         onValueChange = onValueChange,
+        label = "Time travel date",
         placeholder = "YYYY-MM-DD",
         trailingContent = {
             IconButton(onClick = { showPicker = true }, modifier = Modifier.size(22.dp).handPointer()) {
@@ -386,29 +422,11 @@ private fun TimeTravelDateField(
     )
 
     if (showPicker) {
-        DatePickerDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = {
-                ModalPrimaryButton(
-                    label = "Done",
-                    onClick = {
-                        val selectedMillis = datePickerState.selectedDateMillis
-                        if (selectedMillis != null) {
-                            val selectedDate = Instant.fromEpochMilliseconds(selectedMillis)
-                                .toLocalDateTime(TimeZone.currentSystemDefault())
-                                .date
-                            onValueChange(formatTimeTravelDate(selectedDate))
-                        }
-                        showPicker = false
-                    },
-                )
-            },
-            dismissButton = {
-                ModalSecondaryButton(label = "Cancel", onClick = { showPicker = false })
-            },
-        ) {
-            DatePicker(state = datePickerState, showModeToggle = false)
-        }
+        CalendarPickerDialog(
+            initialDate = parsedDate,
+            onDismiss = { showPicker = false },
+            onConfirm = { onValueChange(formatTimeTravelDate(it)) },
+        )
     }
 }
 
@@ -421,24 +439,12 @@ private fun TimeTravelTimeField(
 ) {
     val parsedTime = remember(value) { parseTimeTravelTime(value) }
     val isValid = remember(value, parsedTime) { value.isBlank() || parsedTime != null }
-    val now = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).time
-    val timePickerState = rememberTimePickerState(
-        initialHour = parsedTime?.hour ?: now.hour,
-        initialMinute = parsedTime?.minute ?: now.minute,
-        is24Hour = true,
-    )
     var showPicker by remember { mutableStateOf(false) }
-
-    LaunchedEffect(parsedTime) {
-        if (parsedTime != null) {
-            timePickerState.hour = parsedTime.hour
-            timePickerState.minute = parsedTime.minute
-        }
-    }
 
     TimeTravelField(
         value = value,
         onValueChange = onValueChange,
+        label = "Time travel time",
         placeholder = "HH:MM",
         trailingContent = {
             IconButton(onClick = { showPicker = true }, modifier = Modifier.size(22.dp).handPointer()) {
@@ -454,61 +460,20 @@ private fun TimeTravelTimeField(
     )
 
     if (showPicker) {
-        DatePickerDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = {
-                ModalPrimaryButton(
-                    label = "Done",
-                    onClick = {
-                        onValueChange(formatTimeTravelTime(timePickerState.hour, timePickerState.minute))
-                        showPicker = false
-                    },
-                )
-            },
-            dismissButton = {
-                ModalSecondaryButton(label = "Cancel", onClick = { showPicker = false })
+        val initialTime = remember { parsedTime?.time ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).time }
+        val clock = remember { DesktopClockState(initialTime) }
+        DesktopPickerDialog(
+            title = "Select time",
+            onDismiss = { showPicker = false },
+            canConfirm = clock.time != null,
+            onConfirm = {
+                val time = clock.time ?: return@DesktopPickerDialog
+                val seconds = parsedTime?.takeIf { it.includesSeconds }?.time?.second
+                onValueChange(formatTimeTravelTime(time.hour, time.minute, seconds))
             },
         ) {
-            Box(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier.widthIn(min = 220.dp).padding(horizontal = 8.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    TimeInput(state = timePickerState)
-                }
-            }
+            DesktopClockFields(clock)
         }
-    }
-}
-
-private fun parseTimeTravelDate(value: String): LocalDate? {
-    val parts = value.trim().split("-")
-    if (parts.size != 3) return null
-    val year = parts[0].toIntOrNull() ?: return null
-    val month = parts[1].toIntOrNull() ?: return null
-    val day = parts[2].toIntOrNull() ?: return null
-    if (month !in 1..12 || day !in 1..31) return null
-    return try {
-        LocalDate(year, month, day)
-    } catch (_: IllegalArgumentException) {
-        null
-    }
-}
-
-private fun parseTimeTravelTime(value: String): LocalTime? {
-    val parts = value.trim().split(":")
-    if (parts.size < 2) return null
-    val hour = parts[0].toIntOrNull() ?: return null
-    val minute = parts[1].toIntOrNull() ?: return null
-    val second = parts.getOrNull(2)?.toIntOrNull() ?: 0
-    if (hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
-    return try {
-        LocalTime(hour, minute, second)
-    } catch (_: IllegalArgumentException) {
-        null
     }
 }
 
@@ -516,32 +481,8 @@ private fun formatTimeTravelDate(date: LocalDate): String {
     return "%04d-%02d-%02d".format(date.year, date.month.ordinal + 1, date.day)
 }
 
-private fun formatTimeTravelTime(hour: Int, minute: Int): String {
-    return "%02d:%02d".format(hour, minute)
-}
-
-@Composable
-fun ModalSurface(
-    onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.5f)),
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            Surface(
-                modifier = Modifier.fillMaxWidth(0.62f).padding(top = 80.dp),
-                shape = RoundedCornerShape(16.dp),
-                tonalElevation = 2.dp,
-            ) {
-                content()
-            }
-        }
-    }
+private fun formatTimeTravelTime(hour: Int, minute: Int, second: Int?): String {
+    return if (second == null) "%02d:%02d".format(hour, minute) else "%02d:%02d:%02d".format(hour, minute, second)
 }
 
 @Composable

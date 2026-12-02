@@ -39,6 +39,8 @@ import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.SnapshotVersionProvider
+import maryk.datastore.shared.TransactionalDataStore
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -48,6 +50,70 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class ManagedDataExportTest {
+    @Test
+    fun looseExportsPreserveLiteralTrailingBackslashesOnPosix() = runBlocking {
+        if (FileSystems.getDefault().separator != "/") return@runBlocking
+        val model = ManagedExportOne
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val folder = Files.createTempDirectory("maryk-export-backslash-")
+        try {
+            val requested = Files.createDirectory(folder.resolve("exports\\"))
+            val neighbor = Files.createDirectory(folder.resolve("exports"))
+            val record = model.create { id with 1u; label with "exported row" }
+            val key = model.key(record)
+            assertIs<AddSuccess<*>>(store.execute(model.add(record)).statuses.single())
+            val format = DataExportFormat.JSON
+            val files = listOf(
+                rowDataExportFileName(model, key.toString(), format, includeVersionHistory = false),
+                dataExportFileName(model, format, includeVersionHistory = false),
+                singleModelExportFileName(model.Meta.name, ModelExportFormat.JSON),
+            )
+            files.forEach { Files.writeString(neighbor.resolve(it), "neighbor") }
+
+            exportRowDataToFolder(store, model, key, key.toString(), format, requested.toString())
+            exportModelDataToFolder(store, model, format, requested.toString())
+            exportModelToFolder(model, ModelExportFormat.JSON, requested.toString(), mapOf(model.Meta.name to model))
+
+            assertEquals(files.toSet(), Files.list(requested).use { paths -> paths.map { it.fileName.toString() }.toList().toSet() })
+            files.forEach { assertEquals("neighbor", Files.readString(neighbor.resolve(it))) }
+        } finally {
+            store.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun currentExportWithoutSnapshotProviderRequiresAStableTransactionRevision() = runBlocking {
+        val model = ManagedExportOne
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val folder = Files.createTempDirectory("maryk-export-transaction-revision-")
+        val format = DataExportFormat.JSON
+        try {
+            source.execute(model.add(model.create { id with 1u; label with "original" }))
+            var changeDuringScan = false
+            val store = object : IsDataStore by source, TransactionalDataStore by source {
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (changeDuringScan && request is ScanRequest<*>) {
+                        changeDuringScan = false
+                        source.execute(model.add(model.create { id with 2u; label with "changed during scan" }))
+                    }
+                    return source.execute(request)
+                }
+            }
+            val destination = folder.resolve(dataExportFileName(model, format, includeVersionHistory = false))
+            exportModelDataToFolder(store, model, format, folder.toString())
+            val original = Files.readString(destination)
+            assertTrue(original.contains("original"))
+
+            changeDuringScan = true
+            assertFailsWith<RequestException> { exportModelDataToFolder(store, model, format, folder.toString()) }
+            assertEquals(original, Files.readString(destination))
+        } finally {
+            source.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun schemaExportCannotReplaceAnotherModelsRecordOrDataFile() = runBlocking {
         val models = mapOf(1u to PortableRowExportModel, 2u to DataNamedSchema, 3u to RowNamedSchema)

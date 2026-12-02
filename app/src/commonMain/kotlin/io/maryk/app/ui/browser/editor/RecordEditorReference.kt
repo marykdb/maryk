@@ -4,12 +4,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.TooltipPlacement
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -17,10 +19,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
@@ -31,52 +36,48 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import io.maryk.app.data.KEY_ORDER_TOKEN
 import io.maryk.app.data.ScanQueryParser
+import io.maryk.app.data.browserSortOptions
 import io.maryk.app.data.buildRequestContext
 import io.maryk.app.data.buildSummary
-import io.maryk.app.data.serializeRecordToYaml
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
-import io.maryk.app.state.RecordDetails
 import io.maryk.app.state.ScanRow
 import io.maryk.app.ui.ModalSecondaryButton
+import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.browser.InspectorData
+import io.maryk.app.ui.browser.ReferenceLookup
+import io.maryk.app.ui.browser.rememberReferenceLookup
+import io.maryk.app.ui.browser.tooltipText
 import io.maryk.app.ui.handPointer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.key
 import maryk.core.properties.definitions.IsReferenceDefinition
 import maryk.core.properties.definitions.StringDefinition
-import maryk.core.properties.definitions.index.IsIndexable
-import maryk.core.properties.definitions.index.Multiple
-import maryk.core.properties.definitions.index.ReferenceToMax
-import maryk.core.properties.definitions.index.Reversed
-import maryk.core.properties.definitions.index.UUIDv4Key
-import maryk.core.properties.definitions.index.UUIDv7Key
-import maryk.core.properties.references.AnyPropertyReference
-import maryk.core.properties.references.IsIndexablePropertyReference
-import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.ScanCursor
-import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
 
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
@@ -99,128 +100,6 @@ internal fun ReferenceEditor(
     var showPicker by remember(path) { mutableStateOf(false) }
     var showInfoDialog by remember(path) { mutableStateOf(false) }
     val dataModel = definition.dataModel
-    var infoDetails by remember(path, text, state.activeConnection) { mutableStateOf<RecordDetails?>(null) }
-    var infoLoading by remember(path, text, state.activeConnection) { mutableStateOf(false) }
-    var infoError by remember(path, text, state.activeConnection) { mutableStateOf<String?>(null) }
-    var tooltipPreview by remember(path, text, state.activeConnection) { mutableStateOf<String?>(null) }
-    var tooltipLoading by remember(path, text, state.activeConnection) { mutableStateOf(false) }
-    var tooltipError by remember(path, text, state.activeConnection) { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(text, state.activeConnection, state.timeTravelEnabled, state.timeTravelDate, state.timeTravelTime) {
-        if (text.isBlank()) {
-            tooltipLoading = false
-            tooltipError = "No reference."
-            tooltipPreview = null
-            return@LaunchedEffect
-        }
-        state.timeTravelInputError?.let { error ->
-            tooltipLoading = false
-            tooltipError = error
-            tooltipPreview = null
-            return@LaunchedEffect
-        }
-        val connection = state.activeConnection ?: run {
-            tooltipLoading = false
-            tooltipError = "No connection."
-            tooltipPreview = null
-            return@LaunchedEffect
-        }
-        val key = runCatchingNonFatal { dataModel.key(text) }.getOrNull() ?: run {
-            tooltipLoading = false
-            tooltipError = "Invalid key."
-            tooltipPreview = null
-            return@LaunchedEffect
-        }
-        tooltipLoading = true
-        tooltipError = null
-        val toVersion = state.currentTimeTravelVersion()
-        val yaml = runCatchingNonFatal {
-            connection.dataStore.execute(
-                dataModel.get(
-                    key,
-                    toVersion = toVersion,
-                    filterSoftDeleted = false,
-                )
-            ).values.firstOrNull()?.let { serializeRecordToYaml(dataModel, it) }
-        }.getOrNull()
-        tooltipLoading = false
-        if (yaml == null) {
-            tooltipPreview = null
-            tooltipError = "Not found."
-        } else {
-            tooltipPreview = buildReferencePreviewYaml(yaml)
-            tooltipError = null
-        }
-    }
-
-    LaunchedEffect(showInfoDialog, text, state.activeConnection, state.timeTravelEnabled, state.timeTravelDate, state.timeTravelTime) {
-        if (!showInfoDialog) {
-            infoLoading = false
-            return@LaunchedEffect
-        }
-        state.timeTravelInputError?.let { error ->
-            infoLoading = false
-            infoError = error
-            infoDetails = null
-            return@LaunchedEffect
-        }
-        if (text.isBlank()) {
-            infoLoading = false
-            infoError = "No reference."
-            infoDetails = null
-            return@LaunchedEffect
-        }
-        val connection = state.activeConnection ?: run {
-            infoLoading = false
-            infoError = "No connection."
-            infoDetails = null
-            return@LaunchedEffect
-        }
-        val key = runCatchingNonFatal { dataModel.key(text) }.getOrNull() ?: run {
-            infoLoading = false
-            infoError = "Invalid key."
-            infoDetails = null
-            return@LaunchedEffect
-        }
-        infoLoading = true
-        infoError = null
-        val toVersion = state.currentTimeTravelVersion()
-        val result = runCatchingNonFatal {
-            connection.dataStore.execute(
-                dataModel.get(
-                    key,
-                    toVersion = toVersion,
-                    filterSoftDeleted = false,
-                )
-            ).values.firstOrNull()
-        }.getOrNull()
-        infoLoading = false
-        if (result == null) {
-            infoDetails = null
-            infoError = "Not found."
-        } else {
-            val yaml = runCatching {
-                serializeRecordToYaml(dataModel, result)
-            }.getOrElse { error ->
-                error.rethrowIfFatal()
-                infoDetails = null
-                infoError = "Render failed: ${error.message ?: error::class.simpleName}"
-                return@LaunchedEffect
-            }
-            infoDetails = RecordDetails(
-                model = dataModel,
-                key = key,
-                keyText = key.toString(),
-                firstVersion = result.firstVersion,
-                lastVersion = result.lastVersion,
-                isDeleted = result.isDeleted,
-                values = result.values,
-                yaml = yaml,
-                editedYaml = yaml,
-            )
-        }
-    }
-
     EditorTextRow(
         label = label,
         required = required,
@@ -256,19 +135,17 @@ internal fun ReferenceEditor(
                 enabled = enabled,
                 icon = Icons.Default.Search,
                 contentDescription = "Pick reference",
-                tooltipText = "Search reference",
+                tooltip = { EditorTooltipCard("Search reference") },
             )
             InlineActionIcon(
                 onClick = { showInfoDialog = true },
                 enabled = true,
                 icon = Icons.Default.Info,
                 contentDescription = "Reference info",
-                tooltipText = referenceInfoTooltipText(
-                    referenceKeyText = text,
-                    loading = tooltipLoading,
-                    error = tooltipError,
-                    preview = tooltipPreview,
-                ),
+                tooltip = {
+                    val lookup = rememberReferenceLookup(state, dataModel, text)
+                    EditorTooltipCard(lookup.tooltipText())
+                },
             )
         },
     )
@@ -295,9 +172,7 @@ internal fun ReferenceEditor(
     if (showInfoDialog) {
         ReferenceInfoDialog(
             state = state,
-            details = infoDetails,
-            loading = infoLoading,
-            error = infoError,
+            lookup = rememberReferenceLookup(state, dataModel, text),
             onDismiss = { showInfoDialog = false },
         )
     }
@@ -310,7 +185,7 @@ private fun InlineActionIcon(
     enabled: Boolean,
     icon: ImageVector,
     contentDescription: String,
-    tooltipText: String? = null,
+    tooltip: @Composable () -> Unit,
 ) {
     Box(
         modifier = Modifier
@@ -319,41 +194,22 @@ private fun InlineActionIcon(
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        if (tooltipText.isNullOrBlank()) {
-            Icon(
-                icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(14.dp),
-                tint = if (enabled) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
-                },
-            )
-        } else {
-            TooltipArea(
-                tooltip = { EditorTooltipCard(tooltipText) },
-                delayMillis = 500,
-                tooltipPlacement = TooltipPlacement.CursorPoint(
-                    alignment = Alignment.BottomEnd,
-                    offset = DpOffset(12.dp, 8.dp),
-                ),
-            ) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        icon,
-                        contentDescription = contentDescription,
-                        modifier = Modifier.size(14.dp),
-                        tint = if (enabled) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
-                        },
-                    )
-                }
+        TooltipArea(
+            tooltip = tooltip,
+            delayMillis = 500,
+            tooltipPlacement = TooltipPlacement.CursorPoint(
+                alignment = Alignment.BottomEnd,
+                offset = DpOffset(12.dp, 8.dp),
+            ),
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val color = MaterialTheme.colorScheme.onSurfaceVariant
+                Icon(
+                    icon,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(14.dp),
+                    tint = if (enabled) color else color.copy(alpha = 0.38f),
+                )
             }
         }
     }
@@ -375,54 +231,35 @@ private fun EditorTooltipCard(text: String) {
     }
 }
 
-internal fun referenceInfoTooltipText(
-    referenceKeyText: String,
-    loading: Boolean,
-    error: String?,
-    preview: String?,
-): String = when {
-    referenceKeyText.isBlank() -> "No reference."
-    loading -> "Loading…"
-    !error.isNullOrBlank() -> error
-    preview.isNullOrBlank() -> "Not found."
-    else -> preview
-}
-
-internal fun buildReferencePreviewYaml(yaml: String, maxLines: Int = 10): String {
-    val lines = yaml.lines()
-    if (lines.size <= maxLines) return yaml
-    return lines.take(maxLines).joinToString(separator = "\n") + "\n…"
-}
-
 @Composable
 private fun ReferenceInfoDialog(
     state: BrowserState,
-    details: RecordDetails?,
-    loading: Boolean,
-    error: String?,
+    lookup: ReferenceLookup,
     onDismiss: () -> Unit,
 ) {
     val uiState = remember { BrowserUiState() }
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(
-                modifier = Modifier.padding(12.dp).widthIn(min = 480.dp, max = 760.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Reference data", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(14.dp))
-                    }
+    ModalSurface(onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Reference data", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
+                    Icon(Icons.Default.Close, contentDescription = "Close reference info", modifier = Modifier.size(14.dp))
                 }
-                when {
-                    loading -> Text("Loading…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    error != null -> Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    details == null -> Text("Not found.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    else -> Box(modifier = Modifier.heightIn(min = 320.dp, max = 560.dp)) {
-                        InspectorData(state, uiState, details, showEdit = false)
-                    }
+            }
+            val details = lookup.details
+            if (details != null) {
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 480.dp)) {
+                    InspectorData(state, uiState, details, showEdit = false)
                 }
+            } else {
+                Text(
+                    lookup.tooltipText(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (lookup.error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -436,18 +273,20 @@ private fun ReferencePickerDialog(
     onPick: (String) -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
-    var rows by remember { mutableStateOf<List<ScanRow>>(emptyList()) }
+    val rows = remember { mutableStateListOf<ScanRow>() }
+    val listState = rememberLazyListState()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
-    val sortOptions = remember(dataModel) { buildPickerSortOptions(dataModel) }
+    var waitingForScroll by remember { mutableStateOf(false) }
+    var retry by remember { mutableStateOf(0) }
+    val sortOptions = remember(dataModel) { browserSortOptions(dataModel) }
     var selectedSort by remember(dataModel) { mutableStateOf(sortOptions.firstOrNull()) }
     var sortDescending by remember(dataModel) { mutableStateOf(false) }
     var sortExpanded by remember { mutableStateOf(false) }
     val requestContext = remember(dataModel) { buildRequestContext(dataModel) }
     val sortStringRefs = remember(selectedSort, dataModel) {
         val option = selectedSort ?: return@remember emptyList()
-        option.orderPaths.mapNotNull { path ->
-            if (path == KEY_ORDER_TOKEN) return@mapNotNull null
+        option.fieldPaths.mapNotNull { path ->
             val reference = runCatchingNonFatal {
                 dataModel.getPropertyReferenceByName(path, requestContext)
             }.getOrNull() ?: return@mapNotNull null
@@ -455,11 +294,22 @@ private fun ReferencePickerDialog(
         }
     }
 
-    LaunchedEffect(dataModel, state.activeConnection, selectedSort, sortDescending, state.timeTravelEnabled, state.timeTravelDate, state.timeTravelTime) {
+    LaunchedEffect(
+        dataModel,
+        state.activeConnection,
+        selectedSort,
+        sortDescending,
+        state.timeTravelEnabled,
+        state.timeTravelVersion,
+        state.timeTravelInputError,
+        retry,
+    ) {
+        rows.clear()
+        loadError = null
+        waitingForScroll = false
         state.timeTravelInputError?.let { error ->
             loading = false
             loadError = error
-            rows = emptyList()
             return@LaunchedEffect
         }
         val connection = state.activeConnection ?: run {
@@ -468,173 +318,193 @@ private fun ReferencePickerDialog(
             return@LaunchedEffect
         }
         loading = true
-        loadError = null
         val toVersion = state.currentTimeTravelVersion()
-        val result = runCatching {
-            val orderTokens = selectedSort?.orderPaths?.map { path ->
-                if (sortDescending) "-$path" else path
-            }.orEmpty()
-            val order = if (orderTokens.isEmpty()) null else ScanQueryParser.parseOrder(dataModel, orderTokens)
-            loadReferencePickerPages<ScanCursor, ScanRow> { cursor ->
-                val response = connection.dataStore.execute(
-                    dataModel.scan(
-                        cursor = cursor,
-                        limit = REFERENCE_PICKER_PAGE_SIZE,
-                        filterSoftDeleted = true,
-                        order = order,
-                        allowTableScan = true,
-                        toVersion = toVersion,
+        val summaryContext = buildRequestContext(dataModel)
+        runCatchingNonFatal {
+            val tokens = selectedSort?.orderTokens(sortDescending).orEmpty()
+            val order = ScanQueryParser.parseOrder(dataModel, tokens)
+            loadReferencePickerPages<ScanCursor, ScanRow>(onPage = { rows.addAll(it) }) { cursor ->
+                if (cursor != null) {
+                    loading = false
+                    waitingForScroll = true
+                    snapshotFlow {
+                        val layout = listState.layoutInfo
+                        val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        search.isNotBlank() || rows.isEmpty() ||
+                            layout.totalItemsCount == rows.size && lastVisible >= rows.size - 8
+                    }.first { it }
+                    waitingForScroll = false
+                    loading = true
+                }
+                withContext(Dispatchers.IO) {
+                    val response = connection.dataStore.execute(
+                        dataModel.scan(
+                            cursor = cursor,
+                            limit = REFERENCE_PICKER_PAGE_SIZE,
+                            filterSoftDeleted = true,
+                            order = order,
+                            allowTableScan = true,
+                            toVersion = toVersion,
+                        ),
                     )
-                )
-                ReferencePickerPage(
-                    values = response.values.map { valuesWithMeta ->
-                        ScanRow(
-                            key = valuesWithMeta.key,
-                            keyText = valuesWithMeta.key.toString(),
-                            values = valuesWithMeta.values,
-                            isDeleted = valuesWithMeta.isDeleted,
-                            lastVersion = valuesWithMeta.lastVersion,
-                            summary = buildSummary(
-                                dataModel = dataModel,
-                                values = valuesWithMeta.values,
-                                displayFields = emptyList(),
-                                requestContext = buildRequestContext(dataModel),
-                                maxChars = 160,
-                            ),
-                        )
-                    },
-                    nextCursor = response.nextCursor,
-                )
+                    ReferencePickerPage(
+                        values = response.values.map { entry ->
+                            ScanRow(
+                                key = entry.key,
+                                keyText = entry.key.toString(),
+                                values = entry.values,
+                                isDeleted = entry.isDeleted,
+                                lastVersion = entry.lastVersion,
+                                summary = buildSummary(
+                                    dataModel = dataModel,
+                                    values = entry.values,
+                                    displayFields = emptyList(),
+                                    requestContext = summaryContext,
+                                    maxChars = 160,
+                                ),
+                            )
+                        },
+                        nextCursor = response.nextCursor,
+                    )
+                }
             }
-        }.onFailure { it.rethrowIfFatal() }
-        if (result.isSuccess) {
-            rows = result.getOrNull().orEmpty()
-        } else {
-            val error = result.exceptionOrNull()
-            val errorLabel = error?.message ?: error?.let { it::class.simpleName } ?: "Unknown error"
-            loadError = "Load failed: $errorLabel"
+        }.onFailure { error ->
+            loadError = "Load failed: ${error.message ?: error::class.simpleName ?: "Unknown error"}"
         }
         loading = false
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surface) {
-            Column(modifier = Modifier.padding(12.dp).widthIn(min = 420.dp, max = 700.dp)) {
-                Text("Pick reference", style = MaterialTheme.typography.titleMedium)
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val query = search.trim()
+    val loadedRows = rows.toList()
+    val filtered = remember(query, loadedRows, sortStringRefs) {
+        if (query.isBlank()) loadedRows else loadedRows.filter { row ->
+            row.keyText.contains(query, true) ||
+                row.summary.contains(query, true) ||
+                sortStringRefs.any { ref -> resolvePropertyValue(ref, row.values)?.toString()?.contains(query, true) == true }
+        }
+    }
+
+    ModalSurface(onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Pick reference", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
+                    Icon(Icons.Default.Close, contentDescription = "Close reference picker")
+                }
+            }
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { focus.requestFocus() }
+            EditorTextField(
+                value = search,
+                onValueChange = { search = it },
+                enabled = true,
+                placeholder = "Search key, summary, or sort field",
+                isError = false,
+                focusRequester = focus,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Sort by", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box(modifier = Modifier.weight(1f, fill = false)) {
+                    OutlinedButton(onClick = { sortExpanded = true }, modifier = Modifier.height(32.dp)) {
+                        Text(
+                            selectedSort?.label ?: "Key",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Open reference sort options")
+                    }
+                    DropdownMenu(expanded = sortExpanded, onDismissRequest = { sortExpanded = false }) {
+                        sortOptions.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option.label, style = MaterialTheme.typography.bodySmall) },
+                                onClick = {
+                                    selectedSort = option
+                                    sortExpanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = { sortDescending = !sortDescending },
+                    modifier = Modifier.size(28.dp).handPointer(),
+                    enabled = selectedSort != null,
                 ) {
-                    Text("Sort by", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Box {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = Color.White,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                            modifier = Modifier.height(30.dp).widthIn(min = 140.dp).handPointer().clickable { sortExpanded = true },
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                    Icon(
+                        if (sortDescending) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
+                        contentDescription = if (sortDescending) "Sort references ascending" else "Sort references descending",
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+            if (filtered.isNotEmpty()) {
+                LaunchedEffect(query, selectedSort, sortDescending) { listState.scrollToItem(0) }
+                Box(modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 360.dp)) {
+                    LazyColumn(state = listState) {
+                        items(filtered) { row ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .handPointer().clickable { onPick(row.keyText) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Text(
-                                    selectedSort?.label ?: "Key",
+                                    row.keyText,
                                     style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                            }
-                        }
-                        DropdownMenu(expanded = sortExpanded, onDismissRequest = { sortExpanded = false }) {
-                            sortOptions.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(option.label, style = MaterialTheme.typography.bodySmall) },
-                                    onClick = {
-                                        selectedSort = option
-                                        sortExpanded = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    IconButton(
-                        onClick = { sortDescending = !sortDescending },
-                        modifier = Modifier.size(28.dp).handPointer(),
-                        enabled = selectedSort != null,
-                    ) {
-                        Icon(
-                            if (sortDescending) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
-                            contentDescription = "Toggle sort order",
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                EditorTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    enabled = true,
-                    placeholder = "Search key, summary, or sort field",
-                    isError = false,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                val query = search.trim()
-                val filtered = if (query.isBlank()) {
-                    rows
-                } else {
-                    rows.filter { row ->
-                        row.keyText.contains(query, true)
-                            || row.summary.contains(query, true)
-                            || sortStringRefs.any { ref ->
-                            val value = resolvePropertyValue(ref, row.values)
-                            value?.toString()?.contains(query, true) == true
-                        }
-                    }
-                }
-                when {
-                    loading -> Text("Loading…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    loadError != null -> Text(loadError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    filtered.isEmpty() -> Text("No results.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    else -> {
-                        val scrollState = rememberScrollState()
-                        Column(modifier = Modifier.heightIn(max = 360.dp).verticalScroll(scrollState)) {
-                            filtered.forEach { row ->
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .handPointer().clickable { onPick(row.keyText) }
-                                        .padding(vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(row.keyText, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                                    if (row.summary.isNotBlank()) {
-                                        Text(
-                                            row.summary,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                if (row.summary.isNotBlank()) {
+                                    Text(
+                                        row.summary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
                     }
+                    Box(Modifier.matchParentSize()) {
+                        VerticalScrollbar(rememberScrollbarAdapter(listState), Modifier.align(Alignment.CenterEnd).fillMaxHeight())
+                    }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    ModalSecondaryButton(label = "Close", onClick = onDismiss)
+            }
+            val status = when {
+                loadError != null -> loadError
+                loading && query.isNotBlank() -> "Searching more records…"
+                loading && rows.isNotEmpty() -> "Loading more records…"
+                loading -> "Loading records…"
+                waitingForScroll && query.isBlank() -> "Scroll to load more records."
+                filtered.isEmpty() -> "No matching records."
+                else -> null
+            }
+            status?.let { message ->
+                Text(
+                    message,
+                    color = if (loadError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                if (loadError != null && state.timeTravelInputError == null) {
+                    ModalSecondaryButton(label = "Retry", onClick = { retry++ })
                 }
+                ModalSecondaryButton(label = "Close", onClick = onDismiss)
             }
         }
     }
 }
-
-private data class PickerSortOption(
-    val label: String,
-    val orderPaths: List<String>,
-)
 
 private const val REFERENCE_PICKER_PAGE_SIZE = 250u
 
@@ -644,59 +514,14 @@ internal data class ReferencePickerPage<Cursor, Value>(
 )
 
 internal suspend fun <Cursor, Value> loadReferencePickerPages(
+    onPage: (List<Value>) -> Unit,
     loadPage: suspend (Cursor?) -> ReferencePickerPage<Cursor, Value>,
-): List<Value> {
-    val rows = mutableListOf<Value>()
+) {
     var cursor: Cursor? = null
     do {
         val page = loadPage(cursor)
-        rows += page.values
+        check(page.nextCursor == null || page.nextCursor != cursor) { "Reference scan cursor did not advance." }
+        onPage(page.values)
         cursor = page.nextCursor
     } while (cursor != null)
-    return rows
-}
-
-private fun buildPickerSortOptions(dataModel: IsRootDataModel): List<PickerSortOption> {
-    val options = mutableListOf<PickerSortOption>()
-    val keyRefs = collectIndexReferences(dataModel.Meta.keyDefinition)
-    val keyPaths = if (keyRefs.isEmpty()) {
-        listOf(KEY_ORDER_TOKEN)
-    } else {
-        keyRefs.filterIsInstance<AnyPropertyReference>().map { it.completeName }
-    }
-    options += PickerSortOption(label = "Key", orderPaths = keyPaths)
-    dataModel.Meta.indexes.orEmpty().forEachIndexed { index, indexable ->
-        val refs = collectIndexReferences(indexable)
-        val paths = refs.filterIsInstance<AnyPropertyReference>().map { it.completeName }
-        val label = buildIndexSortLabel(index + 1, refs)
-        options += PickerSortOption(label = label, orderPaths = paths)
-    }
-    return options
-}
-
-private fun collectIndexReferences(indexable: IsIndexable): List<IsIndexablePropertyReference<*>> {
-    return when (indexable) {
-        is UUIDv4Key -> emptyList()
-        is UUIDv7Key -> emptyList()
-        is Multiple -> indexable.references.flatMap { collectIndexReferences(it) }
-        is Reversed<*> -> listOf(indexable.reference)
-        is ReferenceToMax<*> -> listOf(indexable.reference)
-        is IsIndexablePropertyReference<*> -> listOf(indexable)
-        else -> emptyList()
-    }
-}
-
-private fun buildIndexSortLabel(
-    index: Int,
-    references: List<IsIndexablePropertyReference<*>>,
-): String {
-    if (references.isEmpty()) return "$index"
-    val labels = references.map(::referenceLabel)
-    val shown = labels.take(2)
-    val suffix = if (labels.size > shown.size) "${shown.joinToString(", ")}…" else shown.joinToString(", ")
-    return "$index • $suffix"
-}
-
-private fun referenceLabel(reference: IsIndexablePropertyReference<*>): String {
-    return (reference as? AnyPropertyReference)?.completeName ?: reference.toString()
 }

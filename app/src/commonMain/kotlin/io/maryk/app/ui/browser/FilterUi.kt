@@ -19,10 +19,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -33,9 +36,6 @@ import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LibraryAdd
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,7 +48,6 @@ import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -59,25 +58,34 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import io.maryk.app.data.ScanQueryParser
 import io.maryk.app.data.buildRequestContext
-import io.maryk.app.data.formatValue
+import io.maryk.app.ui.CalendarPickerDialog
+import io.maryk.app.ui.DesktopCheckboxOption
+import io.maryk.app.ui.DesktopScrollColumn
 import io.maryk.app.ui.ModalPrimaryButton
 import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.handPointer
-import kotlinx.datetime.LocalDate
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atStartOfDayIn
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsTypedDataModel
 import maryk.core.properties.IsPropertyContext
@@ -92,6 +100,7 @@ import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSerializablePropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
+import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.ValueObjectDefinition
 import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
 import maryk.core.properties.references.IsPropertyReference
@@ -112,7 +121,9 @@ import maryk.core.query.filters.RegEx
 import maryk.core.query.filters.ValueIn
 import maryk.core.yaml.MarykYamlReader
 import maryk.datastore.shared.runCatchingNonFatal
+import maryk.json.JsonToken
 import maryk.lib.exceptions.ParseException
+import maryk.yaml.YamlWriter
 
 internal enum class FilterGroupType(val label: String) {
     AND("And"),
@@ -169,11 +180,23 @@ private class FilterConditionState(
     values: String = "",
     negated: Boolean = false,
 ) : FilterNodeState {
-    var path by mutableStateOf(path)
+    val pathField = TextFieldState(path)
+    var path: String
+        get() = pathField.text.toString()
+        set(value) { pathField.setTextAndPlaceCursorAtEnd(value) }
     var operator by mutableStateOf(operator)
-    var value by mutableStateOf(value)
-    var secondValue by mutableStateOf(secondValue)
-    var values by mutableStateOf(values)
+    val valueField = TextFieldState(value)
+    var value: String
+        get() = valueField.text.toString()
+        set(value) { valueField.setTextAndPlaceCursorAtEnd(value) }
+    val secondValueField = TextFieldState(secondValue)
+    var secondValue: String
+        get() = secondValueField.text.toString()
+        set(value) { secondValueField.setTextAndPlaceCursorAtEnd(value) }
+    val valuesField = TextFieldState(values)
+    var values: String
+        get() = valuesField.text.toString()
+        set(value) { valuesField.setTextAndPlaceCursorAtEnd(value) }
     override var negated by mutableStateOf(negated)
 }
 
@@ -272,7 +295,10 @@ internal fun FilterDialog(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var nextId by remember { mutableStateOf(1) }
     var activeTab by remember { mutableStateOf(FilterTab.UI) }
-    var rawText by remember { mutableStateOf("") }
+    var rawText by remember { mutableStateOf(initialFilterText) }
+    var rawAtTabSwitch by remember { mutableStateOf(initialFilterText) }
+    var rawNeedsImport by remember { mutableStateOf(false) }
+    var lastBuilderYaml by remember { mutableStateOf<String?>(null) }
 
     fun updateRootGroup(parsed: FilterGroupState) {
         rootGroup.type = parsed.type
@@ -295,41 +321,55 @@ internal fun FilterDialog(
         target.children.add(FilterGroupState(id = newId()))
     }
 
+    fun importRaw(raw: String): Boolean {
+        var id = 1
+        val parsed = if (raw.isBlank()) FilterGroupState(id = 0)
+        else parseFilterRoot(dataModel, raw) { id++ } ?: return false
+        if (buildValidationMap(dataModel, context, parsed).values.any { it.error != null }) return false
+        nextId = id
+        updateRootGroup(parsed)
+        if (rootGroup.children.isEmpty()) addCondition(rootGroup)
+        lastBuilderYaml = buildNodeYaml(rootGroup, buildValidationMap(dataModel, context, rootGroup), isRoot = true)
+        rawNeedsImport = false
+        return true
+    }
+
     LaunchedEffect(dataModel, initialFilterText) {
         errorMessage = null
-        rootGroup.children.clear()
-        rootGroup.type = FilterGroupType.AND
-        rootGroup.negated = false
-        nextId = 1
         rawText = initialFilterText
-        activeTab = FilterTab.UI
-        val parsed = parseFilterRoot(dataModel, initialFilterText, ::newId)
-        if (parsed == null) {
-            if (initialFilterText.isNotBlank()) {
-                errorMessage = "Existing filter too complex; start from scratch."
-            }
-            addCondition(rootGroup)
+        rawAtTabSwitch = initialFilterText
+        if (importRaw(initialFilterText)) {
+            activeTab = FilterTab.UI
         } else {
-            rootGroup.type = parsed.type
-            rootGroup.negated = parsed.negated
-            rootGroup.children.addAll(parsed.children)
-            if (rootGroup.children.isEmpty()) {
-                addCondition(rootGroup)
-            }
+            rawNeedsImport = true
+            activeTab = FilterTab.RAW
         }
     }
 
-    val validationMap by remember {
+    val validationMap by remember(dataModel, context) {
         derivedStateOf { buildValidationMap(dataModel, context, rootGroup) }
     }
     val hasErrors = validationMap.values.any { it.error != null }
     val yaml = buildNodeYaml(rootGroup, validationMap, isRoot = true)
-    val canApply = !hasErrors && (!yaml.isNullOrBlank() || rawText.isNotBlank())
+    val canApply = when (activeTab) {
+        FilterTab.UI -> !hasErrors && !yaml.isNullOrBlank()
+        FilterTab.RAW -> rawText.isNotBlank() || initialFilterText.isNotBlank()
+    }
 
-    LaunchedEffect(activeTab, yaml) {
-        if (activeTab == FilterTab.UI) {
-            rawText = yaml.orEmpty()
+    fun switchTab(tab: FilterTab) {
+        if (tab == activeTab) return
+        if (tab == FilterTab.UI) {
+            if ((rawNeedsImport || rawText != rawAtTabSwitch) && !importRaw(rawText)) {
+                errorMessage = "This filter cannot be shown in the Builder. Edit it in Raw."
+                return
+            }
+        } else {
+            if (yaml != lastBuilderYaml) rawText = yaml.orEmpty()
+            rawAtTabSwitch = rawText
+            lastBuilderYaml = yaml
         }
+        errorMessage = null
+        activeTab = tab
     }
 
     ModalSurface(onDismiss = onDismiss) {
@@ -352,7 +392,7 @@ internal fun FilterDialog(
                 FilterTab.entries.forEach { tab ->
                     Tab(
                         selected = activeTab == tab,
-                        onClick = { activeTab = tab },
+                        onClick = { switchTab(tab) },
                         text = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
                         modifier = Modifier.height(27.dp),
                         unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -360,41 +400,29 @@ internal fun FilterDialog(
                 }
             }
             if (activeTab == FilterTab.UI) {
-                Column(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
-                    val scrollState = rememberScrollState()
-                    Column(
-                        modifier = Modifier.fillMaxWidth().verticalScroll(scrollState),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        FilterGroupEditor(
-                            group = rootGroup,
-                            pathInfo = pathInfo,
-                            validationMap = validationMap,
-                            onAddCondition = ::addCondition,
-                            onAddGroup = ::addGroup,
-                            onRemoveGroup = null,
-                            indent = 0,
-                        )
-                    }
+                DesktopScrollColumn(
+                    scrollDescription = "Scroll filter conditions",
+                    modifier = Modifier.weight(1f, fill = false),
+                ) {
+                    FilterGroupEditor(
+                        group = rootGroup,
+                        pathInfo = pathInfo,
+                        validationMap = validationMap,
+                        onAddCondition = ::addCondition,
+                        onAddGroup = ::addGroup,
+                        onRemoveGroup = null,
+                        indent = 0,
+                    )
                 }
             } else {
                 OutlinedTextField(
                     value = rawText,
                     onValueChange = { updated ->
                         rawText = updated
-                        var localNextId = 1
-                        val parsed = parseFilterRoot(dataModel, updated, {
-                            val id = localNextId
-                            localNextId += 1
-                            id
-                        })
-                        if (parsed != null) {
-                            updateRootGroup(parsed)
-                            nextId = localNextId
-                        }
+                        errorMessage = null
                     },
-                    placeholder = { Text("YAML filter") },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp),
+                    label = { Text("YAML filter") },
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(min = 180.dp),
                     textStyle = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -414,10 +442,10 @@ internal fun FilterDialog(
                                 onApply("")
                                 return@ModalPrimaryButton
                             }
-                            val parsed = runCatchingNonFatal { ScanQueryParser.parseFilter(dataModel, raw) }
-                                .getOrNull()
-                            if (parsed == null) {
-                                errorMessage = "Invalid YAML filter."
+                            val failure = runCatchingNonFatal { ScanQueryParser.parseFilter(dataModel, raw) }.exceptionOrNull()
+                            if (failure != null) {
+                                val detail = failure.message?.takeIf { it.isNotBlank() }
+                                errorMessage = if (detail == null) "Invalid YAML filter." else "Filter error: $detail"
                                 return@ModalPrimaryButton
                             }
                             onApply(raw)
@@ -428,7 +456,7 @@ internal fun FilterDialog(
                             errorMessage = "Define at least one filter condition."
                             return@ModalPrimaryButton
                         }
-                        onApply(output)
+                        onApply(if (output == lastBuilderYaml && rawText.isNotBlank()) rawText else output)
                     },
                 )
             }
@@ -459,18 +487,13 @@ private fun FilterGroupEditor(
                 }
                 Spacer(modifier = Modifier.weight(1f))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (group.children.size > 1) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            modifier = Modifier
-                                .padding(horizontal = 4.dp, vertical = 0.dp)
-                                .handPointer()
-                                .clickable { group.negated = !group.negated },
-                        ) {
-                            Checkbox(modifier = Modifier.handPointer(), checked = group.negated, onCheckedChange = null)
-                            Text("Not", style = MaterialTheme.typography.labelSmall)
-                        }
+                    if (group.children.size > 1 || group.negated) {
+                        DesktopCheckboxOption(
+                            label = "Not",
+                            checked = group.negated,
+                            onCheckedChange = { group.negated = it },
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
                     }
                     if (onRemoveGroup != null) {
                         IconButton(onClick = { onRemoveGroup(group) }, modifier = Modifier.size(28.dp).handPointer()) {
@@ -556,9 +579,6 @@ private fun FilterConditionRow(
     indent: Int,
 ) {
     var operatorExpanded by remember(condition.id) { mutableStateOf(false) }
-    var propertyExpanded by remember(condition.id) { mutableStateOf(false) }
-    var valueExpanded by remember(condition.id) { mutableStateOf(false) }
-    var propertyCursorToken by remember(condition.id) { mutableStateOf(0) }
     val baseDefinition = remember(condition.path, pathInfo) {
         pathInfo.definitions[condition.path.trim()]?.let(::unwrapDefinition)
     }
@@ -566,13 +586,6 @@ private fun FilterConditionRow(
         (baseDefinition as? EnumDefinition<*>)?.enum?.cases()?.map { it.toString() }.orEmpty()
     }
     val isBoolean = baseDefinition is BooleanDefinition
-    val propertySuggestions = remember(condition.path, pathInfo) {
-        propertySuggestions(condition.path, pathInfo)
-    }
-    val valueSuggestions = remember(condition.path, condition.value, pathInfo, condition.operator) {
-        valueSuggestions(condition.path, condition.value, pathInfo)
-    }
-
     val paddingStart = (indent * 10).dp
     val rowShape = RoundedCornerShape(6.dp)
     Surface(
@@ -585,38 +598,7 @@ private fun FilterConditionRow(
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(modifier = Modifier.weight(1.3f)) {
-                    CompactField(
-                        value = condition.path,
-                        onValueChange = { updated ->
-                            condition.path = updated
-                            propertyExpanded = propertySuggestions(updated, pathInfo).isNotEmpty()
-                        },
-                        placeholder = "Field",
-                        cursorToEndSignal = propertyCursorToken,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { focusState ->
-                                propertyExpanded = focusState.isFocused && propertySuggestions.isNotEmpty()
-                            },
-                    )
-                    DropdownMenu(
-                        expanded = propertyExpanded && propertySuggestions.isNotEmpty(),
-                        onDismissRequest = { propertyExpanded = false },
-                        properties = PopupProperties(focusable = false),
-                    ) {
-                        propertySuggestions.forEach { suggestion ->
-                            DropdownMenuItem(
-                                text = { Text(suggestion, style = MaterialTheme.typography.labelSmall) },
-                                onClick = {
-                                    condition.path = suggestion
-                                    propertyExpanded = false
-                                    propertyCursorToken += 1
-                                },
-                            )
-                        }
-                    }
-                }
+                FilterPropertyField(condition.pathField, pathInfo, Modifier.weight(1.3f))
                 Box {
                     OutlinedButton(
                         onClick = { operatorExpanded = true },
@@ -649,29 +631,25 @@ private fun FilterConditionRow(
                     condition.operator.requiresSecondValue -> {
                         if (baseDefinition is DateDefinition) {
                             CompactDatePickerField(
-                                value = condition.value,
-                                onValueChange = { condition.value = it },
+                                state = condition.valueField,
                                 placeholder = "From",
                                 definition = baseDefinition,
                                 modifier = Modifier.weight(0.8f),
                             )
                             CompactDatePickerField(
-                                value = condition.secondValue,
-                                onValueChange = { condition.secondValue = it },
+                                state = condition.secondValueField,
                                 placeholder = "To",
                                 definition = baseDefinition,
                                 modifier = Modifier.weight(0.8f),
                             )
                         } else {
                             CompactField(
-                                value = condition.value,
-                                onValueChange = { condition.value = it },
+                                state = condition.valueField,
                                 placeholder = "From",
                                 modifier = Modifier.weight(0.8f),
                             )
                             CompactField(
-                                value = condition.secondValue,
-                                onValueChange = { condition.secondValue = it },
+                                state = condition.secondValueField,
                                 placeholder = "To",
                                 modifier = Modifier.weight(0.8f),
                             )
@@ -679,8 +657,7 @@ private fun FilterConditionRow(
                     }
                     condition.operator.allowsMultipleValues -> {
                         CompactField(
-                            value = condition.values,
-                            onValueChange = { condition.values = it },
+                            state = condition.valuesField,
                             placeholder = "Values (comma)",
                             modifier = Modifier.weight(1.1f),
                         )
@@ -711,44 +688,18 @@ private fun FilterConditionRow(
                             }
                             baseDefinition is DateDefinition -> {
                                 CompactDatePickerField(
-                                    value = condition.value,
-                                    onValueChange = { condition.value = it },
+                                    state = condition.valueField,
                                     placeholder = "Value",
                                     definition = baseDefinition,
                                     modifier = Modifier.weight(1.1f),
                                 )
                             }
                             else -> {
-                                Box(modifier = Modifier.weight(1.1f)) {
-                                    CompactField(
-                                        value = condition.value,
-                                        onValueChange = { updated ->
-                                            condition.value = updated
-                                            valueExpanded = valueSuggestions(condition.path, updated, pathInfo).isNotEmpty()
-                                        },
-                                        placeholder = "Value",
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .onFocusChanged { focusState ->
-                                                valueExpanded = focusState.isFocused && valueSuggestions.isNotEmpty()
-                                            },
-                                    )
-                                    DropdownMenu(
-                                        expanded = valueExpanded && valueSuggestions.isNotEmpty(),
-                                        onDismissRequest = { valueExpanded = false },
-                                        properties = PopupProperties(focusable = false),
-                                    ) {
-                                        valueSuggestions.forEach { suggestion ->
-                                            DropdownMenuItem(
-                                                text = { Text(suggestion, style = MaterialTheme.typography.labelSmall) },
-                                                onClick = {
-                                                    condition.value = suggestion
-                                                    valueExpanded = false
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
+                                CompactField(
+                                    state = condition.valueField,
+                                    placeholder = "Value",
+                                    modifier = Modifier.weight(1.1f),
+                                )
                             }
                         }
                     }
@@ -761,17 +712,12 @@ private fun FilterConditionRow(
                         )
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp, vertical = 0.dp)
-                        .handPointer()
-                        .clickable { condition.negated = !condition.negated },
-                ) {
-                    Checkbox(modifier = Modifier.handPointer(), checked = condition.negated, onCheckedChange = null)
-                    Text("Not", style = MaterialTheme.typography.labelSmall)
-                }
+                DesktopCheckboxOption(
+                    label = "Not",
+                    checked = condition.negated,
+                    onCheckedChange = { condition.negated = it },
+                    textStyle = MaterialTheme.typography.labelSmall,
+                )
                 IconButton(onClick = onRemove, modifier = Modifier.size(28.dp).handPointer()) {
                     Icon(Icons.Default.Delete, contentDescription = "Remove condition", modifier = Modifier.size(16.dp))
                 }
@@ -788,29 +734,86 @@ private fun FilterConditionRow(
 }
 
 @Composable
+private fun FilterPropertyField(state: TextFieldState, pathInfo: FilterPathInfo, modifier: Modifier = Modifier) {
+    val input = state.text.toString()
+    val suggestions = remember(input, pathInfo) { propertySuggestions(input, pathInfo) }
+    var focused by remember(state) { mutableStateOf(false) }
+    var dismissedInput by remember(state) { mutableStateOf<String?>(null) }
+    var highlighted by remember(state, input, suggestions) { mutableStateOf<Int?>(null) }
+    val expanded = focused && dismissedInput != input && suggestions.isNotEmpty()
+
+    LaunchedEffect(input) {
+        if (dismissedInput != input) dismissedInput = null
+    }
+
+    fun dismiss(value: String = input) {
+        dismissedInput = value
+        highlighted = null
+    }
+
+    fun select(suggestion: String) {
+        state.setTextAndPlaceCursorAtEnd(suggestion)
+        dismiss(suggestion)
+    }
+
+    Box(modifier) {
+        CompactField(
+            state = state,
+            placeholder = "Field",
+            modifier = Modifier.fillMaxWidth(),
+            inputModifier = Modifier
+                .onFocusChanged { focus ->
+                    focused = focus.isFocused
+                    if (!focused) {
+                        dismissedInput = null
+                        highlighted = null
+                    }
+                }
+                .onPreviewKeyEvent { event ->
+                    if (!expanded || event.type != KeyEventType.KeyDown || event.isShiftPressed ||
+                        event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                    ) return@onPreviewKeyEvent false
+                    when (event.key) {
+                        Key.DirectionDown -> highlighted = ((highlighted ?: -1) + 1) % suggestions.size
+                        Key.DirectionUp -> highlighted = ((highlighted ?: 0) + suggestions.lastIndex) % suggestions.size
+                        Key.Enter, Key.NumPadEnter -> select(suggestions[highlighted ?: return@onPreviewKeyEvent false])
+                        Key.Escape -> dismiss()
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    true
+                },
+        )
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { dismiss() },
+            properties = PopupProperties(focusable = false),
+        ) {
+            suggestions.forEachIndexed { index, suggestion ->
+                val requester = remember { BringIntoViewRequester() }
+                val selected = index == highlighted
+                if (selected) LaunchedEffect(requester) { requester.bringIntoView() }
+                DropdownMenuItem(
+                    text = { Text(suggestion, style = MaterialTheme.typography.labelSmall) },
+                    onClick = { select(suggestion) },
+                    modifier = Modifier
+                        .bringIntoViewRequester(requester)
+                        .semantics { this.selected = selected }
+                        .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CompactField(
-    value: String,
-    onValueChange: (String) -> Unit,
+    state: TextFieldState,
     placeholder: String,
-    cursorToEndSignal: Int = 0,
     modifier: Modifier = Modifier,
-    onFocusChanged: ((FocusState) -> Unit)? = null,
+    inputModifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(6.dp)
     val colors = MaterialTheme.colorScheme
-    var fieldValue by remember { mutableStateOf(TextFieldValue(value)) }
-
-    LaunchedEffect(value, cursorToEndSignal) {
-        if (fieldValue.text != value) {
-            val selection = if (cursorToEndSignal > 0) {
-                TextRange(value.length)
-            } else {
-                fieldValue.selection
-            }
-            fieldValue = TextFieldValue(value, selection)
-        }
-    }
-
     Surface(
         shape = shape,
         color = colors.surface,
@@ -822,23 +825,19 @@ private fun CompactField(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = compactFieldHeight)
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-                .let { base -> if (onFocusChanged != null) base.onFocusChanged(onFocusChanged) else base },
+                .padding(horizontal = 6.dp, vertical = 2.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             BasicTextField(
-                value = fieldValue,
-                onValueChange = { updated ->
-                    fieldValue = updated
-                    onValueChange(updated.text)
-                },
-                singleLine = true,
+                state = state,
+                lineLimits = TextFieldLineLimits.SingleLine,
                 textStyle = MaterialTheme.typography.labelSmall.copy(color = colors.onSurface),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = inputModifier.fillMaxWidth().semantics { contentDescription = placeholder },
             )
-            if (value.isBlank()) {
+            if (state.text.isBlank()) {
                 Text(
                     placeholder,
+                    modifier = Modifier.clearAndSetSemantics {},
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -895,28 +894,14 @@ private fun CompactSelectField(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CompactDatePickerField(
-    value: String,
-    onValueChange: (String) -> Unit,
+    state: TextFieldState,
     placeholder: String,
     definition: DateDefinition,
     modifier: Modifier = Modifier,
 ) {
-    val parsedDate = runCatchingNonFatal { definition.fromString(value.trim()) }
-        .getOrNull()
-    val initialMillis = parsedDate
-        ?.atStartOfDayIn(TimeZone.UTC)
-        ?.toEpochMilliseconds()
-    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
-    var showPicker by remember(value) { mutableStateOf(false) }
-
-    LaunchedEffect(value) {
-        if (initialMillis != null) {
-            datePickerState.selectedDateMillis = initialMillis
-        }
-    }
+    var showPicker by remember(state) { mutableStateOf(false) }
 
     Row(
         modifier = modifier.heightIn(min = compactFieldHeight),
@@ -924,8 +909,7 @@ private fun CompactDatePickerField(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         CompactField(
-            value = value,
-            onValueChange = onValueChange,
+            state = state,
             placeholder = placeholder,
             modifier = Modifier.weight(1f),
         )
@@ -937,26 +921,15 @@ private fun CompactDatePickerField(
         }
     }
 
-    val selectedMillis = datePickerState.selectedDateMillis
-    if (selectedMillis != null) {
-        LaunchedEffect(selectedMillis) {
-            val epochDays = floorDivLong(selectedMillis, 86_400_000L).toInt()
-            val date = LocalDate.fromEpochDays(epochDays)
-            onValueChange(definition.asString(date))
-        }
-    }
     if (showPicker) {
-        DatePickerDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = {
-                ModalPrimaryButton(label = "Done", onClick = { showPicker = false })
+        CalendarPickerDialog(
+            initialDate = runCatchingNonFatal { definition.fromString(state.text.toString().trim()) }.getOrNull(),
+            onDismiss = { showPicker = false },
+            onConfirm = { date ->
+                val selected = definition.asString(date)
+                if (state.text.toString() != selected) state.setTextAndPlaceCursorAtEnd(selected)
             },
-            dismissButton = {
-                ModalSecondaryButton(label = "Cancel", onClick = { showPicker = false })
-            },
-        ) {
-            DatePicker(state = datePickerState, showModeToggle = false)
-        }
+        )
     }
 }
 
@@ -980,18 +953,6 @@ private fun propertySuggestions(input: String, info: FilterPathInfo): List<Strin
             .take(12)
     }
     return info.paths.filter { it.contains(trimmed, ignoreCase = true) }.take(12)
-}
-
-private fun valueSuggestions(path: String, input: String, info: FilterPathInfo): List<String> {
-    val definition = info.definitions[path.trim()] ?: return emptyList()
-    val suggestions = when (val base = unwrapDefinition(definition)) {
-        is EnumDefinition<*> -> base.enum.cases().map { it.toString() }
-        is BooleanDefinition -> listOf("true", "false")
-        else -> emptyList()
-    }
-    val trimmed = input.trim()
-    if (trimmed.isBlank()) return suggestions
-    return suggestions.filter { it.startsWith(trimmed, ignoreCase = true) }
 }
 
 private fun unwrapDefinition(definition: IsPropertyDefinition<*>): IsPropertyDefinition<*> {
@@ -1086,8 +1047,12 @@ private fun validateCondition(
         return ConditionValidation(null, yaml)
     }
 
-    val serializable = resolveSerializableDefinition(reference.propertyDefinition)
-        ?: return ConditionValidation("Field not serializable.", null)
+    val serializable = if (condition.operator == FilterOperator.REGEX) {
+        resolveSerializableDefinition(StringDefinition())
+    } else resolveSerializableDefinition(reference.propertyDefinition)
+    if (serializable == null) {
+        return ConditionValidation("Field not serializable.", null)
+    }
     val referenceContext = context.also {
         @Suppress("UNCHECKED_CAST")
         it.reference = reference as? IsPropertyReference<*, IsSerializablePropertyDefinition<*, *>, *>
@@ -1116,27 +1081,19 @@ private fun validateCondition(
             }
         }
         condition.operator.allowsMultipleValues -> {
-            val tokens = splitTokens(condition.values)
-            if (tokens.isEmpty()) {
-                ConditionValidation("Provide one or more values.", null)
-            } else {
-                val parsedValues = mutableListOf<Any>()
-                var error: String? = null
-                for (token in tokens) {
-                    val result = parseValue(serializable, referenceContext, token)
-                    if (result.error != null) {
-                        error = result.error
-                        break
+            runCatchingNonFatal {
+                val reader = MarykYamlReader("[${condition.values}]")
+                require(reader.nextToken() is JsonToken.StartArray)
+                val values = buildList {
+                    while (reader.nextToken() !is JsonToken.EndArray) {
+                        require(reader.currentToken !is JsonToken.EndDocument) { "Invalid list of values." }
+                        add(serializable.readJson(reader, referenceContext))
                     }
-                    parsedValues.add(result.value!!)
                 }
-                if (error != null) {
-                    ConditionValidation(error, null)
-                } else {
-                    val yaml = buildSimpleFilterYaml(condition.operator, reference, parsedValues)
-                    ConditionValidation(null, yaml)
-                }
-            }
+                require(reader.nextToken() is JsonToken.EndDocument) { "Unexpected content after the values." }
+                require(values.isNotEmpty()) { "Provide one or more values." }
+                ConditionValidation(null, buildSimpleFilterYaml(condition.operator, reference, values))
+            }.getOrElse { ConditionValidation(it.message ?: "Invalid list of values.", null) }
         }
         else -> {
             val raw = condition.value.trim()
@@ -1172,7 +1129,7 @@ private fun parseValue(
         val reader = MarykYamlReader(raw)
         reader.nextToken()
         val value = serializable.readJson(reader, context)
-        serializable.validateWithRef(null, value) { null }
+        require(reader.nextToken() is JsonToken.EndDocument) { "Unexpected content after the value." }
         ParsedValueResult(value, null)
     } catch (exception: ParseException) {
         ParsedValueResult(null, exception.message ?: "Invalid value.")
@@ -1186,19 +1143,22 @@ private fun buildSimpleFilterYaml(
     reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
     values: List<Any>,
 ): String {
+    val path = filterYamlOperand { writeString(reference.completeName) }
     return when (operator) {
-        FilterOperator.EXISTS -> "!Exists ${reference.completeName}"
+        FilterOperator.EXISTS -> "!Exists $path"
         FilterOperator.RANGE -> {
             val from = serializeFilterValue(reference, values.first())
             val to = serializeFilterValue(reference, values.last())
-            "!Range { ${reference.completeName}: [$from, $to] }"
+            "!Range { $path: [$from, $to] }"
         }
         FilterOperator.VALUE_IN -> {
             val serialized = values.joinToString(", ") { serializeFilterValue(reference, it) }
-            "!ValueIn { ${reference.completeName}: [$serialized] }"
+            "!ValueIn { $path: [$serialized] }"
         }
         else -> {
-            val value = serializeFilterValue(reference, values.firstOrNull())
+            val value = if (operator == FilterOperator.REGEX) {
+                filterYamlOperand { writeString(values.single() as String) }
+            } else serializeFilterValue(reference, values.single())
             val tag = when (operator) {
                 FilterOperator.EQUALS -> "!Equals"
                 FilterOperator.GREATER_THAN -> "!GreaterThan"
@@ -1208,15 +1168,25 @@ private fun buildSimpleFilterYaml(
                 FilterOperator.PREFIX -> "!Prefix"
                 FilterOperator.REGEX -> "!RegEx"
             }
-            "$tag { ${reference.completeName}: $value }"
+            "$tag { $path: $value }"
         }
     }
 }
 
 private fun serializeFilterValue(
     reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
-    value: Any?,
-): String = formatValue(reference, value)
+    value: Any,
+): String = filterYamlOperand {
+    val definition = resolveSerializableDefinition(reference.propertyDefinition)
+    if (definition == null) writeString(value.toString()) else definition.writeJsonValue(value, this)
+}
+
+private fun filterYamlOperand(write: YamlWriter.() -> Unit): String = buildString {
+    val writer = YamlWriter { append(it) }
+    writer.writeStartArray(isCompact = true)
+    writer.write()
+    writer.writeEndArray()
+}.trim().removeSurrounding("[", "]")
 
 private fun resolveSerializableDefinition(definition: IsPropertyDefinition<*>): IsSerializablePropertyDefinition<Any, IsPropertyContext>? {
     return when (definition) {
@@ -1231,9 +1201,6 @@ private fun resolveSerializableDefinition(definition: IsPropertyDefinition<*>): 
         else -> null
     }
 }
-
-private fun splitTokens(raw: String): List<String> =
-    raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
 @Composable
 private fun FilterChip(text: String, isOperator: Boolean) {
@@ -1358,14 +1325,6 @@ private fun formatConditionChip(condition: FilterConditionState): String {
     }
 }
 
-private fun floorDivLong(value: Long, divisor: Long): Long {
-    return if (value >= 0) {
-        value / divisor
-    } else {
-        -((-value + divisor - 1) / divisor)
-    }
-}
-
 private fun parseFilterRoot(
     dataModel: IsRootDataModel,
     raw: String,
@@ -1391,12 +1350,8 @@ private fun buildNodeFromFilter(
     newId: () -> Int,
 ): FilterNodeState? {
     return when (filter) {
-        is And -> FilterGroupState(id = newId(), type = FilterGroupType.AND).also { group ->
-            filter.filters.mapNotNull { buildNodeFromFilter(it, newId) }.forEach(group.children::add)
-        }
-        is Or -> FilterGroupState(id = newId(), type = FilterGroupType.OR).also { group ->
-            filter.filters.mapNotNull { buildNodeFromFilter(it, newId) }.forEach(group.children::add)
-        }
+        is And -> buildFilterGroup(filter.filters, FilterGroupType.AND, newId)
+        is Or -> buildFilterGroup(filter.filters, FilterGroupType.OR, newId)
         is Not -> {
             if (filter.filters.isEmpty()) return null
             if (filter.filters.size == 1) {
@@ -1404,13 +1359,11 @@ private fun buildNodeFromFilter(
                 inner.negated = !inner.negated
                 inner
             } else {
-                FilterGroupState(id = newId(), type = FilterGroupType.OR, negated = true).also { group ->
-                    filter.filters.mapNotNull { buildNodeFromFilter(it, newId) }.forEach(group.children::add)
-                }
+                buildFilterGroup(filter.filters, FilterGroupType.OR, newId)?.also { it.negated = true }
             }
         }
         else -> {
-            val conditions = parseSimpleConditions(filter, newId) ?: return null
+            val conditions = parseSimpleConditions(filter, newId)?.takeIf { it.isNotEmpty() } ?: return null
             if (conditions.size == 1) conditions.first() else {
                 FilterGroupState(id = newId(), type = FilterGroupType.AND).also { group ->
                     conditions.forEach(group.children::add)
@@ -1420,39 +1373,50 @@ private fun buildNodeFromFilter(
     }
 }
 
+private fun buildFilterGroup(
+    filters: List<IsFilter>,
+    type: FilterGroupType,
+    newId: () -> Int,
+): FilterGroupState? {
+    if (filters.isEmpty()) return null
+    val children = filters.map { buildNodeFromFilter(it, newId) ?: return null }
+    return FilterGroupState(id = newId(), type = type).also { it.children.addAll(children) }
+}
+
 private fun parseSimpleConditions(
     filter: IsFilter,
     newId: () -> Int,
 ): List<FilterConditionState>? {
     return when (filter) {
         is Equals -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.EQUALS, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.EQUALS, serializeFilterValue(pair.reference, pair.value))
         }
         is GreaterThan -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.GREATER_THAN, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.GREATER_THAN, serializeFilterValue(pair.reference, pair.value))
         }
         is GreaterThanEquals -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.GREATER_THAN_EQUALS, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.GREATER_THAN_EQUALS, serializeFilterValue(pair.reference, pair.value))
         }
         is LessThan -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.LESS_THAN, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.LESS_THAN, serializeFilterValue(pair.reference, pair.value))
         }
         is LessThanEquals -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.LESS_THAN_EQUALS, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.LESS_THAN_EQUALS, serializeFilterValue(pair.reference, pair.value))
         }
         is Prefix -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.PREFIX, formatValue(pair.reference, pair.value))
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.PREFIX, serializeFilterValue(pair.reference, pair.value))
         }
         is RegEx -> filter.referenceValuePairs.map { pair ->
-            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.REGEX, pair.regex.pattern)
+            conditionFromValue(newId(), pair.reference.completeName, FilterOperator.REGEX, filterYamlOperand { writeString(pair.regex.pattern) })
         }
         is Range -> filter.referenceValuePairs.map { pair ->
+            if (!pair.range.inclusiveFrom || !pair.range.inclusiveTo) return null
             FilterConditionState(
                 id = newId(),
                 path = pair.reference.completeName,
                 operator = FilterOperator.RANGE,
-                value = formatValue(pair.reference, pair.range.from),
-                secondValue = formatValue(pair.reference, pair.range.to),
+                value = serializeFilterValue(pair.reference, pair.range.from),
+                secondValue = serializeFilterValue(pair.reference, pair.range.to),
             )
         }
         is ValueIn -> filter.referenceValuePairs.map { pair ->
@@ -1460,7 +1424,7 @@ private fun parseSimpleConditions(
                 id = newId(),
                 path = pair.reference.completeName,
                 operator = FilterOperator.VALUE_IN,
-                values = pair.values.joinToString(", ") { value -> formatValue(pair.reference, value) },
+                values = pair.values.joinToString(", ") { value -> serializeFilterValue(pair.reference, value) },
             )
         }
         is Exists -> filter.references.map { reference ->

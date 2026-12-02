@@ -30,13 +30,14 @@ internal fun EditorField(
     parentRef: AnyPropertyReference?,
     indent: Int,
     errorProvider: (String) -> String?,
-    onError: (String, String?) -> Unit,
+    onError: FieldErrorController,
+    editable: Boolean,
 ) {
     val ref = wrapper.ref(parentRef)
     val definition = wrapper.definition
     val currentValue = resolvePropertyValue(ref, editorState.currentValues)
     val required = definition.required
-    val enabled = !definition.final || editorState.allowFinalEdit || currentValue == null
+    val enabled = editable && (!definition.final || editorState.allowFinalEdit || currentValue == null)
     val path = ref.completeName
 
     when (definition) {
@@ -134,7 +135,7 @@ internal fun EditorField(
             val embeddedValues = currentValue as? Values<IsValuesDataModel>
             if (required && embeddedValues == null) {
                 LaunchedEffect(path) {
-                    editorState.updateValue(ref, createDefaultValues(definition))
+                    editorState.initializeRequiredValue(ref, createDefaultValues(definition))
                 }
             }
             val canUnset = !required && enabled && embeddedValues != null
@@ -251,7 +252,7 @@ internal fun EditorInlineValue(
     onValueChange: (Any?) -> Unit,
     onError: (String?) -> Unit,
     errorProvider: (String) -> String?,
-    onPathError: (String, String?) -> Unit,
+    onPathError: FieldErrorController,
 ) {
     when (definition) {
         is IsListDefinition<*, *> -> {

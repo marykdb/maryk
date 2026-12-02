@@ -1,17 +1,13 @@
 package io.maryk.app.config
 
 import kotlinx.coroutines.runBlocking
-import maryk.core.models.RootDataModel
 import maryk.datastore.foundationdb.FoundationDBDataStore
-import maryk.datastore.foundationdb.model.detectStoredKeepAllVersions
 import maryk.datastore.foundationdb.model.readStoredModelDefinitionsFromDirectory
 import maryk.datastore.remote.RemoteDataStore
 import maryk.datastore.remote.RemoteSshConfig
 import maryk.datastore.remote.RemoteStoreConfig
 import maryk.datastore.rocksdb.RocksDBDataStore
-import maryk.datastore.rocksdb.model.readStoredModelDefinitionsFromPath
-import maryk.rocksdb.DBOptions
-import maryk.rocksdb.Options
+import maryk.datastore.rocksdb.model.inspectStoredRocksDbCatalog
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.recoverNonFatal
 import maryk.datastore.shared.rethrowIfFatal
@@ -56,9 +52,14 @@ class StoreConnector {
     private fun connectRocksDb(definition: StoreDefinition): ConnectResult {
         return recoverNonFatal(
             block = {
-                val modelsById = loadStoredModels(definition.directory)
+                val catalog = inspectStoredRocksDbCatalog(definition.directory)
+                val modelsById = catalog.modelsById
+                val keepHistory = rocksDbCatalogUses(modelsById.keys, catalog.modelsWithFullHistory, "retained history")
+                val keepUpdateIndex = rocksDbCatalogUses(modelsById.keys, catalog.modelsWithUpdateHistoryIndex, "the update-history index")
                 val dataStore = runBlocking {
                     RocksDBDataStore.open(
+                        keepAllVersions = keepHistory,
+                        keepUpdateHistoryIndex = keepUpdateIndex,
                         relativePath = definition.directory,
                         dataModelsById = modelsById,
                     )
@@ -81,12 +82,12 @@ class StoreConnector {
         )
     }
 
-    private fun loadStoredModels(path: String): Map<UInt, RootDataModel<*>> =
-        Options().use { listOptions ->
-            DBOptions().use { dbOptions ->
-                readStoredModelDefinitionsFromPath(path, listOptions, dbOptions)
-            }
+    private fun rocksDbCatalogUses(models: Set<UInt>, enabled: Set<UInt>, feature: String): Boolean {
+        require(enabled.isEmpty() || enabled == models) {
+            "RocksDB models have different settings for $feature. Use a store with a consistent layout."
         }
+        return enabled.isNotEmpty()
+    }
 
     private fun connectFoundationDb(definition: StoreDefinition): ConnectResult {
         return try {
@@ -112,17 +113,8 @@ class StoreConnector {
                 )
             }
 
-            val keepAllVersionsPreference = runBlocking {
-                detectStoredKeepAllVersions(
-                    clusterFilePath = definition.clusterFile,
-                    directoryPath = directoryPath,
-                    modelNames = effectiveModels.values.map { it.Meta.name },
-                )
-            } ?: true
-
             val dataStore = runBlocking {
-                FoundationDBDataStore.open(
-                    keepAllVersions = keepAllVersionsPreference,
+                FoundationDBDataStore.openExisting(
                     fdbClusterFilePath = definition.clusterFile,
                     directoryPath = directoryPath,
                     dataModelsById = effectiveModels,
@@ -166,6 +158,7 @@ class StoreConnector {
 
         return recoverNonFatal(
             block = {
+                remoteStoreEndpoint(url, useSsh = sshConfig != null)
                 val bearerToken = definition.bearerTokenFile?.let(::readBearerToken)
                 val dataStore = runBlocking {
                     RemoteDataStore.connect(
@@ -199,6 +192,9 @@ internal fun readBearerToken(path: String): String {
     }
     return token.trimEnd('\r', '\n').also {
         require(it.isNotBlank()) { "Bearer token file cannot be blank." }
+        require(it.none { character -> character < ' ' || character == '\u007f' } && it == it.trim()) {
+            "Bearer token file must contain one token without surrounding whitespace."
+        }
     }
 }
 

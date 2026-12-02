@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,10 +13,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.CompareArrows
@@ -43,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.maryk.app.data.formatHlcTimestamp
+import io.maryk.app.data.quoteRecordText
+import io.maryk.app.ui.DesktopLazyList
 import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.copyToClipboard
 import io.maryk.app.ui.handPointer
@@ -65,28 +68,16 @@ fun HistoryTimeline(
     versions: List<VersionedChanges>,
 ) {
     var sortDescending by remember { mutableStateOf(true) }
-    val chronological = versions.sortedBy { it.version }
-    val sorted = if (sortDescending) chronological.asReversed() else chronological
-    val latestBatchSize = 4
-    val initialBatchSize = 3
-    val showSplit = chronological.size > latestBatchSize + initialBatchSize
-    val latestBatch = if (showSplit) chronological.takeLast(latestBatchSize) else chronological
-    val initialBatch = if (showSplit) chronological.take(initialBatchSize) else emptyList()
-    val latestBatchDisplay = if (sortDescending) latestBatch.asReversed() else latestBatch
-    val initialBatchDisplay = if (sortDescending) initialBatch.asReversed() else initialBatch
-    val previousByVersion = buildMap {
-        sorted.forEachIndexed { index, entry ->
-            put(entry.version, sorted.getOrNull(index + 1)?.version)
-        }
+    val chronological = remember(versions) { versions.sortedBy { it.version } }
+    val sorted = remember(chronological, sortDescending) {
+        if (sortDescending) chronological.asReversed() else chronological
     }
-    var diffState by remember { mutableStateOf<DiffState?>(null) }
+    val scroll = remember(chronological, sortDescending) { LazyListState() }
+    var diffState by remember(chronological) { mutableStateOf<DiffState?>(null) }
 
-    Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -101,46 +92,24 @@ fun HistoryTimeline(
             }
         }
         if (sorted.isEmpty()) {
-            Text("No history entries yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "No history entries yet.", modifier = Modifier.padding(horizontal = 16.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         } else {
-            val onDiffAction: (ULong) -> Unit = onDiffAction@{ rightVersion ->
-                val all = chronological.map { it.version }
-                val rightIndex = all.indexOf(rightVersion)
-                if (rightIndex < 0) return@onDiffAction
-                val leftIndex = rightIndex - 1
-                diffState = DiffState(all, leftIndex, rightIndex, versions)
-            }
-            if (showSplit && !sortDescending) {
-                HistoryBatch(
-                    title = null,
-                    items = initialBatchDisplay,
-                    previousByVersion = previousByVersion,
-                    onCopy = { copyToClipboard(it) },
-                    onDiff = onDiffAction,
-                )
-                HistoryBatch(
-                    title = null,
-                    items = latestBatchDisplay,
-                    previousByVersion = previousByVersion,
-                    onCopy = { copyToClipboard(it) },
-                    onDiff = onDiffAction,
-                )
-            } else {
-                HistoryBatch(
-                    title = null,
-                    items = latestBatchDisplay,
-                    previousByVersion = previousByVersion,
-                    onCopy = { copyToClipboard(it) },
-                    onDiff = onDiffAction,
-                )
-                if (showSplit) {
-                    HistoryBatch(
-                        title = null,
-                        items = initialBatchDisplay,
-                        previousByVersion = previousByVersion,
-                        onCopy = { copyToClipboard(it) },
-                        onDiff = onDiffAction,
-                    )
+            DesktopLazyList(
+                modifier = Modifier.weight(1f),
+                state = scroll,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                scrollDescription = "Scroll record history",
+            ) {
+                items(sorted, key = { it.version }) { item ->
+                    HistoryEntry(item, onCopy = { copyToClipboard(it) }) {
+                        val all = chronological.map { it.version }
+                        val rightIndex = all.binarySearch(item.version)
+                        diffState = DiffState(all, rightIndex - 1, rightIndex, chronological)
+                    }
                 }
             }
         }
@@ -156,67 +125,60 @@ fun HistoryTimeline(
 }
 
 @Composable
-private fun HistoryBatch(
-    title: String?,
-    items: List<VersionedChanges>,
-    previousByVersion: Map<ULong, ULong?>,
+private fun HistoryEntry(
+    item: VersionedChanges,
     onCopy: (String) -> Unit,
-    onDiff: (ULong) -> Unit,
+    onDiff: () -> Unit,
 ) {
-    if (title != null) {
-        Text(title, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    items.forEach { item ->
-        val entries = remember(item.changes) { buildChangeEntries(item.changes) }
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+    val entries = remember(item.changes) { buildChangeEntries(item.changes) }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            formatHlcTimestamp(item.version),
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("v${item.version}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
-                            IconButton(
-                                onClick = { onCopy(item.version.toString()) },
-                                modifier = Modifier.size(18.dp).handPointer(),
-                            ) {
-                                Icon(
-                                    Icons.Default.ContentCopy,
-                                    contentDescription = "Copy version",
-                                    modifier = Modifier.size(12.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        formatHlcTimestamp(item.version),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("v${item.version}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                        IconButton(
+                            onClick = { onCopy(item.version.toString()) },
+                            modifier = Modifier.size(18.dp).handPointer(),
+                        ) {
+                            Icon(
+                                Icons.Default.ContentCopy,
+                                contentDescription = "Copy version",
+                                modifier = Modifier.size(12.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
-                    IconButton(
-                        onClick = { onDiff(item.version) },
-                        modifier = Modifier.size(26.dp).handPointer(),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.CompareArrows,
-                            contentDescription = "Diff",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
                 }
-                ChangeEntryList(entries = entries, maxItems = 4)
+                IconButton(
+                    onClick = onDiff,
+                    modifier = Modifier.size(26.dp).handPointer(),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.CompareArrows,
+                        contentDescription = "Diff",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
+            ChangeEntryList(entries = entries, maxItems = 4)
         }
     }
 }
@@ -238,23 +200,9 @@ private fun DiffDialog(
     val leftIndex = state.leftIndex.coerceAtMost(rightIndex - 1).coerceAtLeast(-1)
     val leftVersion = if (leftIndex >= 0) state.versionsAsc.getOrNull(leftIndex) else null
     val rightVersion = state.versionsAsc.getOrNull(rightIndex)
-    val rangeVersions = remember(state.versionsAsc, leftIndex, rightIndex) {
-        val startIndex = if (leftIndex < 0) 0 else leftIndex + 1
-        if (startIndex > rightIndex) emptyList() else state.versionsAsc.subList(startIndex, rightIndex + 1)
+    val comparedVersions = remember(state.allChanges, leftIndex, rightIndex) {
+        state.allChanges.subList(leftIndex + 1, rightIndex + 1)
     }
-    val mergedChanges = remember(state.allChanges, rangeVersions) {
-        rangeVersions.flatMap { version ->
-            state.allChanges.firstOrNull { it.version == version }?.changes.orEmpty()
-        }
-    }
-    val entries = remember(mergedChanges) {
-        val allEntries = buildChangeEntries(mergedChanges)
-        allEntries
-            .asReversed()
-            .distinctBy { it.path }
-            .asReversed()
-    }
-    val scrollState = rememberScrollState()
 
     ModalSurface(onDismiss = onDismiss) {
         Column(
@@ -269,7 +217,7 @@ private fun DiffDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Diff", style = MaterialTheme.typography.titleMedium)
-                    Text("Changes for selected version", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Changes between versions", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
                     Icon(Icons.Default.Close, contentDescription = "Close diff", modifier = Modifier.size(16.dp))
@@ -299,18 +247,28 @@ private fun DiffDialog(
                 },
             )
             Surface(
+                modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp).verticalScroll(scrollState),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                DesktopLazyList(
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    scrollDescription = "Scroll changes",
                 ) {
-                    if (entries.isEmpty()) {
-                        Text("No changes in this version.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        ChangeEntryList(entries = entries, maxItems = Int.MAX_VALUE)
+                    items(comparedVersions, key = { it.version }) { version ->
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (comparedVersions.size > 1) {
+                                Text("v${version.version}", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                            }
+                            val entries = remember(version.changes) { buildChangeEntries(version.changes) }
+                            if (entries.isEmpty()) {
+                                Text("No changes in this version.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                ChangeEntryList(entries = entries, maxItems = Int.MAX_VALUE)
+                            }
+                        }
                     }
                 }
             }
@@ -392,7 +350,14 @@ private fun VersionPicker(
         ) {
             versions.forEach { version ->
                 DropdownMenuItem(
-                    text = { Text(version?.let { formatHlcTimestamp(it) } ?: "—", style = MaterialTheme.typography.labelSmall) },
+                    text = {
+                        Column {
+                            Text(version?.let { formatHlcTimestamp(it) } ?: "—", style = MaterialTheme.typography.labelSmall)
+                            if (version != null) {
+                                Text("v$version", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    },
                     onClick = {
                         onSelect(version)
                         expanded = false
@@ -416,42 +381,22 @@ private data class ChangeEntry(
 )
 
 @Composable
-private fun ActionCounts(entries: List<ChangeEntry>) {
-    val added = entries.count { it.action == ChangeAction.ADDED }
-    val removed = entries.count { it.action == ChangeAction.REMOVED }
-    val changed = entries.count { it.action == ChangeAction.CHANGED }
-    if (entries.isEmpty()) {
-        Text("No changes", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        return
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (added > 0) {
-            ActionBadge(ChangeAction.ADDED, "$added")
-        }
-        if (removed > 0) {
-            ActionBadge(ChangeAction.REMOVED, "$removed")
-        }
-        if (changed > 0) {
-            ActionBadge(ChangeAction.CHANGED, "$changed")
-        }
-    }
-}
-
-@Composable
 private fun ChangeEntryList(entries: List<ChangeEntry>, maxItems: Int) {
     val visibleEntries = entries.take(maxItems)
+    val maxLines = if (maxItems == Int.MAX_VALUE) Int.MAX_VALUE else 1
     SelectionContainer {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             visibleEntries.forEach { entry ->
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ActionBadge(entry.action)
                     Text(
                         entry.path,
+                        modifier = Modifier.weight(0.42f, fill = false),
                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
+                        maxLines = maxLines,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (entry.detail.isNotBlank()) {
@@ -464,8 +409,8 @@ private fun ChangeEntryList(entries: List<ChangeEntry>, maxItems: Int) {
                         Text(
                             entry.detail,
                             style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
+                            modifier = Modifier.weight(0.58f),
+                            maxLines = maxLines,
                             overflow = TextOverflow.Ellipsis,
                         )
                     } else {
@@ -482,12 +427,12 @@ private fun ChangeEntryList(entries: List<ChangeEntry>, maxItems: Int) {
 }
 
 @Composable
-private fun ActionBadge(action: ChangeAction, labelOverride: String? = null) {
+private fun ActionBadge(action: ChangeAction) {
     val colors = MaterialTheme.colorScheme
     val (bg, fg, label) = when (action) {
-        ChangeAction.ADDED -> Triple(colors.secondary.copy(alpha = 0.18f), colors.secondary, labelOverride ?: "A")
-        ChangeAction.REMOVED -> Triple(colors.error.copy(alpha = 0.18f), colors.error, labelOverride ?: "R")
-        ChangeAction.CHANGED -> Triple(colors.primary.copy(alpha = 0.18f), colors.primary, labelOverride ?: "C")
+        ChangeAction.ADDED -> Triple(colors.secondary.copy(alpha = 0.18f), colors.secondary, "A")
+        ChangeAction.REMOVED -> Triple(colors.error.copy(alpha = 0.18f), colors.error, "R")
+        ChangeAction.CHANGED -> Triple(colors.primary.copy(alpha = 0.18f), colors.primary, "C")
     }
     Surface(shape = RoundedCornerShape(6.dp), color = bg) {
         Text(
@@ -587,8 +532,8 @@ private fun buildChangeEntries(changes: List<IsChange>): List<ChangeEntry> {
 }
 
 private fun formatChangeValue(value: Any?): String = when (value) {
-    null -> "—"
-    is String -> value
+    null -> "null"
+    is String -> quoteRecordText(value)
     is Collection<*> -> value.joinToString(prefix = "[", postfix = "]") { formatChangeValue(it) }
     is Map<*, *> -> value.entries.joinToString(prefix = "{", postfix = "}") { "${formatChangeValue(it.key)}: ${formatChangeValue(it.value)}" }
     else -> value.toString()

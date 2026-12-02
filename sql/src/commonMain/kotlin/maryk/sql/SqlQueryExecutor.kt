@@ -22,6 +22,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.captureSnapshotVersion
+import maryk.datastore.shared.supportsSnapshotVersion
 import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.orderToScanType
 import maryk.sql.syntax.LiteralKind
@@ -38,6 +39,7 @@ internal class SqlRuntime(
     private val parameters: List<SqlValue>,
     private val readOptions: SqlReadOptions,
     private val budget: SqlBudget,
+    private val allowCutoffWithoutSnapshot: Boolean = false,
 ) {
     private val cache = mutableMapOf<BoundQuery, List<List<SqlValue>>>()
     private val existenceCache = mutableMapOf<BoundQuery, Boolean>()
@@ -107,8 +109,11 @@ internal class SqlRuntime(
                     boundary - 1uL
                 }
                 is SqlConsistency.AtVersion -> {
-                    val boundary = sql.dataStore.captureSnapshotVersion()
-                    if (consistency.version >= boundary) throw SqlException(SqlErrorCode.CONSISTENCY, "Requested version is outside the authoritative store snapshot")
+                    val store = sql.dataStore
+                    if (!allowCutoffWithoutSnapshot || store.supportsSnapshotVersion || !store.keepAllVersions) {
+                        val boundary = store.captureSnapshotVersion()
+                        if (consistency.version >= boundary) throw SqlException(SqlErrorCode.CONSISTENCY, "Requested version is outside the authoritative store snapshot")
+                    }
                     consistency.version
                 }
             }

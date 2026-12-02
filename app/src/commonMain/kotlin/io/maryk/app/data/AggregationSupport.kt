@@ -17,13 +17,10 @@ import maryk.core.properties.definitions.DateDefinition
 import maryk.core.properties.definitions.DateTimeDefinition
 import maryk.core.properties.definitions.EnumDefinition
 import maryk.core.properties.definitions.IsEmbeddedDefinition
-import maryk.core.properties.definitions.IsListDefinition
-import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsArithmeticDefinition
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
-import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.TypeEnum
@@ -81,6 +78,17 @@ data class AggregationConfig(
     val definitions: List<AggregationDefinition> = emptyList(),
 )
 
+internal val aggregationScanLimits = 1..10_000
+internal const val aggregationLimitHint = "Enter a record limit from 1 to 10,000."
+
+internal fun dateHistogramUnits(definition: IsPropertyDefinition<*>?): List<DateUnit> =
+    when (definition) {
+        is DateDefinition -> DateUnit.entries.filter { it.index >= DateUnit.Days.index }
+        is TimeDefinition -> DateUnit.entries.filter { it.index <= DateUnit.Hours.index }
+        is DateTimeDefinition -> DateUnit.entries
+        else -> emptyList()
+    }
+
 internal data class AggregationField(
     val path: String,
     val definition: IsPropertyDefinition<*>,
@@ -111,15 +119,6 @@ private fun collectDefinitionFields(
                 val sub = definition.definition(typeCase.index) ?: return@forEach
                 collectDefinitionFields(sub, "$path.*${typeCase.name}", output)
             }
-        }
-        is IsMapDefinition<*, *, *> -> {
-            collectDefinitionFields(definition.valueDefinition, "$path.value", output)
-        }
-        is IsListDefinition<*, *> -> {
-            collectDefinitionFields(definition.valueDefinition, "$path.value", output)
-        }
-        is IsSetDefinition<*, *> -> {
-            collectDefinitionFields(definition.valueDefinition, "$path.value", output)
         }
         else -> output.add(AggregationField(path, definition))
     }
@@ -175,11 +174,11 @@ private fun buildAggregationRequest(
     if (metricField.isBlank()) {
         throw IllegalArgumentException("Metric field is missing.")
     }
-    val metricDefinition = fieldDefinitions[metricField]?.definition
-    if (metricDefinition != null && !definition.metric.supports(metricDefinition)) {
-        throw IllegalArgumentException("${definition.metric.label} needs a numeric or comparable field.")
-    }
     val metricReference = resolveReference(metricField, dataModel, requestContext)
+    val metricDefinition = fieldDefinitions[metricField]?.definition ?: metricReference.propertyDefinition
+    require(definition.metric.supports(metricDefinition)) {
+        "${definition.metric.label} needs a compatible metric field."
+    }
     val metricAggregation = buildMetricAggregation(definition.metric, metricReference)
 
     if (definition.bucket == AggregationBucket.NONE) {
@@ -190,11 +189,14 @@ private fun buildAggregationRequest(
     if (bucketField.isBlank()) {
         throw IllegalArgumentException("Bucket field is missing.")
     }
-    val bucketDefinition = fieldDefinitions[bucketField]?.definition
-    if (bucketDefinition != null && !definition.bucket.supports(bucketDefinition)) {
+    val bucketReference = resolveReference(bucketField, dataModel, requestContext)
+    val bucketDefinition = fieldDefinitions[bucketField]?.definition ?: bucketReference.propertyDefinition
+    if (!definition.bucket.supports(bucketDefinition)) {
         throw IllegalArgumentException("${definition.bucket.label} needs a matching field type.")
     }
-    val bucketReference = resolveReference(bucketField, dataModel, requestContext)
+    if (definition.bucket == AggregationBucket.DATE_HISTOGRAM) {
+        require(definition.dateUnit in dateHistogramUnits(bucketDefinition)) { "Choose a unit supported by the bucket field." }
+    }
     val nested = Aggregations("metric" to metricAggregation)
 
     @Suppress("UNCHECKED_CAST")

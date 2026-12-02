@@ -47,9 +47,7 @@ class ModelExportKotlinTest {
     @Test
     fun exportAllWritesSharedInlineEnumOnce() {
         val models = listOf(FirstExportSharedEnumModel, SecondExportSharedEnumModel)
-        val allModels = models.associateBy { it.Meta.name }
-
-        val generated = serializeModels(models, ModelExportFormat.KOTLIN, allModels)
+        val generated = serializeAllModelDefinitions(models, ModelExportFormat.KOTLIN)
             .joinToString { it.second }
 
         assertEquals(1, Regex("sealed class ExportSharedEnum").findAll(generated).count())
@@ -58,9 +56,7 @@ class ModelExportKotlinTest {
     @Test
     fun exportAllWritesDistinctEnumsWithEqualCases() {
         val models = listOf(FirstExportSharedEnumModel, ExportSameCasesDifferentNameModel)
-        val allModels = models.associateBy { it.Meta.name }
-
-        val generated = serializeModels(models, ModelExportFormat.KOTLIN, allModels)
+        val generated = serializeAllModelDefinitions(models, ModelExportFormat.KOTLIN)
             .joinToString { it.second }
 
         assertEquals(1, Regex("sealed class ExportSharedEnum").findAll(generated).count())

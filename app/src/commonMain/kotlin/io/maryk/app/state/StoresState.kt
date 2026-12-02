@@ -4,14 +4,20 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import io.maryk.app.config.StoreConfigConflict
+import io.maryk.app.config.StoreConfigLoad
 import io.maryk.app.config.StoreDefinition
 import io.maryk.app.config.StoreRepository
+import maryk.datastore.shared.runCatchingNonFatal
 
 @Stable
 class StoresState(
     private val repository: StoreRepository,
 ) {
     var stores by mutableStateOf<List<StoreDefinition>>(emptyList())
+        private set
+
+    var loadError by mutableStateOf<String?>(null)
         private set
 
     var showStoreEditor by mutableStateOf(false)
@@ -23,8 +29,23 @@ class StoresState(
     var pendingRemovalStore by mutableStateOf<StoreDefinition?>(null)
         private set
 
+    internal var confirmWindowClose: ((proceed: () -> Unit) -> Boolean)? = null
+
+    internal fun requestWindowClose(onClosed: () -> Unit) {
+        val close = {
+            closeStoreEditor()
+            cancelStoreRemoval()
+            onClosed()
+        }
+        if (confirmWindowClose?.invoke(close) != true) close()
+    }
+
     fun loadStores() {
-        stores = repository.load().sortedBy { it.name.lowercase() }
+        runCatchingNonFatal { repository.loadForBrowser() }
+            .onSuccess(::applyConfiguration)
+            .onFailure { error ->
+                loadError = "Could not load saved stores. ${error.message ?: error::class.simpleName}"
+            }
     }
 
     fun openStoreEditor(store: StoreDefinition? = null) {
@@ -38,16 +59,8 @@ class StoresState(
     }
 
     fun upsertStore(definition: StoreDefinition) {
-        val updated = stores.toMutableList()
-        val index = updated.indexOfFirst { it.id == definition.id }
-        if (index >= 0) {
-            updated[index] = definition
-        } else {
-            updated.add(definition)
-        }
-        val candidate = updated.sortedBy { it.name.lowercase() }
-        repository.save(candidate)
-        stores = candidate
+        val expected = if (showStoreEditor) editingStore else stores.firstOrNull { it.id == definition.id }
+        saveStore(expected, definition)
     }
 
     fun requestStoreRemoval(definition: StoreDefinition) {
@@ -60,9 +73,26 @@ class StoresState(
 
     fun confirmStoreRemoval() {
         val definition = pendingRemovalStore ?: return
-        val candidate = stores.filterNot { it.id == definition.id }
-        repository.save(candidate)
-        stores = candidate
+        saveStore(definition, null)
         pendingRemovalStore = null
+    }
+
+    private fun saveStore(expected: StoreDefinition?, replacement: StoreDefinition?) {
+        check(loadError == null) { "Reload saved stores before changing them." }
+        try {
+            stores = repository.updateStore(expected, replacement)
+        } catch (conflict: StoreConfigConflict) {
+            applyConfiguration(conflict.current)
+            throw conflict
+        }
+    }
+
+    private fun applyConfiguration(config: StoreConfigLoad) {
+        stores = config.stores.sortedBy { it.name.lowercase() }
+        loadError = config.problemLines.takeIf { it.isNotEmpty() }?.let { lines ->
+            val displayed = lines.take(5).joinToString()
+            val more = if (lines.size > 5) " and ${lines.size - 5} more" else ""
+            "Invalid, duplicate, or unsupported store entries on lines $displayed$more. Fix the saved configuration, then retry."
+        }
     }
 }

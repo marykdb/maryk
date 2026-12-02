@@ -1,33 +1,51 @@
 package io.maryk.app.ui.aggregate
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.TooltipArea
+import androidx.compose.foundation.HorizontalScrollbar
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterAlt
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,44 +54,56 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.patrykandpatrick.vico.multiplatform.cartesian.CartesianChartHost
-import com.patrykandpatrick.vico.multiplatform.cartesian.axis.HorizontalAxis
-import com.patrykandpatrick.vico.multiplatform.cartesian.axis.VerticalAxis
-import com.patrykandpatrick.vico.multiplatform.cartesian.data.CartesianChartModelProducer
-import com.patrykandpatrick.vico.multiplatform.cartesian.data.CartesianValueFormatter
-import com.patrykandpatrick.vico.multiplatform.cartesian.data.columnSeries
-import com.patrykandpatrick.vico.multiplatform.cartesian.layer.rememberColumnCartesianLayer
-import com.patrykandpatrick.vico.multiplatform.cartesian.rememberCartesianChart
-import com.patrykandpatrick.vico.multiplatform.common.ProvideVicoTheme
-import com.patrykandpatrick.vico.multiplatform.m3.common.rememberM3VicoTheme
+import maryk.core.properties.types.Decimal
+import kotlin.math.abs
 import io.maryk.app.data.AggregationBucket
 import io.maryk.app.data.AggregationDefinition
 import io.maryk.app.data.AggregationField
 import io.maryk.app.data.AggregationMetric
+import io.maryk.app.data.aggregationLimitHint
+import io.maryk.app.data.aggregationScanLimits
 import io.maryk.app.data.collectAggregationFields
+import io.maryk.app.data.dateHistogramUnits
 import io.maryk.app.data.formatValue
 import io.maryk.app.state.BrowserState
+import io.maryk.app.ui.DesktopSelectButton
+import io.maryk.app.ui.DesktopScrollColumn
 import io.maryk.app.ui.ModalPrimaryButton
 import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.browser.FilterDialog
 import io.maryk.app.ui.browser.FilterStatusBar
 import io.maryk.app.ui.handPointer
+import io.maryk.app.ui.tableHeaderBand
 import maryk.core.aggregations.IsAggregationResponse
 import maryk.core.aggregations.bucket.Bucket
 import maryk.core.aggregations.bucket.DateHistogramResponse
@@ -97,6 +127,11 @@ private val compactButtonPadding = PaddingValues(horizontal = 10.dp, vertical = 
 private val tightButtonPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
 private val squaredButtonShape = RoundedCornerShape(4.dp)
 private val inputMinHeight = 28.dp
+private val minimumStatisticsTableWidth = 540.dp
+private val minimumSingleResultLayoutHeight = 330.dp
+private val singleResultSpace = 276.dp
+private val resultToolbarButtonHeight = 32.dp
+private const val averageMetricLabel = "Average"
 
 @Composable
 fun AggregateTabPanel(
@@ -111,167 +146,169 @@ fun AggregateTabPanel(
         return
     }
     val config = state.aggregationConfig
+    val results = state.aggregationResult?.namedAggregations.orEmpty()
+    val singleResult = results.size == 1
     val fields = remember(dataModel) { collectAggregationFields(dataModel) }
-    val allPaths = remember(fields) { fields.map { it.path }.sorted() }
     var draft by remember(dataModel) { mutableStateOf(defaultDraft(fields)) }
     var showFilterDialog by remember { mutableStateOf(false) }
     var showCharts by remember { mutableStateOf(true) }
-    var limitText by remember(config.limit) { mutableStateOf(config.limit.toString()) }
+    val limitField = remember(dataModel) { TextFieldState(config.limit.toString()) }
+    val limit = limitField.text.toString().toIntOrNull()?.takeIf { it in aggregationScanLimits }
     var showBuilder by remember { mutableStateOf(false) }
     var editingId by remember { mutableStateOf<String?>(null) }
 
-    Column(
-        modifier = modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(sectionSpacing),
-    ) {
-        Column(
-            modifier = Modifier.padding(panelPadding),
+    LaunchedEffect(limitField) {
+        snapshotFlow { limitField.text.toString() }.collect { text ->
+            val requested = text.toIntOrNull()?.takeIf { it in aggregationScanLimits }
+            if (requested == null) state.clearAggregationResults()
+            else if (requested != state.aggregationConfig.limit) state.updateAggregationLimit(requested)
+        }
+    }
+
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val scrollPage = !singleResult || maxHeight < minimumSingleResultLayoutHeight
+        val configurationModifier = if (!scrollPage) {
+            Modifier.heightIn(max = minOf(maxHeight * 0.45f, maxHeight - singleResultSpace))
+        } else {
+            Modifier
+        }
+        DesktopScrollColumn(
+            scrollDescription = "Scroll aggregations",
+            modifier = Modifier.fillMaxSize(),
+            scrolling = scrollPage,
+            scrollbarGutter = 0.dp,
             verticalArrangement = Arrangement.spacedBy(sectionSpacing),
         ) {
-        AggregateTopBar(
-            limitText = limitText,
-            onLimitChange = { text ->
-                limitText = text
-                val parsed = text.toIntOrNull()
-                    if (parsed != null) {
-                        state.updateAggregationLimit(parsed)
-                    }
-            },
-            hasFilter = config.filterText.isNotBlank(),
-            onFilterClick = { showFilterDialog = true },
-        )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-        if (config.filterText.isNotBlank()) {
-            FilterStatusBar(
-                dataModel = dataModel,
-                filterText = config.filterText,
-                onEdit = { showFilterDialog = true },
-                onClear = { state.updateAggregationFilterText("") },
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-        }
-
-            Column(verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
-                Text("Configured aggregations", style = MaterialTheme.typography.titleSmall)
-                if (config.definitions.isEmpty()) {
-                    Text("Add an aggregation to get started.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    config.definitions.forEach { definition ->
-                        AggregationDefinitionRow(
-                            definition = definition,
-                            onEdit = {
-                                editingId = definition.id
-                                draft = draftFromDefinition(definition, fields)
-                                showBuilder = true
-                            },
-                            onRemove = { state.removeAggregationDefinition(definition.id) },
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically,
+            DesktopScrollColumn(
+                scrollDescription = "Scroll aggregation settings",
+                modifier = configurationModifier,
+                contentModifier = Modifier.padding(panelPadding),
+                scrolling = !scrollPage,
+                verticalArrangement = Arrangement.spacedBy(sectionSpacing),
             ) {
-                OutlinedButton(
-                    onClick = {
-                        editingId = null
-                        draft = defaultDraft(fields)
-                        showBuilder = true
-                    },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    shape = squaredButtonShape,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                    modifier = Modifier.height(28.dp).handPointer(),
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = "Add aggregation", modifier = Modifier.size(12.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Add aggregation", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
-                    squaredButtonShape,
+                AggregateTopBar(
+                    limitField = limitField,
+                    validLimit = limit != null,
+                    hasFilter = config.filterText.isNotBlank(),
+                    onFilterClick = { showFilterDialog = true },
                 )
-                .padding(horizontal = panelPadding, vertical = 6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(rowSpacing, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (state.aggregationResult != null) {
-                    OutlinedButton(
-                        onClick = { state.clearAggregationResults() },
-                        contentPadding = compactButtonPadding,
-                        shape = squaredButtonShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                    ) {
-                        Text("Clear results", style = MaterialTheme.typography.labelSmall)
-                    }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                if (config.filterText.isNotBlank()) {
+                    FilterStatusBar(
+                        dataModel = dataModel,
+                        filterText = config.filterText,
+                        onEdit = { showFilterDialog = true },
+                        onClear = { state.updateAggregationFilterText("") },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                 }
-                Button(
-                    onClick = { state.runAggregations() },
-                    enabled = !state.isAggregating,
-                    contentPadding = compactButtonPadding,
-                    shape = squaredButtonShape,
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = "Run aggregations", modifier = Modifier.height(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (state.isAggregating) "Running" else "Run", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        }
 
-        Column(
-            modifier = Modifier.padding(panelPadding),
-            verticalArrangement = Arrangement.spacedBy(sectionSpacing),
-        ) {
-            state.aggregationStatus?.let { status ->
-                Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-
-            val response = state.aggregationResult
-            val hasCharts = remember(response) {
-                response?.namedAggregations?.values?.any { aggregation ->
-                    when (aggregation) {
-                        is DateHistogramResponse<*> -> aggregation.buckets.size > 1
-                        is EnumValuesResponse<*> -> aggregation.buckets.size > 1
-                        is TypesResponse<*> -> aggregation.buckets.size > 1
-                        else -> false
-                    }
-                } == true
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(rowSpacing)) {
-                    Text("Results", style = MaterialTheme.typography.titleSmall)
-                    Spacer(modifier = Modifier.weight(1f))
-                    if (hasCharts) {
-                        OutlinedButton(
-                            onClick = { showCharts = !showCharts },
-                            contentPadding = tightButtonPadding,
-                            shape = squaredButtonShape,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                        ) {
-                            Text(if (showCharts) "Hide charts" else "Show charts", style = MaterialTheme.typography.labelSmall)
+                Column(verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
+                    Text("Configured aggregations", style = MaterialTheme.typography.titleSmall)
+                    if (config.definitions.isEmpty()) {
+                        Text("Add an aggregation to get started.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        config.definitions.forEach { definition ->
+                            AggregationDefinitionRow(
+                                definition = definition,
+                                onEdit = {
+                                    editingId = definition.id
+                                    draft = draftFromDefinition(definition, fields)
+                                    showBuilder = true
+                                },
+                                onRemove = { state.removeAggregationDefinition(definition.id) },
+                            )
                         }
                     }
                 }
-                if (response == null) {
-                    Text("Run the aggregation to see results.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    response.namedAggregations.forEach { (name, aggregation) ->
-                        AggregationResultCard(name, aggregation, showCharts)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            editingId = null
+                            draft = defaultDraft(fields)
+                            showBuilder = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        shape = squaredButtonShape,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                        modifier = Modifier.height(28.dp).handPointer(),
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = "Add aggregation", modifier = Modifier.size(12.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Add aggregation", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
+                    .padding(horizontal = panelPadding, vertical = 6.dp),
+            ) {
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides resultToolbarButtonHeight) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(rowSpacing, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (state.aggregationResult != null) {
+                            OutlinedButton(
+                                onClick = { state.clearAggregationResults() },
+                                contentPadding = compactButtonPadding,
+                                shape = squaredButtonShape,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                                modifier = Modifier.height(resultToolbarButtonHeight),
+                            ) {
+                                Text("Clear results", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                val requested = limit ?: return@Button
+                                if (requested != state.aggregationConfig.limit) {
+                                    state.updateAggregationLimit(requested)
+                                }
+                                state.runAggregations()
+                            },
+                            enabled = config.definitions.isNotEmpty() && !state.isAggregating &&
+                                limit != null && state.timeTravelInputError == null,
+                            contentPadding = compactButtonPadding,
+                            shape = squaredButtonShape,
+                            modifier = Modifier.height(resultToolbarButtonHeight),
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = "Run aggregations", modifier = Modifier.height(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (state.isAggregating) "Running" else "Run", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (state.isAggregating) {
+                            OutlinedButton(
+                                onClick = state::clearAggregationResults,
+                                modifier = Modifier.height(resultToolbarButtonHeight),
+                            ) { Text("Cancel aggregation") }
+                        }
+                    }
+                }
+            }
+
+            val resultsModifier = when {
+                !singleResult -> Modifier
+                scrollPage -> Modifier.height(singleResultSpace)
+                else -> Modifier.weight(1f)
+            }
+            AggregationResults(
+                results = results,
+                status = state.aggregationStatus,
+                showEmptyPrompt = state.aggregationResult == null && config.definitions.isNotEmpty(),
+                showCharts = showCharts,
+                onToggleCharts = { showCharts = !showCharts },
+                modifier = resultsModifier,
+            )
         }
     }
 
@@ -292,7 +329,6 @@ fun AggregateTabPanel(
             fields = fields,
             draft = draft,
             editingId = editingId,
-            onDraftChange = { draft = it },
             onDismiss = {
                 showBuilder = false
                 editingId = null
@@ -310,14 +346,21 @@ fun AggregateTabPanel(
     }
 }
 
-private data class AggregationDraft(
-    val label: String,
-    val bucket: AggregationBucket,
-    val bucketField: String,
-    val metric: AggregationMetric,
-    val metricField: String,
-    val dateUnit: DateUnit,
-)
+private class AggregationDraft(
+    label: String,
+    bucket: AggregationBucket,
+    bucketField: String,
+    metric: AggregationMetric,
+    metricField: String,
+    dateUnit: DateUnit,
+) {
+    val label = TextFieldState(label)
+    var bucket by mutableStateOf(bucket)
+    val bucketField = TextFieldState(bucketField)
+    var metric by mutableStateOf(metric)
+    val metricField = TextFieldState(metricField)
+    var dateUnit by mutableStateOf(dateUnit)
+}
 
 private fun defaultDraft(fields: List<AggregationField>): AggregationDraft {
     val firstPath = fields.firstOrNull()?.path.orEmpty()
@@ -351,42 +394,49 @@ private fun draftFromDefinition(
 
 @Composable
 private fun AggregateTopBar(
-    limitText: String,
-    onLimitChange: (String) -> Unit,
+    limitField: TextFieldState,
+    validLimit: Boolean,
     hasFilter: Boolean,
     onFilterClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text("Limit", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        CompactTextField(
-            value = limitText,
-            onValueChange = onLimitChange,
-            placeholder = "500",
-            modifier = Modifier.width(72.dp),
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        OutlinedButton(
-            onClick = onFilterClick,
-            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-            shape = squaredButtonShape,
-            border = BorderStroke(
-                1.dp,
-                if (hasFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-            ),
-            colors = ButtonDefaults.outlinedButtonColors(
-                contentColor = if (hasFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            ),
-            modifier = Modifier.height(28.dp).handPointer(),
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Icon(Icons.Filled.FilterAlt, contentDescription = "Filter", modifier = Modifier.size(12.dp))
-                Text("Filter", style = MaterialTheme.typography.labelSmall)
+            Text("Record limit", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            CompactTextField(
+                state = limitField,
+                placeholder = "500",
+                accessibilityLabel = "Record limit",
+                isError = !validLimit,
+                modifier = Modifier.width(72.dp),
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            OutlinedButton(
+                onClick = onFilterClick,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                shape = squaredButtonShape,
+                border = BorderStroke(
+                    1.dp,
+                    if (hasFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                ),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = if (hasFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+                modifier = Modifier.height(28.dp).handPointer(),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Filled.FilterAlt, contentDescription = "Filter", modifier = Modifier.size(12.dp))
+                    Text("Filter", style = MaterialTheme.typography.labelSmall)
+                }
             }
+        }
+        if (!validLimit) {
+            Text(aggregationLimitHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
     }
 }
@@ -396,7 +446,6 @@ private fun AggregateBuilderDialog(
     fields: List<AggregationField>,
     draft: AggregationDraft,
     editingId: String?,
-    onDraftChange: (AggregationDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: (AggregationDefinition) -> Unit,
 ) {
@@ -419,29 +468,39 @@ private fun AggregateBuilderDialog(
 
     LaunchedEffect(availableBuckets, draft.bucket) {
         if (draft.bucket !in availableBuckets && availableBuckets.isNotEmpty()) {
-            onDraftChange(draft.copy(bucket = availableBuckets.first()))
+            draft.bucket = availableBuckets.first()
         }
     }
     LaunchedEffect(availableMetrics, draft.metric) {
         if (draft.metric !in availableMetrics && availableMetrics.isNotEmpty()) {
-            onDraftChange(draft.copy(metric = availableMetrics.first()))
+            draft.metric = availableMetrics.first()
         }
     }
-    LaunchedEffect(bucketFieldOptions, draft.bucketField, draft.bucket) {
-        if (draft.bucket != AggregationBucket.NONE && draft.bucketField !in bucketFieldOptions && bucketFieldOptions.isNotEmpty()) {
-            onDraftChange(draft.copy(bucketField = bucketFieldOptions.first()))
+    val bucketPath = draft.bucketField.text.toString().trim()
+    val metricPath = draft.metricField.text.toString().trim()
+    LaunchedEffect(bucketFieldOptions, draft.bucket) {
+        if (draft.bucket != AggregationBucket.NONE && bucketPath !in bucketFieldOptions && bucketFieldOptions.isNotEmpty()) {
+            draft.bucketField.setTextAndPlaceCursorAtEnd(bucketFieldOptions.first())
         }
     }
-    LaunchedEffect(metricFieldOptions, draft.metricField) {
-        if (draft.metricField !in metricFieldOptions && metricFieldOptions.isNotEmpty()) {
-            onDraftChange(draft.copy(metricField = metricFieldOptions.first()))
+    LaunchedEffect(metricFieldOptions) {
+        if (metricPath !in metricFieldOptions && metricFieldOptions.isNotEmpty()) {
+            draft.metricField.setTextAndPlaceCursorAtEnd(metricFieldOptions.first())
+        }
+    }
+    val bucketUnits = remember(fields, bucketPath) {
+        dateHistogramUnits(fields.firstOrNull { it.path == bucketPath }?.definition)
+    }
+    LaunchedEffect(bucketUnits, draft.bucket) {
+        if (draft.bucket == AggregationBucket.DATE_HISTOGRAM && draft.dateUnit !in bucketUnits) {
+            bucketUnits.lastOrNull()?.let { draft.dateUnit = it }
         }
     }
 
-    val canSave = fields.isNotEmpty() &&
-        metricFieldOptions.isNotEmpty() &&
-        draft.metricField.isNotBlank() &&
-        (draft.bucket == AggregationBucket.NONE || (bucketFieldOptions.isNotEmpty() && draft.bucketField.isNotBlank()))
+    val metricFieldValid = metricPath in metricFieldOptions
+    val bucketFieldValid = draft.bucket == AggregationBucket.NONE || bucketPath in bucketFieldOptions
+    val canSave = metricFieldValid && bucketFieldValid &&
+        (draft.bucket != AggregationBucket.DATE_HISTOGRAM || draft.dateUnit in bucketUnits)
 
     ModalSurface(onDismiss = onDismiss) {
         Column(
@@ -471,76 +530,79 @@ private fun AggregateBuilderDialog(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     CompactTextField(
-                        value = draft.label,
-                        onValueChange = { onDraftChange(draft.copy(label = it)) },
+                        state = draft.label,
                         label = "Label",
                         placeholder = "Optional name",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CompactDropdown(
-                            label = "Bucket",
-                            selection = draft.bucket.label,
-                            options = availableBuckets.map { it.label },
-                            onSelect = { selected ->
-                                val bucket = availableBuckets.firstOrNull { it.label == selected } ?: draft.bucket
-                                onDraftChange(draft.copy(bucket = bucket))
-                            },
-                            modifier = Modifier.width(200.dp),
-                        )
-                        if (draft.bucket != AggregationBucket.NONE) {
-                            PathPicker(
-                                label = "Bucket field",
-                                value = draft.bucketField,
-                                options = bucketFieldOptions,
-                                onValueChange = { onDraftChange(draft.copy(bucketField = it)) },
-                                modifier = Modifier.width(380.dp),
-                            )
-                            if (draft.bucket == AggregationBucket.DATE_HISTOGRAM) {
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val stacked = maxWidth < 450.dp
+                        val typeWidth = if (stacked) maxWidth else 176.dp
+                        val fieldWidth = if (stacked) maxWidth else maxWidth - typeWidth - 8.dp
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CompactDropdown(
+                                    label = "Bucket",
+                                    selection = draft.bucket.label,
+                                    options = availableBuckets.map { it.label },
+                                    onSelect = { selected ->
+                                        availableBuckets.firstOrNull { it.label == selected }?.let { draft.bucket = it }
+                                    },
+                                    modifier = Modifier.width(typeWidth),
+                                )
+                                if (draft.bucket != AggregationBucket.NONE) {
+                                    PathPicker(
+                                        label = "Bucket field",
+                                        state = draft.bucketField,
+                                        options = bucketFieldOptions,
+                                        modifier = Modifier.width(fieldWidth),
+                                        isError = !bucketFieldValid,
+                                    )
+                                }
+                            }
+                            if (draft.bucket == AggregationBucket.DATE_HISTOGRAM && bucketUnits.isNotEmpty()) {
                                 CompactDropdown(
                                     label = "Unit",
                                     selection = formatDateUnit(draft.dateUnit),
-                                    options = DateUnit.entries.map { formatDateUnit(it) },
+                                    options = bucketUnits.map(::formatDateUnit),
                                     onSelect = { selected ->
-                                        val unit = DateUnit.entries.firstOrNull { formatDateUnit(it) == selected }
-                                            ?: draft.dateUnit
-                                        onDraftChange(draft.copy(dateUnit = unit))
+                                        bucketUnits.firstOrNull { formatDateUnit(it) == selected }?.let { draft.dateUnit = it }
                                     },
-                                    modifier = Modifier.width(160.dp),
+                                    modifier = Modifier.width(typeWidth),
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CompactDropdown(
+                                    label = "Metric",
+                                    selection = draft.metric.label,
+                                    options = availableMetrics.map { it.label },
+                                    onSelect = { selected ->
+                                        availableMetrics.firstOrNull { it.label == selected }?.let { draft.metric = it }
+                                    },
+                                    modifier = Modifier.width(typeWidth),
+                                )
+                                PathPicker(
+                                    label = "Metric field",
+                                    state = draft.metricField,
+                                    options = metricFieldOptions,
+                                    modifier = Modifier.width(fieldWidth),
+                                    isError = !metricFieldValid,
+                                )
+                            }
+                            if (!metricFieldValid || !bucketFieldValid) {
+                                Text(
+                                    "Enter a field name or select one from the list.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
                                 )
                             }
                         }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CompactDropdown(
-                            label = "Metric",
-                            selection = draft.metric.label,
-                            options = availableMetrics.map { it.label },
-                            onSelect = { selected ->
-                                val metric = availableMetrics.firstOrNull { it.label == selected } ?: draft.metric
-                                onDraftChange(draft.copy(metric = metric))
-                            },
-                            modifier = Modifier.width(200.dp),
-                        )
-                        PathPicker(
-                            label = "Metric field",
-                            value = draft.metricField,
-                            options = metricFieldOptions,
-                            onValueChange = { onDraftChange(draft.copy(metricField = it)) },
-                            modifier = Modifier.width(380.dp),
-                        )
                     }
                 }
             }
@@ -551,11 +613,12 @@ private fun AggregateBuilderDialog(
                     label = if (editingId == null) "Add" else "Update",
                     enabled = canSave,
                     onClick = {
-                        val metricField = draft.metricField.ifBlank { draft.bucketField }.trim()
-                        val bucketField = if (draft.bucket == AggregationBucket.NONE) metricField else draft.bucketField.trim()
+                        val bucketText = draft.bucketField.text.toString()
+                        val metricField = draft.metricField.text.toString().ifBlank { bucketText }.trim()
+                        val bucketField = if (draft.bucket == AggregationBucket.NONE) metricField else bucketText.trim()
                         val definition = AggregationDefinition(
                             id = editingId ?: newAggregationId(),
-                            label = draft.label.trim(),
+                            label = draft.label.text.toString().trim(),
                             bucket = draft.bucket,
                             bucketField = bucketField,
                             metric = draft.metric,
@@ -587,30 +650,14 @@ private fun CompactDropdown(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box {
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(inputMinHeight)
-                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f), MaterialTheme.shapes.small)
-                    .handPointer().clickable(enabled = options.isNotEmpty()) { expanded = true },
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(inputMinHeight).padding(horizontal = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        selection.ifBlank { "Select" },
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Open options", modifier = Modifier.size(16.dp))
-                }
-            }
+            DesktopSelectButton(
+                text = selection.ifBlank { "Select…" },
+                description = label,
+                expanded = expanded,
+                onClick = { expanded = true },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = options.isNotEmpty(),
+            )
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 options.forEach { option ->
                     DropdownMenuItem(
@@ -628,12 +675,13 @@ private fun CompactDropdown(
 
 @Composable
 private fun CompactTextField(
-    value: String,
-    onValueChange: (String) -> Unit,
+    state: TextFieldState,
     label: String? = null,
     placeholder: String? = null,
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
+    accessibilityLabel: String? = label,
+    isError: Boolean = false,
 ) {
     val shape = MaterialTheme.shapes.small
     val colors = MaterialTheme.colorScheme
@@ -648,7 +696,7 @@ private fun CompactTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(inputMinHeight)
-                .border(1.dp, colors.outline.copy(alpha = 0.4f), shape),
+                .border(1.dp, if (isError) colors.error else colors.outline.copy(alpha = 0.4f), shape),
         ) {
             Row(
                 modifier = Modifier
@@ -660,13 +708,12 @@ private fun CompactTextField(
             ) {
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
-                        singleLine = true,
+                        state = state,
+                        lineLimits = TextFieldLineLimits.SingleLine,
                         textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.onSurface),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { accessibilityLabel?.let { contentDescription = it } },
                     )
-                    if (value.isBlank() && placeholder != null) {
+                    if (state.text.isBlank() && placeholder != null) {
                         Text(
                             placeholder,
                             style = MaterialTheme.typography.bodySmall,
@@ -685,24 +732,24 @@ private fun CompactTextField(
 @Composable
 private fun PathPicker(
     label: String,
-    value: String,
+    state: TextFieldState,
     options: List<String>,
-    onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    isError: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier = modifier) {
         CompactTextField(
-            value = value,
-            onValueChange = onValueChange,
+            state = state,
             label = label,
             modifier = Modifier.fillMaxWidth(),
+            isError = isError,
             trailing = {
                 IconButton(
                     onClick = { expanded = true },
                     modifier = Modifier.size(22.dp).handPointer(),
                 ) {
-                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Open options", modifier = Modifier.size(16.dp))
+                    Icon(Icons.Filled.ArrowDropDown, contentDescription = "Choose ${label.lowercase()}", modifier = Modifier.size(16.dp))
                 }
             },
         )
@@ -712,7 +759,7 @@ private fun PathPicker(
                     text = { Text(option, style = MaterialTheme.typography.bodySmall) },
                     onClick = {
                         expanded = false
-                        onValueChange(option)
+                        state.setTextAndPlaceCursorAtEnd(option)
                     },
                 )
             }
@@ -769,69 +816,153 @@ private fun formatDefinitionDetail(definition: AggregationDefinition): String {
 }
 
 @Composable
+private fun AggregationResults(
+    results: Map<String, IsAggregationResponse>,
+    status: String?,
+    showEmptyPrompt: Boolean,
+    showCharts: Boolean,
+    onToggleCharts: () -> Unit,
+    modifier: Modifier,
+) {
+    val hasCharts = remember(results) {
+        results.values.any { aggregation ->
+            when (aggregation) {
+                is DateHistogramResponse<*> -> aggregation.buckets.hasChartValues()
+                is EnumValuesResponse<*> -> aggregation.buckets.hasChartValues()
+                is TypesResponse<*> -> aggregation.buckets.hasChartValues()
+                else -> false
+            }
+        }
+    }
+    val singleResult = results.entries.singleOrNull()
+    Column(modifier.fillMaxWidth()) {
+        Column(Modifier.padding(panelPadding), verticalArrangement = Arrangement.spacedBy(sectionSpacing)) {
+            status?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(rowSpacing)) {
+                Text("Results", style = MaterialTheme.typography.titleSmall)
+                Spacer(modifier = Modifier.weight(1f))
+                if (hasCharts) {
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides resultToolbarButtonHeight) {
+                        OutlinedButton(
+                            onClick = onToggleCharts,
+                            contentPadding = tightButtonPadding,
+                            shape = squaredButtonShape,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                            modifier = Modifier.height(resultToolbarButtonHeight),
+                        ) {
+                            Text(if (showCharts) "Hide charts" else "Show charts", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+            if (showEmptyPrompt) {
+                Text("Run the aggregation to see results.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (singleResult != null) {
+            AggregationResultCard(singleResult.key, singleResult.value, showCharts, fillAvailableHeight = true, modifier = Modifier.weight(1f))
+        } else if (results.isNotEmpty()) {
+            Column(
+                modifier = Modifier.padding(start = panelPadding, end = panelPadding, bottom = panelPadding),
+                verticalArrangement = Arrangement.spacedBy(rowSpacing),
+            ) {
+                results.forEach { (name, aggregation) ->
+                    key(name) { AggregationResultCard(name, aggregation, showCharts) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AggregationResultCard(
     name: String,
     response: IsAggregationResponse,
     showCharts: Boolean,
+    fillAvailableHeight: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
+    val collapsible = !fillAvailableHeight && response.hasMultipleResultRows()
+    var expanded by remember(name, collapsible) { mutableStateOf(true) }
+    val disclosure = if (collapsible) {
+        Modifier
+            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (expanded) "Collapse result" else "Expand result",
+                onClick = { expanded = !expanded },
+            )
+            .handPointer()
+    } else {
+        Modifier
+    }
     Surface(
-        shape = MaterialTheme.shapes.medium,
+        shape = if (fillAvailableHeight) RectangleShape else MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(rowSpacing),
-        ) {
-            Text(name, style = MaterialTheme.typography.labelSmall)
-            when (response) {
-                is ValueCountResponse<*> -> {
-                    MetricRow("Count", response.value.toString())
-                }
-                is SumResponse<*> -> {
-                    MetricRow("Sum", formatAggregationValue(response.reference, response.value))
-                }
-                is AverageResponse<*> -> {
-                    MetricRow("Average", formatAggregationValue(response.reference, response.value))
-                }
-                is MinResponse<*> -> {
-                    MetricRow("Min", formatAggregationValue(response.reference, response.value))
-                }
-                is MaxResponse<*> -> {
-                    MetricRow("Max", formatAggregationValue(response.reference, response.value))
-                }
-                is StatsResponse<*> -> {
-                    MetricRow("Count", response.valueCount.toString())
-                    MetricRow("Sum", formatAggregationValue(response.reference, response.sum))
-                    MetricRow("Average", formatAggregationValue(response.reference, response.average))
-                    MetricRow("Min", formatAggregationValue(response.reference, response.min))
-                    MetricRow("Max", formatAggregationValue(response.reference, response.max))
-                }
-                is DateHistogramResponse<*> -> {
-                    BucketResults(
-                        reference = toAnyReference(response.reference),
-                        buckets = response.buckets,
-                        showCharts = showCharts,
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp).then(disclosure)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(name, style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                if (collapsible) {
+                    Icon(
+                        if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                }
-                is EnumValuesResponse<*> -> {
-                    BucketResults(
-                        reference = toAnyReference(response.reference),
-                        buckets = response.buckets,
-                        showCharts = showCharts,
-                    )
-                }
-                is TypesResponse<*> -> {
-                    BucketResults(
-                        reference = toAnyReference(response.reference),
-                        buckets = response.buckets,
-                        showCharts = showCharts,
-                    )
-                }
-                else -> {
-                    Text("Unsupported aggregation type.", style = MaterialTheme.typography.bodySmall)
                 }
             }
+            if (expanded) {
+                val contentModifier = if (fillAvailableHeight) Modifier.weight(1f) else Modifier
+                when (response) {
+                    is DateHistogramResponse<*> -> BucketResults(
+                        response.reference, response.buckets, showCharts, fillAvailableHeight, contentModifier,
+                    )
+                    is EnumValuesResponse<*> -> BucketResults(
+                        response.reference, response.buckets, showCharts, fillAvailableHeight, contentModifier,
+                    )
+                    is TypesResponse<*> -> BucketResults(
+                        response.reference, response.buckets, showCharts, fillAvailableHeight, contentModifier,
+                    )
+                    else -> AggregationMetrics(response, fillAvailableHeight, contentModifier)
+                }
+            }
+        }
+    }
+}
+
+private fun IsAggregationResponse.hasMultipleResultRows(): Boolean = when (this) {
+    is DateHistogramResponse<*> -> buckets.size > 1
+    is EnumValuesResponse<*> -> buckets.size > 1
+    is TypesResponse<*> -> buckets.size > 1
+    is StatsResponse<*> -> true
+    else -> false
+}
+
+@Composable
+private fun AggregationMetrics(
+    response: IsAggregationResponse,
+    fillAvailableHeight: Boolean,
+    modifier: Modifier,
+) {
+    val scrollModifier = if (fillAvailableHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier
+    Column(
+        modifier.fillMaxWidth().then(scrollModifier).padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(rowSpacing),
+    ) {
+        val metrics = remember(response) { metricsForResponse(response) }
+        if (metrics.isEmpty()) {
+            Text("Unsupported aggregation type.", style = MaterialTheme.typography.bodySmall)
+        } else {
+            metrics.forEach { MetricRow(it.label, it.value) }
         }
     }
 }
@@ -844,84 +975,194 @@ private fun MetricRow(label: String, value: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BucketResults(
     reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
     buckets: List<Bucket<*>>,
     showCharts: Boolean,
+    fillAvailableHeight: Boolean,
+    modifier: Modifier,
 ) {
     if (buckets.isEmpty()) {
-        Text("No buckets.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            "No buckets.",
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         return
     }
-    val points = remember(reference, buckets) { buildBucketPoints(reference, buckets) }
-    if (showCharts && points.size > 1) {
-        BucketChart(points, modifier = Modifier.fillMaxWidth())
+    val rows = remember(reference, buckets) {
+        buckets.map { bucket -> formatBucketKey(reference, bucket.key) to selectBucketMetrics(bucket) }
     }
-    val scroll = rememberScrollState()
-    Column(
-        modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(scroll),
-        verticalArrangement = Arrangement.spacedBy(rowSpacing),
-    ) {
-        buckets.forEach { bucket ->
-            val keyLabel = formatBucketKey(reference, bucket.key)
-            val metric = selectBucketMetric(bucket)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(keyLabel, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                Text("${metric.label}: ${metric.value}", style = MaterialTheme.typography.labelSmall)
+    val headings = rows.first().second.map { it.label }
+    val statistics = headings.size > 1
+    val outsideChartRange = remember(rows) { rows.any { (_, metrics) -> metrics.chartMetric().outsideChartRange } }
+    val points = remember(rows, showCharts, outsideChartRange) {
+        if (showCharts && !outsideChartRange) rows.mapNotNull { (key, metrics) ->
+            val metric = metrics.chartMetric()
+            metric.numeric?.let { BucketPoint(key, it, metric.value) }
+        }
+        else emptyList()
+    }
+    val divider = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val listState = rememberLazyListState()
+    val heightModifier = if (fillAvailableHeight) Modifier else Modifier.heightIn(max = if (points.size > 1) 412.dp else 232.dp)
+    BoxWithConstraints(modifier.fillMaxWidth().then(heightModifier)) {
+        val tableWidth = if (statistics) maxWidth.coerceAtLeast(minimumStatisticsTableWidth) else maxWidth
+        val scrollTable = tableWidth > maxWidth
+        val horizontalScroll = rememberScrollState()
+        val tableScroll = horizontalScroll.takeIf { scrollTable }
+        Column(Modifier.fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().weight(1f, fill = fillAvailableHeight)) {
+                LazyColumn(Modifier.fillMaxWidth(), state = listState) {
+                    if (outsideChartRange) {
+                        item("chart-range") {
+                            Text("The chart cannot display these magnitudes. Exact values are available in the table.",
+                                Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    if (points.size > 1) {
+                        item("chart") {
+                            BucketChart(
+                                points = points,
+                                metricLabel = rows.first().second.chartMetric().label,
+                                modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 12.dp, bottom = 10.dp),
+                            )
+                        }
+                    }
+                    stickyHeader("columns") {
+                        BucketResultRow(
+                            reference.completeName, headings, tableWidth, tableScroll,
+                            Modifier.tableHeaderBand(), header = true,
+                        )
+                    }
+                    items(rows) { (key, metrics) ->
+                        BucketResultRow(key, metrics.map { it.value }, tableWidth, tableScroll)
+                        HorizontalDivider(color = divider)
+                    }
+                }
+                if (listState.canScrollForward || listState.canScrollBackward) {
+                    Box(Modifier.matchParentSize()) {
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(listState),
+                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight()
+                                .semantics { contentDescription = "Scroll aggregation rows" },
+                        )
+                    }
+                }
+            }
+            if (scrollTable && horizontalScroll.maxValue in 1 until Int.MAX_VALUE) {
+                HorizontalScrollbar(
+                    adapter = rememberScrollbarAdapter(horizontalScroll),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Scroll aggregation columns" },
+                )
             }
         }
     }
 }
 
-private data class BucketMetric(val label: String, val value: String, val numeric: Double?)
-
-private fun selectBucketMetric(bucket: Bucket<*>): BucketMetric {
-    val entry = bucket.aggregations.namedAggregations.entries.firstOrNull()
-    if (entry == null) {
-        return BucketMetric("Count", bucket.count.toString(), bucket.count.toDouble())
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun BucketResultRow(
+    key: String,
+    values: List<String>,
+    tableWidth: Dp,
+    scroll: ScrollState?,
+    modifier: Modifier = Modifier,
+    header: Boolean = false,
+) {
+    val style = if (header) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall
+    val scrollModifier = if (scroll == null) Modifier else Modifier.horizontalScroll(scroll)
+    Row(
+        modifier = Modifier.fillMaxWidth().then(modifier).then(scrollModifier).width(tableWidth).heightIn(min = 30.dp)
+            .padding(start = 10.dp, end = 16.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        val keyWeight = if (values.size == 1) 0.65f else 1.65f
+        val valueWeight = if (values.size == 1) 0.35f else 1f
+        Text(key, style = style, modifier = Modifier.weight(keyWeight), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        values.forEach { value ->
+            val cell: @Composable (Modifier) -> Unit = { width ->
+                Text(value, style = style, fontFamily = if (header) null else FontFamily.Monospace,
+                    textAlign = TextAlign.End, modifier = width, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (!header && value.length > 24) {
+                TooltipArea(
+                    tooltip = {
+                        Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                            Text(value, Modifier.widthIn(max = 400.dp).padding(8.dp), style = style, fontFamily = FontFamily.Monospace)
+                        }
+                    },
+                    modifier = Modifier.weight(valueWeight),
+                ) { cell(Modifier.fillMaxWidth()) }
+            } else cell(Modifier.weight(valueWeight))
+        }
     }
-    val value = aggregationValueForDisplay(entry.value)
-    val numeric = aggregationNumericValue(entry.value)
-    if (numeric == null) {
-        return BucketMetric("Count", bucket.count.toString(), bucket.count.toDouble())
-    }
-    return BucketMetric(entry.key, value, numeric)
 }
 
-private fun aggregationValueForDisplay(response: IsAggregationResponse): String {
-    return when (response) {
-        is ValueCountResponse<*> -> response.value.toString()
-        is SumResponse<*> -> formatAggregationValue(response.reference, response.value)
-        is AverageResponse<*> -> formatAggregationValue(response.reference, response.value)
-        is MinResponse<*> -> formatAggregationValue(response.reference, response.value)
-        is MaxResponse<*> -> formatAggregationValue(response.reference, response.value)
-        is StatsResponse<*> -> {
-            formatAggregationValue(response.reference, response.average ?: response.sum ?: response.min ?: response.max)
-        }
-        else -> "-"
-    }
+internal data class BucketMetric(val label: String, val value: String, val numeric: Double?, val outsideChartRange: Boolean = false)
+
+internal fun selectBucketMetrics(bucket: Bucket<*>): List<BucketMetric> {
+    val metric = bucket.aggregations.namedAggregations.values.firstOrNull()
+        ?: return listOf(countMetric(bucket.count))
+    return metricsForResponse(metric).ifEmpty { listOf(BucketMetric("Value", "—", null)) }
 }
 
-private fun aggregationNumericValue(response: IsAggregationResponse): Double? {
-    return when (response) {
-        is ValueCountResponse<*> -> response.value.toDouble()
-        is SumResponse<*> -> (response.value as? Number)?.toDouble()
-        is AverageResponse<*> -> (response.value as? Number)?.toDouble()
-        is MinResponse<*> -> (response.value as? Number)?.toDouble()
-        is MaxResponse<*> -> (response.value as? Number)?.toDouble()
-        is StatsResponse<*> -> {
-            (response.average as? Number)?.toDouble()
-                ?: (response.sum as? Number)?.toDouble()
-                ?: (response.min as? Number)?.toDouble()
-                ?: (response.max as? Number)?.toDouble()
-        }
+private fun metricsForResponse(metric: IsAggregationResponse): List<BucketMetric> =
+    when (metric) {
+        is ValueCountResponse<*> -> listOf(countMetric(metric.value))
+        is SumResponse<*> -> listOf(bucketMetric("Sum", metric.reference, metric.value))
+        is AverageResponse<*> -> listOf(bucketMetric(averageMetricLabel, metric.reference, metric.value))
+        is MinResponse<*> -> listOf(bucketMetric("Min", metric.reference, metric.value))
+        is MaxResponse<*> -> listOf(bucketMetric("Max", metric.reference, metric.value))
+        is StatsResponse<*> -> listOf(
+            countMetric(metric.valueCount),
+            bucketMetric("Sum", metric.reference, metric.sum),
+            bucketMetric(averageMetricLabel, metric.reference, metric.average),
+            bucketMetric("Min", metric.reference, metric.min),
+            bucketMetric("Max", metric.reference, metric.max),
+        )
+        else -> emptyList()
+    }
+
+private fun countMetric(count: ULong) = BucketMetric("Count", count.toString(), count.toDouble())
+
+private fun List<BucketMetric>.chartMetric(): BucketMetric =
+    firstOrNull { it.label == averageMetricLabel } ?: first()
+
+private fun bucketMetric(
+    label: String,
+    reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
+    value: Any?,
+): BucketMetric {
+    if (value is Decimal) {
+        val exact = value.toString()
+        // Bar geometry uses an approximate Double. Keep enough range for an axis that spans both signs.
+        val plotValue = exact.toDoubleOrNull()?.takeIf { it.isFinite() && abs(it) <= Double.MAX_VALUE / 2 }
+        return BucketMetric(label, exact, plotValue, outsideChartRange = plotValue == null)
+    }
+    val numeric = when (value) {
+        is Number -> value.toDouble()
+        is UByte -> value.toDouble()
+        is UShort -> value.toDouble()
+        is UInt -> value.toDouble()
+        is ULong -> value.toDouble()
         else -> null
+    }?.takeIf { it.isFinite() }
+    return BucketMetric(label, formatAggregationValue(reference, value), numeric)
+}
+
+private fun List<Bucket<*>>.hasChartValues(): Boolean {
+    var plotted = 0
+    for (bucket in this) {
+        val metric = selectBucketMetrics(bucket).chartMetric()
+        if (metric.outsideChartRange) return false
+        if (metric.numeric != null) plotted++
     }
+    return plotted >= 2
 }
 
 private fun formatAggregationValue(
@@ -947,54 +1188,4 @@ private fun toAnyReference(
     reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
 ): IsPropertyReference<Any, IsPropertyDefinition<Any>, *> {
     return reference as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>
-}
-
-private data class BucketPoint(val label: String, val value: Double)
-
-private fun buildBucketPoints(
-    reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
-    buckets: List<Bucket<*>>,
-): List<BucketPoint> {
-    return buckets.mapNotNull { bucket ->
-        val keyLabel = formatBucketKey(reference, bucket.key)
-        val metric = selectBucketMetric(bucket)
-        val numeric = metric.numeric ?: return@mapNotNull null
-        BucketPoint(keyLabel, numeric)
-    }
-}
-
-@Composable
-private fun BucketChart(
-    points: List<BucketPoint>,
-    modifier: Modifier = Modifier,
-) {
-    val labels = remember(points) { points.map { it.label } }
-    val values = remember(points) { points.map { it.value } }
-    val modelProducer = remember { CartesianChartModelProducer() }
-    val formatter = remember(labels) {
-        CartesianValueFormatter { _, value, _ ->
-            val index = value.toInt()
-            labels.getOrNull(index).orEmpty()
-        }
-    }
-    LaunchedEffect(values) {
-        modelProducer.runTransaction {
-            columnSeries { series(values) }
-        }
-    }
-    ProvideVicoTheme(rememberM3VicoTheme()) {
-        CartesianChartHost(
-            chart = rememberCartesianChart(
-                rememberColumnCartesianLayer(),
-                startAxis = VerticalAxis.rememberStart(),
-                bottomAxis = HorizontalAxis.rememberBottom(
-                    valueFormatter = formatter,
-                    labelRotationDegrees = if (labels.any { it.length > 8 }) 45f else 0f,
-                    guideline = null,
-                ),
-            ),
-            modelProducer = modelProducer,
-            modifier = modifier.height(180.dp),
-        )
-    }
 }

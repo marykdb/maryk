@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.asAtomicResponse
+import maryk.datastore.shared.Transaction
 import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.transactionCapabilities
 import maryk.datastore.shared.supportsSnapshotVersion
@@ -112,13 +113,29 @@ class MarykSql private constructor(
     suspend fun execute(statement: String, parameters: List<SqlValue> = emptyList()): SqlAtomicWriteResult =
         executeWithOwnedParameters(statement, snapshotSqlParameters(parameters))
 
-    internal suspend fun executeWithOwnedParameters(statement: String, parameters: List<SqlValue>, parsed: SqlMutation? = null): SqlAtomicWriteResult {
+    /**
+     * Execute a write and expose its autocommit transaction before staging begins.
+     * The observer may retain the transaction to resolve an uncertain commit. It must not operate on it during execution.
+     */
+    suspend fun execute(
+        statement: String,
+        parameters: List<SqlValue>,
+        onAutocommitStarted: (Transaction) -> Unit,
+    ): SqlAtomicWriteResult = executeWithOwnedParameters(statement, snapshotSqlParameters(parameters), onAutocommitStarted = onAutocommitStarted)
+
+    internal suspend fun executeWithOwnedParameters(
+        statement: String,
+        parameters: List<SqlValue>,
+        parsed: SqlMutation? = null,
+        onAutocommitStarted: ((Transaction) -> Unit)? = null,
+    ): SqlAtomicWriteResult {
         if (dataStore.transactionCapabilities == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This datastore does not support transactional SQL writes")
         val ambient = currentTransaction(dataStore)
         if (ambient != null) return SqlAtomicWriter(MarykSql.create(SqlTransactionStore(dataStore, ambient), catalog, options))
             .prepareTransaction(ambient.id, statement, parameters, parsed).execute()
         if (dataStore is SqlTransactionStore) return SqlAtomicWriter(this).prepareTransaction("sql", statement, parameters, parsed).execute()
         val outcome = transaction { tx ->
+            onAutocommitStarted?.invoke(tx.transaction)
             val prepared = tx.prepareOwnedMutation(statement, parameters, parsed)
             prepared.execute()
             prepared
@@ -195,6 +212,17 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
         return execution(boundParameters, options)
     }
 
+    /**
+     * Read retained data at an explicit inclusive cutoff. A store without a snapshot provider
+     * applies the cutoff to each committed read without promising an authoritative snapshot.
+     */
+    fun executeAtHistoricalCutoff(
+        version: ULong,
+        parameters: List<SqlValue> = emptyList(),
+        filterSoftDeleted: Boolean = true,
+    ): SqlExecution = execution(bindParameters(parameters), SqlReadOptions(SqlConsistency.AtVersion(version), filterSoftDeleted),
+        allowCutoffWithoutSnapshot = true)
+
     internal fun bindParameters(parameters: List<SqlValue>): List<SqlValue> {
         if (parameters.size != this.parameters.size) throw SqlException(SqlErrorCode.PARAMETER, "Expected ${this.parameters.size} parameters, received ${parameters.size}")
         val converted = parameters.mapIndexed { index, value -> plan.bindingState.parameterDomains[index]?.let { domainValue(value, it, SqlErrorCode.PARAMETER) } ?: value }
@@ -209,7 +237,11 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
         return converted
     }
 
-    private fun execution(boundParameters: List<SqlValue>, options: SqlReadOptions): SqlExecution {
+    private fun execution(
+        boundParameters: List<SqlValue>,
+        options: SqlReadOptions,
+        allowCutoffWithoutSnapshot: Boolean = false,
+    ): SqlExecution {
         return SqlExecution(columns, sql.options) { budget, emit ->
             suspend fun perform() {
             validateScope?.invoke()
@@ -217,7 +249,7 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
                 budget.returned()
                 emit(SqlRow(columns, listOf(SqlValue.Text(explain(options)))))
             } else {
-                SqlRuntime(sql, boundParameters, options, budget).execute(plan) { values ->
+                SqlRuntime(sql, boundParameters, options, budget, allowCutoffWithoutSnapshot).execute(plan) { values ->
                     if (!plan.query.explain) emit(SqlRow(columns, values))
                 }
                 if (plan.query.explain) emit(SqlRow(columns, listOf(SqlValue.Text(explain(options) + "\nActual: requests=${budget.requests}, fetched=${budget.fetched}, rows=${budget.returned}; accesses=${budget.accesses.values}"))))

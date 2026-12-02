@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
+import maryk.core.processors.datastore.ValueWriter
+import maryk.core.processors.datastore.writeIncMapAdditionsToStorage
 import maryk.core.properties.definitions.IsCollectionDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsMapDefinition
@@ -24,45 +26,87 @@ import maryk.core.query.changes.change
 import maryk.core.query.pairs.IsReferenceValueOrNullPair
 import maryk.core.values.Values
 import maryk.datastore.shared.rethrowIfFatal
+import maryk.datastore.shared.runCatchingNonFatal
+
+internal interface FieldErrorController {
+    operator fun invoke(path: String, message: String?)
+    fun discard(path: String)
+    fun hasDraftError(path: String): Boolean
+    fun setAssignmentError(path: String, message: String?)
+}
 
 internal class RecordEditState(
     val dataModel: IsRootDataModel,
     initialValues: Values<IsRootDataModel>,
     val allowFinalEdit: Boolean,
-) {
+) : FieldErrorController {
     val originalValues: Values<IsRootDataModel> = initialValues
+    private var draftBaseline by mutableStateOf(initialValues)
     var currentValues by mutableStateOf(initialValues)
     private val errors = mutableStateMapOf<String, String>()
+    private val assignmentErrors = mutableStateMapOf<String, String>()
     private val pendingIncMapAdds = mutableStateMapOf<String, MutableList<Any>>()
     private val pendingIncMapRefs = mutableStateMapOf<String, IncMapReference<Comparable<Any>, Any, *>>()
     var pendingIncMapFocusPath by mutableStateOf<String?>(null)
     private var showValidationErrors by mutableStateOf(false)
 
     val hasErrors: Boolean
-        get() = errors.isNotEmpty()
+        get() = errors.isNotEmpty() || assignmentErrors.isNotEmpty()
 
     val hasChanges: Boolean
         get() = currentValues != originalValues || pendingIncMapAdds.isNotEmpty()
 
-    fun errorFor(path: String): String? = errors[path]
+    val hasUnsubmittedChanges: Boolean
+        get() = currentValues != draftBaseline || pendingIncMapAdds.isNotEmpty() ||
+            assignmentErrors.isNotEmpty() || errors.any { (path, message) -> isDraftError(path, message) }
+
+    fun initializeRequiredValue(ref: AnyPropertyReference, value: Any) {
+        val index = propertyIndex(ref)
+        draftBaseline = copyWithValue(draftBaseline, index, value)
+        updateValue(ref, value)
+    }
+
+    fun errorFor(path: String): String? = errors[path] ?: assignmentErrors[path]
+
+    override fun invoke(path: String, message: String?) = setError(path, message)
 
     fun setError(path: String, message: String?) {
         if (message == null) {
             errors.remove(path)
-        } else if (showValidationErrors || shouldShowLiveError(message)) {
+        } else if (showValidationErrors || isDraftError(path, message)) {
             errors[path] = message
         }
     }
 
-    private fun shouldShowLiveError(message: String): Boolean {
+    private fun isDraftError(path: String, message: String): Boolean {
         return when (message) {
             "Invalid format.",
             "Invalid key.",
+            "Unsupported value.",
             "Item already exists.",
             "Key already exists.",
             "No available key values for this map.",
             "No available unique values for this set." -> true
-            else -> false
+            "Required." -> path.contains('[') || path.contains(".^")
+            else -> path.endsWith("].key")
+        }
+    }
+
+    override fun setAssignmentError(path: String, message: String?) {
+        if (message == null) assignmentErrors.remove(path) else assignmentErrors[path] = message
+    }
+
+    override fun hasDraftError(path: String): Boolean =
+        errors.any { (child, message) -> child.isAtOrUnder(path) && isDraftError(child, message) } ||
+            assignmentErrors.keys.any { it.isAtOrUnder(path) }
+
+    override fun discard(path: String) {
+        errors.keys.filter { it.isAtOrUnder(path) }.forEach { errors.remove(it) }
+        assignmentErrors.keys.filter { it.isAtOrUnder(path) }.forEach { assignmentErrors.remove(it) }
+        pendingIncMapAdds.keys.filter { it.isAtOrUnder(path) }.forEach { pendingPath ->
+            pendingIncMapAdds.remove(pendingPath)
+            pendingIncMapRefs.remove(pendingPath)
+            if (pendingIncMapFocusPath == pendingPath) pendingIncMapFocusPath = null
         }
     }
 
@@ -70,7 +114,13 @@ internal class RecordEditState(
         ref: AnyPropertyReference,
         value: Any?,
     ) {
-        clearErrorsAtOrUnder(ref.completeName)
+        val path = ref.completeName
+        if (value == null) {
+            discard(path)
+        } else {
+            errors.remove(path)
+            clearSchemaErrors(path)
+        }
         val index = propertyIndex(ref)
         currentValues = copyWithValue(currentValues, index, value)
     }
@@ -80,7 +130,7 @@ internal class RecordEditState(
     }
 
     fun addIncMapValue(path: String, ref: IncMapReference<Comparable<Any>, Any, *>, value: Any) {
-        clearErrorsAtOrUnder(path)
+        clearSchemaErrors(path)
         val list = pendingIncMapAdds.getOrPut(path) { mutableStateListOf() }
         list.add(0, value)
         pendingIncMapRefs[path] = ref
@@ -88,7 +138,8 @@ internal class RecordEditState(
     }
 
     fun removeIncMapValue(path: String, index: Int) {
-        clearErrorsAtOrUnder(path)
+        clearSchemaErrors(path)
+        discard("$path.^$index")
         val list = pendingIncMapAdds[path] ?: return
         if (index in list.indices) {
             list.removeAt(index)
@@ -103,20 +154,19 @@ internal class RecordEditState(
     }
 
     fun updateIncMapValue(path: String, index: Int, value: Any) {
-        clearErrorsAtOrUnder(path)
+        clearSchemaErrors("$path.^$index")
         val list = pendingIncMapAdds[path] ?: return
         if (index in list.indices) {
             list[index] = value
         }
     }
 
-    private fun clearErrorsAtOrUnder(path: String) {
-        val childPrefixes = listOf("$path.", "$path[", "$path.^")
-        val keysToRemove = errors.keys.filter { key ->
-            key == path || childPrefixes.any { prefix -> key.startsWith(prefix) }
-        }
-        keysToRemove.forEach { errors.remove(it) }
-    }
+    private fun clearSchemaErrors(path: String) = errors.entries
+        .filter { (child, message) -> child.isAtOrUnder(path) && !isDraftError(child, message) }
+        .forEach { errors.remove(it.key) }
+
+    private fun String.isAtOrUnder(path: String): Boolean =
+        path.isEmpty() || this == path || startsWith("$path.") || startsWith("$path[")
 
     fun consumeIncMapFocus(path: String) {
         if (pendingIncMapFocusPath == path) {
@@ -125,15 +175,16 @@ internal class RecordEditState(
     }
 
     fun validateAll(): Boolean {
-        errors.clear()
+        clearSchemaErrors("")
         showValidationErrors = true
+        val values = valuesForSave() ?: return false
         dataModel.forEach { wrapper ->
             val ref = wrapper.ref(null)
-            val value = resolvePropertyValue(ref, currentValues)
+            val value = resolvePropertyValue(ref, values)
             validateField(wrapper.name, wrapper.definition, ref, value)
         }
         validatePendingIncMapAdds()
-        return errors.isEmpty()
+        return !hasErrors
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -164,7 +215,7 @@ internal class RecordEditState(
             formatValidationMessage(e)
         }
         if (error != null) {
-            errors[path] = error
+            if (path !in errors) errors[path] = error
         }
         when (definition) {
             is IsEmbeddedValuesDefinition<*, *> -> {
@@ -206,7 +257,7 @@ internal class RecordEditState(
             formatValidationMessage(e)
         }
         if (error != null) {
-            errors[path] = error
+            if (path !in errors) errors[path] = error
         }
     }
 
@@ -216,7 +267,33 @@ internal class RecordEditState(
     }
 
     fun serializableValues(): Values<IsRootDataModel> {
-        return sanitizeValuesForWrite(currentValues)
+        return sanitizeValuesForWrite(checkNotNull(valuesForSave()))
+    }
+
+    private fun valuesForSave(): Values<IsRootDataModel>? {
+        if (!allowFinalEdit) return currentValues
+        val ignoreWrite: ValueWriter<IsPropertyDefinition<*>> = { _, _, _, _ -> }
+        var result = currentValues
+        for ((path, additions) in pendingIncMapAdds) {
+            val ref = pendingIncMapRefs.getValue(path)
+            val definition = ref.propertyDefinition.definition
+            val existing = result[ref].orEmpty()
+            val keyDefinition = definition.keyDefinition
+            val cursor = ByteArray(keyDefinition.byteSize) { -1 }
+            existing.keys.maxOrNull()?.let { key ->
+                var index = 0
+                keyDefinition.writeStorageBytes(key) { cursor[index++] = it }
+            }
+            val ordered = additions.asReversed()
+            val added = runCatchingNonFatal {
+                writeIncMapAdditionsToStorage(cursor, ignoreWrite, definition, ordered)
+            }.getOrElse { failure ->
+                errors[path] = failure.message ?: "Could not allocate keys for new entries."
+                return null
+            }
+            result = result.change(Change(buildReferencePair(ref, existing + added.zip(ordered))))
+        }
+        return result
     }
 
     fun buildChanges(): List<IsChange> {

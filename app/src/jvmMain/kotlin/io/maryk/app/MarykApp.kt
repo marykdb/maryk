@@ -9,22 +9,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.toComposeImageBitmap
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyShortcut
-import androidx.compose.ui.window.Window
-import androidx.compose.ui.window.application
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.size
 import androidx.compose.ui.window.MenuBar
-import androidx.compose.ui.window.WindowPosition
-import androidx.compose.ui.window.rememberWindowState
+import androidx.compose.ui.window.application
+import androidx.compose.ui.window.v2.Window
+import androidx.compose.ui.window.v2.WindowBoundsProvider
+import androidx.compose.ui.window.v2.WindowPositionProvider
+import androidx.compose.ui.window.v2.WindowSizeProvider
+import androidx.compose.ui.window.v2.rememberWindowState
 import io.maryk.app.config.StoreConnector
 import io.maryk.app.config.StoreDefinition
 import io.maryk.app.config.StoreRepository
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.StoresState
-import java.awt.Toolkit
+import java.awt.Frame
 import java.awt.Taskbar
 import javax.imageio.ImageIO
 import kotlinx.coroutines.runBlocking
@@ -93,6 +98,7 @@ private object PackagedStoreSmokeModel : RootDataModel<PackagedStoreSmokeModel>(
     val value by string(index = 2u)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 private fun runMarykApp() = application {
     val appIconImage = remember {
         requireNotNull(StoreRepository::class.java.getResourceAsStream("/maryk/app-icon.png")) {
@@ -111,17 +117,20 @@ private fun runMarykApp() = application {
     val repository = remember { StoreRepository() }
     val storesState = remember { StoresState(repository) }
     val storesWindowState = rememberWindowState(
-        width = 600.dp,
-        height = 700.dp,
-        position = WindowPosition(Alignment.Center),
+        initialBoundsProvider = WindowBoundsProvider(
+            positionProvider = WindowPositionProvider.AlignedToScreenAvailableBounds(Alignment.Center),
+            sizeProvider = WindowSizeProvider {
+                val available = windowMetrics.screen.availableBounds.size
+                DpSize(600.dp.coerceAtMost(available.width), 700.dp.coerceAtMost(available.height))
+            },
+        ),
     )
 
     val sessions = remember { mutableStateListOf<BrowserSession>() }
+    val browserToShow = remember { mutableStateOf<String?>(null) }
     val storesWindowOpen = remember { mutableStateOf(true) }
+    val storesWindowActivation = remember { mutableStateOf(0) }
     val isMac = remember { System.getProperty("os.name").contains("Mac", ignoreCase = true) }
-    val screenSize = remember { Toolkit.getDefaultToolkit().screenSize }
-    val defaultWidth = (screenSize.width * 0.9).toInt().coerceAtLeast(1100).coerceAtMost(1600)
-    val defaultHeight = (screenSize.height * 0.9).toInt().coerceAtLeast(800).coerceAtMost(1200)
 
     LaunchedEffect(Unit) {
         storesState.loadStores()
@@ -132,11 +141,14 @@ private fun runMarykApp() = application {
         val shortcutNew = remember(isMac) { if (isMac) KeyShortcut(Key.N, meta = true) else KeyShortcut(Key.N, ctrl = true) }
         val shortcutReload = remember(isMac) { if (isMac) KeyShortcut(Key.R, meta = true) else KeyShortcut(Key.R, ctrl = true) }
 
+        fun showStoresWindow() {
+            storesWindowOpen.value = true
+            storesWindowActivation.value += 1
+        }
+
         fun openStoreEditor() {
-            if (!storesWindowOpen.value) {
-                storesWindowOpen.value = true
-            }
-            storesState.openStoreEditor(null)
+            showStoresWindow()
+            if (!storesState.showStoreEditor) storesState.openStoreEditor(null)
         }
 
         fun closeStoresWindow() {
@@ -155,15 +167,19 @@ private fun runMarykApp() = application {
         }
 
         if (storesWindowOpen.value) {
+            val requestStoresClose = { storesState.requestWindowClose(::closeStoresWindow) }
             Window(
-                onCloseRequest = { closeStoresWindow() },
+                onCloseRequest = requestStoresClose,
                 title = "Maryk Stores",
                 icon = appIcon,
                 state = storesWindowState,
             ) {
+                LaunchedEffect(storesWindowActivation.value) {
+                    if (storesWindowActivation.value != 0) window.activate()
+                }
                 MenuBar {
                     Menu("File") {
-                        Item("Close Window", onClick = { closeStoresWindow() }, shortcut = shortcutClose)
+                        Item("Close Window", onClick = requestStoresClose, shortcut = shortcutClose)
                     }
                     Menu("Stores") {
                         Item("New Store", onClick = { openStoreEditor() }, shortcut = shortcutNew)
@@ -174,8 +190,11 @@ private fun runMarykApp() = application {
                     storesState = storesState,
                     openStoreIds = sessions.map { it.store.id }.toSet(),
                     onOpenBrowser = { store ->
-                        if (sessions.none { it.store.id == store.id }) {
+                        val existing = sessions.firstOrNull { it.store.id == store.id }
+                        if (existing == null) {
                             sessions.add(BrowserSession(generateSessionId(), store))
+                        } else {
+                            browserToShow.value = existing.id
                         }
                     },
                 )
@@ -187,10 +206,19 @@ private fun runMarykApp() = application {
             val connector = remember { StoreConnector() }
             val browserState = remember(session.id) { BrowserState(connector, scope) }
             val closeWindow = { browserState.requestClose { closeBrowserWindow(session) } }
+            val storesScreenId = if (storesWindowState.isInitialized) storesWindowState.screenId else null
             val sessionWindowState = rememberWindowState(
-                width = defaultWidth.dp,
-                height = defaultHeight.dp,
-                position = WindowPosition(Alignment.Center),
+                initialScreenProvider = { screens.firstOrNull { it.id == storesScreenId } ?: defaultScreen },
+                initialBoundsProvider = WindowBoundsProvider(
+                    positionProvider = WindowPositionProvider.AlignedToScreenAvailableBounds(Alignment.Center),
+                    sizeProvider = WindowSizeProvider {
+                        val available = windowMetrics.screen.availableBounds.size
+                        DpSize(
+                            (available.width * 0.9f).coerceIn(1100.dp, 1600.dp).coerceAtMost(available.width),
+                            (available.height * 0.9f).coerceIn(800.dp, 1200.dp).coerceAtMost(available.height),
+                        )
+                    },
+                ),
             )
             Window(
                 onCloseRequest = closeWindow,
@@ -202,28 +230,34 @@ private fun runMarykApp() = application {
                     browserState.connect(session.store)
                 }
 
+                LaunchedEffect(browserToShow.value) {
+                    if (browserToShow.value == session.id) {
+                        window.activate()
+                        browserToShow.value = null
+                    }
+                }
+
                 DisposableEffect(Unit) {
                     onDispose { browserState.disconnect() }
                 }
 
                 MenuBar {
+                    val storeReady = browserState.activeConnection != null && !browserState.isClosing
                     Menu("File") {
                         Item("Close Window", onClick = closeWindow, shortcut = shortcutClose)
                     }
                     Menu("Data") {
-                        Item("Reload Results", onClick = { browserState.scanFromStart() }, shortcut = shortcutReload)
-                        Item("Import data…", onClick = { browserState.requestImportDataDialog() }, enabled = !browserState.timeTravelEnabled)
-                        Item("Export all models…", onClick = { browserState.requestExportAllDialog() })
-                        Item("Export data…", onClick = { browserState.requestExportDataDialog() })
+                        Item("Reload Results", onClick = { browserState.refreshBrowser() }, shortcut = shortcutReload, enabled = storeReady)
+                        Item("Import data…", onClick = { browserState.requestImportDataDialog() }, enabled = storeReady && browserState.canOpenImportDialog)
+                        Item("Export all models…", onClick = { browserState.requestExportAllDialog() }, enabled = storeReady)
+                        Item("Export data…", onClick = { browserState.requestExportDataDialog() }, enabled = storeReady)
                     }
                     Menu("Operations") {
-                        Item("Migrations…", onClick = { browserState.requestMigrationDialog() })
+                        Item("Migrations…", onClick = { browserState.requestMigrationDialog() }, enabled = storeReady)
                     }
                     Menu("Stores") {
                         Item("New Store", onClick = { openStoreEditor() }, shortcut = shortcutNew)
-                        if (!storesWindowOpen.value) {
-                            Item("Show Stores", onClick = { storesWindowOpen.value = true })
-                        }
+                        Item("Show Stores", onClick = { showStoresWindow() })
                     }
                 }
 
@@ -234,6 +268,12 @@ private fun runMarykApp() = application {
             }
         }
     }
+}
+
+private fun Frame.activate() {
+    extendedState = extendedState and Frame.ICONIFIED.inv()
+    toFront()
+    requestFocus()
 }
 
 private data class BrowserSession(

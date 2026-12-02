@@ -46,18 +46,23 @@ The editor highlights keywords, functions, strings, numbers, comments, and param
   suggestions. Use **Up/Down** to choose, **Tab/Enter** to insert, and **Escape** to dismiss.
 - **Ctrl+Enter** or **⌘+Enter** runs the statement. **Cancel** stops the current execution.
 - **Parameters** exposes one typed input per `?`, ignoring question marks inside strings
-  and comments. Read queries infer initial types where possible; select a type explicitly
-  for writes or unconstrained parameters. Choose `NULL` for SQL null, and `TEXT` for encoded
-  keys or enum names. Text values are supplied directly, without SQL quotes.
-- **Explain** shows the prepared read plan without executing it. Results show column names
-  and types; **Copy TSV** copies the full displayed result with escaped tabs and newlines.
+  and comments. The console infers initial types where possible. Select a type for
+  unconstrained parameters. Choose `NULL` for SQL null, and `TEXT` for encoded
+  keys or enum names. Text values are supplied directly, without SQL quotes. Use
+  **Use empty text** to bind an empty string. Editing the statement clears its parameter values.
+- **Explain** shows the prepared read plan without requiring parameter values or executing it.
+  Results show column names and types. **Copy TSV** copies the full displayed result with escaped tabs and newlines.
   SQL `NULL` is distinct from the string `'NULL'`.
 - Completion statistics show requests, fetched rows, expression work, buffer use, and the
   snapshot version when applicable. On failure or cancellation, displayed rows are explicitly
-  marked as partial. Syntax errors link to their editor position.
+  marked as partial. Syntax errors link to their editor position. The console identifies
+  results from a previous execution when the statement, parameters, or read options change.
 - **Snapshot** uses a retained-history snapshot when the connected store supports it.
   The browser's time-travel controls also apply to SQL reads. **Include deleted** exposes
   soft-deleted rows.
+  The grid and SQL use the same historical cutoff. The default comes from the store's
+  snapshot boundary when available. Stores without a snapshot provider can apply the
+  selected cutoff to retained committed records.
 
 Queries are bounded to 10,000 rows, 4 MiB of SQL intermediate data, a separate 4 MiB of
 displayed results, and 30 seconds. Exceeding a limit reports an error rather than silently
@@ -70,7 +75,7 @@ uses a serializable autocommit transaction with version guards. Writes cannot ru
 time travel, snapshot, or include-deleted read options. Multi-row statements publish
 all changes together; RETURNING rows appear in the result table. Cancellation before
 commit discards staging. A submitted commit may be uncertain; confirm its outcome
-before retrying. Close the SQL modal and reload the record browser to view changed data.
+before retrying. Committed SQL changes refresh the browser table and model counts.
 
 An uncertain SQL commit can be resolved with **Resolve commit**. The console blocks
 further writes until that retained commit has a confirmed outcome.
@@ -92,7 +97,7 @@ and the [write reference](../../sql/docs/writes.md) for mutations and conflict h
 | --- | --- |
 | RocksDB | Local directory path. Single process lock applies. |
 | FoundationDB | Directory path. Optional cluster file. |
-| Remote | HTTP URL to CLI `serve` endpoint. Optional SSH tunnel. |
+| Remote | HTTP or HTTPS URL to CLI `serve`. An HTTP endpoint can use an SSH tunnel. |
 
 Saved configs: `~/.maryk/app/stores.conf`.
 
@@ -119,6 +124,8 @@ Notes:
   an alternative for private or administrative access, not the only way to
   encrypt transport.
 - If server binds to loopback (`127.0.0.1`) on remote host, set URL to that loopback URL and use SSH tunnel.
+- Use the SSH server's address in the SSH host field. Supply a bearer token in a
+  separate single-line file when the server requires one.
 
 ## UI map
 
@@ -131,6 +138,7 @@ Notes:
   - Right: record inspector.
   - Top bar: connection info, actions, panel toggles.
   - Operations menu: migration status, metrics, pause, resume, cancel, and refresh.
+  - Stores menu: bring the separate Stores window to the front.
 
 ## Data browsing
 
@@ -138,7 +146,12 @@ Notes:
 - Scan paging.
 - Sort by key or index.
 - Filters via builder or raw YAML.
-- Pin model fields to columns.
+- Time travel uses the system time zone. When the clock moves back and a local
+  time occurs twice, select the UTC offset for the occurrence you want to view.
+  Time travel and version-history exports require a store that retains past versions.
+- Pin model fields to columns. Pins are saved per connection and model in
+  `column-pins.json` beside the stores configuration. Existing pins are carried
+  over when the app first saves them in the new format.
 - Row actions: open, edit, copy key/data, export, delete.
 
 ## Record inspector
@@ -163,14 +176,16 @@ The form editor provides:
 ## Import / export
 
 - Schema export: JSON, YAML, Proto, Kotlin.
+  **Export all models** writes a standalone `maryk_models.json` or
+  `maryk_models.yaml` bundle for those formats. The Kotlin export includes the
+  dependent declarations alongside the root models so the files can compile together.
 - Data export: row/model/all.
-  - In time-travel mode, row exports read the selected version boundary. Row
-    history exports use that boundary directly; otherwise they capture a
-    snapshot when the store supports it.
-  - With historical retention and an authoritative snapshot provider,
-    row/model/all history exports and model/all current-state exports capture a
-    point-in-time version before paging. Otherwise the app refuses a
-    point-in-time export.
+  - In time-travel mode, row, model, and all-data exports use the selected
+    version boundary. Export is unavailable while the date or time is invalid.
+  - History exports use the selected historical cutoff or a point-in-time
+    version captured by the store. A current-state export from a versioned store
+    without a snapshot provider can use a transaction revision to verify that
+    records stayed unchanged during export.
   - Version-history exports include soft-deleted records, deletion changes, and
     retained replication revisions with no field changes.
   - Live model and all-data exports stop and require a retry if the transaction
@@ -186,6 +201,8 @@ The form editor provides:
     model exports retain the same metadata.
 - Data import:
   - Auto-detect format/scope.
+  - Review the destination model before importing. A recognized export filename
+    preselects the matching model.
   - Expects Maryk export structures (metadata + versioned changes where applicable).
   - Rejects fields absent from the target schema before writing any records.
     Re-export nonempty legacy Protobuf files from their original store to
@@ -205,11 +222,12 @@ The form editor provides:
 
 | Shortcut | Action |
 | --- | --- |
-| Cmd/Ctrl+R | reload scan. |
+| Cmd/Ctrl+R | reload scan and model counts. |
 | Cmd/Ctrl+B | toggle catalog. |
 | Cmd/Ctrl+I | toggle inspector. |
 | Esc | close drawer/dialog. |
 | Arrow/PageUp/PageDown | move selection. |
+| Left/Right on a focused divider | resize a pane or table column. |
 | Enter/Space | open selected record. |
 | Cmd/Ctrl+click | multi-select. |
 | Shift+click | range select. |

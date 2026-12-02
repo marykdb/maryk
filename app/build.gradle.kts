@@ -99,6 +99,7 @@ kotlin {
         }
         getByName("jvmTest") {
             dependencies {
+                implementation(libs.kotlin.compiler.embeddable)
                 implementation(projects.store.memory)
                 implementation(projects.store.test)
                 implementation(projects.testmodels)

@@ -2,41 +2,44 @@ package io.maryk.app.ui.browser.editor
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.VerticalScrollbar
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.maryk.app.data.ApplyResult
 import io.maryk.app.state.BrowserState
+import io.maryk.app.state.RecordEditTarget
+import io.maryk.app.ui.DiscardChangesDialog
 import io.maryk.app.ui.ModalPrimaryButton
 import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.ModalSurface
+import io.maryk.app.ui.dismissEditorOnEscape
 import io.maryk.app.ui.handPointer
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
@@ -48,11 +51,6 @@ internal enum class RecordEditorMode {
     EDIT,
 }
 
-internal fun isSaveFailureMessage(message: String): Boolean {
-    return message.contains("failed", ignoreCase = true)
-        || message.contains("time travel mode active", ignoreCase = true)
-}
-
 @Composable
 internal fun RecordEditorDialog(
     state: BrowserState,
@@ -61,7 +59,9 @@ internal fun RecordEditorDialog(
     initialValues: Values<IsRootDataModel>,
     initialKeyText: String?,
     onDismiss: () -> Unit,
+    editTarget: RecordEditTarget? = null,
 ) {
+    val connection = remember { state.activeConnection }
     val editorState = remember(initialValues, dataModel, mode) {
         RecordEditState(dataModel, initialValues, allowFinalEdit = mode == RecordEditorMode.ADD)
     }
@@ -69,29 +69,47 @@ internal fun RecordEditorDialog(
     var keyError by remember(mode, initialKeyText) { mutableStateOf<String?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
     var awaitingSave by remember { mutableStateOf(false) }
-    val lastMessage = state.lastActionMessage
-    val canEdit = !state.isWorking
+    var saveResult by remember { mutableStateOf<ApplyResult?>(null) }
+    var discardChanges by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val canSave = !state.isClosing && !state.timeTravelEnabled && !awaitingSave
     val hasErrors = editorState.hasErrors || keyError != null
     val hasChanges = mode == RecordEditorMode.ADD || editorState.hasChanges
-
-    if (awaitingSave && !state.isWorking && lastMessage != null) {
-        if (isSaveFailureMessage(lastMessage)) {
-            saveError = lastMessage
-            awaitingSave = false
-        } else {
-            awaitingSave = false
+    fun confirmDismiss(proceed: () -> Unit): Boolean {
+        if (awaitingSave) return true
+        if (!editorState.hasUnsubmittedChanges && keyText == initialKeyText.orEmpty()) return false
+        discardChanges = proceed
+        return true
+    }
+    fun dismissEditor() {
+        if (!confirmDismiss(onDismiss)) onDismiss()
+    }
+    val confirmWindowClose by rememberUpdatedState<(proceed: () -> Unit) -> Boolean> { closeWindow ->
+        confirmDismiss {
             onDismiss()
+            closeWindow()
+        }
+    }
+    DisposableEffect(state) {
+        val handler: ((() -> Unit) -> Boolean) = { confirmWindowClose(it) }
+        state.confirmWindowClose = handler
+        onDispose {
+            if (state.confirmWindowClose === handler) state.confirmWindowClose = null
         }
     }
 
-    ModalSurface(onDismiss = onDismiss) {
+    LaunchedEffect(saveResult) {
+        val result = saveResult ?: return@LaunchedEffect
+        saveResult = null
+        awaitingSave = false
+        if (result.success) onDismiss() else saveError = result.message
+    }
+
+    ModalSurface(onDismiss = ::dismissEditor) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.9f)
-                .padding(16.dp)
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
-                .padding(12.dp),
+                .dismissEditorOnEscape(::dismissEditor)
+                .padding(horizontal = 22.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -106,7 +124,7 @@ internal fun RecordEditorDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
+                IconButton(onClick = ::dismissEditor, enabled = !awaitingSave, modifier = Modifier.size(28.dp).handPointer(!awaitingSave)) {
                     Icon(Icons.Default.Close, contentDescription = "Close editor", modifier = Modifier.size(16.dp))
                 }
             }
@@ -120,7 +138,7 @@ internal fun RecordEditorDialog(
                         keyError = null
                     },
                     placeholder = "Leave empty for auto key",
-                    enabled = true,
+                    enabled = !awaitingSave,
                     error = keyError,
                 )
             } else if (!initialKeyText.isNullOrBlank()) {
@@ -138,15 +156,15 @@ internal fun RecordEditorDialog(
 
             val scrollState = rememberScrollState()
             Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
-                modifier = Modifier.fillMaxWidth().weight(1f),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
+                            .fillMaxWidth()
                             .verticalScroll(scrollState)
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -160,24 +178,31 @@ internal fun RecordEditorDialog(
                                 parentRef = null,
                                 indent = 0,
                                 errorProvider = editorState::errorFor,
-                                onError = editorState::setError,
+                                onError = editorState,
+                                editable = !awaitingSave,
                             )
                         }
                     }
-                    VerticalScrollbar(
-                        adapter = rememberScrollbarAdapter(scrollState),
-                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-                    )
+                    Box(Modifier.matchParentSize()) {
+                        VerticalScrollbar(
+                            adapter = rememberScrollbarAdapter(scrollState),
+                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                        )
+                    }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
                 ModalSecondaryButton(
                     label = "Cancel",
-                    onClick = onDismiss,
+                    onClick = ::dismissEditor,
+                    enabled = !awaitingSave,
                 )
                 ModalPrimaryButton(
-                    label = "Save",
-                    icon = Icons.Default.Edit,
+                    label = if (awaitingSave) "Saving…" else "Save",
                     onClick = {
                         saveError = null
                         if (!editorState.validateAll()) {
@@ -198,7 +223,7 @@ internal fun RecordEditorDialog(
                                 return@ModalPrimaryButton
                             }
                             awaitingSave = true
-                            state.addRecord(editorState.serializableValues(), key)
+                            state.addRecord(connection, dataModel, editorState.serializableValues(), key) { saveResult = it }
                         } else {
                             if (!editorState.hasChanges) {
                                 saveError = "No changes to save."
@@ -210,16 +235,22 @@ internal fun RecordEditorDialog(
                                 return@ModalPrimaryButton
                             }
                             awaitingSave = true
-                            state.applyRecordChanges(changes)
+                            state.applyRecordChanges(checkNotNull(editTarget), changes) { saveResult = it }
                         }
                     },
-                    enabled = canEdit && hasChanges && !hasErrors,
-                    colors = ButtonDefaults.buttonColors(
-                        contentColor = MaterialTheme.colorScheme.onTertiary,
-                        containerColor = MaterialTheme.colorScheme.tertiary,
-                    ),
+                    enabled = canSave && hasChanges && !hasErrors,
                 )
             }
         }
+    }
+    discardChanges?.let { discard ->
+        DiscardChangesDialog(
+            message = "Your edits to this record have not been saved.",
+            onKeepEditing = { discardChanges = null },
+            onDiscard = {
+                discardChanges = null
+                discard()
+            },
+        )
     }
 }

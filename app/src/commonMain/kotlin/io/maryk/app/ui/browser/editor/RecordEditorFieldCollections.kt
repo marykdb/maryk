@@ -49,7 +49,7 @@ internal fun EditorListField(
     onValueChange: (List<Any>?) -> Unit,
     onError: (String?) -> Unit,
     errorProvider: (String) -> String?,
-    onPathError: (String, String?) -> Unit,
+    onPathError: FieldErrorController,
 ) {
     var expanded by remember(path) { mutableStateOf(false) }
     val listValue = value ?: emptyList()
@@ -62,7 +62,7 @@ internal fun EditorListField(
         countLabel = listValue.size.toString(),
         enabled = enabled,
         allowUnset = !required && enabled,
-        onUnset = { onValueChange(null) },
+        onUnset = { onPathError.discard(path); onValueChange(null) },
         onToggle = { expanded = !expanded },
         onAdd = if (enabled) {
             {
@@ -73,14 +73,16 @@ internal fun EditorListField(
             }
         } else null,
     )
-    error?.let { message ->
+    (error ?: collapsedDraftError(onPathError, path, expanded))?.let { message ->
         Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = (indent * 12 + 148).dp))
     }
     if (expanded) {
         listValue.forEachIndexed { index, item ->
+            val itemPath = "$path[$index]"
+            val hasDraft = onPathError.hasDraftError(itemPath)
             EditorInlineValue(
                 label = "Item ${index + 1}",
-                path = "$path[$index]",
+                path = itemPath,
                 definition = definition.valueDefinition,
                 value = item,
                 enabled = enabled,
@@ -107,7 +109,6 @@ internal fun EditorListField(
                 ) {
                     IconButton(
                         onClick = {
-                            if (index <= 0) return@IconButton
                             val next = listValue.toMutableList()
                             val moveItem = next.removeAt(index)
                             next.add(index - 1, moveItem)
@@ -115,13 +116,12 @@ internal fun EditorListField(
                             onError(validateValue(definition, next, required))
                         },
                         modifier = Modifier.size(22.dp).handPointer(),
-                        enabled = index > 0,
+                        enabled = index > 0 && !hasDraft && !onPathError.hasDraftError("$path[${index - 1}]"),
                     ) {
                         Icon(Icons.Default.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(14.dp))
                     }
                     IconButton(
                         onClick = {
-                            if (index >= listValue.lastIndex) return@IconButton
                             val next = listValue.toMutableList()
                             val moveItem = next.removeAt(index)
                             next.add(index + 1, moveItem)
@@ -129,7 +129,7 @@ internal fun EditorListField(
                             onError(validateValue(definition, next, required))
                         },
                         modifier = Modifier.size(22.dp).handPointer(),
-                        enabled = index < listValue.lastIndex,
+                        enabled = index < listValue.lastIndex && !hasDraft && !onPathError.hasDraftError("$path[${index + 1}]"),
                     ) {
                         Icon(Icons.Default.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(14.dp))
                     }
@@ -137,10 +137,12 @@ internal fun EditorListField(
                         onClick = {
                             val next = listValue.toMutableList()
                             next.removeAt(index)
+                            onPathError.discard(itemPath)
                             onValueChange(next)
                             onError(validateValue(definition, next, required))
                         },
                         modifier = Modifier.size(22.dp).handPointer(),
+                        enabled = (index + 1..listValue.lastIndex).none { onPathError.hasDraftError("$path[$it]") },
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = "Remove item", modifier = Modifier.size(14.dp))
                     }
@@ -164,7 +166,7 @@ internal fun EditorSetField(
     onValueChange: (Set<Any>?) -> Unit,
     onError: (String?) -> Unit,
     errorProvider: (String) -> String?,
-    onPathError: (String, String?) -> Unit,
+    onPathError: FieldErrorController,
 ) {
     var expanded by remember(path) { mutableStateOf(false) }
     val setValue = value ?: emptySet()
@@ -178,7 +180,7 @@ internal fun EditorSetField(
         countLabel = setValue.size.toString(),
         enabled = enabled,
         allowUnset = !required && enabled,
-        onUnset = { onValueChange(null) },
+        onUnset = { onPathError.discard(path); onValueChange(null) },
         onToggle = { expanded = !expanded },
         onAdd = if (enabled) {
             {
@@ -195,14 +197,15 @@ internal fun EditorSetField(
             }
         } else null,
     )
-    error?.let { message ->
+    (error ?: collapsedDraftError(onPathError, path, expanded))?.let { message ->
         Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = (indent * 12 + 148).dp))
     }
     if (expanded) {
         listValue.forEachIndexed { index, item ->
+            val itemPath = "$path[$index]"
             EditorInlineValue(
                 label = "Item ${index + 1}",
-                path = "$path[$index]",
+                path = itemPath,
                 definition = definition.valueDefinition,
                 value = item,
                 enabled = enabled,
@@ -214,13 +217,11 @@ internal fun EditorSetField(
                 onValueChange = { updated ->
                     if (updated == null) return@EditorInlineValue
                     if (updated != item && setValue.contains(updated)) {
-                        onPathError("$path[$index]", "Item already exists.")
+                        onPathError.setAssignmentError(itemPath, "Item already exists.")
                         return@EditorInlineValue
                     }
-                    onPathError("$path[$index]", null)
-                    val next = setValue.toMutableSet()
-                    next.remove(item)
-                    next.add(updated)
+                    onPathError.setAssignmentError(itemPath, null)
+                    val next = setValue.mapTo(linkedSetOf()) { if (it == item) updated else it }
                     onValueChange(next)
                     onError(validateValue(definition, next, required))
                 },
@@ -237,10 +238,12 @@ internal fun EditorSetField(
                         onClick = {
                             val next = setValue.toMutableSet()
                             next.remove(item)
+                            onPathError.discard(itemPath)
                             onValueChange(next)
                             onError(validateValue(definition, next, required))
                         },
                         modifier = Modifier.size(22.dp).handPointer(),
+                        enabled = (index + 1..listValue.lastIndex).none { onPathError.hasDraftError("$path[$it]") },
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = "Remove item", modifier = Modifier.size(14.dp))
                     }
@@ -270,7 +273,7 @@ internal fun EditorMapField(
     onValueChange: (Map<Any, Any>?) -> Unit,
     onError: (String?) -> Unit,
     errorProvider: (String) -> String?,
-    onPathError: (String, String?) -> Unit,
+    onPathError: FieldErrorController,
 ) {
     var expanded by remember(path) { mutableStateOf(false) }
     val mapValue = value ?: emptyMap()
@@ -286,9 +289,9 @@ internal fun EditorMapField(
         countLabel = (mapValue.size + pendingAdds.size).toString(),
         enabled = enabled,
         allowUnset = !required && enabled,
-        onUnset = { onValueChange(null) },
+        onUnset = { onPathError.discard(path); onValueChange(null) },
         onToggle = { expanded = !expanded },
-        onAdd = if (enabled) {
+        onAdd = if (enabled && pendingAdds.indices.none { onPathError.hasDraftError("$path.^$it") }) {
             {
                 expanded = true
                 val newValue = defaultSetItem(definition.valueDefinition, emptySet()) ?: return@EditorCollapsibleHeader
@@ -310,7 +313,7 @@ internal fun EditorMapField(
             }
         } else null,
     )
-    error?.let { message ->
+    (error ?: collapsedDraftError(onPathError, path, expanded))?.let { message ->
         Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = contentStart))
     }
     if (expanded) {
@@ -350,6 +353,7 @@ internal fun EditorMapField(
                             IconButton(
                                 onClick = { onRemovePending(index) },
                                 modifier = Modifier.size(22.dp).handPointer(),
+                                enabled = (index + 1..pendingAdds.lastIndex).none { onPathError.hasDraftError("$path.^$it") },
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "Remove new entry", modifier = Modifier.size(14.dp))
                             }
@@ -400,9 +404,16 @@ internal fun EditorMapField(
                                     onPathError("$entryPath.key", keyError)
                                     return@EditorTextRow
                                 }
-                                val nextMap = mapValue.toMutableMap()
-                                nextMap.remove(entry.key)
-                                nextMap[parsed.value] = entry.value
+                                if (parsed.value == entry.key) return@EditorTextRow
+                                if (onPathError.hasDraftError("$entryPath.value")) {
+                                    keyError = "Fix the invalid value before changing its key."
+                                    onPathError("$entryPath.key", keyError)
+                                    return@EditorTextRow
+                                }
+                                val nextMap = entries.associateTo(linkedMapOf()) { item ->
+                                    (if (item.key == entry.key) parsed.value else item.key) to item.value
+                                }
+                                onPathError.discard(entryPath)
                                 onValueChange(nextMap)
                                 onError(validateValue(definition, nextMap, required))
                             }
@@ -439,6 +450,7 @@ internal fun EditorMapField(
                             onClick = {
                                 val next = mapValue.toMutableMap()
                                 next.remove(entry.key)
+                                onPathError.discard(entryPath)
                                 onValueChange(next)
                                 onError(validateValue(definition, next, required))
                             },
@@ -452,3 +464,6 @@ internal fun EditorMapField(
         }
     }
 }
+
+private fun collapsedDraftError(errors: FieldErrorController, path: String, expanded: Boolean): String? =
+    if (!expanded && errors.hasDraftError(path)) "Contains invalid input." else null

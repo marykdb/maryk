@@ -1,5 +1,6 @@
 package io.maryk.app.state
 
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import io.maryk.app.config.StoreConnector
 import io.maryk.app.config.StoreDefinition
@@ -8,8 +9,13 @@ import io.maryk.app.data.DataExportFormat
 import io.maryk.app.data.DataImportScope
 import io.maryk.app.ui.sql.sqlResultsTsv
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -20,16 +26,22 @@ import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.IsResponse
+import maryk.core.query.responses.TransactionResponse
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.TransactionState
 import maryk.datastore.shared.TransactionalDataStore
-import maryk.core.query.requests.TransactionRequest
+import maryk.sql.MarykSql
 import maryk.sql.SqlExecutionStatus
 import maryk.sql.SqlValue
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -45,6 +57,72 @@ private object ConsoleItem : RootDataModel<ConsoleItem>(keyDefinition = { Consol
 
 class SqlConsoleStateTest {
     private suspend fun SqlConsoleState.finished() = withTimeout(5000) { while (running) yield() }
+
+    private class ConsoleUiQueue : CoroutineDispatcher() {
+        private val callbacks = Channel<Runnable>(Channel.UNLIMITED)
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            check(callbacks.trySend(block).isSuccess)
+        }
+
+        suspend fun nextCompletion(): Runnable = withTimeout(5000) { callbacks.receive() }
+    }
+
+    private suspend fun withQueuedConsole(store: IsDataStore, block: suspend (SqlConsoleState, ConsoleUiQueue) -> Unit) {
+        val queue = ConsoleUiQueue()
+        val owner = SupervisorJob()
+        val failure = AtomicReference<Throwable?>()
+        val errors = CoroutineExceptionHandler { _, error -> failure.set(error) }
+        val state = SqlConsoleState(CoroutineScope(owner + queue + errors))
+        try {
+            state.attach(store)
+            state.writeMode = true
+            block(state, queue)
+            assertNull(failure.get())
+        } finally {
+            state.detach()
+            owner.cancel()
+        }
+    }
+
+    @Test fun resultContextMatchesTheExecutedStatementParametersAndReadOptions() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val state = SqlConsoleState(this)
+        try {
+            state.attach(store)
+            state.updateEditor("SELECT ?")
+            state.initializeParameters(1)
+            state.run(1)
+            assertFalse(state.running)
+            assertEquals("Set the parameters for this statement before running the query.", state.error)
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, ""))
+            state.run(1)
+            state.finished()
+            assertEquals(SqlValue.Text(""), state.rows.single()[0])
+
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, "first"))
+            state.run(1)
+            state.finished()
+            assertFalse(state.showingEarlierExecution)
+            assertEquals(SqlValue.Text("first"), state.rows.single()[0])
+
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, "second"))
+            assertTrue(state.showingEarlierExecution)
+            assertEquals(SqlValue.Text("first"), state.rows.single()[0])
+            state.run(1)
+            state.finished()
+            assertFalse(state.showingEarlierExecution)
+            assertEquals(SqlValue.Text("second"), state.rows.single()[0])
+
+            state.includeDeleted = true
+            assertTrue(state.showingEarlierExecution)
+            state.updateEditor("SELECT 42")
+            assertTrue(state.showingEarlierExecution)
+            state.invalidateReadContext()
+            assertFalse(state.showingEarlierExecution)
+            assertTrue(state.rows.isEmpty())
+        } finally { state.detach(); store.close() }
+    }
 
     @Test fun timeTravelBlocksAllImportEntryPoints() = runBlocking {
         val browser = BrowserState(StoreConnector(), this)
@@ -67,7 +145,7 @@ class SqlConsoleStateTest {
 
     @Test fun enteringTimeTravelClearsPersistedWriteMode() = runBlocking {
         val browser = BrowserState(StoreConnector(), this)
-        browser.sqlConsole.editor = TextFieldValue("SELECT 1")
+        browser.sqlConsole.updateEditor("SELECT 1")
         browser.sqlConsole.writeMode = true
         browser.sqlConsole.cancel() // Closing the modal retains its draft and mode.
         browser.updateTimeTravelEnabled(true)
@@ -83,7 +161,7 @@ class SqlConsoleStateTest {
         val state = SqlConsoleState(this)
         try {
             state.attach(store)
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id, name) VALUES (1, 'Ada')")
+            state.updateEditor("INSERT INTO ConsoleItem (id, name) VALUES (1, 'Ada')")
             state.run(0)
             state.finished()
             assertNotNull(state.error)
@@ -92,7 +170,13 @@ class SqlConsoleStateTest {
             state.finished()
             assertEquals("Affected rows: 1", state.message)
             state.writeMode = false
-            state.editor = TextFieldValue("SELECT name, NULL, 'NULL' FROM ConsoleItem WHERE id = ?")
+            state.updateEditor("SELECT name, NULL, 'NULL' FROM ConsoleItem WHERE id = ?")
+            state.initializeParameters(1)
+            assertEquals(SqlParameterKind.DECIMAL, state.parameters.single().kind)
+            state.run(1, explain = true)
+            state.finished()
+            assertNull(state.error)
+            assertTrue(state.rows.isEmpty())
             state.updateParameter(0, SqlParameterInput(SqlParameterKind.UNSIGNED, "1"))
             state.run(1)
             state.finished()
@@ -100,12 +184,15 @@ class SqlConsoleStateTest {
             assertEquals(SqlExecutionStatus.SUCCEEDED, state.summary?.status)
             assertEquals(SqlValue.Text("Ada"), state.rows.single()[0])
             assertTrue(sqlResultsTsv(state.columns.map { it.name }, state.rows).endsWith("'Ada'\tNULL\t'NULL'"))
-            state.editor = TextFieldValue("SELECT FROM")
+            state.updateEditor("SELECT FROM")
             state.run(0)
             state.finished()
             assertNotNull(state.errorPosition)
             state.selectError()
             assertEquals(state.errorPosition, state.editor.selection.start)
+            state.updateEditor(TextFieldValue("SELECT 1"))
+            assertEquals(null, state.error)
+            assertEquals(null, state.errorPosition)
         } finally { state.detach(); store.close() }
     }
 
@@ -113,7 +200,7 @@ class SqlConsoleStateTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
         val state = SqlConsoleState(this)
         suspend fun run(text: String, write: Boolean = false) {
-            state.editor = TextFieldValue(text); state.writeMode = write
+            state.updateEditor(text); state.writeMode = write
             state.run(0); state.finished()
             assertEquals(null, state.error)
         }
@@ -134,10 +221,133 @@ class SqlConsoleStateTest {
         val state = SqlConsoleState(this)
         try {
             state.attach(store)
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id, name) VALUES (?, ?)")
+            state.updateEditor("INSERT INTO ConsoleItem (id, name) VALUES (?, ?)")
             state.initializeParameters(2)
             assertEquals(SqlParameterKind.UNSIGNED, state.parameters[0].kind)
             assertEquals(SqlParameterKind.TEXT, state.parameters[1].kind)
+        } finally { state.detach(); store.close() }
+    }
+
+    @Test fun timeTravelDoesNotPresentEarlierSqlRowsAsHistoricalResults() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val readStarted = CompletableDeferred<Unit>()
+        val readCancelled = CompletableDeferred<Unit>()
+        val delayed = object : IsDataStore by store {
+            override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                if (request is ScanRequest<*>) {
+                    readStarted.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        readCancelled.complete(Unit)
+                    }
+                }
+                return store.execute(request)
+            }
+        }
+        val browser = BrowserState(StoreConnector(), this)
+        val state = browser.sqlConsole
+        try {
+            state.attach(delayed)
+            state.updateEditor("SELECT 1")
+            browser.runSql(0)
+            state.finished()
+            assertEquals(1, state.rows.size)
+            assertNotNull(state.summary)
+
+            browser.updateTimeTravelEnabled(true)
+            assertTrue(state.rows.isEmpty())
+            assertTrue(state.columns.isEmpty())
+            assertNull(state.summary)
+            assertEquals("SELECT 1", state.editor.text)
+
+            browser.updateTimeTravelEnabled(false)
+            state.updateEditor("SELECT id FROM ConsoleItem")
+            browser.runSql(0)
+            withTimeout(5_000) { readStarted.await() }
+            browser.updateTimeTravelEnabled(true)
+            withTimeout(5_000) { readCancelled.await() }
+            state.finished()
+            assertTrue(state.rows.isEmpty())
+            assertNull(state.summary)
+            assertEquals("Run a query to refresh results.", state.message)
+        } finally { state.detach(); store.close() }
+    }
+
+    @Test fun writeParameterTypeSelectionDoesNotSupplyAnEmptyValue() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val state = SqlConsoleState(this)
+        try {
+            state.attach(store)
+            state.writeMode = true
+            state.updateEditor("INSERT INTO ConsoleItem (id, name) VALUES (1, ?)")
+            state.initializeParameters(1)
+            state.updateParameterType(0, SqlParameterKind.TEXT)
+            state.run(1)
+            assertFalse(state.running)
+            assertEquals("Set the parameters for this statement before running a write.", state.error)
+            assertTrue(store.execute(ConsoleItem.scan(allowTableScan = true)).values.isEmpty())
+
+            state.updateParameterType(0, SqlParameterKind.NULL)
+            assertTrue(state.hasParameterValues(1))
+            state.updateParameterType(0, SqlParameterKind.TEXT)
+            assertFalse(state.hasParameterValues(1))
+
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, ""))
+            state.run(1)
+            state.finished()
+            assertNull(state.error)
+
+            state.updateEditor("INSERT INTO ConsoleItem (id, name) VALUES (2, ?)")
+            state.updateParameterType(0, SqlParameterKind.NULL)
+            state.run(1)
+            state.finished()
+            assertNull(state.error)
+
+            val names = store.execute(ConsoleItem.scan(allowTableScan = true)).values.map { it.values { name } }
+            assertEquals(listOf("", null), names)
+        } finally { state.detach(); store.close() }
+    }
+
+    @Test fun aChangedWriteStatementDoesNotReuseEarlierParameterValues() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val state = SqlConsoleState(this)
+        try {
+            state.attach(store)
+            state.writeMode = true
+            val first = "INSERT INTO ConsoleItem (id, name) VALUES (1, ?)"
+            val second = "INSERT INTO ConsoleItem (id, name) VALUES (2, ?)"
+            state.updateEditor(first)
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, "first"))
+            state.updateEditor(state.editor.copy(selection = TextRange.Zero))
+            assertTrue(state.hasParameterValues(1))
+            state.run(1)
+            state.finished()
+            assertNull(state.error)
+
+            state.updateEditor(TextFieldValue(second))
+            assertTrue(state.parameters.isEmpty())
+            state.updateEditor(TextFieldValue(first))
+            assertTrue(state.parameters.isEmpty())
+            state.run(1)
+            assertFalse(state.running)
+            assertEquals("Set the parameters for this statement before running a write.", state.error)
+
+            state.updateEditor(TextFieldValue(second))
+            state.initializeParameters(1)
+            state.run(1)
+            assertFalse(state.running)
+            assertEquals("Set the parameters for this statement before running a write.", state.error)
+            assertEquals(1, store.execute(ConsoleItem.scan(allowTableScan = true)).values.size)
+
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.TEXT, "second"))
+            state.run(1)
+            state.finished()
+            assertNull(state.error)
+            assertEquals(
+                listOf("first", "second"),
+                store.execute(ConsoleItem.scan(allowTableScan = true)).values.map { it.values { name } },
+            )
         } finally { state.detach(); store.close() }
     }
 
@@ -156,7 +366,7 @@ class SqlConsoleStateTest {
         try {
             state.attach(transport)
             state.writeMode = true
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id) VALUES (1)")
+            state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
             state.run(0)
             withTimeout(5000) { submitted.await() }
             browser.updateTimeTravelEnabled(true)
@@ -191,7 +401,7 @@ class SqlConsoleStateTest {
         try {
             state.attach(transport)
             state.writeMode = true
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id) VALUES (1)")
+            state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
             state.run(0)
             state.finished()
             val retained = assertNotNull(state.pendingCommit)
@@ -222,15 +432,18 @@ class SqlConsoleStateTest {
             val state = browser.sqlConsole
             state.writeMode = true
             for (sql in listOf("BEGIN", "INSERT INTO ConsoleItem (id) VALUES (1)")) {
-                state.editor = TextFieldValue(sql)
+                state.updateEditor(sql)
                 state.run(0)
                 state.finished()
                 assertNull(state.error)
             }
             assertTrue(state.transactionActive)
-            var closed = false
-            browser.requestClose { closed = true; owner.cancel() }
-            assertTrue(closed)
+            val closed = CompletableDeferred<Unit>()
+            browser.requestClose { closed.complete(Unit); owner.cancel() }
+            assertTrue(browser.isClosing)
+            assertFalse(closed.isCompleted)
+            browser.requestClose { error("Repeated close should share the current shutdown") }
+            withTimeout(5000) { closed.await() }
             assertNull(browser.activeConnection)
             assertFalse(state.transactionActive)
             val reopened = RocksDBDataStore.open(relativePath = folder.toString(), dataModelsById = mapOf(1u to ConsoleItem))
@@ -249,7 +462,7 @@ class SqlConsoleStateTest {
         val state = SqlConsoleState(this)
         try {
             state.attach(store)
-            state.editor = TextFieldValue("SELECT SUM(?) + 1.0e0")
+            state.updateEditor("SELECT SUM(?) + 1.0e0")
             state.initializeParameters(1)
             assertEquals(SqlParameterKind.FLOAT, state.parameters.single().kind)
         } finally { state.detach(); store.close() }
@@ -267,7 +480,7 @@ class SqlConsoleStateTest {
         val state = SqlConsoleState(CoroutineScope(coroutineContext + owner))
         try {
             state.attach(slow)
-            state.editor = TextFieldValue("SELECT id FROM ConsoleItem")
+            state.updateEditor("SELECT id FROM ConsoleItem")
             state.run(0)
             state.cancel()
             state.finished()
@@ -281,6 +494,175 @@ class SqlConsoleStateTest {
         } finally { owner.cancel(); state.detach(); store.close() }
     }
 
+    @Test fun cancellationAfterAutocommitKeepsTheReceiptAndReturningRows() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        try {
+            withQueuedConsole(store) { state, ui ->
+                var storeRefreshes = 0
+                state.onStoreChanged = { storeRefreshes++ }
+                state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1) RETURNING __version")
+                state.run(0)
+                val completion = ui.nextCompletion()
+                val committed = store.execute(ConsoleItem.scan(allowTableScan = true)).values.single()
+
+                state.cancel()
+                completion.run()
+
+                assertEquals("Affected rows: 1", state.message)
+                assertEquals(SqlValue.UInt64(committed.lastVersion), state.rows.single()[0])
+                assertNull(state.pendingCommit)
+                assertFalse(state.writeInFlight)
+                assertEquals(1, storeRefreshes)
+            }
+        } finally { store.close() }
+    }
+
+    @Test fun cancellationDuringStagingDoesNotSubmitACommit() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val staging = CompletableDeferred<Unit>()
+        val commitSubmitted = CompletableDeferred<Unit>()
+        val transport = object : IsDataStore by store, TransactionalDataStore by store {
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                if (request.commit) commitSubmitted.complete(Unit)
+                if (!request.commit && request.requests.isNotEmpty()) {
+                    staging.complete(Unit)
+                    awaitCancellation()
+                }
+                return store.executeTransaction(request)
+            }
+        }
+        try {
+            withQueuedConsole(transport) { state, ui ->
+                state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
+                state.run(0)
+                withTimeout(5000) { staging.await() }
+                state.cancel()
+                ui.nextCompletion().run()
+
+                assertEquals("Write cancelled before commit.", state.message)
+                assertFalse(commitSubmitted.isCompleted)
+                assertTrue(store.execute(ConsoleItem.scan(allowTableScan = true)).values.isEmpty())
+                assertNull(state.pendingCommit)
+                assertFalse(state.writeInFlight)
+            }
+        } finally { store.close() }
+    }
+
+    @Test fun cancellationAfterCommitSubmissionRetainsTheSameAutocommitOrExplicitRequest() = runBlocking {
+        for (explicit in listOf(false, true)) {
+            val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+            val commits = mutableListOf<TransactionRequest>()
+            val firstCommit = CompletableDeferred<Unit>()
+            val transport = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    if (request.commit) commits += request
+                    val result = store.executeTransaction(request)
+                    if (request.commit && commits.size == 1) {
+                        firstCommit.complete(Unit)
+                        awaitCancellation()
+                    }
+                    return result
+                }
+            }
+            try {
+                withQueuedConsole(transport) { state, ui ->
+                    if (explicit) {
+                        state.updateEditor("BEGIN")
+                        state.run(0)
+                        ui.nextCompletion().run()
+                    }
+                    state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
+                    state.run(0)
+                    if (explicit) {
+                        ui.nextCompletion().run()
+                        state.updateEditor("COMMIT")
+                        state.run(0)
+                    }
+                    withTimeout(5000) { firstCommit.await() }
+                    state.cancel()
+                    ui.nextCompletion().run()
+
+                    val retained = assertNotNull(state.pendingCommit)
+                    assertEquals(TransactionState.OutcomeUnknown, retained.state)
+                    assertTrue(state.message.startsWith("Commit outcome unknown."))
+                    state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (2)")
+                    state.run(0)
+                    assertFalse(state.running)
+                    assertEquals(1, commits.size)
+                    state.resolveCommit()
+                    val completion = ui.nextCompletion()
+                    assertEquals(TransactionState.Committed, retained.state)
+                    state.cancel()
+                    completion.run()
+
+                    assertEquals("Commit confirmed.", state.message)
+                    assertNull(state.error)
+                    assertNull(state.pendingCommit)
+                    assertFalse(state.transactionActive)
+                    assertEquals(2, commits.size)
+                    assertSame(commits.first(), commits.last())
+                    assertEquals(1, store.execute(ConsoleItem.scan(allowTableScan = true)).values.size)
+                }
+            } finally { store.close() }
+        }
+    }
+
+    @Test fun cancelledCommitResolutionKeepsAnUnansweredRequestAndPublishesAConfirmedAbort() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val commits = mutableListOf<TransactionRequest>()
+        val resolving = CompletableDeferred<Unit>()
+        val transport = object : IsDataStore by store, TransactionalDataStore by store {
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                if (request.commit) {
+                    commits += request
+                    when (commits.size) {
+                        1 -> error("Lost the first submission")
+                        2 -> {
+                            resolving.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                }
+                return store.executeTransaction(request)
+            }
+        }
+        try {
+            val independentSql = MarykSql.create(store)
+            independentSql.execute("INSERT INTO ConsoleItem (id, name) VALUES (1, 'before')")
+            withQueuedConsole(transport) { state, ui ->
+                state.updateEditor("UPDATE ConsoleItem SET name = 'pending' WHERE id = 1")
+                state.run(0)
+                ui.nextCompletion().run()
+                val retained = assertNotNull(state.pendingCommit)
+                state.resolveCommit()
+                withTimeout(5000) { resolving.await() }
+                state.cancel()
+                ui.nextCompletion().run()
+                assertSame(retained, state.pendingCommit)
+                assertTrue(state.message.startsWith("Commit outcome unknown."))
+
+                independentSql.execute("UPDATE ConsoleItem SET name = 'other write' WHERE id = 1")
+                state.resolveCommit()
+                val completion = ui.nextCompletion()
+                assertEquals(TransactionState.Aborted, retained.state)
+                state.cancel()
+                completion.run()
+
+                assertEquals("Commit Aborted.", state.message)
+                assertNull(state.pendingCommit)
+                state.resolveCommit()
+                assertFalse(state.running)
+                assertEquals(3, commits.size)
+                commits.forEach { assertSame(commits.first(), it) }
+                assertEquals("other write", store.execute(ConsoleItem.scan(allowTableScan = true)).values.single().values { name })
+                state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (2)")
+                state.run(0)
+                ui.nextCompletion().run()
+                assertEquals("Affected rows: 1", state.message)
+            }
+        } finally { store.close() }
+    }
+
     @Test fun writesRejectReadConsistencyOptionsAndParametersAreStrict() = runBlocking {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
         val state = SqlConsoleState(this)
@@ -288,13 +670,13 @@ class SqlConsoleStateTest {
             state.attach(store)
             state.writeMode = true
             state.snapshot = true
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id) VALUES (1)")
+            state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
             state.run(0)
             assertFalse(state.running)
             assertTrue(state.error.orEmpty().contains("Turn off writes"))
             state.writeMode = false
             state.snapshot = false
-            state.editor = TextFieldValue("SELECT ?")
+            state.updateEditor("SELECT ?")
             state.updateParameter(0, SqlParameterInput(SqlParameterKind.BOOLEAN, "not-a-bool"))
             state.run(1)
             assertTrue(state.error.orEmpty().contains("Parameter 1"))
@@ -312,11 +694,11 @@ class SqlConsoleStateTest {
         try {
             state.attach(transport)
             state.writeMode = true
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id) VALUES (1) RETURNING id")
+            state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1) RETURNING id")
             state.run(0)
             state.finished()
             assertNotNull(state.pendingCommit)
-            state.editor = TextFieldValue("INSERT INTO ConsoleItem (id) VALUES (2)")
+            state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (2)")
             state.run(0)
             assertFalse(state.running)
             assertTrue(state.error.orEmpty().contains("Resolve"))
@@ -325,7 +707,7 @@ class SqlConsoleStateTest {
             assertEquals(null, state.pendingCommit)
             assertEquals("Commit confirmed.", state.message)
             state.writeMode = false
-            state.editor = TextFieldValue("SELECT id FROM ConsoleItem")
+            state.updateEditor("SELECT id FROM ConsoleItem")
             state.run(0)
             state.finished()
             assertEquals(listOf(SqlValue.UInt64(1u)), state.rows.map { it[0] })
@@ -337,7 +719,7 @@ class SqlConsoleStateTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
         val state = SqlConsoleState(this)
         suspend fun run(text: String, write: Boolean) {
-            state.editor = TextFieldValue(text); state.writeMode = write; state.run(0); state.finished()
+            state.updateEditor(text); state.writeMode = write; state.run(0); state.finished()
             assertEquals(null, state.error, state.message)
         }
         try {

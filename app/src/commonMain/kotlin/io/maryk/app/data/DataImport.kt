@@ -71,11 +71,14 @@ internal class ImportPartialFailure(
 )
 
 internal class ImportSnapshot private constructor(private val bytes: ByteArray, val legacyProtoSource: IsRootDataModel?) {
+    private val utf8Start = if (bytes.size >= 3 && bytes[0] == 0xef.toByte() &&
+        bytes[1] == 0xbb.toByte() && bytes[2] == 0xbf.toByte()) 3 else 0
+
     internal fun bytes(): ByteArray = bytes
-    internal fun text(): String = bytes.decodeUtf8Strict()
+    internal fun text(): String = bytes.decodeUtf8Strict(utf8Start, bytes.size)
 
     internal fun jsonReader(): JsonReader {
-        var offset = 0
+        var offset = utf8Start
         var chunk = ""
         var position = 0
         return JsonReader {
@@ -339,7 +342,7 @@ internal fun detectImportFormatFromPath(path: String): DataExportFormat? {
 }
 
 internal fun detectImportFormat(path: String, snapshot: ImportSnapshot): DataExportFormat? {
-    val extension = path.substringAfterLast('.', "").lowercase()
+    val extension = path.substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
     if (extension.isNotEmpty()) {
         return when (extension) {
             "json" -> DataExportFormat.JSON
@@ -350,7 +353,7 @@ internal fun detectImportFormat(path: String, snapshot: ImportSnapshot): DataExp
     }
     val bytes = snapshot.bytes()
     if (bytes.any { it == 0.toByte() }) return DataExportFormat.PROTO
-    val text = bytes.decodeToString()
+    val text = snapshot.text()
     val first = text.firstNonWhitespaceChar() ?: return null
     return if (first == '{' || first == '[') DataExportFormat.JSON else DataExportFormat.YAML
 }

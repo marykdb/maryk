@@ -145,6 +145,20 @@ class StoreConfigTest {
     }
 
     @Test
+    fun bearerTokenFileRejectsMultilineContents() {
+        val path = "build/test-store-bearer-token-multiple.txt"
+        try {
+            File.writeText(path, "example-token\nseparate-line\r\n")
+
+            val error = assertFailsWith<IllegalArgumentException> { readBearerToken(path) }
+            assertTrue(error.message.orEmpty().contains("one token"))
+            assertTrue(!error.message.orEmpty().contains("example-token"))
+        } finally {
+            File.delete(path)
+        }
+    }
+
+    @Test
     fun oversizedBearerTokenFileIsRejected() {
         val path = "build/test-store-bearer-token-oversized.txt"
         try {

@@ -32,14 +32,20 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -152,6 +158,7 @@ internal fun EditorTextRow(
                 enabled = enabled,
                 placeholder = placeholder,
                 isError = error != null,
+                accessibilityLabel = label,
                 focusRequester = focusRequester,
                 trailingContent = trailingContent,
                 isMultiline = isMultiline,
@@ -199,26 +206,34 @@ internal fun EditorRowShell(
 }
 
 @Composable
+@Suppress("DEPRECATION") // Save reads the parsed values and validation errors from these callbacks.
 internal fun EditorTextField(
     value: String,
     onValueChange: (String) -> Unit,
     enabled: Boolean,
     placeholder: String?,
     isError: Boolean,
+    accessibilityLabel: String? = placeholder,
     focusRequester: FocusRequester? = null,
     trailingContent: (@Composable () -> Unit)? = null,
     isMultiline: Boolean = false,
 ) {
-    val borderColor = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+    var focused by remember { mutableStateOf(false) }
+    val borderColor = when {
+        isError -> MaterialTheme.colorScheme.error
+        focused -> MaterialTheme.colorScheme.primary
+        enabled -> MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)
+        else -> MaterialTheme.colorScheme.outlineVariant
+    }
     val background = if (enabled) {
-        Color.White
+        MaterialTheme.colorScheme.surface
     } else {
         MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
     }
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = MaterialTheme.shapes.extraSmall,
         color = background,
-        border = BorderStroke(1.dp, borderColor),
+        border = BorderStroke(if (focused) 2.dp else 1.dp, borderColor),
         modifier = Modifier
             .height(if (isMultiline) 72.dp else 30.dp)
             .widthIn(min = 180.dp),
@@ -242,13 +257,16 @@ internal fun EditorTextField(
                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     modifier = (if (isMultiline) Modifier.fillMaxSize() else Modifier.fillMaxWidth()).let { base ->
                         if (focusRequester != null) base.focusRequester(focusRequester) else base
-                    },
+                    }.onFocusChanged { focused = it.isFocused }
+                        .semantics { accessibilityLabel?.let { contentDescription = it } },
                 )
                 if (value.isBlank() && placeholder != null) {
                     Text(
                         placeholder,
+                        modifier = Modifier.clearAndSetSemantics {},
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                     )
                 }
             }

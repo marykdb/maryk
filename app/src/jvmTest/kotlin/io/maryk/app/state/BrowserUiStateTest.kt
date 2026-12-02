@@ -1,9 +1,14 @@
 package io.maryk.app.state
 
 import io.maryk.app.config.AppPreferences
+import io.maryk.app.config.PinnedColumnsRepository
+import io.maryk.app.config.withStoreConfigLock
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class BrowserUiStateTest {
@@ -68,72 +73,90 @@ class BrowserUiStateTest {
     }
 
     @Test
-    fun pinnedPathsAreScopedPerConnection() {
-        val state = BrowserUiState()
-        val scopeA = "scope-a"
-        val scopeB = "scope-b"
-        val modelId = 7u
-        val path = "alpha"
-        val originalA = state.pinnedPaths(scopeA, modelId)
-        val originalB = state.pinnedPaths(scopeB, modelId)
-        try {
-            if (path in originalA) {
-                state.togglePinned(scopeA, modelId, path)
-            }
-            if (path in originalB) {
-                state.togglePinned(scopeB, modelId, path)
-            }
-            state.togglePinned(scopeA, modelId, path)
-            assertEquals(setOf(path), BrowserUiState().pinnedPaths(scopeA, modelId))
-            assertFalse(BrowserUiState().pinnedPaths(scopeB, modelId).contains(path))
-        } finally {
-            if (BrowserUiState().pinnedPaths(scopeA, modelId).contains(path)) {
-                state.togglePinned(scopeA, modelId, path)
-            }
-            originalA.forEach { path -> state.togglePinned(scopeA, modelId, path) }
-            originalB.forEach { path -> state.togglePinned(scopeB, modelId, path) }
-        }
+    fun pinnedPathsAreScopedAcrossOpenWindowsAndRestarts() = withPins { file ->
+        val repository = PinnedColumnsRepository(file.toString()) { "" }
+        val firstWindow = BrowserUiState(repository)
+        val secondWindow = BrowserUiState(repository)
+        firstWindow.togglePinned("first", 7u, "alpha")
+        assertEquals(setOf("alpha"), secondWindow.pinnedPaths("first", 7u))
+        assertFalse(secondWindow.isPinned("second", 7u, "alpha"))
+        val restarted = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" })
+        assertEquals(setOf("alpha"), restarted.pinnedPaths("first", 7u))
     }
 
     @Test
-    fun legacyPinnedPathsStillLoadForExistingUsers() {
-        val scopeA = "legacy-scope-a"
-        val scopeB = "legacy-scope-b"
-        val modelId = 9u
-        val legacyKey = "ui.model.pins"
-        val original = AppPreferences.getString(legacyKey, "")
-        try {
-            AppPreferences.putString(legacyKey, "$modelId=legacy-pin")
+    fun existingScopedAndLegacyPinsMigrateAndLookupDoesNotWrite() = withPins { file ->
+        val legacy = "9=legacy-pin;new:9=scoped-pin;empty:9="
+        val state = BrowserUiState(PinnedColumnsRepository(file.toString()) { legacy })
+        assertEquals(setOf("legacy-pin"), state.pinnedPaths("first", 9u))
+        assertTrue(Files.notExists(file))
 
-            val uiState = BrowserUiState()
-            uiState.ensureAutoPins(scopeA, modelId, setOf("legacy-pin"))
-
-            assertEquals(setOf("legacy-pin"), uiState.pinnedPaths(scopeA, modelId))
-            assertEquals(true, BrowserUiState().isPinned(scopeA, modelId, "legacy-pin"))
-            assertEquals(emptySet(), BrowserUiState().pinnedPaths(scopeB, modelId))
-        } finally {
-            AppPreferences.putString(legacyKey, original)
-        }
+        state.ensureAutoPins("new", 9u, setOf("auto-pin"))
+        state.togglePinned("new", 9u, "manual-pin")
+        assertEquals(setOf("legacy-pin"), state.pinnedPaths("first", 9u))
+        state.ensureAutoPins("first", 9u, setOf("auto-pin"))
+        val reopened = BrowserUiState(PinnedColumnsRepository(file.toString()) { legacy })
+        assertEquals(setOf("legacy-pin"), reopened.pinnedPaths("first", 9u))
+        assertEquals(setOf("scoped-pin", "manual-pin"), reopened.pinnedPaths("new", 9u))
+        assertEquals(emptySet(), reopened.pinnedPaths("second", 9u))
+        reopened.ensureAutoPins("empty", 9u, setOf("auto-pin"))
+        assertEquals(emptySet(), reopened.pinnedPaths("empty", 9u))
     }
 
     @Test
-    fun pinnedPathsLookupDoesNotMutateLegacyStorage() {
-        val scope = "legacy-scope"
-        val modelId = 12u
-        val legacyKey = "ui.model.pins"
-        val scopedKey = "ui.model.pins.$scope:$modelId"
-        val originalLegacy = AppPreferences.getString(legacyKey, "")
-        val originalScoped = AppPreferences.getString(scopedKey, "")
-        try {
-            AppPreferences.putString(legacyKey, "$modelId=legacy-pin")
-            AppPreferences.putString(scopedKey, "")
-
-            assertEquals(setOf("legacy-pin"), BrowserUiState().pinnedPaths(scope, modelId))
-            assertEquals("$modelId=legacy-pin", AppPreferences.getString(legacyKey, ""))
-            assertEquals("", AppPreferences.getString(scopedKey, ""))
-        } finally {
-            AppPreferences.putString(legacyKey, originalLegacy)
-            AppPreferences.putString(scopedKey, originalScoped)
+    fun automaticAndManualPinsSurviveAboveThePreferencesLimit() = withPins { file ->
+        val errors = mutableListOf<String>()
+        val state = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" }, errors::add)
+        val automatic = setOf("shipment.delivery.trackingNumber", "warehouse.allocationZone", "billing.reconciliation.reference")
+        val manual = "nested.map/key,with;punctuation=value"
+        for (index in 1..96) {
+            state.ensureAutoPins("store-$index", 1u, automatic)
+            state.togglePinned("store-$index", 1u, manual)
         }
+        assertTrue(Files.size(file) > 8192)
+        assertTrue(errors.isEmpty(), errors.joinToString())
+        val reopened = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" })
+        for (index in 1..96) assertEquals(automatic + manual, reopened.pinnedPaths("store-$index", 1u))
+        assertEquals(emptySet(), reopened.pinnedPaths("other", 1u))
+    }
+
+    @Test
+    fun failedWritesKeepAcceptedPinsAndIndependentWritersMerge() = withPins { file ->
+        val errors = mutableListOf<String>()
+        val first = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" }, errors::add)
+        val second = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" })
+        first.togglePinned("first", 1u, "saved")
+        val saved = Files.readString(file)
+        withStoreConfigLock(file.toString()) {
+            first.togglePinned("first", 1u, "blocked")
+        }
+        assertEquals(saved, Files.readString(file))
+        assertEquals(setOf("saved"), first.pinnedPaths("first", 1u))
+        assertTrue(errors.single().contains("Another instance"))
+
+        Files.writeString(file, "{\"interrupted\":")
+        first.togglePinned("first", 1u, "blocked")
+        assertEquals("{\"interrupted\":", Files.readString(file))
+        assertEquals(setOf("saved"), first.pinnedPaths("first", 1u))
+        assertEquals(2, errors.size)
+
+        Files.writeString(file, saved)
+        second.togglePinned("second", 1u, "other")
+        first.togglePinned("first", 1u, "after retry")
+        val reopened = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" })
+        assertEquals(setOf("saved", "after retry"), reopened.pinnedPaths("first", 1u))
+        assertEquals(setOf("other"), reopened.pinnedPaths("second", 1u))
+
+        Files.delete(file)
+        first.togglePinned("first", 1u, "discarded")
+        assertTrue(Files.notExists(file))
+        assertEquals(setOf("saved", "after retry"), first.pinnedPaths("first", 1u))
+        assertTrue(errors.last().contains("file is missing"))
+    }
+
+    private fun withPins(test: (Path) -> Unit) {
+        val directory = Files.createTempDirectory("maryk-column-pins-")
+        try { test(directory.resolve("pins.json")) }
+        finally { directory.toFile().deleteRecursively() }
     }
 }

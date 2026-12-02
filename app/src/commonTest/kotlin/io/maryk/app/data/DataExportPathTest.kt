@@ -6,26 +6,6 @@ import kotlin.test.assertNotEquals
 
 class DataExportPathTest {
     @Test
-    fun joinsEmptyFolderWithoutRootingPath() {
-        assertEquals("record.json", joinExportPath("", "record.json"))
-    }
-
-    @Test
-    fun joinsFolderWithoutDuplicatingSeparator() {
-        assertEquals("exports/record.json", joinExportPath("exports/", "record.json"))
-        assertEquals("exports/record.json", joinExportPath("exports", "record.json"))
-        assertEquals("exports/record.json", joinExportPath("exports\\", "record.json"))
-    }
-
-    @Test
-    fun preservesRootExportFolder() {
-        assertEquals("/record.json", joinExportPath("/", "record.json"))
-        assertEquals("\\record.json", joinExportPath("\\", "record.json"))
-        assertEquals("C:/record.json", joinExportPath("C:\\", "record.json"))
-        assertEquals("C:/record.json", joinExportPath("C:/", "record.json"))
-    }
-
-    @Test
     fun sanitizesFilePartsForPortableExportNames() {
         assertEquals("data", sanitizeFilePart(""))
         assertEquals("data-f7d93e17ec4b1219", sanitizeFilePart("..."))

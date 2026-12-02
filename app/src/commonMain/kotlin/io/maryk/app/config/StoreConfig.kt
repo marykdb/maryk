@@ -1,6 +1,7 @@
 package io.maryk.app.config
 
-import kotlin.random.Random
+import io.maryk.app.data.fileNameHash
+import maryk.datastore.shared.runCatchingNonFatal
 import maryk.file.File
 import maryk.file.writeTextViaTemporaryFile
 
@@ -42,62 +43,140 @@ data class StoreDefinition(
     }
 }
 
+internal data class StoreConfigLoad(
+    val stores: List<StoreDefinition>,
+    val problemLines: List<Int>,
+)
+
+internal class StoreConfigConflict(val current: StoreConfigLoad, message: String) : IllegalStateException(message)
+
 open class StoreRepository(
     private val path: String = storesFilePath(),
 ) {
-    fun load(): List<StoreDefinition> {
-        val content = File.readText(path, MAX_STORE_CONFIG_BYTES) ?: run {
-            if (File.size(path) != null) {
+    fun load(): List<StoreDefinition> = readConfig().rows.mapNotNull { it.definition }
+
+    internal fun loadForBrowser(): StoreConfigLoad = readConfig().forBrowser()
+
+    private fun StoreConfigDocument.forBrowser(): StoreConfigLoad {
+        val stores = mutableListOf<StoreDefinition>()
+        val problemLines = mutableListOf<Int>()
+        val ids = mutableSetOf<String>()
+        for ((line, definition, hasExtraFields) in rows) {
+            if (definition == null || !ids.add(definition.id)) {
+                problemLines += line
+            } else {
+                stores += definition
+                if (hasExtraFields) problemLines += line
+            }
+        }
+        return StoreConfigLoad(stores, problemLines)
+    }
+
+    private fun readConfig(configPath: String = path): StoreConfigDocument {
+        val bytes = File.readBytes(configPath, MAX_STORE_CONFIG_BYTES) ?: run {
+            if (File.size(configPath) != null) {
                 throw IllegalArgumentException("Store configuration exceeds max size: $MAX_STORE_CONFIG_BYTES bytes")
             }
-            return emptyList()
+            check(!storeConfigPathExists(configPath)) { "Store configuration is unavailable or is not a regular file." }
+            return StoreConfigDocument("", emptyList())
         }
-        return content.lineSequence()
-            .mapNotNull { line ->
-                val trimmed = line.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) return@mapNotNull null
-                parseLine(trimmed)
+        val content = runCatchingNonFatal { bytes.decodeToString(throwOnInvalidSequence = true) }.getOrElse {
+            throw IllegalArgumentException("Store configuration is not valid UTF-8.", it)
+        }
+        var start = 0
+        val rows = content.lineSequence()
+            .mapIndexedNotNull { index, line ->
+                val lineStart = start
+                val lineEnd = lineStart + line.length
+                start = when {
+                    content.startsWith("\r\n", lineEnd) -> lineEnd + 2
+                    lineEnd < content.length -> lineEnd + 1
+                    else -> lineEnd
+                }
+                val text = if (index == 0) line.removePrefix("\uFEFF") else line
+                if (text.isBlank() || text.trimStart().startsWith("#")) return@mapIndexedNotNull null
+                val parts = splitFields(text)
+                val rowStart = lineStart + line.length - text.length
+                StoreConfigRow(index + 1, parseLine(parts), parts.drop(11).any { it.isNotBlank() }, rowStart, lineEnd, start)
             }
             .toList()
+        return StoreConfigDocument(content, rows)
     }
 
     open fun save(stores: List<StoreDefinition>) {
         ensureParentDirectory(path)
-        val body = buildString {
-            append("# Maryk app store connections\n")
-            append("# id\tname\ttype\tpath_or_url\tcluster\tssh_host\tssh_user\tssh_port\tssh_local_port\tssh_identity_file\tbearer_token_file\n")
-            stores.forEach { store ->
-                append(encode(store.id))
-                append('\t')
-                append(encode(store.name))
-                append('\t')
-                append(encode(store.type.name))
-                append('\t')
-                append(encode(store.directory))
-                append('\t')
-                append(encode(store.clusterFile.orEmpty()))
-                append('\t')
-                append(encode(store.sshHost.orEmpty()))
-                append('\t')
-                append(encode(store.sshUser.orEmpty()))
-                append('\t')
-                append(encode(store.sshPort?.toString().orEmpty()))
-                append('\t')
-                append(encode(store.sshLocalPort?.toString().orEmpty()))
-                append('\t')
-                append(encode(store.sshIdentityFile.orEmpty()))
-                append('\t')
-                append(encode(store.bearerTokenFile.orEmpty()))
-                append('\n')
-            }
-        }
-        File.writeTextViaTemporaryFile(path, body)
+        withStoreConfigLock(path) { configPath -> writeConfig(configPath, formatStoreFile(stores)) }
     }
 
-    private fun parseLine(line: String): StoreDefinition? {
-        val parts = splitFields(line)
+    internal fun updateStore(expected: StoreDefinition?, replacement: StoreDefinition?): List<StoreDefinition> {
+        val id = (replacement ?: checkNotNull(expected)).id
+        require(expected == null || expected.id == id)
+        ensureParentDirectory(path)
+        return withStoreConfigLock(path) { configPath ->
+            val document = readConfig(configPath)
+            val fresh = document.forBrowser()
+            if (fresh.problemLines.isNotEmpty()) {
+                throw StoreConfigConflict(fresh, "The saved configuration needs attention before editing.")
+            }
+            val row = document.rows.firstOrNull { it.definition?.id == id }
+            val current = row?.definition
+            if (current != expected && current != replacement) {
+                throw StoreConfigConflict(fresh, "This store changed. Close this dialog and reopen it to review the saved settings.")
+            }
+            val updated = if (current == replacement) fresh.stores else buildList {
+                addAll(fresh.stores.filterNot { it.id == id })
+                replacement?.let(::add)
+            }
+            updated.sortedBy { it.name.lowercase() }.also {
+                if (current != replacement) {
+                    writeConfig(configPath, document.replaceRow(row, replacement))
+                }
+            }
+        }
+    }
+
+    private fun StoreConfigDocument.replaceRow(row: StoreConfigRow?, replacement: StoreDefinition?): String {
+        if (row != null) {
+            return if (replacement == null) content.removeRange(row.start, row.nextStart)
+            else content.replaceRange(row.start, row.end, encodeStore(replacement))
+        }
+        val store = checkNotNull(replacement)
+        if (content.isEmpty()) return formatStoreFile(listOf(store))
+        val lineEnding = if ("\r\n" in content) "\r\n" else "\n"
+        val separator = if (content.endsWith('\n') || content.endsWith('\r')) "" else lineEnding
+        return content + separator + encodeStore(store) + lineEnding
+    }
+
+    private fun formatStoreFile(stores: List<StoreDefinition>): String = buildString {
+        appendLine("# Maryk app store connections")
+        appendLine("# id\tname\ttype\tpath_or_url\tcluster\tssh_host\tssh_user\tssh_port\tssh_local_port\tssh_identity_file\tbearer_token_file")
+        stores.forEach { appendLine(encodeStore(it)) }
+    }
+
+    private fun encodeStore(store: StoreDefinition): String = listOf(
+        store.id,
+        store.name,
+        store.type.name,
+        store.directory,
+        store.clusterFile.orEmpty(),
+        store.sshHost.orEmpty(),
+        store.sshUser.orEmpty(),
+        store.sshPort?.toString().orEmpty(),
+        store.sshLocalPort?.toString().orEmpty(),
+        store.sshIdentityFile.orEmpty(),
+        store.bearerTokenFile.orEmpty(),
+    ).joinToString("\t", transform = ::encode)
+
+    private fun writeConfig(configPath: String, content: String) {
+        require(content.encodeToByteArray().size <= MAX_STORE_CONFIG_BYTES) {
+            "Store configuration would exceed max size: $MAX_STORE_CONFIG_BYTES bytes"
+        }
+        File.writeTextViaTemporaryFile(configPath, content)
+    }
+
+    private fun parseLine(parts: List<String>): StoreDefinition? {
         if (parts.size < 4) return null
-        val id = decode(parts[0]).ifBlank { generateId() }
+        val id = decode(parts[0]).ifBlank { "legacy-${parts.joinToString("\t").fileNameHash()}" }
         val name = decode(parts[1])
         val type = decode(parts[2]).let { value ->
             StoreKind.entries.firstOrNull { it.name.equals(value, ignoreCase = true) }
@@ -186,17 +265,18 @@ open class StoreRepository(
         return if (port in 1..65535) ParsedPort(port) else null
     }
 
-    private fun generateId(): String {
-        val bytes = ByteArray(8)
-        repeat(bytes.size) { idx ->
-            bytes[idx] = Random.nextInt(0, 256).toByte()
-        }
-        return bytes.joinToString(separator = "") { byte ->
-            val hex = (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
-            hex
-        }
-    }
 }
+
+private data class StoreConfigDocument(val content: String, val rows: List<StoreConfigRow>)
+
+private data class StoreConfigRow(
+    val line: Int,
+    val definition: StoreDefinition?,
+    val hasExtraFields: Boolean,
+    val start: Int,
+    val end: Int,
+    val nextStart: Int,
+)
 
 private data class ParsedPort(val value: Int?)
 

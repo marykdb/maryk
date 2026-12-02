@@ -1,36 +1,20 @@
 package io.maryk.app.ui.browser.editor
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TimePicker
-import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,18 +23,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.maryk.app.state.BrowserState
-import io.maryk.app.ui.ModalPrimaryButton
-import io.maryk.app.ui.ModalSecondaryButton
+import io.maryk.app.ui.CalendarPickerDialog
+import io.maryk.app.ui.DesktopCalendar
+import io.maryk.app.ui.DesktopClockFields
+import io.maryk.app.ui.DesktopClockState
+import io.maryk.app.ui.DesktopPickerDialog
+import io.maryk.app.ui.DesktopSelectButton
 import io.maryk.app.ui.handPointer
+import io.maryk.app.ui.rememberCalendarPickerState
+import io.maryk.app.ui.selectedCalendarDate
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atStartOfDayIn
-import kotlinx.datetime.toLocalDateTime
+import kotlinx.datetime.LocalTime
 import maryk.core.properties.definitions.BooleanDefinition
 import maryk.core.properties.definitions.DateDefinition
 import maryk.core.properties.definitions.DateTimeDefinition
@@ -62,7 +48,6 @@ import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.definitions.ValueObjectDefinition
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
-import kotlin.time.Instant
 
 @Composable
 internal fun EditorValueField(
@@ -77,7 +62,7 @@ internal fun EditorValueField(
     error: String?,
     autoFocus: Boolean = false,
     errorProvider: (String) -> String?,
-    onPathError: (String, String?) -> Unit,
+    onPathError: FieldErrorController,
     onValueChange: (Any?) -> Unit,
     onError: (String?) -> Unit,
 ) {
@@ -240,7 +225,19 @@ private fun SimpleTextEditor(
 ) {
     val isLongText = shouldUseMultilineTextEditor(label, definition)
     val displayValue = value?.let { formatValue(definition, it) }.orEmpty()
-    var text by remember(path, displayValue) { mutableStateOf(displayValue) }
+    var text by remember(path, definition) { mutableStateOf(displayValue) }
+    var submittedValue by remember(path, definition) { mutableStateOf(value) }
+    LaunchedEffect(path, definition, value) {
+        if (value != submittedValue) {
+            submittedValue = value
+            text = displayValue
+        }
+    }
+
+    fun submit(value: Any?) {
+        submittedValue = value
+        onValueChange(value)
+    }
 
     EditorTextRow(
         label = label,
@@ -248,8 +245,8 @@ private fun SimpleTextEditor(
         value = text,
         onValueChange = { next ->
             text = next
-            if (next.isBlank()) {
-                onValueChange(null)
+            if (definition !is StringDefinition && next.isBlank()) {
+                submit(null)
                 onError(if (required) "Required." else null)
                 return@EditorTextRow
             }
@@ -257,7 +254,7 @@ private fun SimpleTextEditor(
             if (parsed is ParseResult.Error) {
                 onError(parsed.message)
             } else if (parsed is ParseResult.Value) {
-                onValueChange(parsed.value)
+                submit(parsed.value)
                 onError(validateValue(definition, parsed.value, required))
             }
         },
@@ -270,13 +267,12 @@ private fun SimpleTextEditor(
         allowUnset = !required && enabled,
         onUnset = {
             text = ""
-            onValueChange(null)
+            submit(null)
             onError(null)
         },
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DateEditor(
     label: String,
@@ -293,10 +289,6 @@ private fun DateEditor(
 ) {
     val displayValue = value?.let { formatValue(definition, it) }.orEmpty()
     var text by remember(path, displayValue) { mutableStateOf(displayValue) }
-    val initialMillis = (value as? LocalDate)
-        ?.atStartOfDayIn(TimeZone.UTC)
-        ?.toEpochMilliseconds()
-    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
     var showPicker by remember(path) { mutableStateOf(false) }
 
     EditorTextRow(
@@ -315,11 +307,6 @@ private fun DateEditor(
                 onError(parsed.message)
             } else if (parsed is ParseResult.Value) {
                 onValueChange(parsed.value)
-                val parsedDate = parsed.value as? LocalDate
-                if (parsedDate != null) {
-                    datePickerState.selectedDateMillis =
-                        parsedDate.atStartOfDayIn(TimeZone.UTC).toEpochMilliseconds()
-                }
                 onError(validateValue(definition, parsed.value, required))
             }
         },
@@ -344,32 +331,16 @@ private fun DateEditor(
             }
         },
     )
-    val selectedMillis = datePickerState.selectedDateMillis
-    if (selectedMillis != null) {
-        LaunchedEffect(selectedMillis) {
-            val date = Instant.fromEpochMilliseconds(selectedMillis)
-                .toLocalDateTime(TimeZone.UTC)
-                .date
-            val formatted = formatValue(definition, date)
-            if (formatted != text) {
-                text = formatted
-            }
-            onValueChange(date)
-            onError(validateValue(definition, date, required))
-        }
-    }
     if (showPicker) {
-        DatePickerDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = {
-                ModalPrimaryButton(label = "Done", onClick = { showPicker = false })
+        CalendarPickerDialog(
+            initialDate = value as? LocalDate,
+            onDismiss = { showPicker = false },
+            onConfirm = { date ->
+                text = formatValue(definition, date)
+                onValueChange(date)
+                onError(validateValue(definition, date, required))
             },
-            dismissButton = {
-                ModalSecondaryButton(label = "Cancel", onClick = { showPicker = false })
-            },
-        ) {
-            DatePicker(state = datePickerState, showModeToggle = false)
-        }
+        )
     }
 }
 
@@ -390,17 +361,6 @@ private fun DateTimeEditor(
 ) {
     val displayValue = value?.let { formatValue(definition, it) }.orEmpty()
     var text by remember(path, displayValue) { mutableStateOf(displayValue) }
-    val initialDateTime = value as? LocalDateTime
-    val initialMillis = initialDateTime
-        ?.date
-        ?.atStartOfDayIn(TimeZone.UTC)
-        ?.toEpochMilliseconds()
-    val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
-    val timePickerState = rememberTimePickerState(
-        initialHour = initialDateTime?.hour ?: 0,
-        initialMinute = initialDateTime?.minute ?: 0,
-        is24Hour = true,
-    )
     var showPicker by remember(path) { mutableStateOf(false) }
 
     EditorTextRow(
@@ -419,13 +379,6 @@ private fun DateTimeEditor(
                 onError(parsed.message)
             } else if (parsed is ParseResult.Value) {
                 onValueChange(parsed.value)
-                val parsedDateTime = parsed.value as? LocalDateTime
-                if (parsedDateTime != null) {
-                    datePickerState.selectedDateMillis =
-                        parsedDateTime.date.atStartOfDayIn(TimeZone.UTC).toEpochMilliseconds()
-                    timePickerState.hour = parsedDateTime.hour
-                    timePickerState.minute = parsedDateTime.minute
-                }
                 onError(validateValue(definition, parsed.value, required))
             }
         },
@@ -452,44 +405,29 @@ private fun DateTimeEditor(
     )
 
     if (showPicker) {
-        DatePickerDialog(
-            onDismissRequest = { showPicker = false },
-            confirmButton = {
-                ModalPrimaryButton(label = "Done", onClick = { showPicker = false })
-            },
-            dismissButton = {
-                ModalSecondaryButton(label = "Cancel", onClick = { showPicker = false })
+        val existing = value as? LocalDateTime
+        val datePicker = rememberCalendarPickerState(existing?.date)
+        val clock = remember { DesktopClockState(existing?.time ?: LocalTime(0, 0)) }
+        DesktopPickerDialog(
+            title = "Select date and time",
+            onDismiss = { showPicker = false },
+            canConfirm = datePicker.selectedDateMillis != null && clock.time != null,
+            onConfirm = {
+                val date = datePicker.selectedCalendarDate ?: return@DesktopPickerDialog
+                val time = clock.time ?: return@DesktopPickerDialog
+                val dateTime = mergeDateTimeSelection(
+                    existing = existing,
+                    selectedDate = date,
+                    selectedHour = time.hour,
+                    selectedMinute = time.minute,
+                )
+                text = formatValue(definition, dateTime)
+                onValueChange(dateTime)
+                onError(validateValue(definition, dateTime, required))
             },
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                DatePicker(state = datePickerState, showModeToggle = false)
-                TimePicker(state = timePickerState)
-                Spacer(modifier = Modifier.height(4.dp))
-            }
-        }
-    }
-
-    val selectedMillis = datePickerState.selectedDateMillis
-    if (selectedMillis != null) {
-        LaunchedEffect(selectedMillis, timePickerState.hour, timePickerState.minute) {
-            val date = Instant.fromEpochMilliseconds(selectedMillis)
-                .toLocalDateTime(TimeZone.UTC)
-                .date
-            val dateTime = mergeDateTimeSelection(
-                existing = value as? LocalDateTime,
-                selectedDate = date,
-                selectedHour = timePickerState.hour,
-                selectedMinute = timePickerState.minute,
-            )
-            val formatted = formatValue(definition, dateTime)
-            if (formatted != text) {
-                text = formatted
-            }
-            onValueChange(dateTime)
-            onError(validateValue(definition, dateTime, required))
+            DesktopCalendar(datePicker)
+            DesktopClockFields(clock)
         }
     }
 }
@@ -514,24 +452,14 @@ private fun EnumEditor(
     EditorRowShell(label = label, required = required, indent = indent, error = error) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Box {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (enabled) Color.White else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                    modifier = Modifier.height(30.dp).widthIn(min = 120.dp).handPointer().clickable(enabled = enabled) { expanded = true },
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            if (currentLabel.isBlank()) "Select…" else currentLabel,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                DesktopSelectButton(
+                    text = currentLabel.ifBlank { "Select…" },
+                    description = label,
+                    expanded = expanded,
+                    onClick = { expanded = true },
+                    modifier = Modifier.width(188.dp),
+                    enabled = enabled,
+                )
                 DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                     cases.forEach { case ->
                         DropdownMenuItem(
@@ -573,19 +501,14 @@ private fun BooleanEditor(
     }
     EditorRowShell(label = label, required = required, indent = indent, error = error) {
         Box {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = if (enabled) Color.White else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                modifier = Modifier.height(30.dp).widthIn(min = 120.dp).handPointer().clickable(enabled = enabled) { expanded = true },
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(labelText, style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            DesktopSelectButton(
+                text = labelText,
+                description = label,
+                expanded = expanded,
+                onClick = { expanded = true },
+                modifier = Modifier.width(120.dp),
+                enabled = enabled,
+            )
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 DropdownMenuItem(text = { Text("True") }, onClick = { expanded = false; onValueChange(true) }, enabled = enabled)
                 DropdownMenuItem(text = { Text("False") }, onClick = { expanded = false; onValueChange(false) }, enabled = enabled)

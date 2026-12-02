@@ -4,15 +4,21 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ContextMenuArea
 import androidx.compose.foundation.ContextMenuItem
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.HorizontalScrollbar
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.onClick
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,12 +33,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -43,7 +49,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,25 +56,33 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SecondaryTabRow
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
@@ -78,15 +91,28 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isMetaPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-import io.maryk.app.data.KEY_ORDER_TOKEN
+import androidx.compose.ui.window.PopupProperties
+import io.maryk.app.data.DisplayField
+import io.maryk.app.data.ScanQueryParser
+import io.maryk.app.data.browserIndexColumns
+import io.maryk.app.data.browserSortOptions
 import io.maryk.app.data.buildRequestContext
 import io.maryk.app.data.formatValue
 import io.maryk.app.data.serializeValuesToJson
@@ -94,44 +120,40 @@ import io.maryk.app.data.serializeValuesToYaml
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
 import io.maryk.app.state.GridDensity
+import io.maryk.app.state.RecordEditTarget
 import io.maryk.app.state.ResultsTab
 import io.maryk.app.state.ScanRow
-import io.maryk.app.ui.ModalPrimaryButton
-import io.maryk.app.ui.ModalSecondaryButton
-import io.maryk.app.ui.ModalSurface
+import io.maryk.app.ui.DesktopCheckboxMark
+import io.maryk.app.ui.DesktopCheckboxOption
 import io.maryk.app.ui.aggregate.AggregateTabPanel
 import io.maryk.app.ui.browser.editor.RecordEditorDialog
 import io.maryk.app.ui.browser.editor.RecordEditorMode
 import io.maryk.app.ui.catalog.ModelTabPanel
+import io.maryk.app.ui.catalog.collectPinnableColumnPaths
 import io.maryk.app.ui.copyToClipboard
 import io.maryk.app.ui.handPointer
-import io.maryk.app.ui.horizontalResizeCursor
+import io.maryk.app.ui.TableColumnResizeHandle
+import io.maryk.app.ui.tableColumnResizeWidth
+import io.maryk.app.ui.tableHeaderBand
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.TypedValuesDataModel
 import maryk.core.properties.definitions.IsPropertyDefinition
-import maryk.core.properties.definitions.index.IsIndexable
-import maryk.core.properties.definitions.index.Multiple
-import maryk.core.properties.definitions.index.ReferenceToMax
-import maryk.core.properties.definitions.index.Reversed
-import maryk.core.properties.definitions.index.UUIDv4Key
-import maryk.core.properties.definitions.index.UUIDv7Key
-import maryk.core.properties.references.AnyPropertyReference
-import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.values.Values
 import maryk.datastore.shared.runCatchingNonFatal
-import kotlin.math.roundToInt
 import maryk.core.properties.types.Key as MarykKey
 
-private val headerHeight = 32.dp
-private val indexColumnWidth = 160.dp
-private val valuesColumnWidth = 260.dp
-private val pinnedColumnWidth = 200.dp
-private val columnSpacing = 6.dp
+private val headerHeight = 34.dp
+private val indexColumnWidth = 120.dp
+private val minimumValuesColumnWidth = 260.dp
+private val pinnedColumnWidth = 160.dp
+private const val gridHeaderKey = "record-grid-header"
 
-@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+private data class GridNavigation(val rowIndex: Int, val toggle: Boolean, val extend: Boolean)
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ResultsDataGrid(
     state: BrowserState,
@@ -142,17 +164,26 @@ fun ResultsDataGrid(
     val listState = rememberLazyListState()
     val listScope = rememberCoroutineScope()
     val density = LocalDensity.current
-    var anchorIndex by remember { mutableStateOf<Int?>(null) }
-    var deleteRow by remember { mutableStateOf<ScanRow?>(null) }
+    var anchorKey by remember { mutableStateOf<MarykKey<IsRootDataModel>?>(null) }
+    var leadKey by remember { mutableStateOf<MarykKey<IsRootDataModel>?>(null) }
+    var pendingNavigation by remember(state.scanGeneration, uiState.resultsTab) { mutableStateOf<GridNavigation?>(null) }
+    var headerHasFocus by remember(uiState.resultsTab) { mutableStateOf(false) }
+    var deleteRow by remember(state.activeConnection, state.selectedModelId) { mutableStateOf<ScanRow?>(null) }
     var hardDelete by remember { mutableStateOf(false) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var editRow by remember { mutableStateOf<ScanRow?>(null) }
-    var showFilterDialog by remember { mutableStateOf(false) }
+    var showAddDialog by remember(state.activeConnection, state.selectedModelId) { mutableStateOf(false) }
+    var editTarget by remember(state.activeConnection) { mutableStateOf<RecordEditTarget?>(null) }
+    var showFilterDialog by remember(state.activeConnection, state.selectedModelId) { mutableStateOf(false) }
     var hoveredRowKey by remember { mutableStateOf<MarykKey<IsRootDataModel>?>(null) }
     val dataModel = state.currentDataModel()
     val scopeKey = state.activeConnection?.definition?.id
-    val indexColumns = remember(dataModel) { buildIndexColumns(dataModel) }
-    val pinnedPaths = uiState.pinnedPaths(scopeKey, state.selectedModelId)
+    val modelId = state.selectedModelId
+    val indexColumns = remember(dataModel) { dataModel?.let(::browserIndexColumns).orEmpty() }
+    val indexPaths = remember(indexColumns) { indexColumns.mapTo(hashSetOf()) { it.path } }
+    val availableColumns = remember(dataModel, indexPaths) {
+        dataModel?.let(::collectPinnableColumnPaths).orEmpty().filterNot(indexPaths::contains)
+    }
+    val savedPins = uiState.pinnedPaths(scopeKey, modelId)
+    val pinnedPaths = remember(savedPins, indexPaths) { savedPins - indexPaths }
     val pinnedColumns = remember(dataModel, pinnedPaths) {
         if (dataModel == null || pinnedPaths.isEmpty()) {
             emptyList()
@@ -161,30 +192,68 @@ fun ResultsDataGrid(
             pinnedPaths.mapNotNull { path ->
                 runCatchingNonFatal {
                     val reference = dataModel.getPropertyReferenceByName(path, context)
-                    PinnedColumn(path = path, label = path, reference = reference)
+                    DisplayField(path, reference)
                 }.getOrNull()
             }
         }
     }
-    val sortOptions = remember(dataModel) { buildSortOptions(dataModel) }
+    val sortOptions = remember(dataModel) { dataModel?.let(::browserSortOptions).orEmpty() }
     var sortExpanded by remember { mutableStateOf(false) }
-    var selectedSort by remember(state.selectedModelId) { mutableStateOf(sortOptions.firstOrNull()) }
-    var sortDescending by remember(state.selectedModelId) { mutableStateOf(false) }
-    val horizontalScroll = rememberScrollState()
-    val indexColumnWidths = remember { mutableStateListOf<Dp>() }
+    val order = remember(state.scanConfig.orderFields) { normalizedSortTokens(state.scanConfig.orderFields) }
+    val selectedSort = sortOptions.firstOrNull { it.orderTokens(false) == order || it.orderTokens(true) == order }
+        ?: sortOptions.firstOrNull()
+    val sortDescending = selectedSort?.orderTokens(true) == order
+    val horizontalScroll = key(dataModel) { rememberScrollState() }
+    val columnWidths = remember(dataModel) { mutableStateMapOf<String, Dp>() }
     val densityHeight = when (uiState.gridDensity) {
-        GridDensity.COMPACT -> 40.dp
+        GridDensity.COMPACT -> 37.dp
         GridDensity.STANDARD -> 58.dp
         GridDensity.COMFY -> 70.dp
     }
-
-    LaunchedEffect(indexColumns) {
-        indexColumnWidths.clear()
-        repeat(indexColumns.size) { indexColumnWidths.add(indexColumnWidth) }
-    }
+    val estimatedItemSizePx = with(density) { densityHeight.roundToPx() }
 
     LaunchedEffect(state.scanGeneration) {
         uiState.selectedRowKeys.clear()
+        anchorKey = null
+        leadKey = null
+    }
+
+    fun selectRow(index: Int, toggle: Boolean, extend: Boolean) {
+        val row = rows.getOrNull(index) ?: return
+        pendingNavigation = null
+        val anchor = if (extend) rows.indexOfFirst { it.key == anchorKey } else -1
+        if (anchor >= 0) {
+            uiState.selectedRowKeys.clear()
+            val start = minOf(anchor, index)
+            val end = maxOf(anchor, index)
+            for (position in start..end) uiState.selectedRowKeys[rows[position].key] = true
+        } else {
+            if (!toggle) uiState.selectedRowKeys.clear()
+            if (uiState.selectedRowKeys.remove(row.key) == null) uiState.selectedRowKeys[row.key] = true
+            anchorKey = row.key
+        }
+        leadKey = row.key
+        state.openRecord(row)
+    }
+
+    fun navigateTo(request: GridNavigation, movingDown: Boolean) {
+        val index = request.rowIndex.coerceIn(0, rows.lastIndex)
+        selectRow(index, request.toggle, request.extend)
+        if (movingDown && index == rows.lastIndex && state.canLoadMoreScanResults()) {
+            state.loadMoreScanResults()
+        }
+        listScope.launch { keepGridRowVisible(listState, index, movingDown, estimatedItemSizePx) }
+    }
+
+    val navigation = pendingNavigation
+    val hasMore = state.hasMoreScanResults()
+    LaunchedEffect(navigation, rows.size, hasMore, state.isScanning, state.scanError) {
+        if (navigation == null || rows.isEmpty()) return@LaunchedEffect
+        if (navigation.rowIndex <= rows.lastIndex || !hasMore || state.scanError != null) {
+            navigateTo(navigation, movingDown = true)
+        } else if (state.canLoadMoreScanResults()) {
+            state.loadMoreScanResults()
+        }
     }
 
     LaunchedEffect(listState, uiState.resultsTab) {
@@ -201,38 +270,45 @@ fun ResultsDataGrid(
             }
     }
 
-    LaunchedEffect(sortOptions, state.scanConfig.orderFields) {
-        val (paths, descending) = parseOrderFields(state.scanConfig.orderFields)
-        val match = sortOptions.firstOrNull { it.orderPaths == paths }
-        selectedSort = match ?: sortOptions.firstOrNull()
-        sortDescending = descending ?: false
-    }
-
     val pendingKey = state.pendingHighlightKey
     val pendingModelId = state.pendingHighlightModelId
     LaunchedEffect(rows, pendingKey, pendingModelId, state.selectedModelId) {
         if (pendingKey != null && pendingModelId != null && pendingModelId == state.selectedModelId) {
             val index = rows.indexOfFirst { it.key == pendingKey }
             if (index >= 0) {
+                pendingNavigation = null
                 uiState.selectedRowKeys.clear()
                 uiState.selectedRowKeys[pendingKey] = true
-                anchorIndex = index
-                state.openRecord(rows[index])
+                anchorKey = pendingKey
+                leadKey = pendingKey
                 state.clearPendingHighlight()
-                listState.scrollToItem(index)
+                keepGridRowVisible(listState, index, movingDown = true, estimatedItemSizePx)
             }
         }
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxHeight()) {
-        val maxKeyWidth = (maxWidth - 160.dp).coerceAtLeast(140.dp)
-        var keyColumnWidth by remember { mutableStateOf(200.dp) }
-        val clampedKeyWidth = keyColumnWidth.coerceIn(140.dp, maxKeyWidth)
+        val maxKeyWidth = (maxWidth - 160.dp).coerceAtLeast(160.dp)
+        var keyColumnWidth by remember { mutableStateOf(136.dp) }
+        val clampedKeyWidth = keyColumnWidth.coerceIn(108.dp, maxKeyWidth)
+        val indexWidth = indexColumns.fold(0.dp) { total, field ->
+            total + (columnWidths[field.path] ?: indexColumnWidth)
+        }
+        val pinnedWidth = pinnedColumns.fold(0.dp) { total, field ->
+            total + (columnWidths[field.path] ?: pinnedColumnWidth)
+        }
+        val separatorCount = 1 + indexColumns.size + pinnedColumns.size
+        val occupiedWidth = clampedKeyWidth + indexWidth + pinnedWidth +
+            tableColumnResizeWidth * separatorCount + 22.dp
+        val valuesColumnWidth = (maxWidth - occupiedWidth).coerceAtLeast(minimumValuesColumnWidth)
+        val rowDivider = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.52f)
+        val selectionAccent = MaterialTheme.colorScheme.primary
 
         Column(modifier = Modifier.fillMaxHeight()) {
             state.referenceBackTarget?.let { target ->
                 Surface(
-                    color = Color(0xFFFFF3BF),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -260,15 +336,16 @@ fun ResultsDataGrid(
             }
             Column(modifier = Modifier.fillMaxWidth()) {
                 val tabs = listOf(ResultsTab.DATA, ResultsTab.MODEL, ResultsTab.AGGREGATE)
-                SecondaryTabRow(
+                SecondaryScrollableTabRow(
                     selectedTabIndex = tabs.indexOf(uiState.resultsTab).coerceAtLeast(0),
-                    modifier = Modifier.height(28.dp)
+                    modifier = Modifier.height(30.dp),
+                    edgePadding = 0.dp,
                 ) {
                     tabs.forEach { tab ->
                         Tab(
                             selected = uiState.resultsTab == tab,
                             onClick = { uiState.updateResultsTab(tab) },
-                            modifier = Modifier.height(27.dp),
+                            modifier = Modifier.width(94.dp).height(29.dp),
                             unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             text = {
                                 Text(
@@ -284,36 +361,28 @@ fun ResultsDataGrid(
             if (uiState.resultsTab == ResultsTab.DATA && sortOptions.isNotEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 1.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.14f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)),
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Start,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val countSuffix = if (state.hasMoreScanResults()) "+" else ""
-                        Text(
-                            "${rows.size}$countSuffix records",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(modifier = Modifier.weight(1f))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .handPointer()
-                                .clickable { state.updateIncludeDeleted(!state.scanConfig.includeDeleted) },
-                        ) {
-                            Checkbox(
-                                checked = state.scanConfig.includeDeleted,
-                                onCheckedChange = null,
-                                modifier = Modifier.size(12.dp).handPointer(),
+                        if (state.timeTravelInputError == null && (rows.isNotEmpty() || !state.isScanning && state.scanError == null)) {
+                            val countSuffix = if (rows.isNotEmpty() && state.hasMoreScanResults()) "+" else ""
+                            Text(
+                                "${rows.size}$countSuffix records",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Show deleted", style = MaterialTheme.typography.labelSmall)
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
+                        DesktopCheckboxOption(
+                            label = "Show deleted",
+                            checked = state.scanConfig.includeDeleted,
+                            onCheckedChange = state::updateIncludeDeleted,
+                            textStyle = MaterialTheme.typography.labelSmall,
+                        )
                         val hasFilter = state.scanConfig.filterText.isNotBlank()
                         OutlinedButton(
                             onClick = { showFilterDialog = true },
@@ -322,7 +391,7 @@ fun ResultsDataGrid(
                             shape = RoundedCornerShape(4.dp),
                             border = BorderStroke(
                                 1.dp,
-                                if (hasFilter) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                                if (hasFilter) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                             ),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 contentColor = if (hasFilter) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -332,62 +401,12 @@ fun ResultsDataGrid(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Icon(Icons.Default.FilterAlt, contentDescription = "Filter records", modifier = Modifier.size(12.dp))
                                 Text(
-                                    if (hasFilter) "Filter" else "Filter",
+                                    "Filter",
                                     style = MaterialTheme.typography.labelSmall,
                                     modifier = Modifier.offset(y = (-1).dp),
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sort by", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Box(modifier = Modifier.wrapContentSize(Alignment.TopStart)) {
-                            OutlinedButton(
-                                onClick = { sortExpanded = true },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-                                shape = RoundedCornerShape(4.dp),
-                                modifier = Modifier.height(24.dp).handPointer(),
-                            ) {
-                                Text(selectedSort?.label ?: "Key", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = "Open sort options", modifier = Modifier.size(14.dp))
-                            }
-                            DropdownMenu(
-                                expanded = sortExpanded,
-                                onDismissRequest = { sortExpanded = false },
-                                offset = DpOffset(0.dp, 4.dp),
-                            ) {
-                                sortOptions.forEach { option ->
-                                    DropdownMenuItem(
-                                        text = { Text(option.label, style = MaterialTheme.typography.labelSmall) },
-                                        onClick = {
-                                            sortExpanded = false
-                                            selectedSort = option
-                                            applySortSelection(state, option, sortDescending)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        IconButton(
-                            onClick = {
-                                val next = !sortDescending
-                                sortDescending = next
-                                selectedSort?.let { applySortSelection(state, it, next) }
-                            },
-                            enabled = selectedSort != null,
-                            modifier = Modifier.size(28.dp).handPointer(),
-                        ) {
-                            Icon(
-                                if (sortDescending) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
-                                contentDescription = if (sortDescending) "Descending" else "Ascending",
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
                         OutlinedButton(
                             onClick = { showAddDialog = true },
                             enabled = dataModel != null && !state.timeTravelEnabled,
@@ -406,6 +425,81 @@ fun ResultsDataGrid(
                                 )
                             }
                         }
+                        if (availableColumns.isNotEmpty()) {
+                            key(scopeKey, modelId) {
+                                ColumnsMenu(availableColumns, pinnedPaths) { path ->
+                                    uiState.togglePinned(scopeKey, modelId, path)
+                                }
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("Sort by", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.wrapContentSize(Alignment.TopStart)) {
+                                OutlinedButton(
+                                    onClick = { sortExpanded = true },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+                                    shape = RoundedCornerShape(4.dp),
+                                    modifier = Modifier.height(24.dp).handPointer(),
+                                ) {
+                                    Text(selectedSort?.label ?: "Key", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(Icons.Default.ArrowDropDown, contentDescription = "Open sort options", modifier = Modifier.size(14.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = sortExpanded,
+                                    onDismissRequest = { sortExpanded = false },
+                                    offset = DpOffset(0.dp, 4.dp),
+                                ) {
+                                    sortOptions.forEach { option ->
+                                        DropdownMenuItem(
+                                            text = { Text(option.label, style = MaterialTheme.typography.labelSmall) },
+                                            onClick = {
+                                                sortExpanded = false
+                                                state.updateOrderFields(option.orderTokens(sortDescending).joinToString(", "))
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    selectedSort?.let { state.updateOrderFields(it.orderTokens(!sortDescending).joinToString(", ")) }
+                                },
+                                enabled = selectedSort != null,
+                                modifier = Modifier.size(28.dp).handPointer(),
+                            ) {
+                                Icon(
+                                    if (sortDescending) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
+                                    contentDescription = if (sortDescending) "Sort ascending" else "Sort descending",
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (uiState.resultsTab == ResultsTab.DATA) {
+                state.scanError?.let { error ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            error,
+                            modifier = Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        OutlinedButton(onClick = {
+                            if (rows.isEmpty()) state.scanFromStart() else state.loadMoreScanResults()
+                        }) { Text("Retry scan") }
                     }
                 }
             }
@@ -418,91 +512,43 @@ fun ResultsDataGrid(
                         modifier = Modifier
                             .fillMaxSize()
                             .onPreviewKeyEvent { event ->
-                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                val selectedIndex = rows.indexOfFirst { uiState.selectedRowKeys[it.key] == true }
-                                when (event.key) {
-                                    Key.DirectionDown -> {
-                                        val nextIndex = (selectedIndex + 1).coerceAtMost(rows.lastIndex)
-                                        updateSelection(rows, nextIndex, uiState, event, anchorIndex) { anchorIndex = it }
-                                        rows.getOrNull(nextIndex)?.let { state.openRecord(it) }
-                                        if (nextIndex >= rows.lastIndex && state.canLoadMoreScanResults()) {
-                                            state.loadMoreScanResults()
-                                        }
-                                        ensureSelectionVisible(
-                                            listState = listState,
-                                            scope = listScope,
-                                            index = nextIndex,
-                                            movingDown = true,
-                                            estimatedItemSizePx = with(density) { densityHeight.toPx().roundToInt() },
-                                        )
-                                        true
-                                    }
-                                    Key.DirectionUp -> {
-                                        val nextIndex = (selectedIndex - 1).coerceAtLeast(0)
-                                        updateSelection(rows, nextIndex, uiState, event, anchorIndex) { anchorIndex = it }
-                                        rows.getOrNull(nextIndex)?.let { state.openRecord(it) }
-                                        ensureSelectionVisible(
-                                            listState = listState,
-                                            scope = listScope,
-                                            index = nextIndex,
-                                            movingDown = false,
-                                            estimatedItemSizePx = with(density) { densityHeight.toPx().roundToInt() },
-                                        )
-                                        true
-                                    }
-                                    Key.PageDown -> {
-                                        val nextIndex = (selectedIndex + 10).coerceAtMost(rows.lastIndex)
-                                        updateSelection(rows, nextIndex, uiState, event, anchorIndex) { anchorIndex = it }
-                                        rows.getOrNull(nextIndex)?.let { state.openRecord(it) }
-                                        if (nextIndex >= rows.lastIndex && state.canLoadMoreScanResults()) {
-                                            state.loadMoreScanResults()
-                                        }
-                                        ensureSelectionVisible(
-                                            listState = listState,
-                                            scope = listScope,
-                                            index = nextIndex,
-                                            movingDown = true,
-                                            estimatedItemSizePx = with(density) { densityHeight.toPx().roundToInt() },
-                                        )
-                                        true
-                                    }
-                                    Key.PageUp -> {
-                                        val nextIndex = (selectedIndex - 10).coerceAtLeast(0)
-                                        updateSelection(rows, nextIndex, uiState, event, anchorIndex) { anchorIndex = it }
-                                        rows.getOrNull(nextIndex)?.let { state.openRecord(it) }
-                                        ensureSelectionVisible(
-                                            listState = listState,
-                                            scope = listScope,
-                                            index = nextIndex,
-                                            movingDown = false,
-                                            estimatedItemSizePx = with(density) { densityHeight.toPx().roundToInt() },
-                                        )
-                                        true
-                                    }
-                                    Key.Enter -> {
-                                        val selected = rows.getOrNull(selectedIndex)
-                                        if (selected != null) {
-                                            state.openRecord(selected)
-                                        }
-                                        true
-                                    }
-                                    Key.Spacebar -> {
-                                        val selected = rows.getOrNull(selectedIndex)
-                                        if (selected != null) {
-                                            state.openRecord(selected)
-                                        }
-                                        true
+                                if (event.type != KeyEventType.KeyDown || headerHasFocus) return@onPreviewKeyEvent false
+                                val leadIndex = rows.indexOfFirst { it.key == leadKey }
+                                val step = when (event.key) {
+                                    Key.DirectionDown -> 1
+                                    Key.DirectionUp -> -1
+                                    Key.PageDown -> 10
+                                    Key.PageUp -> -10
+                                    Key.Enter, Key.Spacebar -> {
+                                        pendingNavigation = null
+                                        rows.getOrNull(leadIndex)?.let(state::openRecord)
+                                        return@onPreviewKeyEvent true
                                     }
                                     Key.Escape -> {
+                                        if (uiState.selectedRowKeys.isEmpty()) return@onPreviewKeyEvent false
+                                        pendingNavigation = null
                                         uiState.selectedRowKeys.clear()
-                                        true
+                                        anchorKey = null
+                                        leadKey = null
+                                        return@onPreviewKeyEvent true
                                     }
-                                    else -> false
+                                    else -> return@onPreviewKeyEvent false
                                 }
+                                if (rows.isEmpty()) return@onPreviewKeyEvent false
+                                val request = GridNavigation(leadIndex + step, event.isCtrlPressed || event.isMetaPressed, event.isShiftPressed)
+                                if (request.rowIndex > rows.lastIndex && hasMore && state.scanError == null) {
+                                    pendingNavigation = request
+                                } else {
+                                    navigateTo(request, movingDown = step > 0)
+                                }
+                                true
                             },
                     ) {
-                        stickyHeader {
-                            Column {
+                        stickyHeader(key = gridHeaderKey) {
+                            Column(Modifier.onFocusChanged {
+                                headerHasFocus = it.hasFocus
+                                if (it.hasFocus) pendingNavigation = null
+                            }.focusGroup()) {
                                 if (state.scanConfig.filterText.isNotBlank()) {
                                     FilterStatusBar(
                                         dataModel = state.currentDataModel(),
@@ -514,19 +560,20 @@ fun ResultsDataGrid(
                                 GridHeaderRow(
                                     keyWidth = clampedKeyWidth,
                                     indexColumns = indexColumns,
-                                    indexWidths = indexColumnWidths,
+                                    columnWidths = columnWidths,
                                     pinnedColumns = pinnedColumns,
                                     valuesWidth = valuesColumnWidth,
                                     horizontalScroll = horizontalScroll,
                                     onResizeKey = { delta ->
-                                        keyColumnWidth = (keyColumnWidth + delta).coerceIn(140.dp, maxKeyWidth)
+                                        keyColumnWidth = (keyColumnWidth.coerceIn(108.dp, maxKeyWidth) + delta)
+                                            .coerceIn(108.dp, maxKeyWidth)
                                     },
-                                    onResizeIndex = { index, delta ->
-                                        val current = indexColumnWidths.getOrNull(index) ?: indexColumnWidth
-                                        val next = (current + delta).coerceIn(120.dp, 260.dp)
-                                        if (index < indexColumnWidths.size) {
-                                            indexColumnWidths[index] = next
-                                        }
+                                    onResizeColumn = { path, delta ->
+                                        val indexed = path in indexPaths
+                                        val defaultWidth = if (indexed) indexColumnWidth else pinnedColumnWidth
+                                        val maxWidth = if (indexed) 260.dp else 480.dp
+                                        val current = columnWidths[path] ?: defaultWidth
+                                        columnWidths[path] = (current + delta).coerceIn(80.dp, maxWidth)
                                     },
                                     onUnpin = { path ->
                                         uiState.togglePinned(scopeKey, state.selectedModelId, path)
@@ -540,12 +587,9 @@ fun ResultsDataGrid(
                             ContextMenuArea(
                                 items = {
                                     resultRowContextItems(
-                                        allowEdits = !state.timeTravelEnabled,
-                                        onEdit = {
-                                            if (state.currentDataModel() != null) {
-                                                editRow = row
-                                            }
-                                        },
+                                        allowEdits = !state.timeTravelEnabled && !row.isDeleted,
+                                        allowDeletion = !state.timeTravelEnabled,
+                                        onEdit = { state.openRecordForEditing(row) { editTarget = it } },
                                         onCopyRowJson = {
                                             val model = state.currentDataModel() ?: return@resultRowContextItems
                                             val json = serializeValuesToJson(model, row.values, buildRequestContext(model))
@@ -573,13 +617,16 @@ fun ResultsDataGrid(
                                         .heightIn(min = densityHeight)
                                         .background(
                                             when {
-                                                selected -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
-                                                hovered -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f)
+                                                selected -> MaterialTheme.colorScheme.primaryContainer
+                                                hovered -> MaterialTheme.colorScheme.surfaceVariant
                                                 row.isDeleted -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.08f)
-                                                index % 2 == 1 -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.18f)
                                                 else -> Color.Transparent
                                             },
                                         )
+                                        .drawBehind {
+                                            drawLine(rowDivider, Offset(0f, size.height - 0.5f), Offset(size.width, size.height - 0.5f))
+                                            if (selected) drawRect(selectionAccent, size = Size(2.dp.toPx(), size.height))
+                                        }
                                         .onPointerEvent(PointerEventType.Enter) {
                                             hoveredRowKey = row.key
                                         }
@@ -588,13 +635,19 @@ fun ResultsDataGrid(
                                                 hoveredRowKey = null
                                             }
                                         }
+                                        .semantics { this.selected = selected }
                                         .handPointer().clickable {
-                                            updateSelection(rows, index, uiState, null, anchorIndex) { anchorIndex = it }
-                                            state.openRecord(row)
+                                            selectRow(index, toggle = false, extend = false)
+                                        }
+                                        .onClick(keyboardModifiers = { isShiftPressed }) {
+                                            selectRow(index, toggle = false, extend = true)
+                                        }
+                                        .onClick(keyboardModifiers = { !isShiftPressed && (isCtrlPressed || isMetaPressed) }) {
+                                            selectRow(index, toggle = true, extend = false)
                                         }
                                         .padding(horizontal = 8.dp, vertical = 3.dp)
                                         .horizontalScroll(horizontalScroll),
-                                    verticalAlignment = Alignment.Top,
+                                    verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Start,
                                 ) {
                                     Text(
@@ -607,19 +660,19 @@ fun ResultsDataGrid(
                                     )
                                     ColumnSeparator()
                                     pinnedColumns.forEach { column ->
-                                        val value = formatValueForPinned(row.values, column)
+                                        val value = remember(row.values, column) { formatValueForColumn(row.values, column) }
                                         Text(
                                             value,
                                             style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.width(pinnedColumnWidth),
+                                            modifier = Modifier.width(columnWidths[column.path] ?: pinnedColumnWidth),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         ColumnSeparator()
                                     }
-                                    indexColumns.forEachIndexed { colIndex, column ->
-                                        val value = formatValueForColumn(row.values, column)
-                                        val width = indexColumnWidths.getOrNull(colIndex) ?: indexColumnWidth
+                                    indexColumns.forEach { column ->
+                                        val value = remember(row.values, column) { formatValueForColumn(row.values, column) }
+                                        val width = columnWidths[column.path] ?: indexColumnWidth
                                         Text(
                                             value,
                                             style = MaterialTheme.typography.bodySmall,
@@ -633,7 +686,7 @@ fun ResultsDataGrid(
                                         row.summary,
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.width(valuesColumnWidth),
-                                        maxLines = 3,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
@@ -644,6 +697,21 @@ fun ResultsDataGrid(
                         adapter = rememberScrollbarAdapter(listState),
                         modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
                     )
+                    if (rows.isEmpty() && state.scanError == null && state.timeTravelInputError == null) {
+                        val emptyMessage = when {
+                            state.isScanning -> "Loading records…"
+                            dataModel == null -> "This store has no models."
+                            state.scanConfig.filterText.isNotBlank() -> "No records match the filter."
+                            state.timeTravelEnabled -> "No records at the selected time."
+                            else -> "This model has no records."
+                        }
+                        Text(
+                            emptyMessage,
+                            modifier = Modifier.align(Alignment.Center).padding(12.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     }
                     ResultsTab.AGGREGATE -> {
                         AggregateTabPanel(state, modifier = Modifier.fillMaxHeight().fillMaxWidth())
@@ -653,77 +721,33 @@ fun ResultsDataGrid(
                     }
                 }
             }
-        }
-    }
-    if (deleteRow != null) {
-        val model = state.currentDataModel()
-        val yaml = if (model != null && deleteRow != null) {
-            serializeValuesToYaml(model, deleteRow!!.values, buildRequestContext(model))
-        } else {
-            ""
-        }
-        ModalSurface(onDismiss = { deleteRow = null }) {
-            Column(modifier = Modifier.fillMaxWidth().fillMaxHeight(0.85f).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Delete record", style = MaterialTheme.typography.titleMedium)
-                Text(deleteRow!!.keyText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                val scrollState = rememberScrollState()
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(scrollState)
-                                .padding(12.dp),
-                        ) {
-                            Text(yaml, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                        }
-                        VerticalScrollbar(
-                            adapter = rememberScrollbarAdapter(scrollState),
-                            modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .handPointer()
-                        .clickable { hardDelete = !hardDelete },
-                ) {
-                    Checkbox(modifier = Modifier.handPointer(), checked = hardDelete, onCheckedChange = null)
-                    Text("Hard delete", style = MaterialTheme.typography.bodySmall)
-                }
-                if (hardDelete) {
-                    Text(
-                        "Hard delete is permanent and cannot be recovered.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ModalSecondaryButton(
-                        label = "Cancel",
-                        onClick = { deleteRow = null },
-                    )
-                    ModalPrimaryButton(
-                        label = "Delete",
-                        enabled = !state.isDeleting,
-                        onClick = {
-                            state.deleteRow(deleteRow!!, hardDelete)
-                            deleteRow = null
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        ),
-                    )
-                }
+            if (uiState.resultsTab == ResultsTab.DATA && horizontalScroll.maxValue in 1 until Int.MAX_VALUE) {
+                HorizontalScrollbar(
+                    adapter = rememberScrollbarAdapter(horizontalScroll),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Scroll record columns" },
+                )
             }
         }
+    }
+    val rowToDelete = deleteRow
+    if (rowToDelete != null && dataModel != null) {
+        val yaml = remember(rowToDelete, dataModel) {
+            serializeValuesToYaml(dataModel, rowToDelete.values, buildRequestContext(dataModel))
+        }
+        RecordDeleteDialog(
+            modelName = dataModel.Meta.name,
+            keyText = rowToDelete.keyText,
+            isDeleted = rowToDelete.isDeleted,
+            hardDelete = hardDelete,
+            onHardDeleteChange = { hardDelete = it },
+            enabled = !state.isDeleting && !state.timeTravelEnabled,
+            onDismiss = { deleteRow = null },
+            onConfirm = {
+                state.deleteRow(rowToDelete, hardDelete)
+                deleteRow = null
+            },
+            preview = yaml,
+        )
     }
     if (showAddDialog && dataModel != null) {
         val initialValues = remember(dataModel) {
@@ -739,18 +763,16 @@ fun ResultsDataGrid(
             onDismiss = { showAddDialog = false },
         )
     }
-    val editRowValue = editRow
-    if (editRowValue != null && dataModel != null) {
+    editTarget?.let { target ->
         RecordEditorDialog(
             state = state,
             mode = RecordEditorMode.EDIT,
-            dataModel = dataModel,
-            initialValues = editRowValue.values,
-            initialKeyText = editRowValue.keyText,
-            onDismiss = { editRow = null },
+            dataModel = target.details.model,
+            initialValues = target.details.values,
+            initialKeyText = target.details.keyText,
+            onDismiss = { editTarget = null },
+            editTarget = target,
         )
-    } else if (editRowValue != null) {
-        editRow = null
     }
     if (showFilterDialog && dataModel != null) {
         FilterDialog(
@@ -770,67 +792,50 @@ fun ResultsDataGrid(
 @Composable
 private fun GridHeaderRow(
     keyWidth: Dp,
-    indexColumns: List<IndexColumn>,
-    indexWidths: List<Dp>,
-    pinnedColumns: List<PinnedColumn>,
+    indexColumns: List<DisplayField>,
+    columnWidths: Map<String, Dp>,
+    pinnedColumns: List<DisplayField>,
     valuesWidth: Dp,
-    horizontalScroll: androidx.compose.foundation.ScrollState,
+    horizontalScroll: ScrollState,
     onResizeKey: (Dp) -> Unit,
-    onResizeIndex: (Int, Dp) -> Unit,
+    onResizeColumn: (String, Dp) -> Unit,
     onUnpin: (String) -> Unit,
 ) {
-    Column {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(headerHeight)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(horizontal = 8.dp)
-                .horizontalScroll(horizontalScroll),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Start,
-        ) {
-            Text(
-                "Key",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.width(keyWidth),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(headerHeight)
+            .tableHeaderBand()
+            .padding(horizontal = 8.dp)
+            .horizontalScroll(horizontalScroll),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        HeaderCell("Key", Modifier.width(keyWidth))
+        TableColumnResizeHandle("Key", onResize = onResizeKey)
+        pinnedColumns.forEach { column ->
+            PinnedHeaderCell(
+                label = column.path,
+                width = columnWidths[column.path] ?: pinnedColumnWidth,
+                onUnpin = { onUnpin(column.path) },
             )
-            ColumnResizeHandle(onResize = onResizeKey)
-            pinnedColumns.forEach { column ->
-                PinnedHeaderCell(
-                    label = column.label,
-                    width = pinnedColumnWidth,
-                    onUnpin = { onUnpin(column.path) },
-                )
-                ColumnSeparator()
-            }
-            indexColumns.forEachIndexed { index, column ->
-                val width = indexWidths.getOrNull(index) ?: indexColumnWidth
-                HeaderCell(column.label, width)
-                ColumnResizeHandle(onResize = { delta -> onResizeIndex(index, delta) })
-            }
-            Text(
-                "Values",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.width(valuesWidth),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            TableColumnResizeHandle(column.path, onResize = { delta -> onResizeColumn(column.path, delta) })
         }
+        indexColumns.forEach { column ->
+            val width = columnWidths[column.path] ?: indexColumnWidth
+            HeaderCell(column.path, Modifier.width(width))
+            TableColumnResizeHandle(column.path, onResize = { delta -> onResizeColumn(column.path, delta) })
+        }
+        HeaderCell("Values", Modifier.width(valuesWidth))
     }
 }
 
 @Composable
-private fun HeaderCell(label: String, width: Dp) {
+private fun HeaderCell(label: String, modifier: Modifier) {
     Text(
         label,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.width(width),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
@@ -847,54 +852,25 @@ private fun PinnedHeaderCell(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        IconButton(onClick = onUnpin, modifier = Modifier.size(18.dp).handPointer()) {
-            Icon(Icons.Filled.PushPin, contentDescription = "Unpin", modifier = Modifier.size(12.dp))
+        HeaderCell(label, Modifier.weight(1f))
+        IconButton(onClick = onUnpin, modifier = Modifier.size(24.dp).handPointer()) {
+            Icon(
+                Icons.Filled.PushPin,
+                contentDescription = "Unpin $label column",
+                modifier = Modifier.size(12.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
 private fun ColumnSeparator() {
-    val outline = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+    val outline = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
     Box(
         modifier = Modifier
-            .width(columnSpacing)
+            .width(tableColumnResizeWidth)
             .fillMaxHeight(),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .width(1.dp)
-                .fillMaxHeight()
-                .background(outline),
-        )
-    }
-}
-
-@Composable
-private fun ColumnResizeHandle(
-    onResize: (Dp) -> Unit,
-) {
-    val outline = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-    val density = LocalDensity.current
-    Box(
-        modifier = Modifier
-            .width(6.dp)
-            .fillMaxHeight()
-            .horizontalResizeCursor()
-            .pointerInput(Unit) {
-                detectDragGestures { _, dragAmount ->
-                    onResize(with(density) { dragAmount.x.toDp() })
-                }
-            },
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -908,6 +884,7 @@ private fun ColumnResizeHandle(
 
 private fun resultRowContextItems(
     allowEdits: Boolean,
+    allowDeletion: Boolean,
     onEdit: () -> Unit,
     onCopyRowJson: () -> Unit,
     onCopyRowYaml: () -> Unit,
@@ -923,117 +900,88 @@ private fun resultRowContextItems(
     items += ContextMenuItem("Copy data as JSON", onCopyRowJson)
     items += ContextMenuItem("Copy data as YAML", onCopyRowYaml)
     items += ContextMenuItem("Export row…", onExportRow)
-    if (allowEdits) {
+    if (allowDeletion) {
         items += ContextMenuItem("Delete", onDelete)
     }
     return items
 }
 
-private fun updateSelection(
-    rows: List<ScanRow>,
-    index: Int,
-    uiState: BrowserUiState,
-    event: KeyEvent?,
-    anchorIndex: Int?,
-    onAnchorChange: (Int) -> Unit,
+@Composable
+private fun ColumnsMenu(
+    paths: List<String>,
+    pinnedPaths: Set<String>,
+    onToggle: (String) -> Unit,
 ) {
-    val row = rows.getOrNull(index) ?: return
-    val toggle = event?.isCtrlPressed == true || event?.isMetaPressed == true
-    if (event?.isShiftPressed == true && anchorIndex != null) {
-        uiState.selectedRowKeys.clear()
-        val anchor = anchorIndex
-        val start = minOf(anchor, index)
-        val end = maxOf(anchor, index)
-        rows.subList(start, end + 1).forEach { uiState.selectedRowKeys[it.key] = true }
-        return
+    var expanded by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    val menuFocus = remember { FocusRequester() }
+    Box {
+        OutlinedButton(
+            onClick = {
+                search = ""
+                expanded = true
+            },
+            modifier = Modifier.height(28.dp).handPointer(),
+            shape = MaterialTheme.shapes.small,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            contentPadding = PaddingValues(horizontal = 8.dp),
+        ) {
+            Text("Columns", style = MaterialTheme.typography.labelSmall)
+            Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(14.dp))
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.width(248.dp).heightIn(max = 360.dp).onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown || event.key != Key.Escape) return@onPreviewKeyEvent false
+                expanded = false
+                true
+            },
+            properties = PopupProperties(focusable = true),
+        ) {
+            val searchable = paths.size > 8
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                menuFocus.requestFocus()
+            }
+            if (searchable) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text("Find a column") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).focusRequester(menuFocus),
+                )
+            }
+            val matches = paths.filter { it.contains(search.trim(), ignoreCase = true) }
+            if (matches.isEmpty()) {
+                Text(
+                    "No matching columns",
+                    modifier = Modifier.padding(12.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            matches.forEachIndexed { index, path ->
+                val pinned = path in pinnedPaths
+                DropdownMenuItem(
+                    onClick = { onToggle(path) },
+                    text = { Text(path, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = { DesktopCheckboxMark(checked = pinned) },
+                    modifier = (if (!searchable && index == 0) Modifier.focusRequester(menuFocus) else Modifier)
+                        .semantics {
+                            role = Role.Checkbox
+                            toggleableState = ToggleableState(pinned)
+                        },
+                )
+            }
+        }
     }
-    if (!toggle) {
-        uiState.selectedRowKeys.clear()
-    }
-    val current = uiState.selectedRowKeys[row.key] == true
-    uiState.selectedRowKeys[row.key] = !current
-    onAnchorChange(index)
-}
-
-private data class IndexColumn(
-    val label: String,
-    val reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
-)
-
-private data class PinnedColumn(
-    val path: String,
-    val label: String,
-    val reference: AnyPropertyReference,
-)
-
-private data class SortOption(
-    val label: String,
-    val orderPaths: List<String>,
-)
-
-private fun buildIndexColumns(dataModel: IsRootDataModel?): List<IndexColumn> {
-    if (dataModel == null) return emptyList()
-    val references = collectIndexReferences(dataModel.Meta.keyDefinition) +
-        dataModel.Meta.indexes.orEmpty().flatMap { collectIndexReferences(it) }
-    val seen = linkedSetOf<String>()
-    return references.mapNotNull { reference ->
-        @Suppress("UNCHECKED_CAST")
-        val castRef = reference as? IsPropertyReference<*, IsPropertyDefinition<*>, *> ?: return@mapNotNull null
-        val label = referenceLabel(reference)
-        if (!seen.add(label)) return@mapNotNull null
-        IndexColumn(label = label, reference = castRef)
-    }
-}
-
-private fun buildSortOptions(dataModel: IsRootDataModel?): List<SortOption> {
-    if (dataModel == null) return emptyList()
-    val options = mutableListOf<SortOption>()
-    val keyRefs = collectIndexReferences(dataModel.Meta.keyDefinition)
-    val keyPaths = if (keyRefs.isEmpty()) {
-        listOf(KEY_ORDER_TOKEN)
-    } else {
-        keyRefs.mapNotNull { it as? AnyPropertyReference }.map { it.completeName }
-    }
-    options += SortOption(label = "Key", orderPaths = keyPaths)
-    dataModel.Meta.indexes.orEmpty().forEachIndexed { index, indexable ->
-        val refs = collectIndexReferences(indexable)
-        val paths = refs.mapNotNull { it as? AnyPropertyReference }.map { it.completeName }
-        val label = buildIndexSortLabel(index + 1, refs)
-        options += SortOption(label = label, orderPaths = paths)
-    }
-    return options
-}
-
-private fun collectIndexReferences(indexable: IsIndexable): List<IsIndexablePropertyReference<*>> {
-    return when (indexable) {
-        is UUIDv4Key -> emptyList()
-        is UUIDv7Key -> emptyList()
-        is Multiple -> indexable.references.flatMap { collectIndexReferences(it) }
-        is Reversed<*> -> listOf(indexable.reference)
-        is ReferenceToMax<*> -> listOf(indexable.reference)
-        is IsIndexablePropertyReference<*> -> listOf(indexable)
-        else -> emptyList()
-    }
-}
-
-private fun referenceLabel(reference: IsIndexablePropertyReference<*>): String {
-    return (reference as? AnyPropertyReference)?.completeName ?: reference.toString()
-}
-
-private fun buildIndexSortLabel(
-    index: Int,
-    references: List<IsIndexablePropertyReference<*>>,
-): String {
-    if (references.isEmpty()) return "$index"
-    val labels = references.map(::referenceLabel)
-    val shown = labels.take(2)
-    val suffix = if (labels.size > shown.size) "${shown.joinToString(", ")}…" else shown.joinToString(", ")
-    return "$index • $suffix"
 }
 
 private fun formatValueForColumn(
     values: Values<IsRootDataModel>,
-    column: IndexColumn,
+    column: DisplayField,
 ): String {
     @Suppress("UNCHECKED_CAST")
     val reference = column.reference as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>
@@ -1042,78 +990,37 @@ private fun formatValueForColumn(
     return text.ifBlank { "—" }
 }
 
-private fun formatValueForPinned(
-    values: Values<IsRootDataModel>,
-    column: PinnedColumn,
-): String {
-    @Suppress("UNCHECKED_CAST")
-    val reference = column.reference as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>
-    val value = values[reference]
-    val text = formatValue(reference, value)
-    return text.ifBlank { "—" }
-}
-
-private fun parseOrderFields(raw: String): Pair<List<String>, Boolean?> {
-    if (raw.isBlank()) return emptyList<String>() to null
-    val tokens = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-    if (tokens.isEmpty()) return emptyList<String>() to null
-    val paths = ArrayList<String>(tokens.size)
-    val directions = ArrayList<Boolean>(tokens.size)
-    for (token in tokens) {
+private fun normalizedSortTokens(raw: String): List<String> =
+    runCatchingNonFatal { ScanQueryParser.parseReferencePaths(listOf(raw)) }.getOrNull().orEmpty().map { token ->
         val (path, descending) = parseOrderToken(token)
-        paths += path
-        directions += descending
+        if (descending) "-$path" else path
     }
-    val direction = if (directions.all { it }) true else if (directions.all { !it }) false else null
-    return paths to direction
-}
 
-private fun ensureSelectionVisible(
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    scope: kotlinx.coroutines.CoroutineScope,
-    index: Int,
+private suspend fun keepGridRowVisible(
+    listState: LazyListState,
+    rowIndex: Int,
     movingDown: Boolean,
     estimatedItemSizePx: Int,
 ) {
-    if (index < 0) return
-    val paddingPx = 15 // px padding; keep selected row at least this far from viewport edges
-    scope.launch {
-        val layoutInfo = listState.layoutInfo
-        val totalCount = layoutInfo.totalItemsCount
-        if (index >= totalCount) return@launch
-        val visible = layoutInfo.visibleItemsInfo
-        val itemInfo = visible.firstOrNull { it.index == index }
+    val layout = listState.layoutInfo
+    // The pinned header occupies item zero even when the data has no active filter.
+    val itemIndex = rowIndex + 1
+    if (rowIndex < 0 || itemIndex >= layout.totalItemsCount) return
+    val visible = layout.visibleItemsInfo
+    val item = visible.firstOrNull { it.index == itemIndex }
+    val padding = 12
+    val topInset = (visible.firstOrNull { it.key == gridHeaderKey }?.size ?: 0) + padding
+    val visibleTop = layout.viewportStartOffset + topInset
+    val visibleBottom = layout.viewportEndOffset - padding
+    if (item != null && item.offset >= visibleTop && item.offset + item.size <= visibleBottom) return
 
-        // viewportStartOffset can be negative (content padding/sticky headers). Use viewport height for scrollToItem offsets.
-        val viewportStart = layoutInfo.viewportStartOffset
-        val viewportEnd = layoutInfo.viewportEndOffset
-        val viewportHeight = viewportEnd - viewportStart
-
-        val itemSize = itemInfo?.size ?: estimatedItemSizePx
-        val bottomAlignedOffset = (viewportHeight - paddingPx - itemSize).coerceAtLeast(0)
-        val topAlignedOffset = paddingPx.coerceAtLeast(0)
-
-        // If the item isn't currently laid out, jump it into view at the preferred edge.
-        if (itemInfo == null) {
-            listState.scrollToItem(index, if (movingDown) bottomAlignedOffset else topAlignedOffset)
-            return@launch
-        }
-
-        val desiredStart = viewportStart + paddingPx
-        val desiredEnd = viewportEnd - paddingPx
-        val itemStart = itemInfo.offset
-        val itemEnd = itemInfo.offset + itemInfo.size
-
-        if (movingDown) {
-            if (itemEnd > desiredEnd) {
-                listState.scrollToItem(index, - (viewportHeight - (2 * itemSize) - 10))
-            }
-        } else {
-            if (itemStart < desiredStart) {
-                listState.scrollToItem(index, topAlignedOffset)
-            }
-        }
+    val itemSize = item?.size ?: maxOf(estimatedItemSizePx, visible.filter { it.key != gridHeaderKey }.maxOfOrNull { it.size } ?: 0)
+    val offset = if (movingDown) {
+        (visibleBottom - layout.viewportStartOffset - itemSize).coerceAtLeast(topInset)
+    } else {
+        topInset
     }
+    listState.scrollToItem(itemIndex, -offset)
 }
 
 private fun parseOrderToken(token: String): Pair<String, Boolean> {
@@ -1125,19 +1032,4 @@ private fun parseOrderToken(token: String): Pair<String, Boolean> {
         trimmed.endsWith(":asc", ignoreCase = true) -> trimmed.dropLast(4).trim() to false
         else -> trimmed to false
     }
-}
-
-private fun applySortSelection(
-    state: BrowserState,
-    option: SortOption,
-    descending: Boolean,
-) {
-    val orderFields = if (option.orderPaths.isEmpty()) {
-        ""
-    } else {
-        option.orderPaths.joinToString(", ") { path ->
-            if (descending) "-$path" else path
-        }
-    }
-    state.updateOrderFields(orderFields)
 }

@@ -1,5 +1,8 @@
 package io.maryk.app.ui.browser.editor
 
+import io.maryk.app.ui.browser.ReferenceLookup
+import io.maryk.app.ui.browser.buildReferencePreviewYaml
+import io.maryk.app.ui.browser.tooltipText
 import maryk.core.properties.definitions.ListDefinition
 import maryk.core.properties.definitions.MapDefinition
 import maryk.core.properties.definitions.NumberDefinition
@@ -9,21 +12,35 @@ import maryk.core.properties.types.numeric.UInt32
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class RecordEditorComponentHelpersTest {
     @Test
     fun loadReferencePickerPagesIncludesCandidatesBeyondFirstPage() = runBlocking {
-        val rows = loadReferencePickerPages<String, Int> { cursor ->
+        val rows = mutableListOf<Int>()
+        loadReferencePickerPages<String, Int>(onPage = { rows.addAll(it) }) { cursor ->
             when (cursor) {
                 null -> ReferencePickerPage((1..50).toList(), "second")
-                "second" -> ReferencePickerPage(listOf(51), null)
+                "second" -> {
+                    assertEquals((1..50).toList(), rows)
+                    ReferencePickerPage(listOf(51), null)
+                }
                 else -> error("Unexpected cursor: $cursor")
             }
         }
 
         assertEquals((1..51).toList(), rows)
+    }
+
+    @Test
+    fun loadReferencePickerPagesRejectsACursorThatDoesNotAdvance() = runBlocking<Unit> {
+        assertFailsWith<IllegalStateException> {
+            loadReferencePickerPages<String, Int>(onPage = {}) {
+                ReferencePickerPage(listOf(1), "unchanged")
+            }
+        }
     }
 
     @Test
@@ -61,43 +78,11 @@ class RecordEditorComponentHelpersTest {
     }
 
     @Test
-    fun referenceInfoTooltipTextReflectsReferenceState() {
-        assertEquals(
-            "No reference.",
-            referenceInfoTooltipText(
-                referenceKeyText = "",
-                loading = false,
-                error = null,
-                preview = null,
-            ),
-        )
-        assertEquals(
-            "Loading…",
-            referenceInfoTooltipText(
-                referenceKeyText = "abc-123",
-                loading = true,
-                error = null,
-                preview = null,
-            ),
-        )
-        assertEquals(
-            "Invalid key.",
-            referenceInfoTooltipText(
-                referenceKeyText = "abc-123",
-                loading = false,
-                error = "Invalid key.",
-                preview = null,
-            ),
-        )
-        assertEquals(
-            "key: value",
-            referenceInfoTooltipText(
-                referenceKeyText = "abc-123",
-                loading = false,
-                error = null,
-                preview = "key: value",
-            ),
-        )
+    fun referenceTooltipDistinguishesReadFailureFromAbsentRecord() {
+        assertEquals("No reference.", ReferenceLookup(error = "No reference.").tooltipText())
+        assertEquals("Loading…", ReferenceLookup(loading = true).tooltipText())
+        assertEquals("Not found.", ReferenceLookup().tooltipText())
+        assertEquals("Could not load reference: Offline", ReferenceLookup(error = "Could not load reference: Offline").tooltipText())
     }
 
     @Test

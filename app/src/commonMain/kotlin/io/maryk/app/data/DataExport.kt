@@ -25,8 +25,11 @@ import maryk.datastore.shared.readCompleteRecordHistoryWithinByteLimit
 import maryk.datastore.shared.verifyBackupHistoryAtCutoff
 import maryk.datastore.shared.withVerifiedRecordInventory
 import maryk.datastore.shared.readVerifiedExportRecord
+import maryk.datastore.shared.supportsSnapshotVersion
+import maryk.datastore.shared.transactionCapabilities
 import maryk.file.File
 import maryk.file.publishManagedRevisionStreaming
+import maryk.file.resolveFilePath
 import maryk.json.JsonWriter
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.yaml.YamlWriter
@@ -57,6 +60,17 @@ private suspend fun IsDataStore.captureExportReadVersion(): ULong {
     val boundary = captureSnapshotVersion()
     if (boundary == 0uL) throw RequestException("The export snapshot has no inclusive read version")
     return boundary - 1uL
+}
+
+private suspend fun IsDataStore.resolveExportReadVersion(
+    requestedVersion: ULong?,
+    includeVersionHistory: Boolean,
+): ULong? {
+    if (requestedVersion != null) return requestedVersion
+    if (includeVersionHistory || keepAllVersions && (supportsSnapshotVersion || transactionCapabilities == null)) {
+        return captureExportReadVersion()
+    }
+    return null
 }
 
 internal suspend fun exportRowDataToFolder(
@@ -117,10 +131,11 @@ internal suspend fun exportModelDataToFolder(
     includeVersionHistory: Boolean = false,
     snapshotVersion: ULong? = null,
 ) {
-    val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions }?.captureExportReadVersion()
+    val readVersion = dataStore.resolveExportReadVersion(snapshotVersion, includeVersionHistory)
     val fileName = dataExportFileName(model, format, includeVersionHistory)
     exportToTemporaryPath(folder, fileName) { temporaryPath ->
         dataStore.withVerifiedRecordInventory {
+            if (readVersion == null && dataStore.keepAllVersions) requireTransactionRevision()
             writeModelData(dataStore, model, format, temporaryPath, includeVersionHistory, readVersion)
         }
     }
@@ -136,12 +151,13 @@ internal suspend fun exportAllDataToManagedRevision(
 ) {
     val exportModels = models.toList()
     val fileNames = dataExportFileNames(exportModels.map { it.Meta.name }, format, includeVersionHistory)
-    val readVersion = snapshotVersion ?: dataStore.takeIf { it.keepAllVersions && exportModels.isNotEmpty() }
-        ?.captureExportReadVersion()
+    val readVersion = if (exportModels.isEmpty()) snapshotVersion
+    else dataStore.resolveExportReadVersion(snapshotVersion, includeVersionHistory)
     val publicationContext = currentCoroutineContext()
     publishManagedRevisionStreaming(folder, beforePublish = { publicationContext.ensureActive() }) {
         val staging = this
         dataStore.withVerifiedRecordInventory {
+            if (exportModels.isNotEmpty() && readVersion == null && dataStore.keepAllVersions) requireTransactionRevision()
             for (model in exportModels) {
                 val fileName = fileNames.getValue(model.Meta.name)
                 writeModelData(dataStore, model, format, staging.path(fileName), includeVersionHistory, readVersion)
@@ -318,8 +334,8 @@ private suspend fun exportToTemporaryPath(
     fileName: String,
     write: suspend (temporaryPath: String) -> Unit,
 ) {
-    val path = joinExportPath(folder, fileName)
-    val temporaryPath = joinExportPath(folder, ".maryk-${Uuid.random()}.tmp")
+    val path = resolveFilePath(folder, fileName)
+    val temporaryPath = resolveFilePath(folder, ".maryk-${Uuid.random()}.tmp")
     try {
         write(temporaryPath)
         requireImportableExportSize(checkNotNull(File.size(temporaryPath)))
@@ -508,22 +524,4 @@ internal fun portableFileNames(
         disambiguated[name] = candidate
     }
     return baseNames + disambiguated
-}
-
-internal fun joinExportPath(folder: String, name: String): String {
-    if (folder.isEmpty()) return name
-
-    val normalized = folder.trimEnd('/', '\\')
-    val base = when {
-        normalized.isEmpty() -> folder.first().toString()
-        normalized.length == 2 && normalized[1] == ':' && folder.length > 2 &&
-            (folder[2] == '/' || folder[2] == '\\') -> "$normalized/"
-        else -> normalized
-    }
-
-    return if (base.endsWith("/") || base.endsWith("\\")) {
-        base + name
-    } else {
-        "$base/$name"
-    }
 }

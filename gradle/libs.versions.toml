@@ -6,8 +6,7 @@ androidxTestCore = "1.7.0"
 androidxTestRunner = "1.7.0"
 atomicfu = "0.33.0"
 benManesVersions = "0.67.0"
-compose = "1.12.2"
-composeMaterial3 = "1.12.0-alpha03"
+compose = "1.13.0"
 composeMaterialIcons = "1.7.3"
 cryptography = "0.6.0"
 kotlin = "2.4.21"
@@ -34,7 +33,7 @@ atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version.ref = "atomicfu"
 compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }
 compose-material-icons-core = { module = "org.jetbrains.compose.material:material-icons-core", version.ref = "composeMaterialIcons" }
 compose-material-icons-extended = { module = "org.jetbrains.compose.material:material-icons-extended", version.ref = "composeMaterialIcons" }
-compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "composeMaterial3" }
+compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "compose" }
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose" }
 compose-ui = { module = "org.jetbrains.compose.ui:ui", version.ref = "compose" }
 cryptography-core = { module = "dev.whyoleg.cryptography:cryptography-core", version.ref = "cryptography" }

@@ -3,9 +3,9 @@ package io.maryk.app.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
@@ -20,7 +20,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 
 private val modalButtonPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-private val modalButtonShape = RoundedCornerShape(4.dp)
 
 @Composable
 fun ModalPrimaryButton(
@@ -34,8 +33,8 @@ fun ModalPrimaryButton(
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.handPointer(enabled),
-        shape = modalButtonShape,
+        modifier = modifier.heightIn(min = 34.dp).handPointer(enabled),
+        shape = MaterialTheme.shapes.small,
         colors = colors ?: ButtonDefaults.buttonColors(),
         contentPadding = modalButtonPadding,
     ) {
@@ -53,15 +52,15 @@ fun ModalSecondaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    tint: Color = MaterialTheme.colorScheme.primary,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
 ) {
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.handPointer(enabled),
-        shape = modalButtonShape,
+        modifier = modifier.heightIn(min = 34.dp).handPointer(enabled),
+        shape = MaterialTheme.shapes.small,
         contentPadding = modalButtonPadding,
-        border = BorderStroke(1.dp, tint),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = tint),
     ) {
         Text(label, style = MaterialTheme.typography.labelMedium)

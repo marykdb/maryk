@@ -18,8 +18,12 @@ import io.maryk.app.data.DataImportScope
 import io.maryk.app.data.ImportSnapshot
 import io.maryk.app.data.ImportPartialFailure
 import io.maryk.app.data.ModelExportFormat
+import io.maryk.app.data.modelExportFileNames
 import io.maryk.app.data.ProtoDataSchemaMismatch
 import io.maryk.app.data.ScanQueryParser
+import io.maryk.app.data.ambiguousTimeTravelInput
+import io.maryk.app.data.aggregationLimitHint
+import io.maryk.app.data.aggregationScanLimits
 import io.maryk.app.data.applyChanges
 import io.maryk.app.data.buildAggregations
 import io.maryk.app.data.buildSummary
@@ -31,10 +35,8 @@ import io.maryk.app.data.exportAllDataToManagedRevision
 import io.maryk.app.data.exportModelDataToFolder
 import io.maryk.app.data.exportModelToFolder
 import io.maryk.app.data.fileNameHash
-import io.maryk.app.data.modelExportFileNames
 import io.maryk.app.data.singleModelExportFileName
-import io.maryk.app.data.serializeModels
-import io.maryk.app.data.serializeProtoModels
+import io.maryk.app.data.serializeAllModelDefinitions
 import io.maryk.app.data.exportRowDataToFolder
 import io.maryk.app.data.extensionsForImport
 import io.maryk.app.data.importDataFromSnapshot
@@ -44,19 +46,21 @@ import io.maryk.app.data.parseValuesFromYaml
 import io.maryk.app.data.pickDirectory
 import io.maryk.app.data.pickFile
 import io.maryk.app.data.resolveDisplayFields
+import io.maryk.app.data.resolveTimeTravel
 import io.maryk.app.data.rowExportModelFileParts
 import io.maryk.app.data.serializeRecordToYaml
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.offsetAt
 import kotlinx.datetime.number
-import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import maryk.core.aggregations.AggregationsResponse
 import maryk.core.clock.HLC
@@ -89,22 +93,35 @@ import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.migration.MigrationAdminSnapshot
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
-import maryk.file.publishManagedRevision
+import maryk.datastore.shared.supportsSnapshotVersion
+import maryk.datastore.shared.captureSnapshotVersion
+import maryk.file.publishManagedRevisionStreaming
 import kotlin.time.Instant
+
+private const val checkingHistoricalCutoff = "Checking the historical cutoff…"
 
 @Stable
 class BrowserState(
     private val connector: StoreConnector,
     private val scope: CoroutineScope,
 ) {
-    val sqlConsole = SqlConsoleState(scope)
+    val sqlConsole = SqlConsoleState(scope).also { it.onStoreChanged = ::refreshAfterSqlWrite }
 
     fun runSql(parameterCount: Int, explain: Boolean = false) {
-        if (timeTravelEnabled && timeTravelVersion == null) return
-        sqlConsole.run(parameterCount, explain, if (timeTravelEnabled) timeTravelVersion else null)
+        if (isClosing) return
+        if (timeTravelEnabled) {
+            val version = timeTravelVersion ?: return
+            sqlConsole.runAtHistoricalCutoff(parameterCount, explain, version)
+        } else sqlConsole.run(parameterCount, explain)
     }
 
     var activeConnection by mutableStateOf<StoreConnection?>(null)
+        private set
+    internal val hasRetainedHistory get() = activeConnection?.dataStore?.keepAllVersions == true
+    internal val canExportHistory
+        get() = hasRetainedHistory && (timeTravelVersion != null || activeConnection?.dataStore?.supportsSnapshotVersion == true)
+
+    var isClosing by mutableStateOf(false)
         private set
 
     var models by mutableStateOf<List<ModelEntry>>(emptyList())
@@ -122,13 +139,27 @@ class BrowserState(
     var scanStatus by mutableStateOf<String?>(null)
         private set
 
+    var scanError by mutableStateOf<String?>(null)
+        private set
+
     var scanGeneration by mutableStateOf(0)
         private set
 
-    var isWorking by mutableStateOf(false)
+    private var isWorkingInBackground by mutableStateOf(false)
+    internal var isLoadingRecord by mutableStateOf(false)
         private set
+    private var pendingStoreWrites by mutableStateOf(0)
+    private var activeExports by mutableStateOf(0)
+
+    var isWorking: Boolean
+        get() = isWorkingInBackground || isLoadingRecord || isAggregating || isScanning || timeTravelInputError == checkingHistoricalCutoff ||
+            pendingStoreWrites > 0 || activeExports > 0 || isPreparingImport
+        private set(value) {
+            isWorkingInBackground = value
+        }
 
     private val scanBusyState = ScanBusyState()
+    private var scanJob: Job? = null
     private val deleteSubmissionGuard = DeleteSubmissionGuard()
 
     val isScanning: Boolean
@@ -158,18 +189,37 @@ class BrowserState(
     var timeTravelTime by mutableStateOf("")
         private set
 
-    private var timeTravelVersion by mutableStateOf<ULong?>(null)
+    internal var timeTravelVersion by mutableStateOf<ULong?>(null)
+        private set
+
+    internal var timeTravelOffsets by mutableStateOf<List<UtcOffset>>(emptyList())
+        private set
+
+    internal var timeTravelOffset by mutableStateOf<UtcOffset?>(null)
+        private set
+
+    private var preferredTimeTravelOffset: UtcOffset? = null
+    private var timeTravelLookup: Job? = null
+    private var timeTravelSnapshotBoundary: ULong? = null
+    private var timeTravelUsesDefault = false
 
     var timeTravelInputError by mutableStateOf<String?>(null)
         private set
 
     private var aggregationGeneration = 0
+    private var aggregationJob: Job? = null
 
     private var modelCountGeneration = 0
 
     private var connectJob: Job? = null
+    internal var requestedStore by mutableStateOf<StoreDefinition?>(null)
+        private set
+    internal var connectionError by mutableStateOf<String?>(null)
+        private set
+    internal val isConnecting: Boolean get() = isWorkingInBackground
 
     private var modelCountJob: Job? = null
+    private val pendingModelCounts = linkedSetOf<UInt>()
 
     fun currentTimeTravelVersion(): ULong? {
         if (!timeTravelEnabled) return null
@@ -179,6 +229,10 @@ class BrowserState(
     }
 
     var recordDetails by mutableStateOf<RecordDetails?>(null)
+        private set
+    internal var recordOpenRequest by mutableStateOf(0)
+        private set
+    internal var recordReadNotice by mutableStateOf<RecordReadNotice?>(null)
         private set
 
     var selectedModelField by mutableStateOf<ModelFieldRef?>(null)
@@ -191,12 +245,24 @@ class BrowserState(
         private set
 
     private var recordLoadGeneration = 0
+    private var selectedRecord: RecordSelection? = null
+    private var recordLoadJob: Job? = null
+    private var historyJob: Job? = null
+    private var historyGeneration = 0
+    private var historyVisible = true
+    private var historyReady = false
+    internal var isLoadingHistory by mutableStateOf(false)
+        private set
+    internal var historyLoadError by mutableStateOf<String?>(null)
+        private set
 
     var referenceBackTarget by mutableStateOf<ReferenceBackTarget?>(null)
         private set
 
-    var lastActionMessage by mutableStateOf<String?>(null)
+    internal var actionNotice by mutableStateOf<BrowserActionNotice?>(null)
         private set
+
+    val lastActionMessage: String? get() = actionNotice?.text ?: connectionError
 
     var migrationDialogVisible by mutableStateOf(false)
         private set
@@ -222,8 +288,19 @@ class BrowserState(
     var dataImportDialog by mutableStateOf<ImportDataDialogRequest?>(null)
         private set
 
-    var dataImportModelDialog by mutableStateOf<ImportModelDialogRequest?>(null)
-        private set
+    private var preparedImport by mutableStateOf<PreparedImport?>(null)
+    private var isPreparingImport by mutableStateOf(false)
+    private var isWritingImport by mutableStateOf(false)
+    private var importPreparationJob: Job? = null
+
+    internal val canOpenImportDialog: Boolean
+        get() = !isClosing && !timeTravelEnabled && !isPreparingImport && !isWritingImport &&
+            preparedImport == null && dataImportDialog == null
+
+    val dataImportModelDialog: ImportModelDialogRequest?
+        get() = preparedImport?.request
+    internal val suggestedImportModelId: UInt?
+        get() = preparedImport?.suggestedModelId
 
     var exportToastMessage by mutableStateOf<String?>(null)
         private set
@@ -231,8 +308,11 @@ class BrowserState(
     var historyChanges by mutableStateOf<List<VersionedChanges>>(emptyList())
         private set
 
-    var showDeleteDialog by mutableStateOf(false)
+    internal var deleteTarget by mutableStateOf<RecordEditTarget?>(null)
         private set
+
+    val showDeleteDialog: Boolean
+        get() = deleteTarget != null
 
     var pendingHardDelete by mutableStateOf(false)
         private set
@@ -245,142 +325,234 @@ class BrowserState(
     private val aggregationConfigByModel = mutableStateMapOf<UInt, AggregationConfig>()
 
     fun connect(definition: StoreDefinition) {
+        if (isClosing || waitForStoreOperations()) return
         if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
-            lastActionMessage = "Finish or cancel SQL writes and resolve any pending commit before changing stores."
+            reportAction("Finish or cancel SQL writes and resolve any pending commit before changing stores.")
             return
         }
         connectJob?.cancel()
+        requestedStore = definition
+        connectionError = null
         isWorking = true
-        lastActionMessage = null
+        clearLastActionMessage()
         scanStatus = null
         connectJob = scope.launch {
             var unclaimedConnection: StoreConnection? = null
             try {
-            val result = runCatchingNonFatal {
-                withContext(Dispatchers.IO + NonCancellable) {
-                    connector.connect(definition).also { connectionResult ->
-                        if (connectionResult is ConnectResult.Success) {
-                            unclaimedConnection = connectionResult.connection
+                val result = runCatchingNonFatal {
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        connector.connect(definition).also { connectionResult ->
+                            if (connectionResult is ConnectResult.Success) {
+                                unclaimedConnection = connectionResult.connection
+                            }
+                        }
+                    }
+                }.getOrElse { error ->
+                    reportConnectionError(error.message ?: error::class.simpleName ?: "Unknown error")
+                    isWorking = false
+                    return@launch
+                }
+                if (isClosing) return@launch
+                when (result) {
+                    is ConnectResult.Error -> {
+                        reportConnectionError(result.message)
+                        isWorking = false
+                    }
+                    is ConnectResult.Success -> {
+                        if (waitForStoreOperations()) {
+                            isWorking = false
+                            return@launch
+                        }
+                        if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
+                            reportAction("Finish SQL writes and resolve any pending commit before changing stores.")
+                            isWorking = false
+                            return@launch
+                        }
+                        sqlConsole.detach()
+                        clearTimeTravelLookup()
+                        timeTravelVersion = null
+                        timeTravelInputError = null
+                        scanConfig = scanConfig.copy(toVersion = "")
+                        val closeFailure = runCatchingNonFatal { activeConnection?.close() }.exceptionOrNull()
+                        activeConnection = result.connection
+                        resetImport()
+                        resetMigrationAdmin()
+                        sqlConsole.attach(result.connection.dataStore)
+                        unclaimedConnection = null
+                        models = collectModels(result.connection.dataStore)
+                        resetModelCounts()
+                        aggregationConfigByModel.clear()
+                        aggregationConfig = AggregationConfig()
+                        invalidateAggregations()
+                        selectedModelId = models.firstOrNull()?.id
+                        resetScan()
+                        scanStatus = if (models.isEmpty()) {
+                            "No models found in the connected store."
+                        } else {
+                            null
+                        }
+                        clearRecordSelection()
+                        referenceBackTarget = null
+                        closeFailure?.let { reportAction("Previous store cleanup failed: ${it.message ?: it::class.simpleName ?: "Unknown error"}") }
+                        isWorking = false
+                        if (timeTravelEnabled && !hasRetainedHistory) {
+                            updateTimeTravelEnabled(false)
+                        }
+                        if (timeTravelEnabled) {
+                            updateTimeTravelVersion(useLatest = timeTravelUsesDefault)
+                        } else {
+                            refreshModelCounts()
+                            if (selectedModelId != null) scanFromStart()
                         }
                     }
                 }
-            }.getOrElse { error ->
-                lastActionMessage = error.message ?: error::class.simpleName ?: "Unknown error"
-                isWorking = false
-                return@launch
-            }
-            when (result) {
-                is ConnectResult.Error -> {
-                    lastActionMessage = result.message
-                    isWorking = false
-                }
-                is ConnectResult.Success -> {
-                    if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
-                        lastActionMessage = "Finish SQL writes and resolve any pending commit before changing stores."
-                        isWorking = false
-                        return@launch
-                    }
-                    sqlConsole.detach()
-                    val closeFailure = runCatchingNonFatal { activeConnection?.close() }.exceptionOrNull()
-                    activeConnection = result.connection
-                    sqlConsole.attach(result.connection.dataStore)
-                    unclaimedConnection = null
-                    models = collectModels(result.connection.dataStore)
-                    refreshModelCounts(result.connection.dataStore)
-                    aggregationConfigByModel.clear()
-                    aggregationConfig = AggregationConfig()
-                    invalidateAggregations()
-                    selectedModelId = models.firstOrNull()?.id
-                    resetScan()
-                    scanStatus = if (models.isEmpty()) {
-                        "No models found in the connected store."
-                    } else {
-                        null
-                    }
-                    recordDetails = null
-                    selectedModelField = null
-                    referenceBackTarget = null
-                    invalidateRecordLoadRequests()
-                    lastActionMessage = closeFailure?.let {
-                        "Previous store cleanup failed: ${it.message ?: it::class.simpleName ?: "Unknown error"}"
-                    }
-                    isWorking = false
-                    if (selectedModelId != null) {
-                        scanFromStart()
-                    }
-                }
-            }
             } finally {
                 unclaimedConnection?.let { connection ->
-                    runCatchingNonFatal { connection.close() }
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        runCatchingNonFatal { connection.close() }
+                    }
                 }
             }
         }
+    }
+
+    internal fun retryConnection() {
+        if (activeConnection == null && !isConnecting) requestedStore?.let(::connect)
+    }
+
+    private fun reportConnectionError(error: String) {
+        if (activeConnection == null) connectionError = error else reportAction(error)
     }
 
     fun disconnect() {
-        tryDisconnect()
+        if (isClosing || waitForStoreOperations()) return
+        if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
+            reportAction("Finish or cancel SQL writes and resolve any pending commit before disconnecting.")
+            return
+        }
+        val connection = detachConnection()
+        reportDisconnected(runCatchingNonFatal { connection?.close() }.exceptionOrNull())
     }
+
+    internal var confirmWindowClose: ((proceed: () -> Unit) -> Boolean)? = null
 
     internal fun requestClose(onClosed: () -> Unit) {
-        if (tryDisconnect()) {
-            onClosed()
-        } else {
-            lastActionMessage = "Window close failed. Open SQL console to finish or cancel writes and resolve any pending commit."
+        if (confirmWindowClose?.invoke { closeWindow(onClosed) } == true) return
+        closeWindow(onClosed)
+    }
+
+    private fun closeWindow(onClosed: () -> Unit) {
+        if (isClosing || waitForStoreOperations()) return
+        if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
+            reportAction("Window close failed. Open SQL console to finish or cancel writes and resolve any pending commit.")
+            return
+        }
+        isClosing = true
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val finishSql = sqlConsole.finishForWindowClose()
+                if (finishSql.isFailure) {
+                    reportAction(
+                        "Window close failed. Open SQL console to finish the transaction. " +
+                            (finishSql.exceptionOrNull()?.message ?: "Transaction cleanup failed."),
+                    )
+                    return@launch
+                }
+                val opening = connectJob
+                val connection = detachConnection()
+                val closeFailure = withContext(NonCancellable) {
+                    opening?.join()
+                    if (connection == null) null else withContext(Dispatchers.IO) {
+                        runCatchingNonFatal { connection.close() }.exceptionOrNull()
+                    }
+                }
+                reportDisconnected(closeFailure)
+                onClosed()
+            } finally {
+                isClosing = false
+            }
         }
     }
 
-    private fun tryDisconnect(): Boolean {
-        if (sqlConsole.pendingCommit != null || sqlConsole.writeInFlight) {
-            lastActionMessage = "Finish or cancel SQL writes and resolve any pending commit before disconnecting."
-            return false
-        }
+    private fun detachConnection(): StoreConnection? {
         sqlConsole.detach()
+        clearTimeTravelLookup()
+        timeTravelVersion = null
+        timeTravelInputError = null
+        scanConfig = scanConfig.copy(toVersion = "")
         connectJob?.cancel()
         connectJob = null
-        modelCountJob?.cancel()
-        modelCountJob = null
+        requestedStore = null
+        connectionError = null
+        resetModelCounts()
         isWorking = false
-        val closeFailure = runCatchingNonFatal { activeConnection?.close() }.exceptionOrNull()
+        val connection = activeConnection
         activeConnection = null
+        resetImport()
+        resetMigrationAdmin()
         invalidateScanRequests()
         models = emptyList()
         selectedModelId = null
         scanResults = emptyList()
         scanCursor = ScanPageCursor()
-        recordDetails = null
-        selectedModelField = null
+        clearRecordSelection()
         referenceBackTarget = null
-        invalidateRecordLoadRequests()
+        clearPendingHighlight()
         scanStatus = null
-        modelRowCounts.clear()
         orderFieldsByModel.clear()
         filterTextByModel.clear()
         aggregationConfigByModel.clear()
         aggregationConfig = AggregationConfig()
         invalidateAggregations()
-        modelCountGeneration += 1
-        historyChanges = emptyList()
-        lastActionMessage = closeFailure?.let {
-            "Disconnected with cleanup errors: ${it.message ?: it::class.simpleName ?: "Unknown error"}"
-        } ?: "Disconnected."
-        if (closeFailure != null) {
-            System.err.println(lastActionMessage)
+        return connection
+    }
+
+    private fun waitForStoreOperations(): Boolean {
+        val operation = when {
+            pendingStoreWrites > 0 -> "A write"
+            activeExports > 0 -> "An export"
+            else -> return false
         }
+        reportAction("$operation is in progress. Wait for it to finish before changing or closing the store.")
         return true
     }
 
+    private fun launchStoreWrite(block: suspend () -> Unit) {
+        pendingStoreWrites += 1
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                block()
+            } finally {
+                pendingStoreWrites -= 1
+            }
+        }
+    }
+
+    private fun reportDisconnected(closeFailure: Throwable?) {
+        val message = closeFailure?.let {
+            "Disconnected with cleanup errors: ${it.message ?: it::class.simpleName ?: "Unknown error"}"
+        } ?: "Disconnected."
+        reportAction(message, isError = closeFailure != null)
+        if (closeFailure != null) {
+            System.err.println(message)
+        }
+    }
+
     fun clearLastActionMessage() {
-        lastActionMessage = null
+        actionNotice = null
+    }
+
+    internal fun reportColumnPinError(text: String) = reportAction(text)
+
+    private fun reportAction(text: String, isError: Boolean = true) {
+        actionNotice = BrowserActionNotice(text, isError)
     }
 
     fun selectModel(modelId: UInt) {
         selectedModelId = modelId
-        recordDetails = null
-        selectedModelField = null
+        clearRecordSelection()
         referenceBackTarget = null
-        invalidateRecordLoadRequests()
-        historyChanges = emptyList()
+        clearPendingHighlight()
         scanConfig = scanConfig.copy(
             orderFields = orderFieldsByModel[modelId].orEmpty(),
             filterText = filterTextByModel[modelId].orEmpty(),
@@ -405,6 +577,7 @@ class BrowserState(
     fun updateIncludeDeleted(includeDeleted: Boolean) {
         if (scanConfig.includeDeleted == includeDeleted) return
         scanConfig = scanConfig.copy(includeDeleted = includeDeleted)
+        invalidateAggregations()
         scanFromStart()
     }
 
@@ -438,11 +611,11 @@ class BrowserState(
     }
 
     fun clearAggregationResults() {
-        aggregationResult = null
-        aggregationStatus = null
+        invalidateAggregations()
     }
 
     fun runAggregations() {
+        if (isAggregating) return
         timeTravelInputError?.let { error ->
             aggregationResult = null
             aggregationStatus = error
@@ -453,6 +626,11 @@ class BrowserState(
         val config = aggregationConfig
         if (config.definitions.isEmpty()) {
             aggregationStatus = "Add an aggregation first."
+            return
+        }
+        val limit = config.limit
+        if (limit !in aggregationScanLimits) {
+            aggregationStatus = aggregationLimitHint
             return
         }
 
@@ -475,19 +653,19 @@ class BrowserState(
             return
         }
 
-        val limit = config.limit.coerceIn(1, 10_000)
         val toVersion = currentTimeTravelVersion()
+        val filterSoftDeleted = !scanConfig.includeDeleted
         val requestGeneration = ++aggregationGeneration
-        isWorking = true
         isAggregating = true
+        aggregationResult = null
         aggregationStatus = "Running aggregation..."
-        scope.launch {
+        aggregationJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatchingNonFatal {
                     dataModel.scan(
                         where = where,
                         limit = limit.toUInt(),
-                        filterSoftDeleted = !scanConfig.includeDeleted,
+                        filterSoftDeleted = filterSoftDeleted,
                         aggregations = aggregations,
                         allowTableScan = true,
                         toVersion = toVersion,
@@ -498,23 +676,28 @@ class BrowserState(
             if (result.isSuccess) {
                 val response = result.getOrNull()
                 aggregationResult = response?.aggregations
-                aggregationStatus = if (response?.aggregations == null) {
-                    "Aggregation returned no results."
-                } else {
-                    null
+                val count = response?.values?.size ?: 0
+                val sample = if (count == 1) "1 matching record" else "$count matching records"
+                aggregationStatus = when {
+                    response == null || response.aggregations == null -> "Aggregation returned no results."
+                    count == 0 -> "No matching records."
+                    count == limit -> "Based on $sample · limit reached"
+                    else -> "Based on $sample"
                 }
             } else {
                 aggregationResult = null
                 aggregationStatus = "Aggregation failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
             }
-            isWorking = false
             isAggregating = false
+            aggregationJob = null
         }
     }
 
     private fun updateAggregationConfig(config: AggregationConfig) {
+        if (aggregationConfig == config) return
         aggregationConfig = config
         selectedModelId?.let { aggregationConfigByModel[it] = config }
+        invalidateAggregations()
     }
 
     fun selectModelField(field: ModelFieldRef?) {
@@ -535,13 +718,17 @@ class BrowserState(
         key: Key<IsRootDataModel>,
         setBackTarget: Boolean = true,
     ) {
+        if (hasInvalidTimeTravelInput()) return
+        val connection = activeConnection ?: return
+        val targetModel = connection.dataStore.dataModelsById[modelId] ?: return
+        var backTarget = referenceBackTarget
         if (setBackTarget) {
             val details = recordDetails
             if (details != null) {
                 val backModelId = models.firstOrNull { it.name == details.model.Meta.name }?.id
                     ?: selectedModelId
                 if (backModelId != null) {
-                    referenceBackTarget = ReferenceBackTarget(
+                    backTarget = ReferenceBackTarget(
                         modelId = backModelId,
                         modelName = details.model.Meta.name,
                         key = details.key,
@@ -550,14 +737,11 @@ class BrowserState(
                 }
             }
         }
-        selectedModelId = modelId
-        recordDetails = null
-        selectedModelField = null
-        historyChanges = emptyList()
+        selectModel(modelId)
+        referenceBackTarget = backTarget
         pendingHighlightKey = key
         pendingHighlightModelId = modelId
-        invalidateRecordLoadRequests()
-        scanFromStart()
+        openRecord(connection, targetModel, key)
     }
 
     fun clearPendingHighlight() {
@@ -566,6 +750,7 @@ class BrowserState(
     }
 
     fun backToReferenceTarget() {
+        if (hasInvalidTimeTravelInput()) return
         val target = referenceBackTarget ?: return
         referenceBackTarget = null
         openReferenceById(target.modelId, target.key, setBackTarget = false)
@@ -581,119 +766,156 @@ class BrowserState(
 
     fun updateTimeTravelEnabled(enabled: Boolean) {
         if (timeTravelEnabled == enabled) return
+        if (enabled && activeConnection?.dataStore?.keepAllVersions == false) {
+            reportAction("This store retains the current version only.")
+            return
+        }
         if (enabled) sqlConsole.writeMode = false
         timeTravelEnabled = enabled
-        invalidateRecordLoadRequests()
-        if (enabled && timeTravelDate.isBlank() && timeTravelTime.isBlank()) {
-            val now = HLC().toPhysicalUnixTime().toLong()
-            val dateTime = Instant.fromEpochMilliseconds(now).toLocalDateTime(TimeZone.currentSystemDefault())
-            timeTravelDate = "%04d-%02d-%02d".format(dateTime.year, dateTime.month.number, dateTime.day)
-            timeTravelTime = "%02d:%02d".format(dateTime.hour, dateTime.minute)
-        }
-        updateTimeTravelVersion()
+        val useLatest = enabled && (timeTravelUsesDefault || timeTravelDate.isBlank() && timeTravelTime.isBlank())
+        updateTimeTravelVersion(useLatest)
     }
 
     fun updateTimeTravelDate(value: String) {
         if (timeTravelDate == value) return
+        timeTravelUsesDefault = false
         timeTravelDate = value
-        invalidateRecordLoadRequests()
+        preferredTimeTravelOffset = null
         updateTimeTravelVersion()
     }
 
     fun updateTimeTravelTime(value: String) {
         if (timeTravelTime == value) return
+        timeTravelUsesDefault = false
         timeTravelTime = value
-        invalidateRecordLoadRequests()
         updateTimeTravelVersion()
     }
 
-    private fun updateTimeTravelVersion() {
-        timeTravelVersion = if (timeTravelEnabled) parseTimeTravelVersion(timeTravelDate, timeTravelTime) else null
-        timeTravelInputError = if (timeTravelEnabled && timeTravelVersion == null) {
-            "Time travel error: enter a valid date and time."
-        } else {
-            null
+    internal fun chooseTimeTravelOffset(offset: UtcOffset) {
+        if (offset !in timeTravelOffsets || offset == timeTravelOffset) return
+        timeTravelUsesDefault = false
+        preferredTimeTravelOffset = offset
+        updateTimeTravelVersion()
+    }
+
+    private fun clearTimeTravelLookup() {
+        timeTravelLookup?.cancel()
+        timeTravelLookup = null
+        timeTravelSnapshotBoundary = null
+    }
+
+    private fun setDefaultTimeTravelFields(version: ULong) {
+        val instant = Instant.fromEpochMilliseconds(HLC(version).toPhysicalUnixTime().toLong())
+        val zone = TimeZone.currentSystemDefault()
+        val dateTime = instant.toLocalDateTime(zone)
+        val offset = zone.offsetAt(instant)
+        preferredTimeTravelOffset = offset
+        timeTravelDate = "%04d-%02d-%02d".format(dateTime.year, dateTime.month.number, dateTime.day)
+        timeTravelTime = "%02d:%02d:%02d".format(dateTime.hour, dateTime.minute, dateTime.second)
+        val choices = resolveTimeTravel(timeTravelDate, timeTravelTime, zone).choices
+        timeTravelOffsets = if (choices.size > 1) choices.map { it.offset } else emptyList()
+        timeTravelOffset = offset
+    }
+
+    private fun updateTimeTravelVersion(useLatest: Boolean = false) {
+        timeTravelLookup?.cancel()
+        if (!timeTravelEnabled) {
+            clearTimeTravelLookup()
+            timeTravelOffsets = emptyList()
+            timeTravelOffset = null
+            applyTimeTravelVersion(null, null)
+            return
         }
+
+        val connection = activeConnection
+        val store = connection?.dataStore
+        val latestWallClockVersion = HLC(HLC().toPhysicalUnixTime() - 1uL, 0xFFFFFu).timestamp
+        if (useLatest) {
+            timeTravelUsesDefault = true
+            setDefaultTimeTravelFields(latestWallClockVersion)
+            if (store?.supportsSnapshotVersion == true) checkTimeTravelBoundary(connection, requested = null)
+            else applyTimeTravelVersion(latestWallClockVersion, null)
+            return
+        }
+
+        val resolution = resolveTimeTravel(timeTravelDate, timeTravelTime, TimeZone.currentSystemDefault())
+        val choices = resolution.choices
+        timeTravelOffsets = if (choices.size > 1) choices.map { it.offset } else emptyList()
+        val chosen = choices.singleOrNull() ?: choices.firstOrNull { it.offset == preferredTimeTravelOffset }
+        timeTravelOffset = chosen?.offset
+        if (choices.size < 2) preferredTimeTravelOffset = null
+        if (chosen == null) {
+            applyTimeTravelVersion(null, resolution.error ?: ambiguousTimeTravelInput)
+            return
+        }
+
+        val boundary = timeTravelSnapshotBoundary
+        if (store?.supportsSnapshotVersion == true) {
+            if (boundary != null && chosen.version < boundary) applyTimeTravelVersion(chosen.version, null)
+            else checkTimeTravelBoundary(connection, requested = chosen.version)
+        } else if (chosen.version > latestWallClockVersion) {
+            applyTimeTravelVersion(null, "Choose a time that has already elapsed.")
+        } else applyTimeTravelVersion(chosen.version, null)
+    }
+
+    private fun checkTimeTravelBoundary(connection: StoreConnection, requested: ULong?) {
+        applyTimeTravelVersion(null, checkingHistoricalCutoff)
+        timeTravelLookup = scope.launch {
+            val boundary = runCatchingNonFatal { connection.dataStore.captureSnapshotVersion() }
+            if (!isActive || activeConnection !== connection || !timeTravelEnabled) return@launch
+            boundary.onSuccess { upperBound ->
+                timeTravelSnapshotBoundary = upperBound
+                when {
+                    upperBound == 0uL -> applyTimeTravelVersion(null, "The store has no historical read boundary.")
+                    requested == null -> {
+                        setDefaultTimeTravelFields(upperBound - 1uL)
+                        applyTimeTravelVersion(upperBound - 1uL, null)
+                    }
+                    requested < upperBound -> applyTimeTravelVersion(requested, null)
+                    else -> applyTimeTravelVersion(null, "Choose a time before the store's latest snapshot boundary.")
+                }
+            }.onFailure { failure ->
+                applyTimeTravelVersion(null, "Could not check the store's historical cutoff. ${failure.message.orEmpty()}".trimEnd())
+            }
+        }
+    }
+
+    private fun applyTimeTravelVersion(version: ULong?, inputError: String?) {
+        if (timeTravelVersion == version && timeTravelInputError == inputError) return
+        timeTravelVersion = version
+        timeTravelInputError = inputError
+        sqlConsole.invalidateReadContext()
+        invalidateRecordLoadRequests()
+        clearRecordContents()
         scanConfig = scanConfig.copy(
-            toVersion = if (timeTravelEnabled) timeTravelVersion?.toString().orEmpty() else ""
+            toVersion = version?.toString().orEmpty()
         )
-        if (timeTravelInputError != null) {
+        if (inputError != null) {
             scanResults = emptyList()
             scanCursor = ScanPageCursor()
             invalidateScanRequests()
-            scanStatus = timeTravelInputError
-            invalidateAggregations(timeTravelInputError)
-            modelCountGeneration += 1
-            modelCountJob?.cancel()
-            modelCountJob = null
-            modelRowCounts.clear()
+            scanStatus = inputError
+            invalidateAggregations(inputError)
+            resetModelCounts()
             return
         }
         invalidateAggregations()
-        modelCountGeneration += 1
-        modelCountJob?.cancel()
-        modelRowCounts.clear()
+        resetModelCounts()
         scanFromStart()
-        activeConnection?.let { refreshModelCounts(it.dataStore) }
-        refreshRecord()
+        refreshModelCounts()
+        selectedRecord?.let { record -> activeConnection?.let { loadRecord(it, record) } }
     }
 
-    private fun parseTimeTravelVersion(dateText: String, timeText: String): ULong? {
-        val dateParts = dateText.trim().split("-")
-        val normalizedTime = normalizeTimeTravelTime(timeText)
-        val timeParts = normalizedTime.trim().split(":")
-        if (dateParts.size != 3 || timeParts.size !in 2..3 || timeText.none { it in '0'..'9' } ||
-            timeParts.any { part -> part.length != 2 || part.any { it !in '0'..'9' } }
-        ) return null
-        val year = dateParts[0].toIntOrNull() ?: return null
-        val month = dateParts[1].toIntOrNull() ?: return null
-        val day = dateParts[2].toIntOrNull() ?: return null
-        val hour = timeParts[0].toInt()
-        val minute = timeParts[1].toInt()
-        val second = timeParts.getOrNull(2)?.toInt() ?: 59
-        if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
-        return runCatchingNonFatal {
-            val dateTime = LocalDateTime(year, month, day, hour, minute, second, 999_999_999)
-            val instant = dateTime.toInstant(TimeZone.currentSystemDefault())
-            HLC(instant.toEpochMilliseconds().toULong(), 0xFFFFFu).timestamp
-        }.getOrNull()
-    }
-
-    private fun normalizeTimeTravelTime(value: String): String {
-        val trimmed = value.trim()
-        if (trimmed.isBlank()) return ""
-        if (!trimmed.all { it.isDigit() || it == ':' }) return trimmed
-
-        val parts = if (trimmed.contains(":")) trimmed.split(":") else emptyList()
-        if (parts.isNotEmpty()) {
-            if (parts.size > 3) return trimmed
-            val hourRaw = parts[0]
-            val minuteRaw = parts.getOrNull(1).orEmpty()
-            val secondRaw = parts.getOrNull(2).orEmpty()
-            if (hourRaw.length > 2 || minuteRaw.length > 2 || secondRaw.length > 2) return trimmed
-            val hour = hourRaw.padStart(2, '0').ifEmpty { "00" }
-            val minute = minuteRaw.padStart(2, '0').ifEmpty { "00" }
-            val second = secondRaw.padStart(2, '0').ifEmpty { "00" }
-            return if (parts.size >= 3) "$hour:$minute:$second" else "$hour:$minute"
-        }
-
-        val digits = trimmed
-        if (digits.length > 6) return trimmed
-        val (hourRaw, minuteRaw, secondRaw) = when (digits.length) {
-            1, 2 -> Triple(digits, "", "")
-            3, 4 -> Triple(digits.dropLast(2), digits.takeLast(2), "")
-            5, 6 -> Triple(digits.dropLast(4), digits.dropLast(2).takeLast(2), digits.takeLast(2))
-            else -> Triple(digits, "", "")
-        }
-        val hour = hourRaw.padStart(2, '0').ifEmpty { "00" }
-        val minute = minuteRaw.padStart(2, '0').ifEmpty { "00" }
-        val second = secondRaw.padStart(2, '0').ifEmpty { "00" }
-        return if (secondRaw.isNotEmpty()) "$hour:$minute:$second" else "$hour:$minute"
+    internal fun requestRecordDeletion(details: RecordDetails) {
+        val connection = activeConnection ?: return
+        if (timeTravelEnabled || isDeleting || isLoadingRecord || recordReadNotice != null) return
+        deleteTarget = RecordEditTarget(connection, details)
+        pendingHardDelete = false
     }
 
     fun closeDeleteDialog() {
         pendingHardDelete = false
-        showDeleteDialog = false
+        deleteTarget = null
     }
 
     fun markPendingHardDelete(enabled: Boolean) {
@@ -702,10 +924,21 @@ class BrowserState(
 
     fun scanFromStart() {
         if (hasInvalidTimeTravelInput()) return
-        scanResults = emptyList()
-        scanCursor = ScanPageCursor()
-        invalidateScanRequests()
+        resetScan()
         loadNextPage(reset = true)
+    }
+
+    internal fun refreshBrowser() {
+        if (hasInvalidTimeTravelInput()) return
+        refreshModelCounts()
+        scanFromStart()
+        markAggregationStale()
+        if (recordDetails?.dirty != true) refreshRecord()
+    }
+
+    private fun refreshAfterSqlWrite() {
+        if (timeTravelEnabled) return
+        refreshBrowser()
     }
 
     fun loadMoreScanResults() {
@@ -713,78 +946,79 @@ class BrowserState(
     }
 
     fun canLoadMoreScanResults(): Boolean {
-        return !scanCursor.endReached && !isScanning
+        return !scanCursor.endReached && !isScanning && scanError == null
     }
 
     fun hasMoreScanResults(): Boolean {
         return !scanCursor.endReached
     }
 
-    fun openRecord(row: ScanRow) {
+    fun openRecord(row: ScanRow) = openRecord(row, onLoaded = null)
+
+    internal fun openRecordForEditing(row: ScanRow, onLoaded: (RecordEditTarget) -> Unit) = openRecord(row, onLoaded)
+
+    private fun openRecord(row: ScanRow, onLoaded: ((RecordEditTarget) -> Unit)?) {
         if (hasInvalidTimeTravelInput()) return
         val connection = activeConnection ?: return
         val dataModel = resolveSelectedModel(connection.dataStore) ?: return
-        val toVersion = if (timeTravelEnabled) timeTravelVersion else null
-        val requestGeneration = ++recordLoadGeneration
-        isWorking = true
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    val response = connection.dataStore.execute(
-                        dataModel.get(
-                            row.key,
-                            toVersion = toVersion,
-                            filterSoftDeleted = false,
-                        )
-                    )
-                    response.values.firstOrNull()
+        if (row.values.dataModel !== dataModel) return
+        clearPendingHighlight()
+        openRecord(connection, dataModel, row.key, onLoaded)
+    }
+
+    private fun openRecord(
+        connection: StoreConnection,
+        dataModel: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        onLoaded: ((RecordEditTarget) -> Unit)? = null,
+    ) {
+        val selection = RecordSelection(dataModel, key)
+        selectedRecord = selection
+        recordOpenRequest += 1
+        loadRecord(connection, selection, onLoaded = onLoaded)
+    }
+
+    private fun loadRecord(
+        connection: StoreConnection,
+        selection: RecordSelection,
+        retainContents: Boolean = false,
+        onLoaded: ((RecordEditTarget) -> Unit)? = null,
+    ) {
+        invalidateRecordLoadRequests()
+        if (!retainContents) clearRecordContents()
+        val toVersion = currentTimeTravelVersion()
+        val generation = recordLoadGeneration
+        isLoadingRecord = true
+        recordLoadJob = scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    runCatchingNonFatal {
+                        loadRecordDetails(connection.dataStore, selection.model, selection.key, toVersion)
+                    }
+                }
+                if (generation != recordLoadGeneration) return@launch
+                val details = result.getOrElse { failure ->
+                    if (!retainContents) clearRecordContents()
+                    recordReadNotice = RecordReadNotice(failure.message ?: "The store could not return this record.", retryable = true)
+                    return@launch
+                }
+                if (details == null) {
+                    clearRecordContents()
+                    val message = if (toVersion == null) "This record is no longer available."
+                    else "Record not found at the selected time."
+                    recordReadNotice = RecordReadNotice(message)
+                    return@launch
+                }
+                recordDetails = details
+                historyChanges = emptyList()
+                loadHistory(connection, details, toVersion)
+                onLoaded?.invoke(RecordEditTarget(connection, details))
+            } finally {
+                if (generation == recordLoadGeneration) {
+                    recordLoadJob = null
+                    isLoadingRecord = false
                 }
             }
-            if (requestGeneration != recordLoadGeneration) {
-                isWorking = false
-                return@launch
-            }
-            if (result.isFailure) {
-                recordDetails = null
-                selectedModelField = null
-                historyChanges = emptyList()
-                lastActionMessage = "Record load failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-                isWorking = false
-                return@launch
-            }
-            val loaded = result.getOrNull()
-            if (loaded == null) {
-                recordDetails = null
-                historyChanges = emptyList()
-                lastActionMessage = "Record not found."
-                isWorking = false
-                return@launch
-            }
-            val yaml = runCatching {
-                serializeRecordToYaml(dataModel, loaded)
-            }.getOrElse { error ->
-                error.rethrowIfFatal()
-                recordDetails = null
-                selectedModelField = null
-                historyChanges = emptyList()
-                lastActionMessage = "Record render failed: ${error.message ?: error::class.simpleName}"
-                isWorking = false
-                return@launch
-            }
-            recordDetails = RecordDetails(
-                model = dataModel,
-                key = row.key,
-                keyText = row.key.toString(),
-                firstVersion = loaded.firstVersion,
-                lastVersion = loaded.lastVersion,
-                isDeleted = loaded.isDeleted,
-                values = loaded.values,
-                yaml = yaml,
-                editedYaml = yaml,
-            )
-            historyChanges = emptyList()
-            loadHistory()
-            isWorking = false
         }
     }
 
@@ -804,13 +1038,12 @@ class BrowserState(
 
     fun applyRecordChanges(useVersionGuard: Boolean = true) {
         if (timeTravelEnabled) {
-            lastActionMessage = "Time travel mode active."
+            reportAction("Time travel mode active.")
             return
         }
         val connection = activeConnection ?: return
         val details = recordDetails ?: return
-        isWorking = true
-        scope.launch {
+        launchStoreWrite {
             val result = withContext(Dispatchers.IO) {
                 try {
                     val values = parseValuesFromYaml(details.model, details.editedYaml)
@@ -829,24 +1062,41 @@ class BrowserState(
                     ApplyResult("Update failed: ${e.message ?: e::class.simpleName}", success = false)
                 }
             }
-            lastActionMessage = result.message
-            isWorking = false
+            reportAction(result.message, isError = !result.success)
             if (result.success) {
                 refreshRecord()
+                markAggregationStale(details.model)
                 scanFromStart()
             }
         }
     }
 
     fun applyRecordChanges(changes: List<IsChange>, useVersionGuard: Boolean = true) {
-        if (timeTravelEnabled) {
-            lastActionMessage = "Time travel mode active."
-            return
-        }
         val connection = activeConnection ?: return
         val details = recordDetails ?: return
-        isWorking = true
-        scope.launch {
+        applyRecordChanges(RecordEditTarget(connection, details), changes, useVersionGuard) {}
+    }
+
+    internal fun applyRecordChanges(
+        target: RecordEditTarget,
+        changes: List<IsChange>,
+        useVersionGuard: Boolean = true,
+        onCompleted: (ApplyResult) -> Unit,
+    ) {
+        if (timeTravelEnabled) {
+            val result = ApplyResult("Time travel mode active.", success = false)
+            reportAction(result.message, isError = !result.success)
+            onCompleted(result)
+            return
+        }
+        val (connection, details) = target
+        if (activeConnection !== connection) {
+            val result = ApplyResult("Store changed. Reopen this record to edit it.", success = false)
+            reportAction(result.message, isError = !result.success)
+            onCompleted(result)
+            return
+        }
+        launchStoreWrite {
             val result = withContext(Dispatchers.IO) {
                 try {
                     val ifVersion = if (useVersionGuard) details.lastVersion else null
@@ -863,24 +1113,46 @@ class BrowserState(
                     ApplyResult("Update failed: ${e.message ?: e::class.simpleName}", success = false)
                 }
             }
-            lastActionMessage = result.message
-            isWorking = false
-            if (result.success) {
-                refreshRecord()
-                scanFromStart()
+            if (activeConnection === connection) {
+                reportAction(result.message, isError = !result.success)
+                if (result.success) {
+                    val current = recordDetails
+                    if (current?.model === details.model && current.key == details.key) refreshRecord()
+                    markAggregationStale(details.model)
+                    if (currentDataModel() === details.model) scanFromStart()
+                }
             }
+            onCompleted(result)
         }
     }
 
     fun addRecord(values: Values<IsRootDataModel>, key: Key<IsRootDataModel>?) {
-        if (timeTravelEnabled) {
-            lastActionMessage = "Time travel mode active."
-            return
-        }
         val connection = activeConnection ?: return
         val dataModel = currentDataModel() ?: return
-        isWorking = true
-        scope.launch {
+        addRecord(connection, dataModel, values, key) {}
+    }
+
+    internal fun addRecord(
+        connection: StoreConnection?,
+        dataModel: IsRootDataModel,
+        values: Values<IsRootDataModel>,
+        key: Key<IsRootDataModel>?,
+        onCompleted: (ApplyResult) -> Unit,
+    ) {
+        val error = when {
+            timeTravelEnabled -> "Time travel mode active."
+            connection == null || activeConnection !== connection -> "Store changed. Reopen the editor to add a record."
+            currentDataModel() !== dataModel -> "Model changed. Reopen the editor to add a record."
+            else -> null
+        }
+        if (error != null) {
+            reportAction(error)
+            onCompleted(ApplyResult(error, success = false))
+            return
+        }
+        checkNotNull(connection)
+        val modelId = selectedModelId
+        launchStoreWrite {
             val result = withContext(Dispatchers.IO) {
                 try {
                     val request = if (key != null) dataModel.add(key to values) else dataModel.add(values)
@@ -891,76 +1163,70 @@ class BrowserState(
                     ApplyResult("Add failed: ${e.message ?: e::class.simpleName}", success = false)
                 }
             }
-            lastActionMessage = result.message
-            isWorking = false
-            if (result.success) {
-                result.targetKey?.let { newKey ->
-                    pendingHighlightKey = newKey
-                    pendingHighlightModelId = selectedModelId
+            if (activeConnection === connection) {
+                reportAction(result.message, isError = !result.success)
+                if (result.success) {
+                    if (!timeTravelEnabled && modelId != null) refreshModelCounts(listOf(modelId))
+                    markAggregationStale(dataModel)
+                    if (selectedModelId == modelId) {
+                        result.targetKey?.let { newKey ->
+                            pendingHighlightKey = newKey
+                            pendingHighlightModelId = modelId
+                            openRecord(connection, dataModel, newKey)
+                        }
+                        scanFromStart()
+                    }
                 }
-                scanFromStart()
             }
+            onCompleted(result)
         }
     }
 
     fun deleteRecord(hardDelete: Boolean) {
-        if (timeTravelEnabled) {
-            lastActionMessage = "Time travel mode active."
+        val connection = activeConnection ?: return
+        val target = deleteTarget
+        if (target != null && target.connection !== connection) {
+            closeDeleteDialog()
             return
         }
-        val connection = activeConnection ?: return
-        val details = recordDetails ?: return
-        if (!deleteSubmissionGuard.tryStart()) return
-        isWorking = true
-        closeDeleteDialog()
-        scope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    try {
-                        val request = details.model.delete(details.key, hardDelete = hardDelete)
-                        val response = connection.dataStore.execute(request)
-                        formatDeleteStatus(
-                            label = "${details.model.Meta.name} ${details.keyText}",
-                            hardDelete = hardDelete,
-                            status = response.statuses.firstOrNull(),
-                        )
-                    } catch (e: Throwable) {
-                        e.rethrowIfFatal()
-                        ApplyResult("Delete failed: ${e.message ?: e::class.simpleName}", success = false)
-                    }
-                }
-                lastActionMessage = result.message
-                isWorking = false
-                if (result.success) {
-                    if (hardDelete) {
-                        recordDetails = null
-                    } else {
-                        refreshRecord()
-                    }
-                    scanFromStart()
-                }
-            } finally {
-                deleteSubmissionGuard.complete()
-            }
-        }
+        val details = target?.details ?: recordDetails ?: return
+        deleteRecord(connection, details.model, details.key, details.lastVersion, details.isDeleted, hardDelete)
     }
 
     fun deleteRow(row: ScanRow, hardDelete: Boolean = false) {
+        val connection = activeConnection ?: return
+        val model = currentDataModel() ?: return
+        if (row.values.dataModel !== model) return
+        deleteRecord(connection, model, row.key, row.lastVersion, row.isDeleted, hardDelete)
+    }
+
+    private fun deleteRecord(
+        connection: StoreConnection,
+        model: IsRootDataModel,
+        key: Key<IsRootDataModel>,
+        lastVersion: ULong,
+        isDeleted: Boolean,
+        hardDelete: Boolean,
+    ) {
         if (timeTravelEnabled) {
-            lastActionMessage = "Time travel mode active."
+            reportAction("Time travel mode active.")
             return
         }
-        val connection = activeConnection ?: return
-        val dataModel = currentDataModel() ?: return
+        if (isDeleted && !hardDelete) {
+            reportAction("This record is already marked deleted.")
+            return
+        }
         if (!deleteSubmissionGuard.tryStart()) return
-        isWorking = true
-        scope.launch {
+        closeDeleteDialog()
+        launchStoreWrite {
             try {
                 val result = withContext(Dispatchers.IO) {
                     try {
-                        val response = connection.dataStore.execute(dataModel.delete(row.key, hardDelete = hardDelete))
+                        val response = connection.dataStore.execute(
+                            model.delete(key, hardDelete = hardDelete, lastVersion = lastVersion),
+                        )
                         formatDeleteStatus(
-                            label = "${dataModel.Meta.name} ${row.keyText}",
+                            label = "${model.Meta.name} $key",
                             hardDelete = hardDelete,
                             status = response.statuses.firstOrNull(),
                         )
@@ -969,13 +1235,16 @@ class BrowserState(
                         ApplyResult("Delete failed: ${e.message ?: e::class.simpleName}", success = false)
                     }
                 }
-                lastActionMessage = result.message
-                isWorking = false
+                if (activeConnection !== connection) return@launchStoreWrite
+                reportAction(result.message, isError = !result.success)
                 if (result.success) {
-                    if (recordDetails?.keyText == row.keyText) {
-                        refreshRecord()
+                    if (!timeTravelEnabled) refreshModelCount(model)
+                    markAggregationStale(model)
+                    val current = selectedRecord
+                    if (current?.model === model && current.key == key) {
+                        if (hardDelete) clearRecordSelection() else refreshRecord()
                     }
-                    scanFromStart()
+                    if (currentDataModel() === model) scanFromStart()
                 }
             } finally {
                 deleteSubmissionGuard.complete()
@@ -983,74 +1252,53 @@ class BrowserState(
         }
     }
 
-    private fun refreshRecord() {
+    internal fun refreshRecord() {
         if (hasInvalidTimeTravelInput()) return
         val connection = activeConnection ?: return
-        val details = recordDetails ?: return
-        val toVersion = if (timeTravelEnabled) timeTravelVersion else null
-        val requestGeneration = recordLoadGeneration
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    val response = connection.dataStore.execute(
-                        details.model.get(details.key, toVersion = toVersion, filterSoftDeleted = false)
-                    )
-                    response.values.firstOrNull()
-                }
-            }
-            if (requestGeneration != recordLoadGeneration) return@launch
-            if (result.isFailure) {
-                lastActionMessage = "Record refresh failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-                return@launch
-            }
-            val refreshed = result.getOrNull()
-            if (refreshed == null) {
-                recordDetails = null
-                selectedModelField = null
-                historyChanges = emptyList()
-                lastActionMessage = "Record not found."
-                return@launch
-            }
-            val yaml = runCatching {
-                serializeRecordToYaml(details.model, refreshed)
-            }.getOrElse { error ->
-                error.rethrowIfFatal()
-                recordDetails = null
-                selectedModelField = null
-                historyChanges = emptyList()
-                lastActionMessage = "Record render failed: ${error.message ?: error::class.simpleName}"
-                return@launch
-            }
-            recordDetails = details.copy(
-                firstVersion = refreshed.firstVersion,
-                lastVersion = refreshed.lastVersion,
-                isDeleted = refreshed.isDeleted,
-                values = refreshed.values,
-                yaml = yaml,
-                editedYaml = yaml,
-                dirty = false,
-            )
-            loadHistory()
-        }
+        val selection = selectedRecord ?: return
+        loadRecord(connection, selection, retainContents = true)
     }
 
-    private fun loadHistory() {
-        if (hasInvalidTimeTravelInput()) return
+    internal fun setRecordHistoryVisible(visible: Boolean) {
+        if (historyVisible == visible) return
+        historyVisible = visible
+        if (!visible) {
+            cancelHistoryLoad()
+            return
+        }
+        requestRecordHistory()
+    }
+
+    internal fun requestRecordHistory() {
+        if (isLoadingRecord || timeTravelInputError != null) return
         val connection = activeConnection ?: return
         val details = recordDetails ?: return
-        val requestGeneration = recordLoadGeneration
-        val toVersion = currentTimeTravelVersion()
-        scope.launch {
+        loadHistory(connection, details, currentTimeTravelVersion())
+    }
+
+    private fun loadHistory(
+        connection: StoreConnection,
+        details: RecordDetails,
+        toVersion: ULong?,
+    ) {
+        if (!historyVisible || historyReady || isLoadingHistory) return
+        val generation = ++historyGeneration
+        historyLoadError = null
+        isLoadingHistory = true
+        historyJob = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatchingNonFatal {
                     loadAllChanges(connection.dataStore, details.model, details.key, toVersion)
                 }
             }
-            if (requestGeneration != recordLoadGeneration) return@launch
-            if (result.isSuccess) {
-                historyChanges = result.getOrNull().orEmpty()
-            } else {
-                lastActionMessage = "History load failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
+            if (generation != historyGeneration) return@launch
+            historyJob = null
+            isLoadingHistory = false
+            result.onSuccess { changes ->
+                historyReady = true
+                historyChanges = changes.filter { it.version <= details.lastVersion }
+            }.onFailure { failure ->
+                historyLoadError = "History load failed: ${failure.message ?: "Unknown error"}"
             }
         }
     }
@@ -1059,46 +1307,45 @@ class BrowserState(
         if (hasInvalidTimeTravelInput()) return
         val connection = activeConnection ?: return
         val dataModel = resolveSelectedModel(connection.dataStore) ?: return
-        if (scanCursor.endReached && !reset) return
+        if (isScanning || scanCursor.endReached && !reset) return
+        val config = scanConfig
+        val cursor = scanCursor
         val requestGeneration = scanGeneration
         val scanRequest = scanBusyState.start()
-        isWorking = true
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                buildScanPage(connection.dataStore, dataModel, reset)
-            }
-            val completedRequest = scanBusyState.complete(scanRequest)
-            if (requestGeneration != scanGeneration) {
-                if (completedRequest) isWorking = false
-                return@launch
-            }
-            when (result) {
-                is ScanPageResult.Error -> {
-                    scanStatus = result.message
-                    if (completedRequest) {
-                        isWorking = false
+        scanError = null
+        scanJob = scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    buildScanPage(connection.dataStore, dataModel, config, cursor, reset)
+                }
+                if (requestGeneration != scanGeneration) return@launch
+                when (result) {
+                    is ScanPageResult.Error -> {
+                        scanStatus = result.message
+                        scanError = result.message
+                    }
+                    is ScanPageResult.Success -> {
+                        scanStatus = result.message
+                        scanCursor = result.cursor
+                        scanResults = if (reset) result.rows else scanResults + result.rows
                     }
                 }
-                is ScanPageResult.Success -> {
-                    scanStatus = result.message
-                    scanCursor = result.cursor
-                    scanResults = if (reset) result.rows else scanResults + result.rows
-                    if (completedRequest) {
-                        isWorking = false
-                    }
-                }
+            } finally {
+                if (scanBusyState.complete(scanRequest)) scanJob = null
             }
         }
     }
 
-    private fun buildScanPage(
+    private suspend fun buildScanPage(
         dataStore: IsDataStore,
         dataModel: IsRootDataModel,
+        config: ScanConfig,
+        page: ScanPageCursor,
         reset: Boolean,
     ): ScanPageResult {
         val requestContext = ScanQueryParser.createRequestContext(dataModel)
-        val showPaths = ScanQueryParser.parseReferencePaths(listOf(scanConfig.showFields))
-        val selectPaths = ScanQueryParser.parseReferencePaths(listOf(scanConfig.selectFields))
+        val showPaths = ScanQueryParser.parseReferencePaths(listOf(config.showFields))
+        val selectPaths = ScanQueryParser.parseReferencePaths(listOf(config.selectFields))
         val displayFields = resolveDisplayFields(dataModel, showPaths, requestContext)
         val selectGraph = try {
             val merged = (showPaths + selectPaths).distinct()
@@ -1108,7 +1355,7 @@ class BrowserState(
             return ScanPageResult.Error("Select error: ${e.message ?: e::class.simpleName}")
         }
 
-        val where = scanConfig.filterText.takeIf { it.isNotBlank() }?.let { raw ->
+        val where = config.filterText.takeIf { it.isNotBlank() }?.let { raw ->
             try {
                 ScanQueryParser.parseFilter(dataModel, raw)
             } catch (e: Throwable) {
@@ -1117,7 +1364,7 @@ class BrowserState(
             }
         }
 
-        val order = scanConfig.orderFields.takeIf { it.isNotBlank() }?.let { raw ->
+        val order = config.orderFields.takeIf { it.isNotBlank() }?.let { raw ->
             try {
                 ScanQueryParser.parseOrder(dataModel, listOf(raw))
             } catch (e: Throwable) {
@@ -1126,9 +1373,9 @@ class BrowserState(
             }
         }
 
-        val limit = scanConfig.limit.coerceIn(1, 500)
+        val limit = config.limit.coerceIn(1, 500)
         val startKey = if (reset) {
-            scanConfig.startKey.trim().takeIf { it.isNotBlank() }?.let { token ->
+            config.startKey.trim().takeIf { it.isNotBlank() }?.let { token ->
                 try {
                     dataModel.key(token)
                 } catch (e: Throwable) {
@@ -1138,32 +1385,30 @@ class BrowserState(
             }
         } else null
 
-        val includeStart = if (reset) scanConfig.includeStart else scanCursor.includeStart
-        val cursor = if (reset) null else scanCursor.nextCursor
+        val includeStart = if (reset) config.includeStart else page.includeStart
+        val cursor = if (reset) null else page.nextCursor
         val toVersion = try {
-            parseScanToVersion(scanConfig.toVersion)
+            parseScanToVersion(config.toVersion)
         } catch (e: Throwable) {
             e.rethrowIfFatal()
             return ScanPageResult.Error(e.message ?: e::class.simpleName ?: "Invalid to version.")
         }
 
         return try {
-            val response = runBlocking {
-                dataStore.execute(
-                    dataModel.scan(
-                        startKey = startKey,
-                        select = selectGraph,
-                        where = where,
-                        order = order,
-                        limit = limit.toUInt(),
-                        includeStart = includeStart,
-                        toVersion = toVersion,
-                        filterSoftDeleted = !scanConfig.includeDeleted,
-                        allowTableScan = true,
-                        cursor = cursor,
-                    )
+            val response = dataStore.execute(
+                dataModel.scan(
+                    startKey = startKey,
+                    select = selectGraph,
+                    where = where,
+                    order = order,
+                    limit = limit.toUInt(),
+                    includeStart = includeStart,
+                    toVersion = toVersion,
+                    filterSoftDeleted = !config.includeDeleted,
+                    allowTableScan = true,
+                    cursor = cursor,
                 )
-            }
+            )
 
             val rows = response.values.map { valuesWithMeta ->
                 ScanRow(
@@ -1181,7 +1426,7 @@ class BrowserState(
                     ),
                 )
             }
-            val filteredRows = if (scanConfig.includeDeleted) rows else rows.filterNot { it.isDeleted }
+            val filteredRows = if (config.includeDeleted) rows else rows.filterNot { it.isDeleted }
 
             val endReached = response.nextCursor == null
             ScanPageResult.Success(
@@ -1227,46 +1472,65 @@ class BrowserState(
         migrationDialogVisible = false
     }
 
+    private fun resetMigrationAdmin() {
+        migrationDialogVisible = false
+        migrationSnapshot = null
+        migrationStatusMessage = null
+        isMigrationAdminWorking = false
+    }
+
     fun refreshMigrationAdmin() {
-        val admin = activeConnection?.dataStore as? MigrationAdmin
+        refreshMigrationAdmin(keepMessage = false)
+    }
+
+    private fun refreshMigrationAdmin(keepMessage: Boolean) {
+        if (isMigrationAdminWorking) return
+        val connection = activeConnection
+        val admin = connection?.dataStore as? MigrationAdmin
         if (admin == null) {
             migrationSnapshot = null
             migrationStatusMessage = "This store does not expose migration administration."
             return
         }
         isMigrationAdminWorking = true
-        migrationStatusMessage = null
+        if (!keepMessage) migrationStatusMessage = null
         scope.launch {
-            runCatchingNonFatal {
-                admin.getMigrationSnapshot()
-            }.onSuccess {
+            val result = withContext(Dispatchers.IO) { runCatchingNonFatal { admin.getMigrationSnapshot() } }
+            if (activeConnection !== connection) return@launch
+            result.onSuccess {
                 migrationSnapshot = it
             }.onFailure {
-                migrationStatusMessage = it.message ?: "Could not load migration state."
+                val failure = "Could not load migration state. ${it.message.orEmpty()}".trimEnd()
+                migrationStatusMessage = listOfNotNull(migrationStatusMessage, failure).joinToString(" ")
             }
             isMigrationAdminWorking = false
         }
     }
 
     fun controlMigration(modelId: UInt, operation: String) {
-        val admin = activeConnection?.dataStore as? MigrationAdmin ?: return
+        if (isMigrationAdminWorking) return
+        val connection = activeConnection ?: return
+        val admin = connection.dataStore as? MigrationAdmin ?: return
         isMigrationAdminWorking = true
         migrationStatusMessage = null
-        scope.launch {
-            val result = runCatchingNonFatal {
-                when (operation) {
-                    "pause" -> admin.requestMigrationPause(modelId)
-                    "resume" -> admin.requestMigrationResume(modelId)
-                    "cancel" -> admin.requestMigrationCancel(modelId)
-                    else -> false
+        launchStoreWrite {
+            val result = withContext(Dispatchers.IO) {
+                runCatchingNonFatal {
+                    when (operation) {
+                        "pause" -> admin.requestMigrationPause(modelId)
+                        "resume" -> admin.requestMigrationResume(modelId)
+                        "cancel" -> admin.requestMigrationCancel(modelId)
+                        else -> false
+                    }
                 }
             }
+            if (activeConnection !== connection) return@launchStoreWrite
             migrationStatusMessage = result.fold(
                 onSuccess = { accepted -> formatMigrationControlMessage(operation, accepted) },
                 onFailure = { it.message ?: "Migration control failed." },
             )
             isMigrationAdminWorking = false
-            if (result.getOrNull() == true) refreshMigrationAdmin()
+            if (result.getOrNull() == true) refreshMigrationAdmin(keepMessage = true)
         }
     }
 
@@ -1284,16 +1548,28 @@ class BrowserState(
 
     fun requestImportDataDialog() {
         if (rejectImportDuringTimeTravel()) return
+        if (!canOpenImportDialog) return
         dataImportDialog = ImportDataDialogRequest(defaultModelId = selectedModelId)
     }
 
     fun requestExportRowDialog(row: ScanRow) {
         val modelId = selectedModelId ?: return
+        if (row.values.dataModel !== currentDataModel()) return
+        requestExportRecordDialog(modelId, row.key, row.keyText)
+    }
+
+    internal fun requestExportRecordDialog(details: RecordDetails) {
+        val modelId = selectedModelId ?: return
+        if (details.model !== currentDataModel()) return
+        requestExportRecordDialog(modelId, details.key, details.keyText)
+    }
+
+    private fun requestExportRecordDialog(modelId: UInt, key: Key<IsRootDataModel>, keyText: String) {
         dataExportFormatDialog = DataExportFormatDialogRequest(
             scope = DataExportScope.ROW,
             modelId = modelId,
-            rowKey = row.key,
-            rowKeyText = row.keyText,
+            rowKey = key,
+            rowKeyText = keyText,
         )
     }
 
@@ -1319,7 +1595,15 @@ class BrowserState(
     }
 
     fun clearDataImportModelDialog() {
-        dataImportModelDialog = null
+        preparedImport = null
+    }
+
+    private fun resetImport() {
+        importPreparationJob?.cancel()
+        importPreparationJob = null
+        isPreparingImport = false
+        clearDataImportDialog()
+        clearDataImportModelDialog()
     }
 
     fun clearDataExportFormatDialog() {
@@ -1334,53 +1618,20 @@ class BrowserState(
         val connection = activeConnection ?: return
         val model = connection.dataStore.dataModelsById[modelId] ?: return
         val folder = pickDirectory("Export ${model.Meta.name}") ?: return
-        isWorking = true
-        exportToastMessage = null
-        scope.launch {
-            val allModels = buildAllModelsByName(connection)
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    exportModelToFolder(model, format, folder, allModels)
-                }
-            }
-            if (result.isSuccess) {
-                exportToastMessage = "Exported ${model.Meta.name} as ${format.label}."
-            } else {
-                lastActionMessage = "Export failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-            }
-            isWorking = false
+        launchExport(connection, "Exported ${model.Meta.name} as ${format.label}.") {
+            exportModelToFolder(model, format, folder, buildAllModelsByName(connection))
         }
     }
 
     fun exportAllModels(format: ModelExportFormat) {
         val connection = activeConnection ?: return
         val folder = pickDirectory("Export all models") ?: return
-        isWorking = true
-        exportToastMessage = null
-        scope.launch {
-            val allModels = buildAllModelsByName(connection)
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    publishManagedRevision(folder) {
-                        if (format == ModelExportFormat.PROTO) {
-                            serializeProtoModels(allModels.values).forEach { (fileName, content) ->
-                                writeText(fileName, content)
-                            }
-                        } else {
-                            val fileNames = modelExportFileNames(allModels.keys, format)
-                            serializeModels(allModels.values, format, allModels).forEach { (model, content) ->
-                                writeText(fileNames.getValue(model.Meta.name), content)
-                            }
-                        }
-                    }
-                }
+        val allModels = connection.dataStore.dataModelsById.values.toList()
+        launchExport(connection, "Exported ${allModels.size} models as ${format.label}; read .maryk-export/current in $folder.") {
+            val files = serializeAllModelDefinitions(allModels, format)
+            publishManagedRevisionStreaming(folder) {
+                files.forEach { (fileName, content) -> writeText(fileName, content) }
             }
-            if (result.isSuccess) {
-                exportToastMessage = "Exported ${allModels.size} models as ${format.label}; read .maryk-export/current in $folder."
-            } else {
-                lastActionMessage = "Export failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-            }
-            isWorking = false
         }
     }
 
@@ -1391,34 +1642,22 @@ class BrowserState(
         format: DataExportFormat,
         includeVersionHistory: Boolean = false,
     ) {
-        if (hasInvalidTimeTravelInput()) return
+        if (hasInvalidExportTimeTravelInput()) return
         val connection = activeConnection ?: return
         val model = connection.dataStore.dataModelsById[modelId] ?: return
-        val toVersion = currentTimeTravelVersion()
+        val version = currentTimeTravelVersion()
         val folder = pickDirectory("Export ${model.Meta.name} row") ?: return
-        isWorking = true
-        exportToastMessage = null
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    exportRowDataToFolder(
-                        dataStore = connection.dataStore,
-                        model = model,
-                        key = key,
-                        keyText = keyText,
-                        format = format,
-                        folder = folder,
-                        includeVersionHistory = includeVersionHistory,
-                        toVersion = toVersion,
-                    )
-                }
-            }
-            if (result.isSuccess) {
-                exportToastMessage = "Exported ${model.Meta.name} row as ${format.label}."
-            } else {
-                lastActionMessage = "Export failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-            }
-            isWorking = false
+        launchExport(connection, "Exported ${model.Meta.name} row as ${format.label}.") {
+            exportRowDataToFolder(
+                dataStore = connection.dataStore,
+                model = model,
+                key = key,
+                keyText = keyText,
+                format = format,
+                folder = folder,
+                includeVersionHistory = includeVersionHistory,
+                toVersion = version,
+            )
         }
     }
 
@@ -1428,29 +1667,20 @@ class BrowserState(
         folder: String? = null,
         includeVersionHistory: Boolean = false,
     ) {
+        if (hasInvalidExportTimeTravelInput()) return
         val connection = activeConnection ?: return
         val model = connection.dataStore.dataModelsById[modelId] ?: return
+        val version = currentTimeTravelVersion()
         val exportFolder = folder ?: pickDirectory("Export ${model.Meta.name} data") ?: return
-        isWorking = true
-        exportToastMessage = null
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    exportModelDataToFolder(
-                        dataStore = connection.dataStore,
-                        model = model,
-                        format = format,
-                        folder = exportFolder,
-                        includeVersionHistory = includeVersionHistory,
-                    )
-                }
-            }
-            if (result.isSuccess) {
-                exportToastMessage = "Exported ${model.Meta.name} data as ${format.label}."
-            } else {
-                lastActionMessage = "Export failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-            }
-            isWorking = false
+        launchExport(connection, "Exported ${model.Meta.name} data as ${format.label}.") {
+            exportModelDataToFolder(
+                dataStore = connection.dataStore,
+                model = model,
+                format = format,
+                folder = exportFolder,
+                includeVersionHistory = includeVersionHistory,
+                snapshotVersion = version,
+            )
         }
     }
 
@@ -1459,28 +1689,48 @@ class BrowserState(
         folder: String? = null,
         includeVersionHistory: Boolean = false,
     ) {
+        if (hasInvalidExportTimeTravelInput()) return
         val connection = activeConnection ?: return
+        val version = currentTimeTravelVersion()
         val exportFolder = folder ?: pickDirectory("Export all data") ?: return
-        isWorking = true
+        launchExport(connection, "Exported all data as ${format.label}; read .maryk-export/current in $exportFolder.") {
+            exportAllDataToManagedRevision(
+                dataStore = connection.dataStore,
+                models = connection.dataStore.dataModelsById.values,
+                format = format,
+                folder = exportFolder,
+                includeVersionHistory = includeVersionHistory,
+                snapshotVersion = version,
+            )
+        }
+    }
+
+    private fun hasInvalidExportTimeTravelInput(): Boolean {
+        if (!hasInvalidTimeTravelInput()) return false
+        clearExportToast()
+        return true
+    }
+
+    private fun launchExport(
+        connection: StoreConnection,
+        successMessage: String,
+        export: suspend () -> Unit,
+    ) {
+        if (isClosing) return
+        activeExports += 1
         exportToastMessage = null
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    exportAllDataToManagedRevision(
-                        dataStore = connection.dataStore,
-                        models = connection.dataStore.dataModelsById.values,
-                        format = format,
-                        folder = exportFolder,
-                        includeVersionHistory = includeVersionHistory,
-                    )
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val result = withContext(Dispatchers.IO) { runCatchingNonFatal { export() } }
+                if (activeConnection !== connection) return@launch
+                result.onSuccess {
+                    exportToastMessage = successMessage
+                }.onFailure { failure ->
+                    reportAction("Export failed: ${failure.message ?: "Unknown error"}")
                 }
+            } finally {
+                activeExports -= 1
             }
-            if (result.isSuccess) {
-                exportToastMessage = "Exported all data as ${format.label}; read .maryk-export/current in $exportFolder."
-            } else {
-                lastActionMessage = "Export failed: ${result.exceptionOrNull()?.message ?: "Unknown error"}"
-            }
-            isWorking = false
         }
     }
 
@@ -1491,124 +1741,160 @@ class BrowserState(
         path: String? = null,
         allowRetryOnModelMismatch: Boolean = false,
     ) {
-        if (rejectImportDuringTimeTravel()) return
+        if (rejectImportDuringTimeTravel() || rejectOverlappingImport()) return
         val connection = activeConnection ?: return
         val model = connection.dataStore.dataModelsById[modelId] ?: return
         val extensions = format.extensionsForImport()
-        val filePath = path?.trim().takeIf { !it.isNullOrEmpty() }
+        val filePath = path?.takeIf { it.isNotBlank() }
             ?: pickFile("Import ${model.Meta.name} data", extensions) ?: return
-        isWorking = true
+        executeImport(connection, model, ImportModelDialogRequest(filePath, format, importScope), null, allowRetryOnModelMismatch)
+    }
+
+    internal fun importPreparedData(modelId: UInt) {
+        val prepared = preparedImport ?: return
+        if (isClosing || isWritingImport) return
+        clearDataImportModelDialog()
+        if (rejectImportDuringTimeTravel() || activeConnection !== prepared.connection) return
+        val model = prepared.connection.dataStore.dataModelsById[modelId] ?: return
+        executeImport(prepared.connection, model, prepared.request, prepared.snapshot, allowRetryOnModelMismatch = false)
+    }
+
+    private fun executeImport(
+        connection: StoreConnection,
+        model: IsRootDataModel,
+        request: ImportModelDialogRequest,
+        snapshot: ImportSnapshot?,
+        allowRetryOnModelMismatch: Boolean,
+    ) {
+        isWritingImport = true
         exportToastMessage = null
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    val context = model.createRequestContext()
-                    val snapshot = ImportSnapshot.read(filePath)
-                    val versioned = detectVersionedImport(snapshot, format, context)
-                    if (versioned) {
-                        importVersionedDataFromSnapshot(
-                            dataStore = connection.dataStore,
-                            model = model,
-                            format = format,
-                            scope = importScope,
-                            snapshot = snapshot,
-                            beforeWrite = { check(!timeTravelEnabled) { "Time travel mode active." } },
-                        )
-                    } else {
-                        importDataFromSnapshot(
-                            dataStore = connection.dataStore,
-                            model = model,
-                            format = format,
-                            scope = importScope,
-                            snapshot = snapshot,
-                            beforeWrite = { check(!timeTravelEnabled) { "Time travel mode active." } },
-                        )
+        launchStoreWrite {
+            try {
+                val loadedSnapshot = if (snapshot != null) {
+                    Result.success(snapshot)
+                } else {
+                    withContext(Dispatchers.IO) { runCatchingNonFatal { ImportSnapshot.read(request.path) } }
+                }
+                if (activeConnection !== connection) return@launchStoreWrite
+                val result = withContext(Dispatchers.IO) {
+                    runCatchingNonFatal {
+                        val context = model.createRequestContext()
+                        val input = loadedSnapshot.getOrThrow()
+                        val versioned = detectVersionedImport(input, request.format, context)
+                        val beforeWrite = {
+                            check(activeConnection === connection) { "Store changed during import." }
+                            check(!timeTravelEnabled) { "Time travel mode active." }
+                        }
+                        if (versioned) {
+                            importVersionedDataFromSnapshot(
+                                dataStore = connection.dataStore,
+                                model = model,
+                                format = request.format,
+                                scope = request.scope,
+                                snapshot = input,
+                                beforeWrite = beforeWrite,
+                            )
+                        } else {
+                            importDataFromSnapshot(
+                                dataStore = connection.dataStore,
+                                model = model,
+                                format = request.format,
+                                scope = request.scope,
+                                snapshot = input,
+                                beforeWrite = beforeWrite,
+                            )
+                        }
                     }
                 }
+                if (activeConnection !== connection) return@launchStoreWrite
+                if (result.isSuccess) {
+                    val summary = result.getOrNull()
+                    exportToastMessage = "Imported ${summary?.imported ?: 0} records."
+                    if (summary != null && summary.failed > 0) {
+                        reportAction("Import finished with ${summary.failed} failures.")
+                    }
+                    refreshModelCount(model)
+                    scanFromStart()
+                    if (summary != null && summary.imported > 0) refreshAfterImport(model)
+                } else {
+                    val error = result.exceptionOrNull()
+                    val partial = error as? ImportPartialFailure
+                    if (partial != null) {
+                        reportPartialImport(partial, model)
+                        return@launchStoreWrite
+                    }
+                    val input = loadedSnapshot.getOrNull()
+                    if (input != null && allowRetryOnModelMismatch && (error is ProtoDataSchemaMismatch || error.hasDefNotFound())) {
+                        preparedImport = PreparedImport(connection, request, input)
+                        reportAction("Import failed for detected model. Select correct model.")
+                        return@launchStoreWrite
+                    }
+                    reportAction("Import failed: ${error?.message ?: "Unknown error"}")
+                }
+            } finally {
+                isWritingImport = false
             }
-            if (result.isSuccess) {
-                val summary = result.getOrNull()
-                exportToastMessage = "Imported ${summary?.imported ?: 0} records."
-                if (summary != null && summary.failed > 0) {
-                    lastActionMessage = "Import finished with ${summary.failed} failures."
-                }
-                scanFromStart()
-            } else {
-                val error = result.exceptionOrNull()
-                val partial = error as? ImportPartialFailure
-                if (partial != null) {
-                    reportPartialImport(partial)
-                    isWorking = false
-                    return@launch
-                }
-                if (allowRetryOnModelMismatch && (error is ProtoDataSchemaMismatch || error.hasDefNotFound())) {
-                    dataImportModelDialog = ImportModelDialogRequest(
-                        path = filePath,
-                        format = format,
-                        scope = importScope,
-                    )
-                    lastActionMessage = "Import failed for detected model. Select correct model."
-                    isWorking = false
-                    return@launch
-                }
-                lastActionMessage = "Import failed: ${error?.message ?: "Unknown error"}"
-            }
-            isWorking = false
         }
     }
 
-    internal fun reportPartialImport(partial: ImportPartialFailure) {
+    internal fun reportPartialImport(partial: ImportPartialFailure, model: IsRootDataModel? = null) {
         exportToastMessage = if (partial.outcomeUncertain) {
             "Confirmed imports: ${partial.outcome.imported}. The last write is unconfirmed."
         } else "Imported ${partial.outcome.imported} records."
-        lastActionMessage = partial.message
+        reportAction(partial.message ?: "Import did not complete.")
+        model?.let(::refreshModelCount)
         scanFromStart()
+        refreshAfterImport(model)
+    }
+
+    private fun refreshAfterImport(model: IsRootDataModel?) {
+        markAggregationStale(model)
+        if (recordDetails?.dirty != true && (model == null || selectedRecord?.model === model)) refreshRecord()
     }
 
     fun startImportFromPath(path: String) {
-        if (rejectImportDuringTimeTravel()) return
-        val cleanPath = path.trim()
-        if (cleanPath.isEmpty()) return
-        isWorking = true
+        if (rejectImportDuringTimeTravel() || rejectOverlappingImport()) return
+        val connection = activeConnection ?: return
+        if (path.isBlank()) return
+        isPreparingImport = true
         exportToastMessage = null
-        scope.launch {
-            val detection = withContext(Dispatchers.IO) {
-                runCatchingNonFatal {
-                    val snapshot = ImportSnapshot.read(cleanPath)
-                    val format = detectImportFormat(cleanPath, snapshot)
-                    val scopeDetected = format?.let { detectImportScope(snapshot, it) }
-                    format to scopeDetected
+        importPreparationJob = scope.launch {
+            try {
+                val detection = withContext(Dispatchers.IO) {
+                    runCatchingNonFatal {
+                        val snapshot = ImportSnapshot.read(path)
+                        val format = detectImportFormat(path, snapshot)
+                        val scopeDetected = format?.let { detectImportScope(snapshot, it) }
+                        require(format != null && scopeDetected != null) { "Unsupported or unreadable file." }
+                        PreparedImport(connection, ImportModelDialogRequest(path, format, scopeDetected), snapshot)
+                    }
                 }
-            }.getOrElse { error ->
-                lastActionMessage = "Import failed: ${error.message ?: error::class.simpleName}"
-                isWorking = false
-                return@launch
+                if (activeConnection !== connection || isClosing) return@launch
+                val prepared = detection.getOrElse { error ->
+                    reportAction("Import failed: ${error.message ?: error::class.simpleName}")
+                    return@launch
+                }
+                if (rejectImportDuringTimeTravel()) return@launch
+                preparedImport = prepared.copy(suggestedModelId = detectModelIdFromPath(path))
+            } finally {
+                if (activeConnection === connection) {
+                    isPreparingImport = false
+                    importPreparationJob = null
+                }
             }
-            val format = detection.first
-            val scopeDetected = detection.second
-            if (format == null || scopeDetected == null) {
-                lastActionMessage = "Import failed: unsupported or unreadable file."
-                isWorking = false
-                return@launch
-            }
-            val modelId = detectModelIdFromPath(cleanPath)
-            if (modelId == null) {
-                dataImportModelDialog = ImportModelDialogRequest(
-                    path = cleanPath,
-                    format = format,
-                    scope = scopeDetected,
-                )
-                isWorking = false
-                return@launch
-            }
-            isWorking = false
-            importData(modelId, format, scopeDetected, cleanPath, allowRetryOnModelMismatch = true)
         }
+    }
+
+    private fun rejectOverlappingImport(): Boolean {
+        if (isClosing) return true
+        if (!isPreparingImport && !isWritingImport && preparedImport == null) return false
+        reportAction("Finish the current import before opening another file.")
+        return true
     }
 
     private fun rejectImportDuringTimeTravel(): Boolean {
         if (!timeTravelEnabled) return false
-        lastActionMessage = "Time travel mode active."
+        reportAction("Time travel mode active.")
         return true
     }
 
@@ -1624,20 +1910,38 @@ class BrowserState(
         return connection.dataStore.dataModelsById.values.associateBy { it.Meta.name }
     }
 
-    private fun refreshModelCounts(dataStore: IsDataStore) {
-        if (timeTravelInputError != null) return
-        val modelsSnapshot = models.toList()
-        modelRowCounts.clear()
-        val requestGeneration = ++modelCountGeneration
-        val toVersion = currentTimeTravelVersion()
+    private fun resetModelCounts() {
+        modelCountGeneration += 1
         modelCountJob?.cancel()
+        modelCountJob = null
+        pendingModelCounts.clear()
+        modelRowCounts.clear()
+    }
+
+    private fun refreshModelCount(model: IsRootDataModel) {
+        val id = activeConnection?.dataStore?.dataModelsById?.entries
+            ?.firstOrNull { it.value === model }?.key ?: return
+        refreshModelCounts(listOf(id))
+    }
+
+    private fun refreshModelCounts(modelIds: List<UInt> = models.map { it.id }) {
+        val dataStore = activeConnection?.dataStore ?: return
+        if (timeTravelInputError != null) return
+        pendingModelCounts.addAll(modelIds)
+        modelIds.forEach { modelRowCounts.remove(it) }
+        if (pendingModelCounts.isEmpty() || modelCountJob?.isActive == true) return
+        val generation = modelCountGeneration
+        val toVersion = currentTimeTravelVersion()
         modelCountJob = scope.launch {
-            modelsSnapshot.forEach { entry ->
+            while (pendingModelCounts.isNotEmpty()) {
+                val id = pendingModelCounts.first()
+                pendingModelCounts.remove(id)
                 val count = withContext(Dispatchers.IO) {
-                    fetchModelRowCount(dataStore, entry.id, toVersion)
+                    fetchModelRowCount(dataStore, id, toVersion)
                 }
-                if (requestGeneration == modelCountGeneration && count != null) {
-                    modelRowCounts[entry.id] = count
+                if (generation != modelCountGeneration) return@launch
+                if (id !in pendingModelCounts && count != null) {
+                    modelRowCounts[id] = count
                 }
             }
         }
@@ -1694,19 +1998,57 @@ class BrowserState(
 
     private fun invalidateAggregations(status: String? = null) {
         aggregationGeneration += 1
+        aggregationJob?.cancel()
+        aggregationJob = null
         aggregationResult = null
         aggregationStatus = status
-        if (isAggregating) isWorking = false
         isAggregating = false
+    }
+
+    private fun markAggregationStale(model: IsRootDataModel? = null) {
+        if (model != null && currentDataModel() !== model) return
+        if (aggregationResult != null || isAggregating) {
+            invalidateAggregations("Data changed. Run again to update the results.")
+        }
     }
 
     private fun invalidateRecordLoadRequests() {
         recordLoadGeneration += 1
+        recordLoadJob?.cancel()
+        recordLoadJob = null
+        cancelHistoryLoad()
+        historyReady = false
+        historyLoadError = null
+        recordReadNotice = null
+        isLoadingRecord = false
+    }
+
+    private fun cancelHistoryLoad() {
+        historyGeneration += 1
+        historyJob?.cancel()
+        historyJob = null
+        isLoadingHistory = false
+    }
+
+    private fun clearRecordSelection() {
+        closeDeleteDialog()
+        selectedRecord = null
+        invalidateRecordLoadRequests()
+        clearRecordContents()
+    }
+
+    private fun clearRecordContents() {
+        recordDetails = null
+        historyChanges = emptyList()
+        selectedModelField = null
     }
 
     private fun invalidateScanRequests() {
         scanGeneration += 1
-        if (scanBusyState.cancel()) isWorking = false
+        scanError = null
+        scanBusyState.cancel()
+        scanJob?.cancel()
+        scanJob = null
     }
 }
 
@@ -1754,6 +2096,10 @@ internal fun formatDeleteStatus(
         )
         is DoesNotExist -> ApplyResult("Delete failed: $label does not exist.", success = false)
         is AuthFail -> ApplyResult("Delete failed: authorization error.", success = false)
+        is ValidationFail -> {
+            val details = status.exceptions.joinToString(separator = ". ") { it.message ?: it.toString() }
+            ApplyResult("Delete failed: $details. Reload the record before retrying.", success = false)
+        }
         is ServerFail -> ApplyResult("Delete failed: ${status.reason}", success = false)
         else -> ApplyResult("Delete failed: ${status.statusType}.", success = false)
     }
@@ -1811,6 +2157,10 @@ data class ModelEntry(
     val id: UInt,
 )
 
+internal data class BrowserActionNotice(val text: String, val isError: Boolean)
+
+internal data class RecordReadNotice(val message: String, val retryable: Boolean = false)
+
 data class ModelRowCount(
     val count: Int,
     val capped: Boolean,
@@ -1857,6 +2207,30 @@ data class RecordDetails(
     val dirty: Boolean = false,
 )
 
+internal suspend fun loadRecordDetails(
+    store: IsDataStore,
+    model: IsRootDataModel,
+    key: Key<IsRootDataModel>,
+    toVersion: ULong?,
+): RecordDetails? {
+    val loaded = store.execute(model.get(key, toVersion = toVersion, filterSoftDeleted = false)).values.firstOrNull()
+        ?: return null
+    val yaml = serializeRecordToYaml(model, loaded)
+    return RecordDetails(
+        model = model,
+        key = key,
+        keyText = key.toString(),
+        firstVersion = loaded.firstVersion,
+        lastVersion = loaded.lastVersion,
+        isDeleted = loaded.isDeleted,
+        values = loaded.values,
+        yaml = yaml,
+        editedYaml = yaml,
+    )
+}
+
+internal data class RecordEditTarget(val connection: StoreConnection, val details: RecordDetails)
+
 data class ModelFieldRef(
     val path: String,
     val wrapper: maryk.core.properties.definitions.wrapper.IsDefinitionWrapper<*, *, *, *>?,
@@ -1901,6 +2275,13 @@ data class ImportModelDialogRequest(
     val scope: DataImportScope,
 )
 
+private data class PreparedImport(
+    val connection: StoreConnection,
+    val request: ImportModelDialogRequest,
+    val snapshot: ImportSnapshot,
+    val suggestedModelId: UInt? = null,
+)
+
 internal suspend fun loadAllChanges(
     dataStore: IsDataStore,
     model: IsRootDataModel,
@@ -1908,6 +2289,11 @@ internal suspend fun loadAllChanges(
     toVersion: ULong? = null,
 ): List<VersionedChanges> =
     loadCompleteChangesForKey(dataStore, model, key, toVersion)?.changes.orEmpty()
+
+private data class RecordSelection(
+    val model: IsRootDataModel,
+    val key: Key<IsRootDataModel>,
+)
 
 private data class ScanPageCursor(
     val nextCursor: CoreScanCursor? = null,

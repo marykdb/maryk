@@ -10,6 +10,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -18,13 +20,15 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import maryk.core.properties.types.Decimal
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
+import maryk.datastore.shared.DISPATCHER as storeDispatcher
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.Transaction
 import maryk.datastore.shared.TransactionCancellationException
 import maryk.datastore.shared.TransactionState
 import maryk.datastore.shared.rethrowIfFatal
-import kotlinx.coroutines.NonCancellable
+import maryk.datastore.shared.runCatchingNonFatal
 import maryk.sql.SqlSession
 import maryk.sql.SqlSessionResult
 import maryk.sql.SqlStatementKind
@@ -67,8 +71,14 @@ internal data class SqlParameterInput(val kind: SqlParameterKind = SqlParameterK
 
 /** One console per browser connection. Reopening the modal retains the draft and results. */
 class SqlConsoleState(private val scope: CoroutineScope) {
+    internal var onStoreChanged: () -> Unit = {}
+
     var editor by mutableStateOf(TextFieldValue("SELECT 1"))
+        private set
+    private var editorRevision = 0L
     internal var parameters by mutableStateOf<List<SqlParameterInput>>(emptyList())
+        private set
+    private var suppliedParameters by mutableStateOf<Set<Int>>(emptySet())
     var writeMode by mutableStateOf(false)
     var snapshot by mutableStateOf(false)
     var includeDeleted by mutableStateOf(false)
@@ -86,6 +96,9 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         private set
     var message by mutableStateOf("Run a query against the connected store.")
         private set
+    private var executedDraft by mutableStateOf<SqlDraft?>(null)
+    internal val showingEarlierExecution: Boolean
+        get() = executedDraft?.let { it != snapshotDraft() } == true
     var error by mutableStateOf<String?>(null)
         private set
     var errorPosition by mutableStateOf<Int?>(null)
@@ -100,6 +113,8 @@ class SqlConsoleState(private val scope: CoroutineScope) {
     private var sql: MarykSql? = null
     private var job: Job? = null
     private var generation = 0
+    private var readContextGeneration = 0
+    private var lastRunWasRead = false
 
     fun attach(store: IsDataStore) {
         detach()
@@ -138,11 +153,15 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         catalog = null
         running = false
         writeInFlight = false
+        lastRunWasRead = false
         columns = emptyList()
         rows = emptyList()
         summary = null
+        executedDraft = null
         error = null
         errorPosition = null
+        parameters = emptyList()
+        suppliedParameters = emptySet()
         writeMode = false
         snapshot = false
         includeDeleted = false
@@ -150,12 +169,50 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         message = "Connect a store to run SQL."
     }
 
-    internal fun updateParameter(index: Int, input: SqlParameterInput) {
-        parameters = parameters.toMutableList().also { while (it.size <= index) it += SqlParameterInput(); it[index] = input }
+    internal suspend fun finishForWindowClose(): Result<Unit> {
+        job?.cancelAndJoin()
+        val current = session
+        if (current?.activeTransaction == null) return Result.success(Unit)
+        return runCatchingNonFatal {
+            withContext(Dispatchers.IO + NonCancellable) { current.close() }
+        }.onFailure {
+            val transaction = current.activeTransaction?.transaction
+            if (transaction?.state == TransactionState.OutcomeUnknown) pendingCommit = transaction
+        }
     }
 
-    fun updateEditor(value: TextFieldValue) {
+    internal fun updateParameter(index: Int, input: SqlParameterInput) {
+        editParameter(index) { input }
+        if (input.kind != SqlParameterKind.NULL) suppliedParameters = suppliedParameters + index
+    }
+
+    internal fun updateParameterType(index: Int, kind: SqlParameterKind) {
+        editParameter(index) { it.copy(kind = kind) }
+    }
+
+    private fun editParameter(index: Int, transform: (SqlParameterInput) -> SqlParameterInput) {
+        if (index >= parameters.size) initializeParameters(index + 1)
+        val values = parameters.toMutableList()
+        values[index] = transform(values[index])
+        parameters = values
+    }
+
+    internal fun hasParameterValue(index: Int): Boolean {
+        val input = parameters.getOrNull(index) ?: return false
+        return index in suppliedParameters || input.kind == SqlParameterKind.NULL
+    }
+
+    internal fun hasParameterValues(count: Int): Boolean = (0 until count).all(::hasParameterValue)
+
+    fun updateEditor(text: String, selection: TextRange = TextRange(text.length)) {
+        updateEditor(TextFieldValue(text, selection))
+    }
+
+    internal fun updateEditor(value: TextFieldValue) {
         if (value.text != editor.text) {
+            editorRevision++
+            parameters = emptyList()
+            suppliedParameters = emptySet()
             error = null
             errorPosition = null
         }
@@ -163,11 +220,15 @@ class SqlConsoleState(private val scope: CoroutineScope) {
     }
 
     internal fun initializeParameters(count: Int) {
-        val inferred = try {
-            if (sqlStatementKind(editor.text) == SqlStatementKind.MUTATION) sql?.prepareMutation(editor.text)?.parameters.orEmpty()
-            else sql?.prepare(editor.text)?.parameters.orEmpty()
-        } catch (_: IllegalArgumentException) { emptyList() }
-        parameters = List(count) { index -> parameters.getOrNull(index) ?: SqlParameterInput(when (inferred.getOrNull(index)?.type) {
+        val text = editor.text
+        val current = parameters
+        if (count == current.size) return
+        val inferred = runCatchingNonFatal {
+            if (sqlStatementKind(text) == SqlStatementKind.MUTATION) sql?.prepareMutation(text)?.parameters.orEmpty()
+            else sql?.prepare(text)?.parameters.orEmpty()
+        }.getOrElse { emptyList() }
+        suppliedParameters = suppliedParameters.filterTo(mutableSetOf()) { it < count }
+        parameters = List(count) { index -> current.getOrNull(index) ?: SqlParameterInput(when (inferred.getOrNull(index)?.type) {
             SqlType.BOOLEAN -> SqlParameterKind.BOOLEAN
             SqlType.INT64 -> SqlParameterKind.INTEGER
             SqlType.UINT64 -> SqlParameterKind.UNSIGNED
@@ -182,37 +243,79 @@ class SqlConsoleState(private val scope: CoroutineScope) {
 
     fun selectError() {
         errorPosition?.coerceIn(0, editor.text.length)?.let { position ->
-            editor = editor.copy(selection = TextRange(position, (position + 1).coerceAtMost(editor.text.length)))
+            updateEditor(editor.text, TextRange(position, (position + 1).coerceAtMost(editor.text.length)))
         }
     }
 
     fun cancel() { job?.cancel() }
 
+    internal fun invalidateReadContext() {
+        readContextGeneration += 1
+        if (!lastRunWasRead) return
+        if (running) job?.cancel()
+        columns = emptyList()
+        rows = emptyList()
+        summary = null
+        executedDraft = null
+        error = null
+        errorPosition = null
+        message = "Run a query to refresh results."
+    }
+
     fun resolveCommit() {
         if (running) return
         val transaction = pendingCommit ?: return
+        val currentSession = session?.takeIf { it.activeTransaction?.transaction === transaction }
         val ticket = generation
+        if (lastRunWasRead) invalidateReadContext()
+        lastRunWasRead = false
         running = true
         job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var receipt: TransactionResponse? = null
+            var resolutionError: String? = null
             try {
-                val result = withContext(Dispatchers.Default) { session?.takeIf { it.activeTransaction?.transaction === transaction }?.resolveCommit() ?: transaction.resolveCommit() }
-                if (generation == ticket) {
-                    message = if (result.status == TransactionStatus.Committed) "Commit confirmed." else "Commit ${result.status.name}."
-                    error = if (result.status == TransactionStatus.Committed) null else result.message ?: result.failure?.toString()
-                    if (result.status != TransactionStatus.OutcomeUnknown) pendingCommit = null
-                    transactionActive = session?.activeTransaction != null
+                withContext(storeDispatcher) {
+                    // Record the receipt before the cancellable handoff back to the UI.
+                    receipt = currentSession?.resolveCommit() ?: transaction.resolveCommit()
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failure.rethrowIfFatal()
+                resolutionError = failure.message ?: "Could not resolve the commit."
             } finally {
-                if (generation == ticket) { running = false; job = null }
+                if (generation == ticket) {
+                    val result = receipt
+                    val committed = result?.status == TransactionStatus.Committed
+                    message = when (result?.status) {
+                        null, TransactionStatus.OutcomeUnknown -> UNCERTAIN_COMMIT
+                        TransactionStatus.Committed -> "Commit confirmed."
+                        else -> "Commit ${result.status.name}."
+                    }
+                    error = if (committed) null else resolutionError ?: result?.message ?: result?.failure?.toString()
+                    if (result != null && result.status != TransactionStatus.OutcomeUnknown) pendingCommit = null
+                    transactionActive = session?.activeTransaction != null
+                    running = false
+                    job = null
+                    if (committed) onStoreChanged()
+                }
             }
         }
     }
 
-    fun run(parameterCount: Int, explain: Boolean = false, atVersion: ULong? = null) {
+    fun run(parameterCount: Int, explain: Boolean = false, atVersion: ULong? = null) =
+        runStatement(parameterCount, explain, atVersion, allowCutoffWithoutSnapshot = false)
+
+    internal fun runAtHistoricalCutoff(parameterCount: Int, explain: Boolean, version: ULong) =
+        runStatement(parameterCount, explain, version, allowCutoffWithoutSnapshot = true)
+
+    private fun runStatement(parameterCount: Int, explain: Boolean, atVersion: ULong?, allowCutoffWithoutSnapshot: Boolean) {
         if (running) return
         val facade = sql ?: return
-        val statement = editor.text
-        val writing = writeMode
+        val currentSession = session
+        val draft = snapshotDraft()
+        val statement = draft.statement
+        val writing = draft.writeMode
         if (writing && pendingCommit != null) {
             error = "Resolve the previous commit before running another write."
             return
@@ -221,15 +324,31 @@ class SqlConsoleState(private val scope: CoroutineScope) {
             error = "Turn off writes to use Explain, time travel, snapshots, or include deleted."
             return
         }
-        val values = try { List(parameterCount) { index ->
-            try { parameters.getOrElse(index) { SqlParameterInput() }.value() }
-            catch (failure: IllegalArgumentException) { throw IllegalArgumentException("Parameter ${index + 1}: ${failure.message}") }
-        } } catch (failure: IllegalArgumentException) { error = failure.message; return }
+        if (!explain && !hasParameterValues(parameterCount)) {
+            error = if (writing) "Set the parameters for this statement before running a write."
+            else "Set the parameters for this statement before running the query."
+            return
+        }
+        val values = if (explain) emptyList() else try {
+            List(parameterCount) { index ->
+                try {
+                    draft.parameters[index].value()
+                } catch (failure: IllegalArgumentException) {
+                    throw IllegalArgumentException("Parameter ${index + 1}: ${failure.message}")
+                }
+            }
+        } catch (failure: IllegalArgumentException) {
+            error = failure.message
+            return
+        }
         val readOptions = SqlReadOptions(
             consistency = atVersion?.let(SqlConsistency::AtVersion) ?: if (snapshot) SqlConsistency.Snapshot else SqlConsistency.Current,
             filterSoftDeleted = !includeDeleted,
         )
         val ticket = ++generation
+        val readContext = readContextGeneration
+        val submittedEditorRevision = editorRevision
+        lastRunWasRead = !writing
         running = true
         writeInFlight = writing
         error = null
@@ -237,6 +356,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         rows = emptyList()
         columns = emptyList()
         summary = null
+        executedDraft = draft
         message = if (writing) "Writing…" else "Running…"
         job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val collected = mutableListOf<SqlRow>()
@@ -245,16 +365,25 @@ class SqlConsoleState(private val scope: CoroutineScope) {
             var resultMessage = "Completed"
             var resultError: String? = null
             var position: Int? = null
+            var storeChanged = false
+            var writeCompleted = false
+            var autocommit: Transaction? = null
+            var unresolvedTransaction: Transaction? = null
             try {
-                withContext(Dispatchers.Default) {
+                // Autocommit uses the store dispatcher internally. Keep its result on that dispatcher
+                // until we record it, so cancellation cannot discard a receipt between worker contexts.
+                withContext(if (writing) storeDispatcher else Dispatchers.Default) {
                     if (writing && sqlStatementKind(statement) == SqlStatementKind.CONTROL) {
-                        val control = session!!.execute(statement, values) as SqlSessionResult.Control
+                        val control = checkNotNull(currentSession).execute(statement, values) as SqlSessionResult.Control
                         resultMessage = control.command + (control.commit?.let { ": ${it.status}" } ?: "")
-                        if (control.commit?.status == TransactionStatus.OutcomeUnknown) pendingCommit = session?.activeTransaction?.transaction
+                        storeChanged = control.commit?.status == TransactionStatus.Committed
+                        if (control.commit?.status == TransactionStatus.OutcomeUnknown) unresolvedTransaction = currentSession.activeTransaction?.transaction
                         control.commit?.let { commit -> if (commit.status != TransactionStatus.Committed) resultError = commit.message ?: resultMessage }
                     } else if (writing) {
-                        val result = session?.activeTransaction?.execute(statement, values) ?: facade.execute(statement, values)
-                        if (result.response.status == AtomicStatus.OutcomeUnknown) pendingCommit = result.transaction
+                        val result = currentSession?.activeTransaction?.execute(statement, values)
+                            ?: facade.execute(statement, values) { autocommit = it }
+                        storeChanged = result.response.status == AtomicStatus.Committed
+                        if (result.response.status == AtomicStatus.OutcomeUnknown) unresolvedTransaction = result.transaction
                         resultMessage = if (result.response.status == AtomicStatus.Committed) "Affected rows: ${result.affectedRows}"
                             else if (result.response.status == AtomicStatus.Staged) "Staged: ${result.affectedRows} affected rows"
                             else result.response.status.name
@@ -265,12 +394,14 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                             collected.addAll(returned.rows)
                         }
                     } else {
-                        val prepared = session?.activeTransaction?.prepare(statement) ?: facade.prepare(statement)
+                        val prepared = currentSession?.activeTransaction?.prepare(statement) ?: facade.prepare(statement)
                         if (explain) {
                             resultMessage = prepared.explain()
                         } else {
                             resultColumns = prepared.columns
-                            val execution = prepared.execute(values, readOptions)
+                            val execution = if (allowCutoffWithoutSnapshot && atVersion != null) {
+                                prepared.executeAtHistoricalCutoff(atVersion, values, readOptions.filterSoftDeleted)
+                            } else prepared.execute(values, readOptions)
                             var bytes = 0L
                             try {
                                 execution.rows.collect { row ->
@@ -283,13 +414,24 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                             resultMessage = "${collected.size} rows"
                         }
                     }
+                    writeCompleted = writing
                 }
             } catch (cancelled: CancellationException) {
-                resultMessage = "Cancelled. ${collected.size} partial rows."
-                if (cancelled is TransactionCancellationException) {
-                    pendingCommit = cancelled.transaction
-                    resultMessage = "Commit outcome unknown. Resolve the retained transaction before retrying."
-                } else if (writing) resultMessage = "Write cancelled before commit."
+                if (!writing) {
+                    resultMessage = "Cancelled. ${collected.size} partial rows."
+                } else if (!writeCompleted) {
+                    val transaction = autocommit ?: currentSession?.activeTransaction?.transaction
+                        ?: (cancelled as? TransactionCancellationException)?.transaction
+                    when (transaction?.state) {
+                        TransactionState.Committed -> {
+                            storeChanged = true
+                            resultMessage = "Commit confirmed."
+                        }
+                        TransactionState.OutcomeUnknown -> unresolvedTransaction = transaction
+                        TransactionState.Aborted -> resultMessage = "Write cancelled. No changes were committed."
+                        else -> resultMessage = "Write cancelled before commit."
+                    }
+                }
                 throw cancelled
             } catch (failure: Exception) {
                 failure.rethrowIfFatal()
@@ -298,23 +440,42 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                 resultMessage = "Failed. ${collected.size} partial rows."
             } finally {
                 if (generation == ticket) {
+                    if (unresolvedTransaction != null) pendingCommit = unresolvedTransaction
                     transactionActive = session?.activeTransaction != null
-                    rows = collected.toList()
-                    columns = resultColumns
-                    summary = resultSummary
-                    message = resultMessage
-                    error = resultError
-                    errorPosition = position
+                    if (writing || readContext == readContextGeneration) {
+                        rows = collected.toList()
+                        columns = resultColumns
+                        summary = resultSummary
+                        message = if (unresolvedTransaction != null) UNCERTAIN_COMMIT else resultMessage
+                        if (editorRevision == submittedEditorRevision) {
+                            error = resultError
+                            errorPosition = position
+                        }
+                    }
                     running = false
                     writeInFlight = false
                     job = null
+                    if (storeChanged || unresolvedTransaction != null) onStoreChanged()
                 }
             }
         }
     }
 
-    companion object { private const val RESULT_BYTES = 4L * 1024 * 1024 }
+    private fun snapshotDraft() = SqlDraft(editor.text, parameters, writeMode, snapshot, includeDeleted)
+
+    companion object {
+        private const val RESULT_BYTES = 4L * 1024 * 1024
+        private const val UNCERTAIN_COMMIT = "Commit outcome unknown. Resolve the retained transaction before retrying."
+    }
 }
+
+private data class SqlDraft(
+    val statement: String,
+    val parameters: List<SqlParameterInput>,
+    val writeMode: Boolean,
+    val snapshot: Boolean,
+    val includeDeleted: Boolean,
+)
 
 internal fun sqlCellText(value: SqlValue): String = when (value) {
     SqlValue.Null -> "NULL"

@@ -55,6 +55,13 @@ class RecordInventoryCapture internal constructor(private val store: IsDataStore
     private val inventories = mutableListOf<Inventory>()
     private val coverageChecks = mutableListOf<suspend () -> Unit>()
 
+    /** Require an opening transaction revision when a capture has no authoritative historical cutoff. */
+    fun requireTransactionRevision() {
+        if (initialRevision == null) {
+            throw RequestException("Datastore does not provide a transaction revision for the export")
+        }
+    }
+
     /** Check evidence outside the scan and repeat it if the capture must be reverified. */
     suspend fun verifyHistoryCoverage(model: IsRootDataModel, cutoff: ULong) {
         val source = (store as? HistoryBackupCoverage)?.takeIf { it.supportsHistoryBackupCoverage } ?: return

@@ -57,6 +57,15 @@ class GenerateKotlinForDefinitionsTest {
     }
 
     @Test
+    fun rejectsMappedFileNameCollisionsBeforeCreatingWriters() {
+        assertFailsWith<IllegalArgumentException> {
+            Definitions(Log, Severity).generateKotlin("maryk.test.models", outputName = { "shared.kt" }) {
+                fail("A writer was created before the file name collision was checked")
+            }
+        }
+    }
+
+    @Test
     fun generateMixedMarykPrimitives() {
         val mapOfWriters = mutableMapOf(
             "Option" to Writer(),

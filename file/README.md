@@ -14,6 +14,7 @@ Small expect/actual file IO layer used by tooling and stores to read/write local
 - `File.moveReplace(sourcePath, destinationPath)` – moves a file into place, replacing its destination.
 - `File.syncFile(path)` and `File.syncParentDirectory(path)` – flush file contents/metadata and the containing directory entry; return `false` when the platform cannot do so.
 - `File.delete(path: String): Boolean` – deletes the file, returning `true` on success.
+- `resolveFilePath(directory, relativePath)` joins local paths using the host platform’s separators.
 
 ## Platforms
 Actual implementations exist for:

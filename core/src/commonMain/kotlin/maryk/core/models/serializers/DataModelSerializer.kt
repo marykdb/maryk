@@ -208,9 +208,11 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
                     }
                     reader.nextToken()
 
-                    // Skip null values
                     val valueToken = reader.currentToken as? JsonToken.Value<*>
                     if (valueToken != null && valueToken.value == null) {
+                        if (context is RequestContext && context.rejectNullJsonFields) {
+                            throw ParseException("Field `${definition.name}` cannot be explicitly null.")
+                        }
                         reader.nextToken()
                         continue@walker
                     }

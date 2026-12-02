@@ -20,10 +20,20 @@ class FlowBoundaryIntegrityTest {
     }
 
     @Test
+    fun plainScalarAtEndOfAnUnclosedFlowCollectionIsASyntaxError() {
+        for (document in listOf("[item", "{key: value", "value: [last item", "[[inner", "[key: value")) {
+            for (reader in readers(document)) {
+                assertFailsWith<InvalidYamlContent>(document) { consumeDocument(reader) }
+            }
+        }
+    }
+
+    @Test
     fun completeFlowCollectionsStillCloseAtEndOfInput() {
         for (document in listOf(
             "{}", "[]", "[{}]", "{inner: []}", "- {}", "value: []", "value: {}", "[a, []]", "{a: [b, {}]}",
             "!!map {}", "!!seq []", "[!!map {}]", "&entry {}", "&entry []",
+            "[item]", "{key: value}", "[[inner]]", "[key: value]",
         )) {
             readers(document).forEach(::consumeDocument)
         }

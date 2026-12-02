@@ -206,8 +206,13 @@ internal class FlowSequenceReader<out P: IsYamlCharWithIndentsReader>(
         START -> throw ParseException("Sequence cannot be in start mode")
         EXPLICIT_KEY -> this.startObject(tag)
         VALUE_START -> {
-            this.cachedCall = { this.jsonTokenCreator(value, isPlainStringReader, tag, 0) }
-            this.readUntilToken(0)
+            if (this.yamlReader.hasException) {
+                // Emit the scalar once. The next token read reports the unclosed sequence.
+                createYamlValueToken(value, tag, isPlainStringReader)
+            } else {
+                this.cachedCall = { this.jsonTokenCreator(value, isPlainStringReader, tag, 0) }
+                this.readUntilToken(0)
+            }
         }
         KEY -> {
             this.state = MAP_VALUE

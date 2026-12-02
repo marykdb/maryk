@@ -121,6 +121,8 @@ internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onC
 
 internal actual fun managedExportDirectorySyncRequired(): Boolean = File.separatorChar != '\\'
 
+internal actual val filePathSeparator: Char = File.separatorChar
+
 internal fun writeFully(channel: WritableByteChannel, contents: ByteArray) {
     val buffer = ByteBuffer.wrap(contents)
     while (buffer.hasRemaining()) {

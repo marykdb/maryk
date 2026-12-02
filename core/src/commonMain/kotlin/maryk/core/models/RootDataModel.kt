@@ -225,8 +225,8 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
                 val deserializedProperties = properties.newMutableCollection(context as? DefinitionsConversionContext)
                 val metaValues = mutableListOf<ValueItem>()
 
-                var keyDefinitionToReadLater: List<JsonToken>? = null
-                var indexesToReadLater: List<JsonToken>? = null
+                var keyDefinitionToReadLater: ArrayList<JsonToken>? = null
+                var indexesToReadLater: ArrayList<JsonToken>? = null
 
                 // Inject name if it was defined as a map key in a higher level
                 context?.currentDefinitionName?.let { name ->
@@ -262,14 +262,14 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
                                     }
                                 }
                                 RootDataModelDefinition.Model.indexes -> {
-                                    indexesToReadLater = mutableListOf<JsonToken>().apply {
-                                        reader.skipUntilNextField(::add)
+                                    indexesToReadLater = ArrayList<JsonToken>().apply {
+                                        reader.skipUntilNextField { add(it) }
                                     }
                                     continue@walker
                                 }
                                 RootDataModelDefinition.Model.key -> {
-                                    keyDefinitionToReadLater = mutableListOf<JsonToken>().apply {
-                                        reader.skipUntilNextField(::add)
+                                    keyDefinitionToReadLater = ArrayList<JsonToken>().apply {
+                                        reader.skipUntilNextField { add(it) }
                                     }
                                     continue@walker
                                 }
@@ -285,12 +285,16 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
                 } while (token !is JsonToken.Stopped)
 
                 fun readDelayed(
-                    tokensToReadLater: List<JsonToken>?,
+                    tokensToReadLater: ArrayList<JsonToken>?,
                     propertyDefinitionWrapper: IsDefinitionWrapper<*, *, DefinitionsConversionContext, *>,
                 ) {
                     tokensToReadLater?.let { jsonTokens ->
                         val lateReader = if (reader is IsYamlReader) {
-                            jsonTokens.forEach { reader.pushToken(it) }
+                            // Keep indexed access on the concrete buffer. Optimized Native builds
+                            // can miscompile iteration through List in this YAML replay branch.
+                            for (index in 0 until jsonTokens.size) {
+                                reader.pushToken(jsonTokens[index])
+                            }
                             reader.pushToken(reader.currentToken)
                             reader.nextToken()
                             reader

@@ -264,9 +264,8 @@ private fun String.isSafeRevisionId(): Boolean =
     isNotEmpty() && all { it.isLetterOrDigit() || it == '-' || it == '_' }
 
 private fun String.managedExportRoot(): String {
-    val directory = trimEnd('/', '\\')
-    require(directory.isNotBlank()) { "Managed export output directory cannot be blank" }
-    return "$directory/.maryk-export"
+    require(isNotEmpty()) { "Managed export output directory cannot be empty" }
+    return resolveFilePath(this, ".maryk-export")
 }
 
 private fun String.isSafeExportPath(): Boolean {

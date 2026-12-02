@@ -50,7 +50,7 @@ internal fun File.writeAtomically(
 }
 
 internal fun temporarySiblingPath(path: String): String {
-    val separator = path.indexOfLast { it == '/' || it == '\\' }
-    val parent = if (separator < 0) "" else path.substring(0, separator + 1)
+    val separator = path.indexOfLast { it == '/' || it == filePathSeparator }
+    val parent = if (separator < 0 && path.hasWindowsDrivePrefix()) path.take(2) else path.take(separator + 1)
     return "${parent}.maryk-${Random.nextLong().toString(16)}.tmp"
 }

@@ -17,6 +17,26 @@ import kotlin.test.assertTrue
 
 class ManagedRevisionPublisherTest {
     @Test
+    fun publishesToALiteralBackslashDirectoryOnPosix() {
+        if (filePathSeparator == '\\') return
+        val base = Files.createTempDirectory("managed-export-path-")
+        try {
+            val requested = Files.createDirectory(base.resolve("exports\\"))
+            val neighboring = Files.createDirectory(base.resolve("exports"))
+            publishManagedRevision(
+                requested.toString(),
+                listOf(ManagedExportFile("record.txt", "correct directory".encodeToByteArray())),
+                revisionId = "literal-directory",
+            )
+
+            assertEquals("literal-directory\n", Files.readString(requested.resolve(".maryk-export/current")))
+            assertNull(File.size(neighboring.resolve(".maryk-export/current").toString()))
+        } finally {
+            base.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun publishesFilesAndHashManifestBeforeCurrentPointer() {
         val output = Files.createTempDirectory("managed-export-")
 

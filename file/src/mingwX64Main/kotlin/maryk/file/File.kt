@@ -291,6 +291,8 @@ actual object File {
 
 internal actual fun managedExportDirectorySyncRequired(): Boolean = false
 
+internal actual val filePathSeparator: Char = '\\'
+
 @OptIn(ExperimentalForeignApi::class)
 private fun writeAll(handle: HANDLE?, bytes: ByteArray) {
     bytes.usePinned { pinned ->

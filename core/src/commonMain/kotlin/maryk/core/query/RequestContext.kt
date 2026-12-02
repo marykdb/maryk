@@ -38,6 +38,9 @@ class RequestContext(
     /** Reject unknown and duplicate fields in JSON or YAML data imports. */
     var requireKnownJsonFields: Boolean = false
 
+    /** Reject explicit null object fields instead of treating them as absent. */
+    var rejectNullJsonFields: Boolean = false
+
     /** Whether update responses may encode ordered rows by reference to their addition events. */
     var allowSharedOrderedView: Boolean = true
 

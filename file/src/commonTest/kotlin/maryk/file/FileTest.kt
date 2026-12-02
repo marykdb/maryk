@@ -31,10 +31,30 @@ class FileTest {
 
     @Test
     fun temporaryFilesRemainBesideRootAndNestedDestinations() {
-        listOf("/file" to "/", "file" to "", "/folder/file" to "/folder/", "C:\\file" to "C:\\", "C:\\folder/file" to "C:\\folder/").forEach { (destination, parent) ->
+        val windows = filePathSeparator == '\\'
+        listOf(
+            "/file" to "/",
+            "file" to "",
+            "/folder/file" to "/folder/",
+            "C:\\file" to if (windows) "C:\\" else "",
+            "C:file" to if (windows) "C:" else "",
+            "C:\\folder/file" to "C:\\folder/",
+        ).forEach { (destination, parent) ->
             val temporary = temporarySiblingPath(destination)
             assertEquals(parent, temporary.substring(0, temporary.lastIndexOf(".maryk-")))
         }
+    }
+
+    @Test
+    fun resolvesFilePathsUsingHostSeparatorsAndRoots() {
+        val windows = filePathSeparator == '\\'
+        assertEquals("file", resolveFilePath("", "file"))
+        assertEquals("/file", resolveFilePath("/", "file"))
+        assertEquals("exports/file", resolveFilePath("exports", "file"))
+        assertEquals("exports/file", resolveFilePath("exports/", "file"))
+        assertEquals(if (windows) "exports\\file" else "exports\\/file", resolveFilePath("exports\\", "file"))
+        assertEquals(if (windows) "C:file" else "C:/file", resolveFilePath("C:", "file"))
+        assertEquals(if (windows) "C:\\file" else "C:\\/file", resolveFilePath("C:\\", "file"))
     }
 
     @Test

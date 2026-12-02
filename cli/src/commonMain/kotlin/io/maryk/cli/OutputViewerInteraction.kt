@@ -7,30 +7,51 @@ import maryk.datastore.shared.rethrowIfFatal
 import kotlin.math.max
 import kotlin.math.min
 
-class OutputViewerInteraction(
+class OutputViewerInteraction internal constructor(
     private var lines: List<String>,
-    terminalHeight: Int,
+    private val terminalHeight: Int,
     private var saveContext: SaveContext? = null,
     private val deleteContext: DeleteContext? = null,
     private val loadContext: LoadContext? = null,
     private val returnInteraction: CliInteraction? = null,
     private val headerLines: List<String> = emptyList(),
     private val showChrome: Boolean = true,
+    private val asOfVersion: ULong?,
+    private val outputViewport: (() -> OutputViewport)? = null,
 ) : CliInteraction {
+    constructor(
+        lines: List<String>,
+        terminalHeight: Int,
+        saveContext: SaveContext? = null,
+        deleteContext: DeleteContext? = null,
+        loadContext: LoadContext? = null,
+        returnInteraction: CliInteraction? = null,
+        headerLines: List<String> = emptyList(),
+        showChrome: Boolean = true,
+    ) : this(lines, terminalHeight, saveContext, deleteContext, loadContext, returnInteraction, headerLines, showChrome, null)
+
+    private val readOnlyReason = asOfVersion?.let(::historicalScanReadOnlyReason)
+    private val canEdit = loadContext != null && readOnlyReason == null
+    private val canSave: Boolean get() = saveContext != null || loadContext?.canSaveDisplayedRecord == true
     override val promptLabel: String = "view> "
-    override val introLines: List<String> = if (showChrome) {
+    override val introLines: List<String>
+        get() = if (showChrome || outputViewport?.invoke()?.overflows(lines) == true) navigationHelp else emptyList()
+
+    private val navigationHelp: List<String> by lazy {
         val introSaveContext = saveContext
         val commandLine = buildList {
-            if (introSaveContext != null) {
-                val formatOptions = if (introSaveContext.kotlinGenerator != null) {
+            if (canSave) {
+                val kotlinExport = introSaveContext?.kotlinGenerator != null
+                val formatOptions = if (kotlinExport) {
                     "--yaml|--json|--proto|--kotlin"
                 } else {
                     "--yaml|--json|--proto"
                 }
-                val noDepsSuffix = if (introSaveContext.supportsNoDeps) " [--no-deps]" else ""
-                add("save <dir> [$formatOptions] [--package <name>] [--meta] [--legacy-direct]$noDepsSuffix")
+                val packageSuffix = if (kotlinExport) " [--package <name>]" else ""
+                val noDepsSuffix = if (introSaveContext?.supportsNoDeps == true) " [--no-deps]" else ""
+                add("save <dir> [$formatOptions]$packageSuffix [--meta] [--legacy-direct]$noDepsSuffix")
             }
-            if (loadContext != null) {
+            if (canEdit) {
                 add("load <file> [--yaml|--json|--proto] [--if-version <n>] [--meta] [--legacy-proto-schema <yaml>]")
                 add("set <ref> <value> [--if-version <n>]")
                 add("unset <ref> [--if-version <n>]")
@@ -39,7 +60,7 @@ class OutputViewerInteraction(
                 add("undelete [--if-version <n>]")
             }
             if (deleteContext != null) {
-                add("delete [--hard]")
+                add("delete [--hard] [--if-version <n>]")
             }
             if (returnInteraction != null) {
                 add("close")
@@ -56,19 +77,25 @@ class OutputViewerInteraction(
             },
             "Commands: $commandLine",
         )
-    } else {
-        emptyList()
     }
 
-    private val viewHeight: Int = if (showChrome) {
-        max(1, terminalHeight - FOOTER_AND_PROMPT_LINES - headerLines.size)
-    } else {
-        max(1, lines.size + headerLines.size)
+    private fun pageLayout(): PageLayout? {
+        val viewport = outputViewport?.invoke()
+        if (!showChrome && viewport?.overflows(lines) != true) return null
+        val renderedRows = viewport?.renderedRows
+        val reserved = renderedRows?.let { rows ->
+            (surroundingLines ?: navigationHelp).sumOf(rows) + headerLines.sumOf(rows) +
+                rows(footerLine(lines.size, lines.size, lines.size)) + 1
+        } ?: (FOOTER_AND_PROMPT_LINES + headerLines.size)
+        return PageLayout(max(1, (viewport?.height ?: terminalHeight) - reserved), renderedRows)
     }
+
+    private data class PageLayout(val height: Int, val renderedRows: ((String) -> Int)?)
     private var offset: Int = 0
+    private var surroundingLines: List<String>? = null
     private var statusMessage: String? = null
-    private var pendingDelete: Boolean = false
-    private var pendingHardDelete: Boolean = false
+    private var recordChanged = false
+    private var pendingDelete: DeleteOptions? = null
     private val referencePaths by lazy { loadContext?.let { collectReferencePaths(it.dataModel) }.orEmpty() }
     private val completer: InputCompleter = object : InputCompleter {
         override fun complete(input: String): String? {
@@ -81,13 +108,13 @@ class OutputViewerInteraction(
             val tokens = trimmed.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
             val currentToken = if (endsWithSpace) "" else tokens.lastOrNull().orEmpty()
 
-            if (pendingDelete) {
+            if (pendingDelete != null) {
                 return completeToken(currentToken, YES_NO_OPTIONS)
             }
 
             val command = tokens.first().lowercase()
             if (command == "save") {
-                val resolvedSaveContext = saveContext ?: return null
+                if (!canSave) return null
                 if (tokens.size == 1 && !endsWithSpace) {
                     return completeToken(currentToken, listOf("save"))
                 }
@@ -96,22 +123,24 @@ class OutputViewerInteraction(
                         add("--yaml")
                         add("--json")
                         add("--proto")
-                        if (resolvedSaveContext.kotlinGenerator != null) add("--kotlin")
-                        add("--package")
+                        if (saveContext?.kotlinGenerator != null) {
+                            add("--kotlin")
+                            add("--package")
+                        }
                         add("--meta")
                         add("--legacy-direct")
-                        if (resolvedSaveContext.supportsNoDeps) add("--no-deps")
+                        if (saveContext?.supportsNoDeps == true) add("--no-deps")
                     }
                     return completeToken(currentToken, options)
                 }
                 if (endsWithSpace) {
-                    return if (resolvedSaveContext.kotlinGenerator != null) "--kotlin" else "--yaml"
+                    return if (saveContext?.kotlinGenerator != null) "--kotlin" else "--yaml"
                 }
                 return null
             }
 
             if (command == "load") {
-                if (loadContext == null) return null
+                if (!canEdit) return null
                 if (tokens.size == 1 && !endsWithSpace) {
                     return completeToken(currentToken, listOf("load"))
                 }
@@ -125,7 +154,7 @@ class OutputViewerInteraction(
             }
 
             if (command == "set" || command == "unset" || command == "append" || command == "remove") {
-                if (loadContext == null) return null
+                if (!canEdit) return null
                 if (tokens.size == 1 && !endsWithSpace) {
                     return completeToken(currentToken, listOf(command))
                 }
@@ -142,7 +171,7 @@ class OutputViewerInteraction(
             }
 
             if (command == "undelete") {
-                if (loadContext == null) return null
+                if (!canEdit) return null
                 if (tokens.size == 1 && !endsWithSpace) {
                     return completeToken(currentToken, listOf("undelete"))
                 }
@@ -155,18 +184,15 @@ class OutputViewerInteraction(
             if (command == "delete") {
                 if (deleteContext == null) return null
                 if (currentToken.startsWith("--")) {
-                    return completeToken(currentToken, listOf("--hard"))
-                }
-                if (endsWithSpace) {
-                    return "--hard"
+                    return completeToken(currentToken, listOf("--hard", "--if-version"))
                 }
                 return null
             }
 
             val commands = buildList {
-                if (saveContext != null) add("save")
-                if (loadContext != null) add("load")
-                if (loadContext != null) {
+                if (canSave) add("save")
+                if (canEdit) {
+                    add("load")
                     add("set")
                     add("unset")
                     add("append")
@@ -183,70 +209,67 @@ class OutputViewerInteraction(
 
     override fun inputCompleter(): InputCompleter = completer
 
+    internal fun promptLines(surroundingLines: List<String>): List<String> {
+        this.surroundingLines = surroundingLines
+        return promptLines()
+    }
+
     override fun promptLines(): List<String> {
+        val layout = pageLayout() ?: return headerLines + lines
         if (lines.isEmpty()) {
-            return if (showChrome) {
-                headerLines + listOf("<no output>", footerLine(0, 0, 0))
-            } else {
-                headerLines
-            }
+            return headerLines + listOf("<no output>", footerLine(0, 0, 0))
         }
 
-        val end = min(lines.size, offset + viewHeight)
-        val visible = lines.subList(offset, end)
-        return if (showChrome) {
-            val footer = footerLine(offset + 1, end, lines.size)
-            headerLines + visible + footer
-        } else {
-            headerLines + visible
-        }
+        offset = min(offset, pageStart(lines.size, layout))
+        val end = pageEnd(offset, layout)
+        return headerLines + lines.subList(offset, end) + footerLine(offset + 1, end, lines.size)
     }
 
     override fun onInput(input: String): InteractionResult {
         val trimmed = input.trim()
+        pendingDelete?.let { return handleDeleteConfirmation(trimmed, it) }
         if (trimmed.isEmpty()) {
             statusMessage = null
             return InteractionResult.Stay()
         }
 
-        if (pendingDelete) {
-            return handleDeleteConfirmation(trimmed)
+        val tokens = when (val parsed = CommandLineParser.parse(trimmed)) {
+            is CommandLineParser.ParseResult.Success -> parsed.tokens
+            is CommandLineParser.ParseResult.Error -> {
+                val attempted = trimmed.takeWhile { !it.isWhitespace() }.lowercase().replaceFirstChar { it.uppercase() }
+                statusMessage = "$attempted failed: ${parsed.message}"
+                return InteractionResult.Stay(lines = statusLines())
+            }
+        }
+        val command = tokens.first().lowercase()
+        val arguments = tokens.drop(1)
+        if (readOnlyReason != null && command in RECORD_MUTATION_COMMANDS) {
+            return InteractionResult.Stay(lines = listOf(readOnlyReason))
         }
 
-        when {
-            trimmed.equals("close", ignoreCase = true) -> {
-                val target = returnInteraction
-                return if (target != null) {
-                    InteractionResult.Continue(target, showIntro = false)
+        when (command) {
+            "close" -> {
+                return if (returnInteraction != null && arguments.isEmpty()) {
+                    leaveViewer()
                 } else {
                     statusMessage = "Unknown command: close"
                     InteractionResult.Stay(lines = statusLines())
                 }
             }
 
-            trimmed.equals("q", ignoreCase = true)
-                || trimmed.equals("quit", ignoreCase = true)
-                || trimmed.equals("exit", ignoreCase = true) -> {
-                return InteractionResult.Complete(lines = emptyList())
+            "q", "quit", "exit" -> {
+                if (arguments.isEmpty()) return InteractionResult.Complete(lines = emptyList())
+                statusMessage = "Usage: $command"
+                return InteractionResult.Stay(lines = statusLines())
             }
 
-            trimmed.equals("save", ignoreCase = true)
-                || trimmed.startsWith("save ", ignoreCase = true) -> {
-                val resolvedSaveContext = saveContext ?: run {
+            "save" -> {
+                if (!canSave) {
                     statusMessage = "Unknown command: save"
                     return InteractionResult.Stay(lines = statusLines())
                 }
-                val args = CommandLineParser.parse(trimmed)
-                val tokens = when (args) {
-                    is CommandLineParser.ParseResult.Success -> args.tokens
-                    is CommandLineParser.ParseResult.Error -> {
-                        statusMessage = "Save failed: ${args.message}"
-                        return InteractionResult.Stay(lines = statusLines())
-                    }
-                }
-
-                val options = tokens.drop(1)
-                val parseResult = parseSaveOptions(options, resolvedSaveContext)
+                val resolvedSaveContext = saveContext
+                val parseResult = parseSaveOptions(arguments, resolvedSaveContext)
                 if (parseResult is SaveOptionsResult.Error) {
                     statusMessage = parseResult.message
                     return InteractionResult.Stay(lines = statusLines())
@@ -255,7 +278,7 @@ class OutputViewerInteraction(
                 val saveOptions = (parseResult as SaveOptionsResult.Success).options
 
                 try {
-                    statusMessage = resolvedSaveContext.save(
+                    statusMessage = resolvedSaveContext?.save(
                         directory = saveOptions.directory,
                         format = saveOptions.format,
                         includeMeta = saveOptions.includeMeta,
@@ -263,7 +286,8 @@ class OutputViewerInteraction(
                         noDeps = saveOptions.noDeps,
                         legacyDirect = saveOptions.legacyDirect,
                         record = loadContext,
-                    )
+                        asOfVersion = asOfVersion,
+                    ) ?: checkNotNull(loadContext).saveDisplayedRecord(saveOptions, asOfVersion)
                 } catch (e: Throwable) {
                     e.rethrowIfFatal()
                     statusMessage = "Save failed: ${e.message ?: e::class.simpleName}"
@@ -271,23 +295,12 @@ class OutputViewerInteraction(
                 return InteractionResult.Stay(lines = statusLines())
             }
 
-            trimmed.equals("load", ignoreCase = true)
-                || trimmed.startsWith("load ", ignoreCase = true) -> {
+            "load" -> {
                 val resolvedLoadContext = loadContext ?: run {
                     statusMessage = "Unknown command: load"
                     return InteractionResult.Stay(lines = statusLines())
                 }
-                val args = CommandLineParser.parse(trimmed)
-                val tokens = when (args) {
-                    is CommandLineParser.ParseResult.Success -> args.tokens
-                    is CommandLineParser.ParseResult.Error -> {
-                        statusMessage = "Load failed: ${args.message}"
-                        return InteractionResult.Stay(lines = statusLines())
-                    }
-                }
-
-                val options = tokens.drop(1)
-                val parseResult = parseLoadOptions(options)
+                val parseResult = parseLoadOptions(arguments, allowStdin = false)
                 if (parseResult is LoadOptionsResult.Error) {
                     statusMessage = parseResult.message
                     return InteractionResult.Stay(lines = statusLines())
@@ -307,62 +320,33 @@ class OutputViewerInteraction(
                     e.rethrowIfFatal()
                     ApplyResult("Load failed: ${e.message ?: e::class.simpleName}", success = false)
                 }
-                val refreshError = if (loadResult.success) refreshView() else null
-                statusMessage = mergeStatusMessage(loadResult.message, refreshError)
-                return InteractionResult.Stay(lines = statusLines())
+                return showApplyResult(loadResult)
             }
 
-            trimmed.equals("set", ignoreCase = true)
-                || trimmed.startsWith("set ", ignoreCase = true) -> {
-                return handleInlineEdit("set", trimmed)
-            }
+            "set", "unset", "append", "remove" -> return handleInlineEdit(command, arguments)
 
-            trimmed.equals("unset", ignoreCase = true)
-                || trimmed.startsWith("unset ", ignoreCase = true) -> {
-                return handleInlineEdit("unset", trimmed)
-            }
-
-            trimmed.equals("append", ignoreCase = true)
-                || trimmed.startsWith("append ", ignoreCase = true) -> {
-                return handleInlineEdit("append", trimmed)
-            }
-
-            trimmed.equals("remove", ignoreCase = true)
-                || trimmed.startsWith("remove ", ignoreCase = true) -> {
-                return handleInlineEdit("remove", trimmed)
-            }
-
-            trimmed.equals("delete", ignoreCase = true)
-                || trimmed.startsWith("delete ", ignoreCase = true) -> {
+            "delete" -> {
                 val resolvedDeleteContext = deleteContext ?: run {
                     statusMessage = "Unknown command: delete"
                     return InteractionResult.Stay(lines = statusLines())
                 }
-                val tokens = trimmed.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-                val parseResult = parseDeleteOptions(tokens.drop(1))
+                val parseResult = parseDeleteOptions(arguments)
                 if (parseResult is DeleteOptionsResult.Error) {
                     statusMessage = parseResult.message
                     return InteractionResult.Stay(lines = statusLines())
                 }
                 val options = (parseResult as DeleteOptionsResult.Success).options
-                pendingDelete = true
-                pendingHardDelete = options.hardDelete
-                statusMessage = buildString {
-                    append("Delete ${resolvedDeleteContext.label}")
-                    if (pendingHardDelete) append(" (hard)")
-                    append("? Type yes or no.")
-                }
+                pendingDelete = options
+                statusMessage = deletePrompt(resolvedDeleteContext.label, options.hardDelete)
                 return InteractionResult.Stay(lines = statusLines())
             }
 
-            trimmed.equals("undelete", ignoreCase = true)
-                || trimmed.startsWith("undelete ", ignoreCase = true) -> {
+            "undelete" -> {
                 val resolvedLoadContext = loadContext ?: run {
                     statusMessage = "Undelete not available for this output."
                     return InteractionResult.Stay(lines = statusLines())
                 }
-                val tokens = trimmed.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-                val parseResult = parseVersionGuardOptions(tokens.drop(1))
+                val parseResult = parseVersionGuardOptions(arguments)
                 if (parseResult is VersionGuardOptionsResult.Error) {
                     statusMessage = parseResult.message
                     return InteractionResult.Stay(lines = statusLines())
@@ -377,9 +361,7 @@ class OutputViewerInteraction(
                         success = false,
                     )
                 }
-                val refreshError = if (result.success) refreshView() else null
-                statusMessage = mergeStatusMessage(result.message, refreshError)
-                return InteractionResult.Stay(lines = statusLines())
+                return showApplyResult(result)
             }
 
             else -> {
@@ -389,22 +371,13 @@ class OutputViewerInteraction(
         }
     }
 
-    private fun handleInlineEdit(command: String, input: String): InteractionResult {
+    private fun handleInlineEdit(command: String, arguments: List<String>): InteractionResult {
         val resolvedLoadContext = loadContext ?: run {
             statusMessage = "Unknown command: $command"
             return InteractionResult.Stay(lines = statusLines())
         }
 
-        val args = CommandLineParser.parse(input)
-        val tokens = when (args) {
-            is CommandLineParser.ParseResult.Success -> args.tokens
-            is CommandLineParser.ParseResult.Error -> {
-                statusMessage = "${command.replaceFirstChar { it.uppercase() }} failed: ${args.message}"
-                return InteractionResult.Stay(lines = statusLines())
-            }
-        }
-
-        val parseResult = parseInlineOptions(tokens.drop(1), requiresValue = command != "unset")
+        val parseResult = parseInlineOptions(arguments, requiresValue = command != "unset")
         if (parseResult is InlineOptionsResult.Error) {
             statusMessage = parseResult.message
             return InteractionResult.Stay(lines = statusLines())
@@ -427,36 +400,43 @@ class OutputViewerInteraction(
             )
         }
 
-        val refreshError = if (result.success) refreshView() else null
-        statusMessage = mergeStatusMessage(result.message, refreshError)
+        return showApplyResult(result)
+    }
+
+    private fun showApplyResult(result: ApplyResult): InteractionResult.Stay {
+        statusMessage = result.message
+        if (result.success) {
+            recordChanged = true
+            refreshView()?.let { statusMessage = "${result.message} $it" }
+        }
         return InteractionResult.Stay(lines = statusLines())
     }
 
     private fun refreshView(): String? {
         val resolvedLoadContext = loadContext
             ?: return "View refresh not available for this output."
-        return when (val result = resolvedLoadContext.refreshView()) {
-            is RefreshResult.Success -> {
-                lines = result.lines
-                saveContext = result.saveContext
-                offset = min(offset, max(0, lines.size - viewHeight))
-                null
-            }
-            is RefreshResult.Error -> result.message
+        saveContext = null
+        lines = resolvedLoadContext.refreshDisplayedRecord().getOrElse {
+            return "View refresh failed: ${it.message ?: it::class.simpleName}"
         }
+        offset = pageLayout()?.let { min(offset, pageStart(lines.size, it)) } ?: 0
+        return null
     }
 
-    private fun mergeStatusMessage(base: String, refreshError: String?): String =
-        if (refreshError == null) base else "$base (view refresh failed: $refreshError)"
+    private fun leaveViewer(messages: List<String> = emptyList()): InteractionResult {
+        val target = returnInteraction ?: return InteractionResult.Complete(lines = messages)
+        val refreshFailure = if (recordChanged) (target as? ScanViewerInteraction)?.refreshAfterRecordChange() else null
+        return InteractionResult.Continue(target, messages + listOfNotNull(refreshFailure), showIntro = false)
+    }
 
-    private fun handleDeleteConfirmation(input: String): InteractionResult {
+    private fun handleDeleteConfirmation(input: String, options: DeleteOptions): InteractionResult {
         val resolvedDeleteContext = deleteContext
             ?: return InteractionResult.Stay(lines = listOf("Delete not available for this output."))
         return when (input.lowercase()) {
             "yes", "y" -> {
-                pendingDelete = false
+                pendingDelete = null
                 val result = try {
-                    resolvedDeleteContext.onDelete(pendingHardDelete)
+                    resolvedDeleteContext.delete(options, loadContext)
                 } catch (e: Throwable) {
                     e.rethrowIfFatal()
                     DeleteResult(
@@ -464,32 +444,60 @@ class OutputViewerInteraction(
                         isError = true,
                     )
                 }
-                pendingHardDelete = false
-                InteractionResult.Stay(lines = result.lines)
+                if (result.isError) {
+                    InteractionResult.Stay(lines = result.lines)
+                } else {
+                    recordChanged = true
+                    leaveViewer(result.lines)
+                }
             }
             "no", "n", "cancel" -> {
-                pendingDelete = false
-                pendingHardDelete = false
+                pendingDelete = null
                 InteractionResult.Stay(lines = listOf("Delete cancelled."))
             }
-            else -> InteractionResult.Stay(lines = listOf("Type yes or no."))
+            else -> InteractionResult.Stay(lines = listOf(deletePrompt(resolvedDeleteContext.label, options.hardDelete)))
         }
     }
 
     override fun onKeyPressed(key: Key): InteractionKeyResult? {
-        if (!showChrome) return null
+        val layout = pageLayout() ?: return null
         val previous = offset
-        val maxOffset = max(0, lines.size - viewHeight)
+        val maxOffset = pageStart(lines.size, layout)
+        offset = min(offset, maxOffset)
         when (key) {
             Keys.Up -> offset = max(0, offset - 1)
             Keys.Down -> offset = min(maxOffset, offset + 1)
-            Keys.PageUp -> offset = max(0, offset - viewHeight)
-            Keys.PageDown -> offset = min(maxOffset, offset + viewHeight)
+            Keys.PageUp -> offset = pageStart(offset, layout)
+            Keys.PageDown -> offset = min(maxOffset, pageEnd(offset, layout))
             Keys.Home -> offset = 0
             Keys.End -> offset = maxOffset
             else -> return null
         }
         return if (offset != previous) InteractionKeyResult.Rerender else null
+    }
+
+    private fun pageEnd(start: Int, layout: PageLayout): Int {
+        val rows = layout.renderedRows ?: return min(lines.size, start + layout.height)
+        var index = start
+        var remaining = layout.height
+        while (index < lines.size) {
+            remaining -= rows(lines[index])
+            if (remaining < 0 && index > start) break
+            index++
+        }
+        return index
+    }
+
+    private fun pageStart(end: Int, layout: PageLayout): Int {
+        val rows = layout.renderedRows ?: return max(0, end - layout.height)
+        var index = end
+        var remaining = layout.height
+        while (index > 0) {
+            remaining -= rows(lines[index - 1])
+            if (remaining < 0 && index < end) break
+            index--
+        }
+        return index
     }
 
     private fun statusLines(): List<String> = statusMessage?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
@@ -515,3 +523,21 @@ class OutputViewerInteraction(
         }
     }
 }
+
+internal class OutputViewport(
+    val height: Int,
+    val width: Int = Int.MAX_VALUE,
+    val fitLine: (String) -> String = { it },
+    val renderedRows: (String) -> Int,
+) {
+    fun overflows(lines: List<String>): Boolean {
+        var remaining = (height - 2).coerceAtLeast(0)
+        for (line in lines) {
+            remaining -= renderedRows(line)
+            if (remaining < 0) return true
+        }
+        return false
+    }
+}
+
+internal val RECORD_MUTATION_COMMANDS = setOf("load", "set", "unset", "append", "remove", "delete", "undelete")

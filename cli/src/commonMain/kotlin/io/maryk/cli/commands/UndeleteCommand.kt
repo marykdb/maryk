@@ -1,5 +1,7 @@
 package io.maryk.cli.commands
 
+import io.maryk.cli.VersionGuardOptionsResult
+import io.maryk.cli.parseVersionGuardOptions
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
@@ -58,19 +60,16 @@ class UndeleteCommand : Command {
             )
         }
 
-        val options = when (val parsed = parseOptions(arguments.drop(2))) {
-            is UndeleteOptionsResult.Error -> return CommandResult(
+        val options = when (val parsed = parseVersionGuardOptions(arguments.drop(2))) {
+            is VersionGuardOptionsResult.Error -> return CommandResult(
                 lines = listOf("Undelete failed: ${parsed.message}"),
                 isError = true,
             )
-            is UndeleteOptionsResult.Success -> parsed.options
+            is VersionGuardOptionsResult.Success -> parsed.options
         }
 
-        val request = dataModel.change(
-            key.change(ObjectSoftDeleteChange(false), lastVersion = options.ifVersion)
-        )
-
         val response: ChangeResponse<IsRootDataModel> = try {
+            val request = dataModel.change(key.change(ObjectSoftDeleteChange(false), lastVersion = options.ifVersion))
             runBlocking { dataStore.execute(request) }
         } catch (e: Throwable) {
             e.rethrowIfFatal()
@@ -99,47 +98,6 @@ class UndeleteCommand : Command {
         }
 
         return CommandResult(lines = listOf(line), isError = status !is ChangeSuccess)
-    }
-
-    private data class UndeleteOptions(
-        val ifVersion: ULong?,
-    )
-
-    private sealed class UndeleteOptionsResult {
-        data class Success(val options: UndeleteOptions) : UndeleteOptionsResult()
-        data class Error(val message: String) : UndeleteOptionsResult()
-    }
-
-    private fun parseOptions(tokens: List<String>): UndeleteOptionsResult {
-        var ifVersion: ULong? = null
-        var index = 0
-        while (index < tokens.size) {
-            val token = tokens[index]
-            val lowered = token.lowercase()
-            when {
-                lowered.startsWith("--if-version=") -> {
-                    val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
-                        return UndeleteOptionsResult.Error("`--if-version` requires a value.")
-                    }
-                    ifVersion = value.toULongOrNull()
-                        ?: return UndeleteOptionsResult.Error("Invalid `--if-version` value: $value")
-                }
-                lowered == "--if-version" -> {
-                    if (index + 1 >= tokens.size) {
-                        return UndeleteOptionsResult.Error("`--if-version` requires a value.")
-                    }
-                    val value = tokens[index + 1]
-                    ifVersion = value.toULongOrNull()
-                        ?: return UndeleteOptionsResult.Error("Invalid `--if-version` value: $value")
-                    index += 1
-                }
-                token.startsWith("--") -> return UndeleteOptionsResult.Error("Unknown option: $token")
-                else -> return UndeleteOptionsResult.Error("Unexpected argument: $token")
-            }
-            index += 1
-        }
-
-        return UndeleteOptionsResult.Success(UndeleteOptions(ifVersion))
     }
 
     private fun resolveDataModel(

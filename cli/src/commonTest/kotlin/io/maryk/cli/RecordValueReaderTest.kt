@@ -2,7 +2,11 @@ package io.maryk.cli
 
 import maryk.core.models.RootDataModel
 import maryk.core.definitions.Definitions
+import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.list
+import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
+import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.shared.ModelBoundProtoKind
@@ -21,6 +25,27 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class RecordValueReaderTest {
+    @Test
+    fun legacyProtoAcceptsAnExportedSchemaWithIndexesAndCollections() {
+        val model = IndexedRecordInputModel
+        val path = "cli-record-input-${Random.nextInt()}.proto"
+        val schemaPath = "$path.yaml"
+        try {
+            File.writeBytes(path, byteArrayOf(8, 1, 18, 3, 111, 110, 101, 26, 3, 116, 97, 103))
+            File.writeText(schemaPath, buildString {
+                Definitions.Serializer.writeObjectAsJson(Definitions(listOf(model)),
+                    YamlWriter { append(it) }, DefinitionsConversionContext(DefinitionsContext()), skip = null)
+            })
+            val legacy = readRecordValues(model, path, SaveFormat.PROTO, useMeta = false, legacyProtoSchemaPath = schemaPath)
+            assertEquals(1u, legacy.values[model.id.ref()])
+            assertEquals("one", legacy.values[model.label.ref()])
+            assertEquals(listOf("tag"), legacy.values[model.tags.ref()])
+        } finally {
+            File.delete(path)
+            File.delete(schemaPath)
+        }
+    }
+
     @Test
     fun protoRequiresTheOriginalSchemaEvenWhenTheFieldTagsMatch() {
         val path = "cli-record-input-${Random.nextInt()}.proto"
@@ -158,6 +183,15 @@ private object RecordInputModel : RootDataModel<RecordInputModel>() {
 
 private object OtherRecordInputModel : RootDataModel<OtherRecordInputModel>() {
     val accountName by string(1u)
+}
+
+private object IndexedRecordInputModel : RootDataModel<IndexedRecordInputModel>(
+    keyDefinition = { IndexedRecordInputModel.id.ref() },
+    indexes = { listOf(IndexedRecordInputModel.label.ref()) },
+) {
+    val id by number(1u, type = UInt32, final = true)
+    val label by string(2u)
+    val tags by list(3u, required = false, valueDefinition = StringDefinition())
 }
 
 private fun readerAfterEmptyObject(content: String): JsonReader {

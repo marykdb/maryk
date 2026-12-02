@@ -123,7 +123,7 @@ class ScanCommand : Command {
             pageSize = options.limit,
             maxLineChars = options.maxChars,
             terminalHeight = terminalHeight(),
-        )
+        ).apply { outputViewport = context.state.outputViewport }
 
         return if (context.state.isOneShotMode) {
             interaction.failureMessage()?.let { failure ->
@@ -170,17 +170,20 @@ class ScanCommand : Command {
                 token == "--include-deleted" -> filterSoftDeleted = false
                 token == "--filter-soft-deleted" -> filterSoftDeleted = true
                 token.startsWith("--start-key=") -> {
+                    if (startKey != null) return ParsedOptions(errorMessage = "Provide only one `--start-key`.")
                     startKey = token.substringAfter("=").ifBlank {
                         return ParsedOptions(errorMessage = "`--start-key` requires a value.")
                     }
                 }
                 token == "--start-key" -> {
+                    if (startKey != null) return ParsedOptions(errorMessage = "Provide only one `--start-key`.")
                     val value = tokens.getOrNull(index + 1)
                         ?: return ParsedOptions(errorMessage = "`--start-key` requires a value.")
                     startKey = value
                     index += 1
                 }
                 token.startsWith("--to-version=") -> {
+                    if (toVersion != null) return ParsedOptions(errorMessage = "Provide only one `--to-version`.")
                     val value = token.substringAfter("=").ifBlank {
                         return ParsedOptions(errorMessage = "`--to-version` requires a value.")
                     }
@@ -188,6 +191,7 @@ class ScanCommand : Command {
                         ?: return ParsedOptions(errorMessage = "Invalid `--to-version` value: $value")
                 }
                 token == "--to-version" -> {
+                    if (toVersion != null) return ParsedOptions(errorMessage = "Provide only one `--to-version`.")
                     val value = tokens.getOrNull(index + 1)
                         ?: return ParsedOptions(errorMessage = "`--to-version` requires a value.")
                     toVersion = value.toULongOrNull()
@@ -223,11 +227,13 @@ class ScanCommand : Command {
                     index += 1
                 }
                 token.startsWith("--where=") -> {
+                    if (where != null) return ParsedOptions(errorMessage = "Provide one `--where` expression. Use !And to combine filters.")
                     where = token.substringAfter("=").ifBlank {
                         return ParsedOptions(errorMessage = "`--where` requires a value.")
                     }
                 }
                 token == "--where" -> {
+                    if (where != null) return ParsedOptions(errorMessage = "Provide one `--where` expression. Use !And to combine filters.")
                     val (values, newIndex) = readOptionSpan(tokens, index + 1)
                         ?: return ParsedOptions(errorMessage = "`--where` requires a value.")
                     where = values.joinToString(" ")

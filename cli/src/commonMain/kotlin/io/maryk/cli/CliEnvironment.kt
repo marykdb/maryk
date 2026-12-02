@@ -14,11 +14,10 @@ sealed class DirectoryResolution {
 
 object BasicCliEnvironment : CliEnvironment {
     override fun resolveDirectory(path: String): DirectoryResolution {
-        val normalized = path.trim()
-        return if (normalized.isEmpty()) {
+        return if (path.isBlank()) {
             DirectoryResolution.Failure("Directory path is required. Provide a value with `--dir`.")
         } else {
-            DirectoryResolution.Success(normalized)
+            DirectoryResolution.Success(path)
         }
     }
 }

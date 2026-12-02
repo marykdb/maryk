@@ -23,6 +23,8 @@ import maryk.yaml.YamlWriter
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GetCommandTest {
@@ -181,6 +183,14 @@ class GetCommandTest {
             ) + yamlLines + listOf("----- End of record: SimpleMarykModel $keyString -----"),
             result.lines,
         )
+        assertNotNull(result.saveContext)
+        state.isOneShotMode = true
+        val oneShot = GetCommand().execute(
+            CommandContext(CommandRegistry(state, environment), state, environment),
+            listOf("SimpleMarykModel", keyString),
+        )
+        assertEquals(result.lines, oneShot.lines)
+        assertNull(oneShot.saveContext)
     }
 
     @Test
@@ -234,6 +244,24 @@ class GetCommandTest {
     }
 
     @Test
+    fun deleteSubcommandUsesReadRevisionUnlessExplicitlyOverridden() {
+        val versions = mutableListOf<ULong?>()
+        val trackDelete: (DeleteRequest<*>) -> Unit = { versions.add(it.lastVersion) }
+
+        assertFalse(executeDelete(onDelete = trackDelete) {
+            DeleteResponse(SimpleMarykModel, listOf(DeleteSuccess(4uL)))
+        }.isError)
+        assertFalse(executeDelete("--hard", "--if-version=3", onDelete = trackDelete) {
+            DeleteResponse(SimpleMarykModel, listOf(DeleteSuccess(4uL)))
+        }.isError)
+        assertTrue(executeDelete("--if-version", "1", "--if-version=3", onDelete = trackDelete) {
+            error("Ambiguous guard must not submit a delete")
+        }.isError)
+
+        assertEquals(listOf<ULong?>(1uL, 3uL), versions)
+    }
+
+    @Test
     fun includeDeletedDisablesSoftDeleteFilter() {
         val values = SimpleMarykModel.create {
             value with "hello"
@@ -273,6 +301,8 @@ class GetCommandTest {
     }
 
     private fun executeDelete(
+        vararg options: String,
+        onDelete: (DeleteRequest<*>) -> Unit = {},
         deleteResponse: (Key<SimpleMarykModel>) -> DeleteResponse<SimpleMarykModel>,
     ): CommandResult {
         val values = SimpleMarykModel.create { value with "hello" }
@@ -284,7 +314,10 @@ class GetCommandTest {
                     dataModel = SimpleMarykModel,
                     values = listOf(ValuesWithMetaData(key, values, 1uL, 1uL, false)),
                 ) as RP
-                is DeleteRequest<*> -> deleteResponse(key) as RP
+                is DeleteRequest<*> -> {
+                    onDelete(request)
+                    deleteResponse(key) as RP
+                }
                 else -> error("Unexpected request")
             }
         }
@@ -292,7 +325,7 @@ class GetCommandTest {
 
         return GetCommand().execute(
             CommandContext(CommandRegistry(state, environment), state, environment),
-            listOf("SimpleMarykModel", key.toString(), "delete"),
+            listOf("SimpleMarykModel", key.toString(), "delete") + options,
         )
     }
 }

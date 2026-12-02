@@ -7,7 +7,8 @@ import io.maryk.cli.RocksDbStoreConnection
 import io.maryk.cli.StoreConnection
 import io.maryk.cli.StoreType
 import io.maryk.cli.readEnvironmentVariable
-import io.maryk.cli.readStdinText
+import io.maryk.cli.readStdinBytes
+import io.maryk.cli.sameFilesystemEntry
 import maryk.datastore.remote.RemoteStoreServer
 import maryk.datastore.remote.RemoteStoreServerConfig
 import maryk.datastore.remote.validateRemoteStoreServerBinding
@@ -34,7 +35,7 @@ class ServeCommand(
     override val description: String = "Serve a Maryk store over HTTP using a small Ktor service."
 
     override fun execute(context: CommandContext, arguments: List<String>): CommandResult {
-        val parseResult = parseServeOptions(context.environment, arguments)
+        val parseResult = parseServeOptions(context.environment, arguments, allowStdin = !context.state.isInteractiveSession)
         val options = when (parseResult) {
             is ServeParseResult.Error -> return CommandResult(
                 lines = listOf(
@@ -69,20 +70,24 @@ class ServeCommand(
         val dataStore = connection.dataStore
         val server = RemoteStoreServer(dataStore)
 
-        println("Serving ${options.store.displayName()} at http://${options.host}:${options.port}")
-        if (options.warnBearerTokenInArguments) {
-            println("Warning: --bearer-token exposes its secret in command input and, in one-shot use, process arguments; use --bearer-token-env, --bearer-token-file, or --bearer-token-stdin.")
+        val urlHost = if (':' in options.host) "[${options.host}]" else options.host
+        val notices = buildList {
+            add("Starting ${options.store.displayName()} server at http://$urlHost:${options.port}")
+            if (options.warnBearerTokenInArguments) {
+                add("Warning: --bearer-token exposes its secret in command input and, in one-shot use, process arguments; use --bearer-token-env, --bearer-token-file, or --bearer-token-stdin.")
+            }
+            add(when {
+                options.bearerToken != null -> "Bearer authentication enabled; use TLS or SSH to protect traffic in transit."
+                options.allowInsecureRemoteBinding -> "Warning: explicitly allowing an unauthenticated remote bind without TLS."
+                else -> "Loopback-only service; use SSH tunneling for remote access."
+            })
+            add("Press Ctrl+C to stop.")
         }
-        when {
-            options.bearerToken != null -> println("Bearer authentication enabled; use TLS or SSH to protect traffic in transit.")
-            options.allowInsecureRemoteBinding -> println("Warning: explicitly allowing an unauthenticated remote bind without TLS.")
-            else -> println("Loopback-only service; use SSH tunneling for remote access.")
-        }
-        println("Press Ctrl+C to stop.")
 
         var closeFailure: Throwable? = null
         val serverResult = try {
             try {
+                context.state.commandNoticeRenderer?.invoke(notices) ?: notices.forEach(::println)
                 serverStarter(server, options.host, options.port, options.allowInsecureRemoteBinding, options.bearerToken)
                 CommandResult(lines = listOf("Server stopped."))
             } catch (e: Throwable) {
@@ -110,11 +115,14 @@ class ServeCommand(
 }
 
 private fun StoreConnection.matches(store: ServeStore): Boolean = when {
-    this is RocksDbStoreConnection && store is ServeStore.RocksDb -> directory == store.directory
+    this is RocksDbStoreConnection && store is ServeStore.RocksDb -> matchesPath(directory, store.directory)
     this is FoundationDbStoreConnection && store is ServeStore.FoundationDb ->
-        directoryPath == store.options.directoryPath && clusterFilePath == store.options.clusterFile
+        directoryPath == store.options.directoryPath && matchesPath(clusterFilePath, store.options.clusterFile)
     else -> false
 }
+
+private fun matchesPath(first: String?, second: String?): Boolean =
+    first == second || first != null && second != null && sameFilesystemEntry(first, second)
 
 internal sealed class ServeParseResult {
     data class Success(val options: ServeOptions) : ServeParseResult()
@@ -170,21 +178,22 @@ internal data class ServeConfigInput(
 private const val defaultHost = "127.0.0.1"
 private const val defaultPort = 8210
 private const val MAX_SERVE_CONFIG_BYTES = 1024 * 1024
-private const val MAX_BEARER_TOKEN_FILE_BYTES = 16 * 1024
+private const val MAX_BEARER_TOKEN_BYTES = 16 * 1024
 private val environmentVariableName = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
-internal fun parseServeOptions(environment: CliEnvironment, arguments: List<String>): ServeParseResult {
+internal fun parseServeOptions(
+    environment: CliEnvironment,
+    arguments: List<String>,
+    allowStdin: Boolean = true,
+): ServeParseResult {
     val cliInput = when (val parsed = parseServeArguments(arguments)) {
         is CliParseResult.Error -> return ServeParseResult.Error(parsed.reason)
         is CliParseResult.Success -> parsed.input
     }
 
     val fileInput = if (cliInput.configPath != null) {
-        val contents = File.readText(cliInput.configPath, MAX_SERVE_CONFIG_BYTES) ?: return if (File.size(cliInput.configPath) != null) {
-            ServeParseResult.Error("Config file exceeds max size: $MAX_SERVE_CONFIG_BYTES bytes")
-        } else {
-            ServeParseResult.Error("Config file not found at ${cliInput.configPath}")
-        }
+        val contents = readServeText(cliInput.configPath, MAX_SERVE_CONFIG_BYTES, "Config")
+            .getOrElse { return ServeParseResult.Error(it.message ?: "Could not read config file.") }
         when (val parsed = parseServeConfig(contents)) {
             is ConfigParseResult.Error -> return ServeParseResult.Error(parsed.reason)
             is ConfigParseResult.Success -> parsed.input
@@ -196,7 +205,11 @@ internal fun parseServeOptions(environment: CliEnvironment, arguments: List<Stri
     val merged = fileInput.merge(cliInput.input)
     val storeType = merged.storeType ?: return ServeParseResult.Error("Store type is required.")
     val directory = merged.directory ?: return ServeParseResult.Error("Store directory is required.")
-    val host = merged.host?.ifBlank { defaultHost } ?: defaultHost
+    if (storeType == StoreType.ROCKS_DB && merged.clusterFile != null) {
+        return ServeParseResult.Error("Cluster files are only supported for FoundationDB.")
+    }
+    val configuredHost = merged.host?.ifBlank { defaultHost } ?: defaultHost
+    val host = if (':' in configuredHost) configuredHost.removeSurrounding("[", "]") else configuredHost
     val port = merged.port ?: defaultPort
     if (port !in 1..65535) return ServeParseResult.Error("Port must be between 1 and 65535.")
     val bearerToken = when (val source = merged.bearerTokenSource) {
@@ -209,12 +222,17 @@ internal fun parseServeOptions(environment: CliEnvironment, arguments: List<Stri
             readEnvironmentVariable(source.variable)
                 ?: return ServeParseResult.Error("Bearer token environment variable `${source.variable}` is not set.")
         }
-        is BearerTokenSource.File -> File.readText(source.path, MAX_BEARER_TOKEN_FILE_BYTES) ?: return if (File.size(source.path) != null) {
-            ServeParseResult.Error("Bearer token file exceeds max size: $MAX_BEARER_TOKEN_FILE_BYTES bytes")
-        } else {
-            ServeParseResult.Error("Bearer token file not found at ${source.path}")
+        is BearerTokenSource.File -> readServeText(source.path, MAX_BEARER_TOKEN_BYTES, "Bearer token")
+            .getOrElse { return ServeParseResult.Error(it.message ?: "Could not read bearer token file.") }
+        BearerTokenSource.Stdin -> {
+            if (!allowStdin) {
+                return ServeParseResult.Error(
+                    "Use a token file or environment variable in the interactive CLI, or pipe standard input to `maryk --exec`."
+                )
+            }
+            runCatchingNonFatal { readStdinBytes(MAX_BEARER_TOKEN_BYTES).decodeToString(throwOnInvalidSequence = true) }
+                .getOrElse { return ServeParseResult.Error("Could not read bearer token from stdin: ${it.message ?: it::class.simpleName}") }
         }
-        BearerTokenSource.Stdin -> readStdinText()
     }?.trimEnd('\r', '\n')
     if (bearerToken != null && bearerToken.isBlank()) {
         return ServeParseResult.Error("Bearer token cannot be blank.")
@@ -246,12 +264,12 @@ internal fun parseServeOptions(environment: CliEnvironment, arguments: List<Stri
             )
         }
         StoreType.FOUNDATION_DB -> {
-            val dirParts = directory.split('/').filter { it.isNotBlank() }
-            if (dirParts.isEmpty()) return ServeParseResult.Error("FoundationDB directory path is required.")
+            val dirParts = directory.split('/').filter { it.isNotEmpty() }
+            if (directory.isBlank() || dirParts.isEmpty()) return ServeParseResult.Error("FoundationDB directory path is required.")
             if (merged.clusterFile != null && merged.clusterFile.isBlank()) {
                 return ServeParseResult.Error("FoundationDB cluster file cannot be blank.")
             }
-            val clusterFile = merged.clusterFile ?: defaultClusterFile()
+            val clusterFile = merged.clusterFile ?: defaultFoundationDbClusterFile()
             val options = ConnectCommand.FoundationOptions(
                 directoryPath = dirParts,
                 clusterFile = clusterFile,
@@ -268,6 +286,28 @@ internal fun parseServeOptions(environment: CliEnvironment, arguments: List<Stri
             )
         }
     }
+}
+
+private fun readServeText(path: String, maxBytes: Int, label: String): Result<String> = runCatchingNonFatal {
+    val size: Long?
+    val bytes: ByteArray?
+    try {
+        bytes = File.readBytes(path, maxBytes)
+        size = if (bytes == null) File.size(path) else null
+    } catch (error: Throwable) {
+        error.rethrowIfFatal()
+        throw IllegalArgumentException("Could not read ${label.lowercase()} file at $path", error)
+    }
+    if (bytes == null) {
+        val message = when {
+            size == null -> "$label file not found at $path"
+            size > maxBytes -> "$label file exceeds max size: $maxBytes bytes"
+            else -> "Could not read ${label.lowercase()} file at $path"
+        }
+        throw IllegalArgumentException(message)
+    }
+    runCatchingNonFatal { bytes.decodeToString(throwOnInvalidSequence = true) }
+        .getOrElse { throw IllegalArgumentException("$label file must contain valid UTF-8.", it) }
 }
 
 private data class ServeCliInput(
@@ -430,17 +470,25 @@ internal fun parseServeConfig(contents: String): ConfigParseResult {
     var allowInsecureRemoteBinding: Boolean? = null
     val seenKeys = mutableSetOf<String>()
 
-    contents.lineSequence().forEachIndexed { index, line ->
+    contents.removePrefix("\uFEFF").lineSequence().forEachIndexed { index, line ->
         val trimmed = line.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("//")) return@forEachIndexed
 
         val separatorIndex = trimmed.indexOfFirst { it == '=' || it == ':' }
         if (separatorIndex <= 0) {
-            return ConfigParseResult.Error("Invalid config line ${index + 1}: $line")
+            return ConfigParseResult.Error("Invalid config syntax on line ${index + 1}.")
         }
         val key = trimmed.substring(0, separatorIndex).trim().lowercase()
         val rawValue = trimmed.substring(separatorIndex + 1).trim()
-        val value = rawValue.trim('"', '\'')
+        val quote = rawValue.firstOrNull()
+        val value = if (quote == '"' || quote == '\'') {
+            if (rawValue.length < 2 || rawValue.last() != quote) {
+                return ConfigParseResult.Error("Unclosed quoted value on line ${index + 1}.")
+            }
+            rawValue.substring(1, rawValue.lastIndex)
+        } else {
+            rawValue
+        }
 
         val canonicalKey = when (key) {
             "store", "type" -> "store"
@@ -494,5 +542,3 @@ private fun parseStoreType(value: String): StoreType? = when (value.lowercase())
     "foundationdb", "fdb" -> StoreType.FOUNDATION_DB
     else -> null
 }
-
-private fun defaultClusterFile(): String = "store/foundationdb/fdb.cluster"

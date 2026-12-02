@@ -3,6 +3,7 @@ package io.maryk.cli
 import maryk.file.File
 import maryk.file.ManagedExportFile
 import maryk.file.publishManagedRevision
+import maryk.file.resolveFilePath
 import maryk.file.sha256Hex
 import maryk.file.writeBytesViaTemporaryFile
 import maryk.file.writeTextViaTemporaryFile
@@ -72,9 +73,10 @@ data class SaveContext(
         noDeps: Boolean,
         legacyDirect: Boolean,
         record: LoadContext?,
+        asOfVersion: ULong? = null,
     ): String {
-        val basePath = normalizeSaveDirectory(directory)
-        val safeKey = record?.exportFileStem() ?: sanitizeSaveFileName(key)
+        val safeKey = record?.exportFileStem(asOfVersion)
+            ?: (sanitizeSaveFileName(key) + exportVersionSuffix(asOfVersion))
         if (format == SaveFormat.KOTLIN) {
             val generator = if (noDeps) kotlinNoDepsGenerator else kotlinGenerator
             generator ?: return if (noDeps) {
@@ -101,67 +103,28 @@ data class SaveContext(
             val summary = names.joinToString(", ")
             if (!legacyDirect) {
                 val revision = publishManagedRevision(
-                    outputDirectory = basePath,
+                    outputDirectory = directory,
                     files = safeFiles.map { (fileName, content) -> ManagedExportFile(fileName, content.encodeToByteArray()) },
                 )
-                return "Saved managed Kotlin revision ${revision.id} via ${managedExportCurrentPath(basePath)} (${names.size}): $summary"
+                return "Saved managed Kotlin revision ${revision.id} via ${managedExportCurrentPath(directory)} (${names.size}): $summary"
             }
             safeFiles.forEach { (fileName, content) ->
-                File.writeTextViaTemporaryFile(joinSavePath(basePath, fileName), content)
+                File.writeTextViaTemporaryFile(resolveFilePath(directory, fileName), content)
             }
-            return "Saved Kotlin files to $basePath (${names.size}): $summary"
+            return "Saved Kotlin files to $directory (${names.size}): $summary"
         }
 
-        val dataYamlToSave = if (noDeps) noDepsYaml ?: return "No-deps output not available for this data." else dataYaml
-        val dataJsonToSave = if (noDeps) noDepsJson ?: return "No-deps output not available for this data." else dataJson
-        val dataProtoToSave = if (noDeps) noDepsProto ?: return "No-deps output not available for this data." else dataProto
-        val metaYamlToSave = if (noDeps) noDepsYaml ?: return "No-deps output not available for this data." else metaYaml
-        val metaJsonToSave = if (noDeps) noDepsJson ?: return "No-deps output not available for this data." else metaJson
-        val metaProtoToSave = if (noDeps) noDepsProto ?: return "No-deps output not available for this data." else metaProto
+        val dataContents = serialized(format, metadata = false, noDeps = noDeps)
+            ?: return "No-deps output not available for this data."
+        val metaContents = if (includeMeta) serialized(format, metadata = true, noDeps = noDeps) else null
+        return writeSavedOutput(directory, safeKey, format, dataContents, metaContents, legacyDirect)
+    }
 
-        val dataPath = joinSavePath(basePath, "$safeKey.${format.extension}")
-        val dataContents = when (format) {
-            SaveFormat.YAML -> dataYamlToSave.encodeToByteArray()
-            SaveFormat.JSON -> dataJsonToSave.encodeToByteArray()
-            SaveFormat.PROTO -> dataProtoToSave
-            SaveFormat.KOTLIN -> ByteArray(0)
-        }
-        if (includeMeta && !legacyDirect) {
-            val metaFileName = "$safeKey.meta.${format.extension}"
-            val metaContents = when (format) {
-                SaveFormat.YAML -> metaYamlToSave.encodeToByteArray()
-                SaveFormat.JSON -> metaJsonToSave.encodeToByteArray()
-                SaveFormat.PROTO -> metaProtoToSave
-                SaveFormat.KOTLIN -> ByteArray(0)
-            }
-            val revision = publishManagedRevision(
-                outputDirectory = basePath,
-                files = listOf(
-                    ManagedExportFile("$safeKey.${format.extension}", dataContents),
-                    ManagedExportFile(metaFileName, metaContents),
-                ),
-            )
-            return "Saved managed revision ${revision.id} via ${managedExportCurrentPath(basePath)}: $safeKey.${format.extension}, $metaFileName"
-        }
-        when (format) {
-            SaveFormat.YAML -> File.writeTextViaTemporaryFile(dataPath, dataYamlToSave)
-            SaveFormat.JSON -> File.writeTextViaTemporaryFile(dataPath, dataJsonToSave)
-            SaveFormat.PROTO -> File.writeBytesViaTemporaryFile(dataPath, dataProtoToSave)
-            SaveFormat.KOTLIN -> Unit
-        }
-
-        if (includeMeta) {
-            val metaPath = joinSavePath(basePath, "$safeKey.meta.${format.extension}")
-            when (format) {
-                SaveFormat.YAML -> File.writeTextViaTemporaryFile(metaPath, metaYamlToSave)
-                SaveFormat.JSON -> File.writeTextViaTemporaryFile(metaPath, metaJsonToSave)
-                SaveFormat.PROTO -> File.writeBytesViaTemporaryFile(metaPath, metaProtoToSave)
-                SaveFormat.KOTLIN -> Unit
-            }
-            return "Saved to $dataPath and $metaPath"
-        }
-
-        return "Saved to $dataPath"
+    private fun serialized(format: SaveFormat, metadata: Boolean, noDeps: Boolean): ByteArray? = when (format) {
+        SaveFormat.YAML -> (if (noDeps) noDepsYaml else if (metadata) metaYaml else dataYaml)?.encodeToByteArray()
+        SaveFormat.JSON -> (if (noDeps) noDepsJson else if (metadata) metaJson else dataJson)?.encodeToByteArray()
+        SaveFormat.PROTO -> if (noDeps) noDepsProto else if (metadata) metaProto else dataProto
+        SaveFormat.KOTLIN -> error("Kotlin output is generated as a file set.")
     }
 
     override fun equals(other: Any?): Boolean {
@@ -207,13 +170,43 @@ data class SaveContext(
     }
 }
 
-private fun LoadContext.exportFileStem(): String {
+internal fun writeSavedOutput(
+    basePath: String,
+    fileStem: String,
+    format: SaveFormat,
+    dataContents: ByteArray,
+    metaContents: ByteArray?,
+    legacyDirect: Boolean,
+): String {
+    val dataName = "$fileStem.${format.extension}"
+    val metaName = "$fileStem.meta.${format.extension}"
+    if (metaContents != null && !legacyDirect) {
+        val revision = publishManagedRevision(
+            outputDirectory = basePath,
+            files = listOf(ManagedExportFile(dataName, dataContents), ManagedExportFile(metaName, metaContents)),
+        )
+        return "Saved managed revision ${revision.id} via ${managedExportCurrentPath(basePath)}: $dataName, $metaName"
+    }
+
+    val dataPath = resolveFilePath(basePath, dataName)
+    File.writeBytesViaTemporaryFile(dataPath, dataContents)
+    if (metaContents != null) {
+        val metaPath = resolveFilePath(basePath, metaName)
+        File.writeBytesViaTemporaryFile(metaPath, metaContents)
+        return "Saved to $dataPath and $metaPath"
+    }
+    return "Saved to $dataPath"
+}
+
+internal fun LoadContext.exportFileStem(asOfVersion: ULong? = null): String {
     val modelName = dataModel.Meta.name
     val encodedKey = key.toString()
     val digest = sha256Hex("$modelName\u0000$encodedKey".encodeToByteArray())
     val label = sanitizeSaveFileName(modelName).take(64)
-    return "$label.${encodedKey.take(32)}~$digest"
+    return "$label.${encodedKey.take(32)}~$digest${exportVersionSuffix(asOfVersion)}"
 }
+
+private fun exportVersionSuffix(version: ULong?) = version?.let { ".at-$it" }.orEmpty()
 
 private const val MAX_SAVE_FILE_NAME_LENGTH = 120
 
@@ -261,19 +254,5 @@ internal fun sanitizeSaveFileName(value: String): String {
         .ifBlank { "data" }
 }
 
-internal fun joinSavePath(directory: String, fileName: String): String {
-    val normalized = normalizeSaveDirectory(directory)
-    return when {
-        normalized.isEmpty() -> fileName
-        normalized == "/" || normalized == "\\" -> "$normalized$fileName"
-        else -> "$normalized/$fileName"
-    }
-}
-
-private fun normalizeSaveDirectory(directory: String): String {
-    val normalized = directory.trimEnd('/', '\\')
-    return if (normalized.isEmpty() && directory.isNotEmpty()) directory.first().toString() else normalized
-}
-
 internal fun managedExportCurrentPath(directory: String): String =
-    joinSavePath(directory, ".maryk-export/current")
+    resolveFilePath(directory, ".maryk-export/current")

@@ -67,6 +67,7 @@ internal sealed class InlineOptionsResult {
 
 internal data class DeleteOptions(
     val hardDelete: Boolean,
+    val ifVersion: ULong?,
 )
 
 internal sealed class DeleteOptionsResult {
@@ -146,7 +147,10 @@ internal fun parseSaveOptions(tokens: List<String>, saveContext: SaveContext?): 
             token.startsWith("--") -> {
                 return SaveOptionsResult.Error("Unknown option: $token")
             }
-            directory == null -> directory = token
+            directory == null -> {
+                if (token.isEmpty()) return SaveOptionsResult.Error("Save directory cannot be empty.")
+                directory = token
+            }
             else -> return SaveOptionsResult.Error("Unexpected argument: $token")
         }
         index += 1
@@ -176,7 +180,7 @@ internal fun parseSaveOptions(tokens: List<String>, saveContext: SaveContext?): 
     )
 }
 
-internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
+internal fun parseLoadOptions(tokens: List<String>, allowStdin: Boolean): LoadOptionsResult {
     var path: String? = null
     var format: SaveFormat? = null
     var ifVersion: ULong? = null
@@ -213,6 +217,7 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
                     ?: return LoadOptionsResult.Error("--legacy-proto-schema requires a YAML path.")
             }
             lowered.startsWith("--if-version=") -> {
+                if (ifVersion != null) return LoadOptionsResult.Error("Provide only one `--if-version`.")
                 val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
                     return LoadOptionsResult.Error("`--if-version` requires a value.")
                 }
@@ -220,6 +225,7 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
                     ?: return LoadOptionsResult.Error("Invalid `--if-version` value: $value")
             }
             lowered == "--if-version" -> {
+                if (ifVersion != null) return LoadOptionsResult.Error("Provide only one `--if-version`.")
                 if (index + 1 >= tokens.size) {
                     return LoadOptionsResult.Error("`--if-version` requires a value.")
                 }
@@ -241,6 +247,7 @@ internal fun parseLoadOptions(tokens: List<String>): LoadOptionsResult {
     }
 
     val resolvedPath = path ?: return LoadOptionsResult.Error("Load requires a file path.")
+    if (resolvedPath == "-" && !allowStdin) return LoadOptionsResult.Error(INTERACTIVE_RECORD_STDIN_ERROR)
     val resolvedFormat = format ?: SaveFormat.YAML
     if (legacyProtoSchemaPath != null && resolvedFormat != SaveFormat.PROTO) {
         return LoadOptionsResult.Error("--legacy-proto-schema requires --proto.")
@@ -267,6 +274,7 @@ internal fun parseInlineOptions(tokens: List<String>, requiresValue: Boolean): I
         val lowered = token.lowercase()
         when {
             lowered.startsWith("--if-version=") -> {
+                if (ifVersion != null) return InlineOptionsResult.Error("Provide only one `--if-version`.")
                 val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
                     return InlineOptionsResult.Error("`--if-version` requires a value.")
                 }
@@ -274,6 +282,7 @@ internal fun parseInlineOptions(tokens: List<String>, requiresValue: Boolean): I
                     ?: return InlineOptionsResult.Error("Invalid `--if-version` value: $value")
             }
             lowered == "--if-version" -> {
+                if (ifVersion != null) return InlineOptionsResult.Error("Provide only one `--if-version`.")
                 if (index + 1 >= tokens.size) {
                     return InlineOptionsResult.Error("`--if-version` requires a value.")
                 }
@@ -281,6 +290,10 @@ internal fun parseInlineOptions(tokens: List<String>, requiresValue: Boolean): I
                 ifVersion = value.toULongOrNull()
                     ?: return InlineOptionsResult.Error("Invalid `--if-version` value: $value")
                 index += 1
+            }
+            token == "--" -> {
+                positional.addAll(tokens.drop(index + 1))
+                break
             }
             token.startsWith("--") -> {
                 return InlineOptionsResult.Error("Unknown option: $token")
@@ -295,6 +308,9 @@ internal fun parseInlineOptions(tokens: List<String>, requiresValue: Boolean): I
     }
     if (requiresValue && positional.size < 2) {
         return InlineOptionsResult.Error("Value is required.")
+    }
+    if (!requiresValue && positional.size != 1) {
+        return InlineOptionsResult.Error("Expected a single reference path.")
     }
 
     val reference = positional.first()
@@ -399,50 +415,38 @@ internal fun applyUndelete(loadContext: LoadContext, options: VersionGuardOption
     return loadContext.applyChangesResult(listOf(change), ifVersion = options.ifVersion, action = "Restored")
 }
 
-internal fun parseDeleteOptions(tokens: List<String>): DeleteOptionsResult {
-    var hardDelete = false
-    tokens.forEach { token ->
-        when (token.lowercase()) {
-            "--hard" -> hardDelete = true
-            else -> if (token.startsWith("--")) {
-                return DeleteOptionsResult.Error("Unknown option: $token")
-            } else {
-                return DeleteOptionsResult.Error("Delete does not accept additional arguments.")
-            }
-        }
-    }
-    return DeleteOptionsResult.Success(DeleteOptions(hardDelete = hardDelete))
-}
+internal fun parseDeleteOptions(tokens: List<String>): DeleteOptionsResult =
+    parseDeleteOptions(tokens, acceptsHardDelete = true)
 
-internal fun parseVersionGuardOptions(tokens: List<String>): VersionGuardOptionsResult {
+internal fun parseVersionGuardOptions(tokens: List<String>): VersionGuardOptionsResult =
+    when (val result = parseDeleteOptions(tokens, acceptsHardDelete = false)) {
+        is DeleteOptionsResult.Success -> VersionGuardOptionsResult.Success(VersionGuardOptions(result.options.ifVersion))
+        is DeleteOptionsResult.Error -> VersionGuardOptionsResult.Error(result.message)
+    }
+
+private fun parseDeleteOptions(tokens: List<String>, acceptsHardDelete: Boolean): DeleteOptionsResult {
+    var hardDelete = false
     var ifVersion: ULong? = null
     var index = 0
     while (index < tokens.size) {
         val token = tokens[index]
         val lowered = token.lowercase()
         when {
-            lowered.startsWith("--if-version=") -> {
-                val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
-                    return VersionGuardOptionsResult.Error("`--if-version` requires a value.")
-                }
+            acceptsHardDelete && lowered == "--hard" -> hardDelete = true
+            lowered == "--if-version" || lowered.startsWith("--if-version=") -> {
+                if (ifVersion != null) return DeleteOptionsResult.Error("Provide only one `--if-version`.")
+                val value = if ('=' in token) token.substringAfter('=') else tokens.getOrNull(++index)
+                if (value.isNullOrBlank()) return DeleteOptionsResult.Error("`--if-version` requires a value.")
                 ifVersion = value.toULongOrNull()
-                    ?: return VersionGuardOptionsResult.Error("Invalid `--if-version` value: $value")
+                    ?: return DeleteOptionsResult.Error("Invalid `--if-version` value: $value")
             }
-            lowered == "--if-version" -> {
-                if (index + 1 >= tokens.size) {
-                    return VersionGuardOptionsResult.Error("`--if-version` requires a value.")
-                }
-                val value = tokens[index + 1]
-                ifVersion = value.toULongOrNull()
-                    ?: return VersionGuardOptionsResult.Error("Invalid `--if-version` value: $value")
-                index += 1
-            }
-            token.startsWith("--") -> return VersionGuardOptionsResult.Error("Unknown option: $token")
-            else -> return VersionGuardOptionsResult.Error("Unexpected argument: $token")
+            token.startsWith("--") -> return DeleteOptionsResult.Error("Unknown option: $token")
+            acceptsHardDelete -> return DeleteOptionsResult.Error("Delete does not accept additional arguments.")
+            else -> return DeleteOptionsResult.Error("Unexpected argument: $token")
         }
         index += 1
     }
-    return VersionGuardOptionsResult.Success(VersionGuardOptions(ifVersion))
+    return DeleteOptionsResult.Success(DeleteOptions(hardDelete, ifVersion))
 }
 
 private fun selectFormat(current: SaveFormat?, next: SaveFormat): SaveFormat? {
@@ -450,7 +454,7 @@ private fun selectFormat(current: SaveFormat?, next: SaveFormat): SaveFormat? {
 }
 
 @Suppress("UNCHECKED_CAST")
-private fun createReferencePair(
+internal fun createReferencePair(
     reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>,
     value: Any?,
 ): IsReferenceValueOrNullPair<Any> {

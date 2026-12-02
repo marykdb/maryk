@@ -16,6 +16,7 @@ import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class UndeleteCommandTest {
@@ -74,14 +75,19 @@ class UndeleteCommandTest {
             replaceConnection(RocksDbStoreConnection("/data/store", store))
         }
 
-        val result = UndeleteCommand().execute(
-            CommandContext(CommandRegistry(state, environment), state, environment),
-            listOf("SimpleMarykModel", key.toString()),
-        )
+        val registry = CommandRegistry(state, environment).register(UndeleteCommand())
+        val arguments = listOf("SimpleMarykModel", key.toString())
+        val repeated = registry.execute("undelete", arguments + listOf("--if-version", "1", "--if-version=2"))
+        assertTrue(repeated.isError)
+        assertTrue(repeated.lines.single().contains("Provide only one"))
+        assertNull(captured)
+
+        val result = registry.execute("undelete", arguments + "--if-version=2")
 
         val request = assertNotNull(captured)
         val change = request.objects.single().changes.single() as ObjectSoftDeleteChange
         assertEquals(false, change.isDeleted)
+        assertEquals(2uL, request.objects.single().lastVersion)
         assertTrue(result.lines.first().startsWith("Restored"))
     }
 }

@@ -12,7 +12,7 @@ import platform.posix.errno
 import platform.posix.read
 import platform.posix.strerror
 
-internal actual fun readStdinBytes(): ByteArray {
+internal actual fun readStdinBytes(maxBytes: Int): ByteArray {
     val chunks = mutableListOf<ByteArray>()
     var totalSize = 0
     val buffer = ByteArray(4096)
@@ -25,8 +25,8 @@ internal actual fun readStdinBytes(): ByteArray {
             throw IllegalStateException("Could not read stdin: ${errnoMessage()}")
         }
         if (readCount == 0) break
-        if (totalSize + readCount > MAX_STDIN_BYTES) {
-            throw IllegalArgumentException("stdin payload exceeds max size: $MAX_STDIN_BYTES bytes")
+        if (readCount > maxBytes - totalSize) {
+            throw IllegalArgumentException("stdin payload exceeds max size: $maxBytes bytes")
         }
         chunks += buffer.copyOf(readCount)
         totalSize += readCount

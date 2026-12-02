@@ -16,48 +16,93 @@ import maryk.datastore.shared.migration.migrationTargetIdentity
 import maryk.datastore.shared.modelBoundProtoHeader
 import maryk.yaml.YamlWriter
 
-internal fun buildSaveContext(
-    dataModel: IsRootDataModel,
-    keyToken: String,
-    values: Values<IsRootDataModel>,
-    valuesWithMetaData: ValuesWithMetaData<IsRootDataModel>,
-): SaveContext {
+internal class RecordExport(
+    private val dataModel: IsRootDataModel,
+    private val record: ValuesWithMetaData<IsRootDataModel>,
+) {
+    private val values = record.values
     @Suppress("UNCHECKED_CAST")
-    val serializer = dataModel.Serializer as IsDataModelSerializer<
-        Values<IsRootDataModel>,
-        IsRootDataModel,
-        IsPropertyContext
-        >
+    private val serializer =
+        dataModel.Serializer as IsDataModelSerializer<Values<IsRootDataModel>, IsRootDataModel, IsPropertyContext>
 
-    val dataYaml = buildString {
-        val writer = YamlWriter { append(it) }
-        serializer.writeJson(values, writer)
-    }
-    val dataJson = serializer.writeJson(values)
-    val schemaIdentity = runBlocking { migrationTargetIdentity(dataModel) }
-    val dataProto = modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecordValues) +
-        writeDataProto(serializer, values)
+    private val schemaIdentity by lazy { runBlocking { migrationTargetIdentity(dataModel) } }
+    private val requestContext by lazy { dataModel.createRequestContext() }
+    private val metaValues by lazy { ValuesWithMetaData.asValues(record, requestContext) }
 
-    val requestContext = dataModel.createRequestContext()
-    val metaValues = ValuesWithMetaData.asValues(valuesWithMetaData, requestContext)
-
-    val metaYaml = buildString {
-        val writer = YamlWriter { append(it) }
-        ValuesWithMetaData.Serializer.writeJson(metaValues, writer, requestContext)
-    }
-    val metaJson = ValuesWithMetaData.Serializer.writeJson(metaValues, requestContext)
-    val metaProto = modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecord) +
-        writeMetaProto(metaValues, requestContext)
-
-    return SaveContext(
+    fun saveContext(keyToken: String) = SaveContext(
         key = keyToken,
-        dataYaml = dataYaml,
-        dataJson = dataJson,
-        dataProto = dataProto,
-        metaYaml = metaYaml,
-        metaJson = metaJson,
-        metaProto = metaProto,
+        dataYaml = yaml(metadata = false),
+        dataJson = json(metadata = false),
+        dataProto = proto(metadata = false),
+        metaYaml = yaml(metadata = true),
+        metaJson = json(metadata = true),
+        metaProto = proto(metadata = true),
     )
+
+    fun displayLines(
+        keyToken: String,
+        toVersion: ULong? = null,
+        preview: Boolean = false,
+        yaml: String? = null,
+    ): List<String> {
+        val terminalYaml = if (yaml == null) {
+            renderTerminalYaml(preview) { write -> writeYaml(metadata = false, write) }
+        } else {
+            renderTerminalYaml(yaml, preview)
+        }
+
+        return buildList {
+            add("Model: ${dataModel.Meta.name}")
+            add("Key: $keyToken")
+            if (toVersion != null) add("As of version: $toVersion (read-only)")
+            add("First version: ${record.firstVersion}")
+            add("Last version: ${record.lastVersion}")
+            add("Deleted: ${record.isDeleted}")
+            add("Lines: ${terminalYaml.lines.size}")
+            if (terminalYaml.shortened) add("Long lines are shortened here. Use `save` for the complete record.")
+            add("----- Data -----")
+            addAll(terminalYaml.lines)
+            add("----- End of record: ${dataModel.Meta.name} $keyToken -----")
+        }
+    }
+
+    fun yaml(metadata: Boolean): String = buildString {
+        writeYaml(metadata) { append(it) }
+    }
+
+    private fun writeYaml(metadata: Boolean, write: (String) -> Unit) {
+        val writer = YamlWriter(write)
+        if (metadata) {
+            ValuesWithMetaData.Serializer.writeJson(metaValues, writer, requestContext)
+        } else {
+            serializer.writeJson(values, writer)
+        }
+    }
+
+    private fun json(metadata: Boolean): String = if (metadata) {
+        ValuesWithMetaData.Serializer.writeJson(metaValues, requestContext)
+    } else {
+        serializer.writeJson(values)
+    }
+
+    private fun proto(metadata: Boolean): ByteArray = if (metadata) {
+        modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecord) + writeMetaProto(metaValues, requestContext)
+    } else {
+        modelBoundProtoHeader(schemaIdentity, ModelBoundProtoKind.SingleRecordValues) + writeDataProto(serializer, values)
+    }
+
+    fun save(fileStem: String, options: SaveOptions): String {
+        val dataContents = serialize(options.format, metadata = false)
+        val metaContents = if (options.includeMeta) serialize(options.format, metadata = true) else null
+        return writeSavedOutput(options.directory, fileStem, options.format, dataContents, metaContents, options.legacyDirect)
+    }
+
+    private fun serialize(format: SaveFormat, metadata: Boolean): ByteArray = when (format) {
+        SaveFormat.YAML -> yaml(metadata).encodeToByteArray()
+        SaveFormat.JSON -> json(metadata).encodeToByteArray()
+        SaveFormat.PROTO -> proto(metadata)
+        SaveFormat.KOTLIN -> error("Kotlin output is not available for a record.")
+    }
 }
 
 private fun writeDataProto(

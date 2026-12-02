@@ -1,12 +1,12 @@
 package io.maryk.cli
 
-import com.varabyte.kotter.foundation.session
 import com.varabyte.kotter.foundation.input.input
 import com.varabyte.kotter.foundation.input.getInput
 import com.varabyte.kotter.foundation.input.onInputEntered
 import com.varabyte.kotter.foundation.input.onKeyPressed
 import com.varabyte.kotter.foundation.input.runUntilInputEntered
 import com.varabyte.kotter.foundation.input.setInput
+import com.varabyte.kotter.runtime.terminal.truncateToWidth
 import com.varabyte.kotter.foundation.input.Keys
 import com.varabyte.kotter.foundation.text.text
 import com.varabyte.kotter.foundation.text.textLine
@@ -26,51 +26,83 @@ import io.maryk.cli.commands.UndeleteCommand
 import io.maryk.cli.commands.registerAll
 import io.maryk.cli.commands.platformCommands
 import maryk.datastore.shared.rethrowIfFatal
-import maryk.datastore.shared.runCatchingNonFatal
 
 fun main(args: Array<String>) {
-    try {
-        val state = CliState()
-        val environment = BasicCliEnvironment
-        val registry = defaultRegistry(state, environment)
-        when (val oneShot = parseOneShotArgs(args)) {
-            is OneShotParseResult.Error -> {
-                printOneShotUsage()
-                println("Error: ${oneShot.message}")
-                exitWithCode(1)
-            }
-            is OneShotParseResult.Success -> {
-                val exitCode = runOneShot(registry, oneShot.options)
-                exitWithCode(exitCode)
-            }
-            null -> {
-                if (!isInteractiveTerminal()) {
-                    printNonInteractiveHelp(registry)
-                    return
-                }
-                try {
-                    MarykCli(registry).run()
-                } finally {
-                    state.clearConnection()?.close()
-                }
-            }
-        }
+    val status = try {
+        val result = runCatching { runCli(args) }
+        val shutdownFailure = runCatching { shutdownCliProcessResources() }.exceptionOrNull()
+        val exitCode = result.onFailure { failure -> shutdownFailure?.let(failure::addSuppressed) }.getOrThrow()
+        if (shutdownFailure != null) throw shutdownFailure
+        exitCode
     } catch (t: Throwable) {
         t.rethrowIfFatal()
         println("CLI fatal error: ${t::class.simpleName}: ${t.message ?: "no message"}")
         t.printStackTrace()
-        exitWithCode(1)
+        1
+    }
+    finishCliProcess(status)
+}
+
+private fun runCli(args: Array<String>): Int {
+    val state = CliState()
+    val registry = defaultRegistry(state, BasicCliEnvironment)
+    return when (val oneShot = parseOneShotArgs(args)) {
+        OneShotParseResult.Help -> {
+            printNonInteractiveHelp(registry)
+            0
+        }
+        is OneShotParseResult.Error -> {
+            printOneShotUsage()
+            println("Error: ${oneShot.message}")
+            1
+        }
+        is OneShotParseResult.Success -> runOneShot(registry, oneShot.options)
+        null -> {
+            if (isInteractiveTerminal()) {
+                try {
+                    MarykCli(registry).run()
+                } finally {
+                    state.closeConnectionForExit()
+                }
+            } else {
+                printNonInteractiveHelp(registry)
+            }
+            0
+        }
     }
 }
 
 class MarykCli(
     private val registry: CommandRegistry,
 ) {
-    fun run() = session {
-        val prompt = "> "
+    fun run() {
+        val state = registry.state
+        val previousRenderer = state.commandNoticeRenderer
+        val previousViewport = state.outputViewport
+        try {
+            runSession()
+        } finally {
+            state.commandNoticeRenderer = previousRenderer
+            state.outputViewport = previousViewport
+        }
+    }
+
+    private fun runSession() = runTerminalSession {
         val commandCompleter = CliInputCompleter(registry)
         val state = registry.state
         val commandHistory = mutableListOf<String>()
+
+        fun currentOutputViewport(): OutputViewport {
+            val size = terminalSize
+            val height = size.height.takeIf { it < Int.MAX_VALUE } ?: terminalHeight()
+            return OutputViewport(
+                height = height,
+                width = size.width,
+                fitLine = { line -> textMetrics.truncateToWidth(line, size.width, ellipsis = "…") },
+            ) { line ->
+                (textMetrics.renderWidthOf(line).coerceAtLeast(1) - 1) / size.width + 1
+            }
+        }
 
         fun renderOutput(
             lines: List<String>,
@@ -98,6 +130,11 @@ class MarykCli(
         }
 
         fun promptForCommand(): String {
+            val prompt = when {
+                state.pendingSqlCommit != null -> "sql pending> "
+                state.hasActiveSqlTransaction -> "sql> "
+                else -> "> "
+            }
             var entered = ""
             var historyIndex: Int? = null
             var draftInput: String? = null
@@ -191,16 +228,16 @@ class MarykCli(
                     finalLines.forEach { line -> textLine(line) }
                     return@section
                 }
-                val lines = buildList {
-                    if (!state.interactionIntroShown()) {
-                        addAll(currentInteraction.introLines)
-                    }
-                    addAll(currentInteraction.promptLines())
-                    if (messageLines.isNotEmpty()) {
-                        addAll(messageLines)
-                    }
+                val introLines = if (state.interactionIntroShown()) emptyList() else currentInteraction.introLines
+                val surroundingLines = introLines + messageLines
+                val body = when (val interaction = currentInteraction) {
+                    is OutputViewerInteraction -> interaction.promptLines(surroundingLines)
+                    is ScanViewerInteraction -> interaction.promptLines(surroundingLines)
+                    else -> interaction.promptLines()
                 }
-                lines.forEach { line -> textLine(line) }
+                introLines.forEach { line -> textLine(line) }
+                body.forEach { line -> textLine(line) }
+                messageLines.forEach { line -> textLine(line) }
                 text(currentInteraction.promptLabel)
                 input(completer = currentInteraction.inputCompleter())
             }
@@ -346,6 +383,11 @@ class MarykCli(
             )
         }
 
+        state.commandNoticeRenderer = { lines ->
+            renderOutput(lines, leadingBlank = true, trailingBlank = true)
+        }
+        state.outputViewport = ::currentOutputViewport
+
         // Initial banner.
         renderOutput(
             listOf(
@@ -360,7 +402,6 @@ class MarykCli(
                 val outcome = runInteraction()
                 if (outcome.lines.isNotEmpty()) {
                     if (outcome.allowViewer) {
-                        val showChrome = shouldShowViewerChrome(outcome.lines)
                         state.startInteraction(
                             OutputViewerInteraction(
                                 lines = outcome.lines,
@@ -368,7 +409,9 @@ class MarykCli(
                                 saveContext = outcome.saveContext,
                                 deleteContext = outcome.deleteContext,
                                 loadContext = outcome.loadContext,
-                                showChrome = showChrome,
+                                showChrome = false,
+                                asOfVersion = null,
+                                outputViewport = ::currentOutputViewport,
                             ),
                         )
                         continue
@@ -388,6 +431,9 @@ class MarykCli(
                 continue
             }
             if (trimmed.equals("exit", ignoreCase = true) || trimmed.equals("quit", ignoreCase = true)) {
+                if (state.pendingSqlCommit != null) {
+                    renderOutput(listOf("The commit outcome is still uncertain. Verify the committed state before retrying."))
+                }
                 break
             }
 
@@ -415,11 +461,10 @@ class MarykCli(
             if (result.shouldExit) break
 
             if (result.lines.isNotEmpty()) {
-                val canOpenViewer = !result.isError &&
-                    !state.hasActiveInteraction() &&
-                    commandName !in VIEWER_EXCLUDED_COMMANDS
+                val canOpenViewer = !state.hasActiveInteraction() &&
+                    ((!result.isError && commandName !in DIRECT_OUTPUT_COMMANDS) ||
+                        currentOutputViewport().overflows(result.lines))
                 if (canOpenViewer) {
-                    val showChrome = shouldShowViewerChrome(result.lines)
                     state.startInteraction(
                         OutputViewerInteraction(
                             lines = result.lines,
@@ -427,7 +472,9 @@ class MarykCli(
                             saveContext = result.saveContext,
                             deleteContext = result.deleteContext,
                             loadContext = result.loadContext,
-                            showChrome = showChrome,
+                            showChrome = false,
+                            asOfVersion = null,
+                            outputViewport = ::currentOutputViewport,
                         ),
                     )
                 } else {
@@ -482,13 +529,15 @@ internal data class OneShotOptions(
 )
 
 internal sealed class OneShotParseResult {
+    data object Help : OneShotParseResult()
     data class Success(val options: OneShotOptions) : OneShotParseResult()
     data class Error(val message: String) : OneShotParseResult()
 }
 
 internal fun parseOneShotArgs(args: Array<String>): OneShotParseResult? {
     if (args.isEmpty()) return null
-    if (!args.contains("--exec")) return null
+    if (args.size == 1 && args[0] in setOf("-h", "--help")) return OneShotParseResult.Help
+    if (!args.contains("--exec")) return OneShotParseResult.Error("`--exec` is required when passing command-line arguments. Use `--help` for usage.")
 
     var store: String? = null
     val connectArgs = mutableListOf<String>()
@@ -551,16 +600,17 @@ internal fun runOneShot(
     val previousOneShot = state.isOneShotMode
     state.isOneShotMode = true
     val execution = try {
-        runCatchingNonFatal { executeOneShot(registry, options) }
+        runCatching { executeOneShot(registry, options) }
     } finally {
         state.isOneShotMode = previousOneShot
     }
-    val closeFailure = runCatchingNonFatal { state.clearConnection()?.close() }.exceptionOrNull()
+    val closeFailure = runCatching { state.closeConnectionForExit() }.exceptionOrNull()
     execution.exceptionOrNull()?.let { failure ->
         closeFailure?.let(failure::addSuppressed)
         throw failure
     }
     if (closeFailure != null) {
+        closeFailure.rethrowIfFatal()
         println("Store cleanup failed: ${closeFailure.message ?: closeFailure::class.simpleName ?: "Unknown error"}")
         return 1
     }
@@ -618,15 +668,9 @@ private fun executeOneShot(
 }
 
 private val EXIT_TOKENS = setOf("q", "quit", "exit")
-private val VIEWER_EXCLUDED_COMMANDS = setOf("add", "changes", "connect", "help", "list", "undelete")
+private val DIRECT_OUTPUT_COMMANDS = setOf("add", "changes", "connect", "help", "list", "sql", "undelete")
 
 private fun addTrailingBlank(lines: List<String>): List<String> {
     if (lines.isEmpty()) return lines
     return if (lines.last().isEmpty()) lines else lines + ""
-}
-
-private fun shouldShowViewerChrome(lines: List<String>): Boolean {
-    if (lines.isEmpty()) return false
-    val available = (terminalHeight() - 1).coerceAtLeast(1)
-    return lines.size + 1 > available
 }

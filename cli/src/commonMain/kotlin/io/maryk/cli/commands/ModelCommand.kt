@@ -441,7 +441,6 @@ private fun buildDefinitions(
         }
         definitions += dependencies
             .filterNot { it.Meta.primitiveType == PrimitiveType.RootModel && it.Meta.name == root.Meta.name }
-            .sortedWith(compareBy({ it.Meta.primitiveType.name }, { it.Meta.name }))
         definitions += root
     }
     collect(rootDataModel)

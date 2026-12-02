@@ -7,8 +7,11 @@ import io.maryk.cli.InteractionResult
 import io.maryk.cli.RocksDbStoreConnection
 import maryk.core.definitions.Definitions
 import maryk.core.definitions.MarykPrimitive
+import maryk.core.models.DataModel
 import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsReferenceDefinition
+import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.reference
 import maryk.core.properties.definitions.string
 import maryk.core.query.DefinitionsContext
@@ -36,6 +39,18 @@ private object TransferLink : RootDataModel<TransferLink>() {
 
 private object TransferLeaf : RootDataModel<TransferLeaf>() {
     val caption by string(1u)
+}
+
+private object ZExportDetails : DataModel<ZExportDetails>() {
+    val title by string(1u)
+}
+
+private object AExportWrapper : DataModel<AExportWrapper>() {
+    val details by embed(1u, { ZExportDetails }, default = ZExportDetails.create { title with "default title" })
+}
+
+private object NestedExportRoot : RootDataModel<NestedExportRoot>() {
+    val wrapper by embed(1u, { AExportWrapper })
 }
 
 class ModelCommandTest {
@@ -193,6 +208,33 @@ class ModelCommandTest {
         }
         val without = Definitions.Serializer.readJson(MarykYamlReader(assertNotNull(payload.noDepsYaml)), context())
         assertEquals(listOf("TransferSource"), without.toDataObject().definitions.map { it.Meta.name })
+    }
+
+    @Test
+    fun exportsEmbeddedDefinitionsBeforeModelsThatNeedThemToReadDefaults() {
+        val store = FakeDataStore(dataModelsById = mapOf(1u to NestedExportRoot))
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/data/store", store)) }
+        val context = buildContext(state, FakeEnvironment { it })
+        val expected = listOf("ZExportDetails", "AExportWrapper", "NestedExportRoot")
+
+        for (selection in listOf(NestedExportRoot.Meta.name, "--all")) {
+            val payload = assertNotNull(ModelCommand().execute(context, listOf("--with-deps", selection)).saveContext)
+            fun definitionsContext() = DefinitionsConversionContext(DefinitionsContext())
+            var jsonOffset = 0
+            var protoOffset = 0
+            val decoded = listOf(
+                Definitions.Serializer.readJson(MarykYamlReader(payload.dataYaml), definitionsContext()),
+                Definitions.Serializer.readJson(JsonReader { payload.dataJson.getOrNull(jsonOffset++) }, definitionsContext()),
+                Definitions.Serializer.readProtoBuf(payload.dataProto.size, { payload.dataProto[protoOffset++] }, definitionsContext()),
+            )
+            for (definitions in decoded) {
+                val restored = definitions.toDataObject().definitions
+                assertEquals(expected, restored.map { it.Meta.name })
+                val wrapper = assertIs<DataModel<*>>(restored[1])
+                val details = assertIs<EmbeddedValuesDefinition<*>>(wrapper["details"]?.definition)
+                assertEquals("default title", details.default?.original(1u))
+            }
+        }
     }
 
     @Test

@@ -1,16 +1,21 @@
 package io.maryk.cli.commands
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import maryk.datastore.memory.InMemoryDataStore
 import io.maryk.cli.BasicCliEnvironment
 import io.maryk.cli.CliState
 import io.maryk.cli.CommandLineParser
+import io.maryk.cli.OneShotOptions
 import io.maryk.cli.RocksDbStoreConnection
+import io.maryk.cli.runOneShot
 import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.TransactionCapabilities
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.AtomicFailure
+import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.properties.types.Bytes
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.core.models.IsRootDataModel
@@ -31,6 +36,21 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class SqlCommandTest {
+    @Test
+    fun acceptsAnUtf8SqlFileWithABomAndEscapesUnicodeControlsInTsv() {
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", FakeDataStore())) }
+        val context = CommandContext(CommandRegistry(state, BasicCliEnvironment), state, BasicCliEnvironment)
+        val path = "maryk-sql-bom-${Random.nextInt()}.sql"
+        try {
+            File.writeText(path, "\uFEFFSELECT 'left\u0085next\u2028line\u2029right' AS cell;")
+            val result = SqlCommand().execute(context, listOf("--file", path))
+            assertFalse(result.isError, result.lines.joinToString())
+            assertEquals(listOf("cell", "\"left\\u0085next\\u2028line\\u2029right\""), result.lines)
+        } finally {
+            File.delete(path)
+        }
+    }
+
     @Test
     fun rejectsMalformedUtf8InSqlFiles() {
         val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", FakeDataStore())) }
@@ -94,6 +114,19 @@ class SqlCommandTest {
     }
 
     @Test
+    fun treatsTheRecoveryOptionAsSqlTextAfterTheEndOfOptions() {
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", FakeDataStore())) }
+        val registry = CommandRegistry(state, BasicCliEnvironment).register(SqlCommand())
+        val parsed = assertIs<CommandLineParser.ParseResult.Success>(CommandLineParser.parse("sql -- --resolve-commit"))
+        val comment = registry.execute("sql", parsed.tokens.drop(1))
+        assertTrue(comment.isError)
+        assertTrue(comment.lines.single().startsWith("SQL failed"))
+        for (arguments in listOf(listOf("--write", "--resolve-commit"), listOf("--resolve-commit", "--write"))) {
+            assertTrue(registry.execute("sql", arguments).lines.single().contains("takes no SQL statement"))
+        }
+    }
+
+    @Test
     fun rejectsConflictingAndRepeatedConsistencyOptions() {
         val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", FakeDataStore())) }
         val context = CommandContext(CommandRegistry(state, BasicCliEnvironment), state, BasicCliEnvironment)
@@ -132,19 +165,7 @@ class SqlCommandTest {
     }
     @Test
     fun retainsUncertainCommitAndBlocksFreshWritesUntilResolution() {
-        var submitted = 0
-        val store = object : FakeDataStore(mapOf(1u to SimpleMarykModel)), TransactionalDataStore {
-            override val transactionCapabilities = TransactionCapabilities(AtomicCapabilities())
-            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
-                if (request.requests.isEmpty()) return TransactionResponse(TransactionStatus.Staged, revision = Bytes(byteArrayOf(0)), version = 1uL)
-                val add = assertIs<AddRequest<*>>(request.requests.single())
-                val response = listOf(AddResponse(SimpleMarykModel, listOf(AddSuccess(SimpleMarykModel.key(add.keysForObjects!!.single().bytes), 2uL, emptyList()))))
-                if (!request.commit) return TransactionResponse(TransactionStatus.Staged, response, version = 2uL)
-                submitted++
-                if (submitted == 1) throw IllegalStateException("Lost response after commit")
-                return TransactionResponse(TransactionStatus.Committed, response, version = 2uL)
-            }
-        }
+        val store = UncertainCommitStore()
         val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
         val context = CommandContext(CommandRegistry(state, BasicCliEnvironment), state, BasicCliEnvironment)
         val command = SqlCommand()
@@ -154,13 +175,102 @@ class SqlCommandTest {
         assertEquals("OutcomeUnknown: affected rows unconfirmed", result.lines.first())
         assertTrue(state.pendingSqlCommit != null)
         assertTrue(command.execute(context, statement).isError)
-        assertEquals(1, submitted)
+        assertEquals(1, store.submitted)
         val parsed = assertIs<CommandLineParser.ParseResult.Success>(CommandLineParser.parse("sql --resolve-commit"))
         val resolved = command.execute(context, parsed.tokens.drop(1))
         assertFalse(resolved.isError)
         assertTrue(resolved.lines.first().startsWith("Committed:"))
         assertEquals(null, state.pendingSqlCommit)
-        assertEquals(2, submitted)
+        assertEquals(2, store.submitted)
+    }
+
+    @Test
+    fun cancelledExplicitCommitAndResolutionKeepTheSameRecoverableTransaction() {
+        val store = UncertainCommitStore(listOf(
+            CancellationException("Commit response interrupted"),
+            CancellationException("Resolution response interrupted"),
+        ))
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
+        val registry = CommandRegistry(state, BasicCliEnvironment).registerAll(SqlCommand(), DisconnectCommand())
+        val insert = "INSERT INTO SimpleMarykModel (value) VALUES ('haha-uncertain')"
+        assertFalse(registry.execute("sql", listOf("--write", "BEGIN")).isError)
+        assertFalse(registry.execute("sql", listOf("--write", insert)).isError)
+
+        val interrupted = registry.execute("sql", listOf("--write", "COMMIT"))
+        assertTrue(interrupted.isError)
+        assertEquals("COMMIT: OutcomeUnknown", interrupted.lines.first())
+        val pending = checkNotNull(state.pendingSqlCommit)
+        assertTrue(interrupted.lines.any { pending.id in it })
+        assertTrue(interrupted.lines.any { "--resolve-commit" in it })
+        assertTrue(registry.execute("disconnect", emptyList()).isError)
+        assertTrue(registry.execute("sql", listOf("--write", insert)).isError)
+        assertTrue(registry.execute("sql", listOf("SELECT 1")).lines.any { "--resolve-commit" in it })
+        assertEquals(1, store.submitted)
+
+        val unresolved = registry.execute("sql", listOf("--resolve-commit"))
+        assertTrue(unresolved.isError)
+        assertEquals(pending, state.pendingSqlCommit)
+        assertTrue(unresolved.lines.any { "Resolution response interrupted" in it })
+
+        val resolved = registry.execute("sql", listOf("--resolve-commit"))
+        assertFalse(resolved.isError)
+        assertEquals(3, store.submitted)
+        assertTrue(store.submittedRequests.all { it === store.submittedRequests.first() })
+        assertEquals(pending.id, store.submittedRequests.first().transactionId)
+        assertEquals(null, state.pendingSqlCommit)
+        assertEquals(null, state.sqlSession?.activeTransaction)
+        assertFalse(registry.execute("disconnect", emptyList()).isError)
+    }
+
+    @Test
+    fun cancelledAutocommitReturnsRecoveryInstructionsInsteadOfCancellingTheCommand() {
+        val store = UncertainCommitStore(listOf(CancellationException("Autocommit response interrupted")))
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
+        val registry = CommandRegistry(state, BasicCliEnvironment).register(SqlCommand())
+        val interrupted = registry.execute("sql", listOf("--write", "INSERT INTO SimpleMarykModel (value) VALUES ('haha-uncertain')"))
+        assertTrue(interrupted.isError && interrupted.lines.any { "--resolve-commit" in it })
+        assertTrue("Autocommit response interrupted" in interrupted.lines)
+        val pending = checkNotNull(state.pendingSqlCommit)
+        assertFalse(registry.execute("sql", listOf("--resolve-commit")).isError)
+        assertEquals(2, store.submitted)
+        assertTrue(store.submittedRequests.all { it === store.submittedRequests.first() })
+        assertEquals(pending.id, store.submittedRequests.first().transactionId)
+    }
+
+    @Test
+    fun explicitCommitShowsBackendConflictAndDoesNotRetainTheAbortedTransaction() {
+        val store = UncertainCommitStore(
+            commitFailures = emptyList(),
+            finalResponse = TransactionResponse(
+                TransactionStatus.Aborted,
+                message = "Committed revision changed\nStart a new transaction",
+                failure = AtomicFailure(AtomicFailureCode.Conflict),
+            ),
+        )
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
+        val registry = CommandRegistry(state, BasicCliEnvironment).register(SqlCommand())
+        assertFalse(registry.execute("sql", listOf("--write", "BEGIN")).isError)
+        assertFalse(registry.execute("sql", listOf("--write", "INSERT INTO SimpleMarykModel (value) VALUES ('haha-conflict')")).isError)
+        val result = registry.execute("sql", listOf("--write", "COMMIT"))
+        assertTrue(result.isError)
+        assertEquals("COMMIT: Aborted", result.lines.first())
+        assertTrue(result.lines.any { it == "Committed revision changed\\nStart a new transaction" })
+        assertTrue(result.lines.any { "Conflict" in it })
+        assertEquals(null, state.pendingSqlCommit)
+        assertEquals(null, state.sqlSession?.activeTransaction)
+    }
+
+    @Test
+    fun oneShotClosesStoreWithoutResolvingAnUncertainCommit() {
+        val store = UncertainCommitStore()
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
+        val registry = CommandRegistry(state, BasicCliEnvironment).register(SqlCommand())
+        val options = OneShotOptions(null, emptyList(), "sql --write INSERT INTO SimpleMarykModel (value) VALUES ('haha-uncertain')")
+        assertEquals(1, runOneShot(registry, options))
+        assertEquals(1, store.submitted)
+        assertEquals(null, state.currentConnection)
+        assertTrue(store.listenersClosed)
+        assertTrue(store.closed)
     }
 
     @Test
@@ -189,10 +299,16 @@ class SqlCommandTest {
     fun activeTransactionsCannotBypassExplicitWriteMode() = runBlocking {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
         val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/test", store)) }
-        val context = CommandContext(CommandRegistry(state, BasicCliEnvironment), state, BasicCliEnvironment)
+        val registry = CommandRegistry(state, BasicCliEnvironment).registerAll(GetCommand(), ChangesCommand(), ScanCommand(), ListCommand())
+        val context = CommandContext(registry, state, BasicCliEnvironment)
         val command = SqlCommand()
         try {
             assertFalse(command.execute(context, listOf("--write", "BEGIN")).isError)
+            for (recordCommand in listOf("get", "changes", "scan")) {
+                val blocked = registry.execute(recordCommand, listOf("SimpleMarykModel"))
+                assertTrue(blocked.isError && blocked.lines.single().contains("while a SQL transaction is active"))
+            }
+            assertFalse(registry.execute("list", emptyList()).isError)
             val blocked = command.execute(context, listOf("/* guarded */ INSERT INTO SimpleMarykModel (value) VALUES ('haha-blocked')"))
             assertTrue(blocked.isError)
             assertEquals("0", command.execute(context, listOf("SELECT COUNT(*) FROM SimpleMarykModel")).lines.last())
@@ -225,4 +341,25 @@ class SqlCommandTest {
         } finally { state.clearConnection(); store.close() }
     }
 
+    private class UncertainCommitStore(
+        private val commitFailures: List<Exception> = listOf(IllegalStateException("Lost response after commit")),
+        private val finalResponse: TransactionResponse? = null,
+    ) : FakeDataStore(mapOf(1u to SimpleMarykModel)), TransactionalDataStore {
+        override val transactionCapabilities = TransactionCapabilities(AtomicCapabilities())
+        val submittedRequests = mutableListOf<TransactionRequest>()
+        val submitted get() = submittedRequests.size
+
+        override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+            if (request.requests.isEmpty()) {
+                return TransactionResponse(TransactionStatus.Staged, revision = Bytes(byteArrayOf(0)), version = 1uL)
+            }
+            val add = assertIs<AddRequest<*>>(request.requests.single())
+            val key = SimpleMarykModel.key(checkNotNull(add.keysForObjects).single().bytes)
+            val response = listOf(AddResponse(SimpleMarykModel, listOf(AddSuccess(key, 2uL, emptyList()))))
+            if (!request.commit) return TransactionResponse(TransactionStatus.Staged, response, version = 2uL)
+            submittedRequests += request
+            commitFailures.getOrNull(submitted - 1)?.let { throw it }
+            return finalResponse ?: TransactionResponse(TransactionStatus.Committed, response, version = 2uL)
+        }
+    }
 }

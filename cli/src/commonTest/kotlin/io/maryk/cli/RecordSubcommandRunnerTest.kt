@@ -15,6 +15,24 @@ import kotlin.test.assertTrue
 
 class RecordSubcommandRunnerTest {
     @Test
+    fun recordLoadAllowsPipedInputButRequiresAFileInAViewer() {
+        val tokens = listOf("-", "--json")
+        val piped = assertIs<LoadOptionsResult.Success>(parseLoadOptions(tokens, allowStdin = true))
+        assertEquals("-", piped.options.path)
+        val interactive = assertIs<LoadOptionsResult.Error>(parseLoadOptions(tokens, allowStdin = false))
+        assertEquals(INTERACTIVE_RECORD_STDIN_ERROR, interactive.message)
+    }
+
+    @Test
+    fun inlineEndOfOptionsAllowsLiteralOptionLikeValues() {
+        val parsed = assertIs<InlineOptionsResult.Success>(
+            parseInlineOptions(listOf("value", "--if-version", "7", "--", "--word"), requiresValue = true),
+        )
+        assertEquals(InlineOptions("value", "--word", 7uL), parsed.options)
+        assertIs<InlineOptionsResult.Error>(parseInlineOptions(listOf("value", "extra"), requiresValue = false))
+    }
+
+    @Test
     fun saveSubcommandReturnsErrorWhenSaveThrows() {
         val result = runRecordSubcommand(
             tokens = listOf("save", "out", "--kotlin", "--package", "test"),

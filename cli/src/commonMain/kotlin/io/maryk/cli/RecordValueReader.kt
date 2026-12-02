@@ -15,6 +15,8 @@ import maryk.core.yaml.MarykYamlReader
 import maryk.core.yaml.marykYamlDocumentBody
 import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.file.File
+import maryk.json.ExceptionWhileReadingJson
+import maryk.json.InvalidJsonContent
 import maryk.json.IsJsonLikeReader
 import maryk.json.JsonToken
 import maryk.json.JsonReader
@@ -34,17 +36,27 @@ internal sealed class ParsedRecordValues {
     data class Multi(val values: List<Values<IsRootDataModel>>) : ParsedRecordValues()
 }
 
+internal inline fun <T> parseStructuredInput(read: () -> T): T = try {
+    read()
+} catch (error: InvalidJsonContent) {
+    throw IllegalArgumentException(error.toString(), error)
+} catch (error: ExceptionWhileReadingJson) {
+    throw IllegalArgumentException("Unexpected end of input.", error)
+}
+
 internal fun readRecordValues(
     dataModel: IsRootDataModel,
     path: String,
     format: SaveFormat,
     useMeta: Boolean,
     legacyProtoSchemaPath: String? = null,
-): LoadedRecordValues {
-    return if (useMeta) {
-        readRecordMetaValues(dataModel, path, format, legacyProtoSchemaPath)
+    rejectNullJsonFields: Boolean = false,
+): LoadedRecordValues = parseStructuredInput {
+    val context = dataModel.createRecordInputContext().also { it.rejectNullJsonFields = rejectNullJsonFields }
+    if (useMeta) {
+        readRecordMetaValues(dataModel, path, format, legacyProtoSchemaPath, context)
     } else {
-        LoadedRecordValues(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath))
+        LoadedRecordValues(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath, context))
     }
 }
 
@@ -53,7 +65,7 @@ internal fun readRecordValuesInput(
     path: String,
     format: SaveFormat,
     legacyProtoSchemaPath: String? = null,
-): ParsedRecordValues {
+): ParsedRecordValues = parseStructuredInput {
     @Suppress("UNCHECKED_CAST")
     val serializer = dataModel.Serializer as IsDataModelSerializer<
         Values<IsRootDataModel>,
@@ -62,7 +74,7 @@ internal fun readRecordValuesInput(
     >
     val context = dataModel.createRecordInputContext()
 
-    return when (format) {
+    when (format) {
         SaveFormat.YAML -> {
             val content = readTextInput(path)
             val reader = singleYamlDocumentReader(content, "record")
@@ -88,7 +100,7 @@ internal fun readRecordValuesInput(
                 else -> throw IllegalArgumentException("Expected object or list at top level.")
             }
         }
-        SaveFormat.PROTO -> ParsedRecordValues.Single(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath))
+        SaveFormat.PROTO -> ParsedRecordValues.Single(readRecordDataValues(dataModel, path, format, legacyProtoSchemaPath, context))
         SaveFormat.KOTLIN -> throw IllegalArgumentException("Kotlin input is not supported.")
     }
 }
@@ -98,6 +110,7 @@ private fun readRecordDataValues(
     path: String,
     format: SaveFormat,
     legacyProtoSchemaPath: String?,
+    context: RequestContext,
 ): Values<IsRootDataModel> {
     @Suppress("UNCHECKED_CAST")
     val serializer = dataModel.Serializer as IsDataModelSerializer<
@@ -105,8 +118,6 @@ private fun readRecordDataValues(
         IsRootDataModel,
         IsPropertyContext
     >
-    val context = dataModel.createRecordInputContext()
-
     return when (format) {
         SaveFormat.YAML -> {
             val content = readTextInput(path)
@@ -196,9 +207,8 @@ private fun readRecordMetaValues(
     path: String,
     format: SaveFormat,
     legacyProtoSchemaPath: String?,
+    requestContext: RequestContext,
 ): LoadedRecordValues {
-    val requestContext = dataModel.createRecordInputContext()
-
     val metaValues = when (format) {
         SaveFormat.YAML -> {
             val content = readTextInput(path)
@@ -262,7 +272,7 @@ private fun readBoundRecordProto(
 
 internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): ByteArray {
     return if (path == "-") {
-        readStdinBytes()
+        readStdinBytes(maxBytes)
     } else {
         val bytes = File.readBytes(path, maxBytes)
         if (bytes != null) {

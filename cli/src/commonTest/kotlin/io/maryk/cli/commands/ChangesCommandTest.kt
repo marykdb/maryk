@@ -27,6 +27,32 @@ class ChangesCommandTest {
     }
 
     @Test
+    fun rejectsInvalidHistoryLimitsAndRangesAsCommandErrors() {
+        val model = SimpleMarykModel
+        val key = model.key(model.create { value with "hello" })
+        val store = object : FakeDataStore(dataModelsById = mapOf(1u to model)) {
+            override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(
+                request: RQ,
+            ): RP = error("Invalid history options should be rejected before datastore access.")
+        }
+        val state = CliState().apply { replaceConnection(RocksDbStoreConnection("/data/store", store)) }
+        val registry = CommandRegistry(state, environment).register(ChangesCommand())
+
+        for ((flags, expected) in listOf(
+            listOf("--limit", "0") to "at least 1",
+            listOf("--limit=1001") to "maximum 1000",
+            listOf("--from-version", "12", "--to-version=11") to "must not exceed",
+            listOf("--from-version", "2", "--from-version=1") to "Provide only one",
+            listOf("--limit", "1", "--limit=2") to "Provide only one",
+        )) {
+            val result = registry.execute("changes", listOf(model.Meta.name, key.toString()) + flags)
+            assertTrue(result.isError, flags.toString())
+            assertTrue(result.lines.single().startsWith("Changes failed: "), flags.toString())
+            assertTrue(expected in result.lines.single(), result.lines.single())
+        }
+    }
+
+    @Test
     fun reportsDataStoreFailure() {
         val values = SimpleMarykModel.create {
             value with "hello"

@@ -9,18 +9,17 @@ import io.maryk.cli.OptionSelectorInteraction.Option
 import io.maryk.cli.OptionSelectorInteraction.Selection
 import io.maryk.cli.RocksDbStoreConnection
 import io.maryk.cli.StoreType
+import io.maryk.cli.readEnvironmentVariable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
-import maryk.core.models.RootDataModel
 import maryk.datastore.foundationdb.FoundationDBDataStore
-import maryk.datastore.foundationdb.model.detectStoredKeepAllVersions
 import maryk.datastore.foundationdb.model.readStoredModelDefinitionsFromDirectory
 import maryk.datastore.shared.recoverNonFatal
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.datastore.rocksdb.RocksDBDataStore
-import maryk.datastore.rocksdb.model.readStoredModelDefinitionsFromPath
-import maryk.rocksdb.DBOptions
-import maryk.rocksdb.Options
+import maryk.datastore.rocksdb.model.inspectStoredRocksDbCatalog
+import maryk.file.File
 
 class ConnectCommand(
     private val rocksDbConnector: RocksDbConnector = DefaultRocksDbConnector,
@@ -224,8 +223,6 @@ class ConnectCommand(
         val clusterFile: String?,
     )
 
-    private fun defaultClusterFile(): String = "store/foundationdb/fdb.cluster"
-
     private fun parseDirectory(arguments: List<String>): ParseDirectoryResult {
         if (arguments.isEmpty()) {
             return ParseDirectoryResult.Error("Directory is required.")
@@ -330,17 +327,16 @@ class ConnectCommand(
         }
 
         val finalDirectory = directory
-        return if (finalDirectory.isNullOrEmpty()) {
+        val dirParts = finalDirectory?.split('/')?.filter { it.isNotEmpty() }
+        return if (finalDirectory.isNullOrBlank() || dirParts.isNullOrEmpty()) {
             ParseFoundationOptionsResult.Error("Directory is required.")
         } else if (cluster != null && cluster.isBlank()) {
             ParseFoundationOptionsResult.Error("Cluster file cannot be blank.")
         } else {
-            val dirParts = finalDirectory.split('/').filter { it.isNotEmpty() }
-            val clusterFileResolved = cluster ?: defaultClusterFile()
             ParseFoundationOptionsResult.Success(
                 FoundationOptions(
-                    directoryPath = dirParts.ifEmpty { listOf(finalDirectory) },
-                    clusterFile = clusterFileResolved,
+                    directoryPath = dirParts,
+                    clusterFile = cluster ?: defaultFoundationDbClusterFile(),
                 ),
             )
         }
@@ -396,19 +392,18 @@ class ConnectCommand(
         )
 
         override fun onInput(input: String): InteractionResult {
-            val trimmed = input.trim()
-            if (trimmed.equals("cancel", ignoreCase = true)) {
+            if (input.equals("cancel", ignoreCase = true)) {
                 return InteractionResult.Complete(
                     listOf("Connect command cancelled."),
                 )
             }
-            if (trimmed.isEmpty()) {
+            if (input.isBlank()) {
                 return InteractionResult.Stay(
                     listOf("Directory is required."),
                 )
             }
 
-            return when (val result = connectToRocksDb(context, trimmed)) {
+            return when (val result = connectToRocksDb(context, input)) {
                 is RocksDbConnectResult.Success -> InteractionResult.Complete(result.lines)
                 is RocksDbConnectResult.Error -> InteractionResult.Stay(result.lines)
             }
@@ -422,20 +417,15 @@ class ConnectCommand(
         override val promptLabel: String = "dir> "
         override val introLines: List<String> = listOf(
             "Enter the FoundationDB directory path (slash-separated).",
-            "Optional: append cluster file with --cluster <path> after choosing connect command non-interactively.",
+            "To specify a cluster file, use `connect foundationdb --dir <directory> --cluster <path>`.",
             "Type `cancel` to abort.",
         )
 
         override fun onInput(input: String): InteractionResult {
-            val trimmed = input.trim()
-            if (trimmed.equals("cancel", ignoreCase = true)) {
+            if (input.equals("cancel", ignoreCase = true)) {
                 return InteractionResult.Complete(listOf("Connect command cancelled."))
             }
-            if (trimmed.isEmpty()) {
-                return InteractionResult.Stay(listOf("Directory is required."))
-            }
-
-            return when (val parseResult = parseFoundationOptions(listOf(trimmed))) {
+            return when (val parseResult = parseFoundationOptions(listOf("--dir", input))) {
                 is ParseFoundationOptionsResult.Error -> InteractionResult.Stay(listOf(parseResult.reason))
                 is ParseFoundationOptionsResult.Success -> when (
                     val result = connectToFoundationDb(context, parseResult.options)
@@ -448,6 +438,12 @@ class ConnectCommand(
     }
 }
 
+internal fun defaultFoundationDbClusterFile(): String? {
+    val configuredPath = readEnvironmentVariable("FDB_CLUSTER_FILE")?.takeIf { it.isNotBlank() }
+    if (configuredPath != null) return configuredPath
+    val repositoryClusterFile = "store/foundationdb/fdb.cluster"
+    return repositoryClusterFile.takeIf { File.size(it) != null }
+}
 
 fun interface RocksDbConnector {
     fun connect(path: String): ConnectCommand.RocksDbConnectionOutcome
@@ -457,9 +453,17 @@ object DefaultRocksDbConnector : RocksDbConnector {
     override fun connect(path: String): ConnectCommand.RocksDbConnectionOutcome {
         return recoverNonFatal(
             block = {
-                val modelsById = loadStoredModels(path)
+                val catalog = inspectStoredRocksDbCatalog(path)
+                val modelsById = catalog.modelsById
+                require(modelsById.isNotEmpty()) {
+                    "No stored models found in RocksDB at `$path`. Check the directory path or seed data first."
+                }
+                val keepHistory = usesLayoutOption(modelsById.keys, catalog.modelsWithFullHistory, "retained history")
+                val keepUpdateIndex = usesLayoutOption(modelsById.keys, catalog.modelsWithUpdateHistoryIndex, "the update-history index")
                 val dataStore = runBlocking {
                     RocksDBDataStore.open(
+                        keepAllVersions = keepHistory,
+                        keepUpdateHistoryIndex = keepUpdateIndex,
                         relativePath = path,
                         dataModelsById = modelsById,
                     )
@@ -480,12 +484,12 @@ object DefaultRocksDbConnector : RocksDbConnector {
         )
     }
 
-    private fun loadStoredModels(path: String): Map<UInt, RootDataModel<*>> =
-        Options().use { listOptions ->
-            DBOptions().use { dbOptions ->
-                readStoredModelDefinitionsFromPath(path, listOptions, dbOptions)
-            }
+    private fun usesLayoutOption(models: Set<UInt>, enabled: Set<UInt>, feature: String): Boolean {
+        require(enabled.isEmpty() || enabled == models) {
+            "RocksDB models have different settings for $feature. Use a store with a consistent layout."
         }
+        return enabled.isNotEmpty()
+    }
 }
 
 fun interface FoundationDbConnector {
@@ -510,17 +514,8 @@ object DefaultFoundationDbConnector : FoundationDbConnector {
                 )
             }
 
-            val keepAllVersionsPreference = runBlocking {
-                detectStoredKeepAllVersions(
-                    clusterFilePath = options.clusterFile,
-                    directoryPath = options.directoryPath,
-                    modelNames = effectiveModels.values.map { it.Meta.name },
-                )
-            } ?: true
-
             val dataStore = runBlocking {
-                FoundationDBDataStore.open(
-                    keepAllVersions = keepAllVersionsPreference,
+                FoundationDBDataStore.openExisting(
                     fdbClusterFilePath = options.clusterFile,
                     directoryPath = options.directoryPath,
                     dataModelsById = effectiveModels,
@@ -533,6 +528,10 @@ object DefaultFoundationDbConnector : FoundationDbConnector {
                     clusterFilePath = options.clusterFile,
                     dataStore = dataStore,
                 ),
+            )
+        } catch (_: TimeoutCancellationException) {
+            ConnectCommand.FoundationDbConnectionOutcome.Error(
+                reason = "Timed out connecting to FoundationDB. Check the cluster file and cluster availability.",
             )
         } catch (t: Throwable) {
             val looksLikeMissingLib = t::class.simpleName == "UnsatisfiedLinkError" ||

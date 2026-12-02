@@ -1,5 +1,6 @@
 package io.maryk.cli.commands
 
+import io.maryk.cli.INTERACTIVE_RECORD_STDIN_ERROR
 import io.maryk.cli.SaveFormat
 import io.maryk.cli.readRecordValues
 import io.maryk.cli.ParsedRecordValues
@@ -60,6 +61,9 @@ class AddCommand : Command {
                 isError = true,
             )
             is AddOptionsResult.Success -> optionsResult.options
+        }
+        if (options.path == "-" && context.state.isInteractiveSession) {
+            return CommandResult(lines = listOf("Add failed: $INTERACTIVE_RECORD_STDIN_ERROR"), isError = true)
         }
 
         val parsed = try {
@@ -213,12 +217,14 @@ class AddCommand : Command {
                         ?: return AddOptionsResult.Error("--legacy-proto-schema requires a YAML path.")
                 }
                 lowered.startsWith("--key=") -> {
+                    if (keyToken != null) return AddOptionsResult.Error("Provide only one `--key`.")
                     val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
                         return AddOptionsResult.Error("`--key` requires a value.")
                     }
                     keyToken = value
                 }
                 lowered == "--key" -> {
+                    if (keyToken != null) return AddOptionsResult.Error("Provide only one `--key`.")
                     if (index + 1 >= tokens.size) {
                         return AddOptionsResult.Error("`--key` requires a value.")
                     }

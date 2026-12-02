@@ -7,13 +7,16 @@ Maryk ships with an interactive CLI for exploring data models and records. It co
 
 ## Run
 
-From the repo root:
+Build the JVM launcher from the repo root, then run it in your terminal:
 
 ```bash
-./gradlew :cli:runJvm
+./gradlew :cli:installJvmDist
+./cli/build/install/cli-jvm/bin/maryk
 ```
 
-Release-native CLI tasks are host-specific:
+On Windows, use `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
+For native use on macOS or Linux x64, extract the platform release ZIP and run
+`bin/maryk` inside it. The Gradle run tasks provide non-interactive smoke checks:
 
 ```bash
 # macOS Apple Silicon
@@ -22,9 +25,6 @@ Release-native CLI tasks are host-specific:
 # Linux x64
 ./gradlew :cli:runReleaseExecutableLinuxX64
 ```
-
-Use `:cli:runJvm` on other hosts. Native CLI release binaries currently target
-macOS and Linux; this is not a generic command for every platform.
 
 ## Connect
 
@@ -93,12 +93,14 @@ Inline values are parsed as Maryk YAML scalars; quote strings with spaces or YAM
 | `--max-chars <n>` | Maximum characters per row (default 160). |
 
 For large datasets, prefer `--order` on an indexed property or add filters to keep scans efficient.
+A scan with `--to-version` is read-only. Its record viewer and exports use the same version.
 
 ## SQL
 
 Use `sql SELECT ...` for bounded reports, and `sql --write ...` for serializable
 mutations. An interactive connection retains `sql --write BEGIN`, subsequent
 queries and writes, savepoints, and `sql --write COMMIT` or `sql --write ROLLBACK`.
+The `sql>` prompt marks an active transaction. Use SQL for record access until it ends.
 Use `sql --resolve-commit` when a submitted commit is uncertain. One-shot mode
 supports queries and autocommit writes but cannot retain an interactive transaction.
 See the [SQL guide](../querying/sql/) and [command reference](./commands/).

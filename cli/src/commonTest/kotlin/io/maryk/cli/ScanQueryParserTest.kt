@@ -14,6 +14,13 @@ import kotlin.test.assertTrue
 
 class ScanQueryParserTest {
     @Test
+    fun malformedFilterIsReportedAsAnInputError() {
+        assertFailsWith<IllegalArgumentException> {
+            ScanQueryParser.parseFilter(TestMarykModel, "!Equals { string: \"unterminated }")
+        }
+    }
+
+    @Test
     fun nestedAndWholeParentSelectionsKeepTheirMeaning() {
         val selected = assertNotNull(ScanQueryParser.parseSelectGraph(ToolSelectionRoot, listOf("details.first")))
         assertTrue(selected.contains(ToolSelectionRoot.ref { details { first } }))

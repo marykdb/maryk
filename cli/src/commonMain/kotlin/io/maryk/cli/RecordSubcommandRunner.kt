@@ -12,6 +12,8 @@ internal fun runRecordSubcommand(
     saveContext: SaveContext?,
     loadContext: LoadContext?,
     deleteContext: DeleteContext?,
+    allowStdin: Boolean = true,
+    recordExport: RecordExport? = null,
 ): RecordSubcommandResult {
     if (tokens.isEmpty()) {
         return RecordSubcommandResult.Error(
@@ -24,22 +26,27 @@ internal fun runRecordSubcommand(
 
     return when (command) {
         "save" -> {
-            val resolvedSaveContext = saveContext
-                ?: return RecordSubcommandResult.Error("Save not available for this record.")
-            when (val parseResult = parseSaveOptions(options, resolvedSaveContext)) {
+            if (saveContext == null && (recordExport == null || loadContext == null)) {
+                return RecordSubcommandResult.Error("Save not available for this record.")
+            }
+            when (val parseResult = parseSaveOptions(options, saveContext)) {
                 is SaveOptionsResult.Error -> RecordSubcommandResult.Error("Save failed: ${parseResult.message}")
                 is SaveOptionsResult.Success -> {
                     val saveOptions = parseResult.options
                     val message = try {
-                        resolvedSaveContext.save(
-                            directory = saveOptions.directory,
-                            format = saveOptions.format,
-                            includeMeta = saveOptions.includeMeta,
-                            packageName = saveOptions.packageName,
-                            noDeps = saveOptions.noDeps,
-                            legacyDirect = saveOptions.legacyDirect,
-                            record = loadContext,
-                        )
+                        if (saveContext != null) {
+                            saveContext.save(
+                                directory = saveOptions.directory,
+                                format = saveOptions.format,
+                                includeMeta = saveOptions.includeMeta,
+                                packageName = saveOptions.packageName,
+                                noDeps = saveOptions.noDeps,
+                                legacyDirect = saveOptions.legacyDirect,
+                                record = loadContext,
+                            )
+                        } else {
+                            checkNotNull(recordExport).save(checkNotNull(loadContext).exportFileStem(), saveOptions)
+                        }
                     } catch (e: Throwable) {
                         e.rethrowIfFatal()
                         return RecordSubcommandResult.Error("Save failed: ${e.message ?: e::class.simpleName}")
@@ -51,7 +58,7 @@ internal fun runRecordSubcommand(
         "load" -> {
             val resolvedLoadContext = loadContext
                 ?: return RecordSubcommandResult.Error("Load not available for this record.")
-            when (val parseResult = parseLoadOptions(options)) {
+            when (val parseResult = parseLoadOptions(options, allowStdin)) {
                 is LoadOptionsResult.Error -> RecordSubcommandResult.Error("Load failed: ${parseResult.message}")
                 is LoadOptionsResult.Success -> {
                     val loadOptions = parseResult.options
@@ -140,7 +147,7 @@ internal fun runRecordSubcommand(
                 is DeleteOptionsResult.Success -> {
                     val deleteOptions = parseResult.options
                     val result = try {
-                        resolvedDeleteContext.onDelete(deleteOptions.hardDelete)
+                        resolvedDeleteContext.delete(deleteOptions, loadContext)
                     } catch (e: Throwable) {
                         e.rethrowIfFatal()
                         DeleteResult(

@@ -1,5 +1,10 @@
 package io.maryk.cli
 
+import com.varabyte.kotter.foundation.session
+import com.varabyte.kotter.runtime.Session
+
+internal actual fun runTerminalSession(block: Session.() -> Unit) = session(block = block)
+
 actual fun isInteractiveTerminal(): Boolean {
     return isInteractiveTerminal(
         consolePresent = System.console() != null,

@@ -1,23 +1,16 @@
 package io.maryk.cli.commands
 
+import io.maryk.cli.LoadContext
+import io.maryk.cli.RecordExport
+import io.maryk.cli.RecordSubcommandResult
+import io.maryk.cli.runRecordSubcommand
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
-import maryk.core.models.serializers.IsDataModelSerializer
-import maryk.core.properties.IsPropertyContext
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.get
-import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
-import io.maryk.cli.DeleteContext
-import io.maryk.cli.formatDeleteResult
-import io.maryk.cli.LoadContext
-import io.maryk.cli.RecordSubcommandResult
-import io.maryk.cli.buildSaveContext
-import io.maryk.cli.runRecordSubcommand
 import maryk.datastore.shared.rethrowIfFatal
-import maryk.yaml.YamlWriter
-import maryk.core.query.requests.delete
 
 class GetCommand : Command {
     override val name: String = "get"
@@ -83,42 +76,28 @@ class GetCommand : Command {
                 isError = true,
             )
 
-        val values = valuesWithMetaData.values
         val subcommandName = subcommandTokens.firstOrNull()?.lowercase()
-
-        val saveContext = if (subcommandTokens.isEmpty() || subcommandName == "save") {
-            buildSaveContext(
-                dataModel = dataModel,
-                keyToken = keyToken,
-                values = values,
-                valuesWithMetaData = valuesWithMetaData,
-            )
-        } else {
-            null
-        }
-
         val loadContext = LoadContext(
             label = "${dataModel.Meta.name} $keyToken",
             dataModel = dataModel,
             key = key,
             dataStore = dataStore,
             includeDeleted = includeDeleted,
-        )
-
-        val deleteContext = DeleteContext(
-            label = "${dataModel.Meta.name} $keyToken",
-        ) { hardDelete ->
-            val request = dataModel.delete(key, hardDelete = hardDelete)
-            val response = runBlocking { dataStore.execute(request) }
-            formatDeleteResult(response, "${dataModel.Meta.name} $keyToken", hardDelete)
-        }
+        ).withDisplayedVersion(valuesWithMetaData.lastVersion)
+        val deleteContext = loadContext.deleteContext()
 
         if (subcommandTokens.isNotEmpty()) {
             val result = runRecordSubcommand(
                 tokens = subcommandTokens,
-                saveContext = saveContext,
+                saveContext = null,
                 loadContext = loadContext,
                 deleteContext = deleteContext,
+                allowStdin = !context.state.isInteractiveSession,
+                recordExport = if (subcommandName == "save") {
+                    RecordExport(dataModel, valuesWithMetaData)
+                } else {
+                    null
+                },
             )
             return when (result) {
                 is RecordSubcommandResult.Success -> CommandResult(lines = result.lines)
@@ -129,36 +108,24 @@ class GetCommand : Command {
             }
         }
 
-        val yamlBuilder = StringBuilder()
-        val yamlWriter = YamlWriter { yamlBuilder.append(it) }
-        @Suppress("UNCHECKED_CAST")
-        val serializer = dataModel.Serializer as IsDataModelSerializer<Values<IsRootDataModel>, IsRootDataModel, IsPropertyContext>
-        serializer.writeJson(values, yamlWriter)
-
-        val yamlLines = sanitizeOutput(yamlBuilder.toString())
-            .trimEnd()
-            .lineSequence()
-            .map { line -> line.filter { it == '\t' || it >= ' ' } }
-            .toList()
-
-        val lines = buildList {
-            add("Model: ${dataModel.Meta.name}")
-            add("Key: $keyToken")
-            add("First version: ${valuesWithMetaData.firstVersion}")
-            add("Last version: ${valuesWithMetaData.lastVersion}")
-            add("Deleted: ${valuesWithMetaData.isDeleted}")
-            add("Lines: ${yamlLines.size}")
-            add("----- Data -----")
-            if (yamlLines.isEmpty()) {
-                add("<no data>")
-            } else {
-                addAll(yamlLines)
+        if (context.state.isInteractiveSession) {
+            val lines = try {
+                loadContext.displayRecord(valuesWithMetaData, keyToken)
+            } catch (e: Throwable) {
+                e.rethrowIfFatal()
+                return CommandResult(lines = listOf("Get failed: ${e.message ?: e::class.simpleName}"), isError = true)
             }
-            add("----- End of record: ${dataModel.Meta.name} $keyToken -----")
+            return CommandResult(
+                lines = lines,
+                deleteContext = deleteContext,
+                loadContext = loadContext,
+            )
         }
 
+        val export = RecordExport(dataModel, valuesWithMetaData)
+        val saveContext = if (context.state.isOneShotMode) null else export.saveContext(keyToken)
         return CommandResult(
-            lines = lines,
+            lines = export.displayLines(keyToken, yaml = saveContext?.dataYaml),
             saveContext = saveContext,
             deleteContext = deleteContext,
             loadContext = loadContext,
@@ -178,14 +145,6 @@ class GetCommand : Command {
         return numericId?.let { dataModelHolder.dataModelsById[it] }
     }
 
-    private fun sanitizeOutput(value: String): String {
-        if (value.isEmpty()) return value
-        val withoutAnsi = ANSI_ESCAPE.replace(value, "")
-        return withoutAnsi.filter { char ->
-            char == '\n' || char == '\t' || !char.isISOControl()
-        }
-    }
-
     private fun parseOptions(tokens: List<String>): Pair<Boolean, List<String>> {
         if (tokens.isEmpty()) return false to emptyList()
         var includeDeleted = false
@@ -200,12 +159,6 @@ class GetCommand : Command {
             break
         }
         return includeDeleted to tokens.drop(index)
-    }
-
-    private companion object {
-        private val ANSI_ESCAPE = Regex(
-            "\\u001B\\[[0-?]*[ -/]*[@-~]|\\u009B[0-?]*[ -/]*[@-~]"
-        )
     }
 }
 

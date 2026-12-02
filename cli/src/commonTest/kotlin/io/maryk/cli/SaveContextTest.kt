@@ -32,26 +32,11 @@ class SaveContextTest {
     }
 
     @Test
-    fun joinsEmptySaveDirectoryWithoutRootingPath() {
-        assertEquals("record.yaml", joinSavePath("", "record.yaml"))
-    }
-
-    @Test
-    fun preservesPosixRootWhenJoiningSavePath() {
-        assertEquals("/record.yaml", joinSavePath("/", "record.yaml"))
-    }
-
-    @Test
-    fun preservesWindowsRootsWhenJoiningSavePath() {
-        assertEquals("C:/record.yaml", joinSavePath("C:\\", "record.yaml"))
-        assertEquals("\\record.yaml", joinSavePath("\\", "record.yaml"))
-    }
-
-    @Test
-    fun joinsSaveDirectoryWithoutDuplicatingSeparator() {
-        assertEquals("exports/record.yaml", joinSavePath("exports/", "record.yaml"))
-        assertEquals("exports/record.yaml", joinSavePath("exports", "record.yaml"))
-        assertEquals("exports/record.yaml", joinSavePath("exports\\", "record.yaml"))
+    fun rejectsExplicitlyEmptySaveDirectoryWhileKeepingTheDefault() {
+        val error = assertIs<SaveOptionsResult.Error>(parseSaveOptions(listOf("", "--yaml"), saveContext = null))
+        assertEquals("Save directory cannot be empty.", error.message)
+        val default = assertIs<SaveOptionsResult.Success>(parseSaveOptions(listOf("--yaml"), saveContext = null))
+        assertEquals("./", default.options.directory)
     }
 
     @Test

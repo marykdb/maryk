@@ -1,5 +1,6 @@
 package io.maryk.cli.commands
 
+import io.maryk.cli.renderTerminalYaml
 import maryk.core.query.createRequestContext
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
@@ -62,15 +63,14 @@ class ChangesCommand : Command {
             is ChangesOptionsResult.Success -> parsed.options
         }
 
-        val request = dataModel.getChanges(
-            key,
-            fromVersion = options.fromVersion,
-            toVersion = options.toVersion,
-            maxVersions = options.maxVersions,
-            filterSoftDeleted = !options.includeDeleted,
-        )
-
         val response: ChangesResponse<IsRootDataModel> = try {
+            val request = dataModel.getChanges(
+                key,
+                fromVersion = options.fromVersion,
+                toVersion = options.toVersion,
+                maxVersions = options.maxVersions,
+                filterSoftDeleted = !options.includeDeleted,
+            )
             runBlocking { dataStore.execute(request) }
         } catch (e: Throwable) {
             e.rethrowIfFatal()
@@ -81,16 +81,10 @@ class ChangesCommand : Command {
         }
 
         val requestContext = dataModel.createRequestContext()
-        val yaml = buildString {
-            val writer = YamlWriter { append(it) }
+        val terminalYaml = renderTerminalYaml(preview = context.state.isInteractiveSession) { write ->
+            val writer = YamlWriter(write)
             ChangesResponse.Serializer.writeObjectAsJson(response, writer, requestContext)
         }
-
-        val yamlLines = sanitizeOutput(yaml)
-            .trimEnd()
-            .lineSequence()
-            .map { line -> line.filter { it == '\t' || it >= ' ' } }
-            .toList()
 
         val lines = buildList {
             add("Model: ${dataModel.Meta.name}")
@@ -99,13 +93,10 @@ class ChangesCommand : Command {
             add("To version: ${options.toVersion?.toString() ?: "<latest>"}")
             add("Max versions: ${options.maxVersions}")
             add("Include deleted: ${options.includeDeleted}")
-            add("Lines: ${yamlLines.size}")
+            add("Lines: ${terminalYaml.lines.size}")
+            if (terminalYaml.shortened) add("Long lines are shortened here. Use `maryk --exec` for complete output.")
             add("----- Changes -----")
-            if (yamlLines.isEmpty()) {
-                add("<no changes>")
-            } else {
-                addAll(yamlLines)
-            }
+            addAll(terminalYaml.lines)
             add("----- End of changes: ${dataModel.Meta.name} $keyToken -----")
         }
 
@@ -125,64 +116,32 @@ class ChangesCommand : Command {
     }
 
     private fun parseOptions(tokens: List<String>): ChangesOptionsResult {
-        var fromVersion = 0uL
+        var fromVersion: ULong? = null
         var toVersion: ULong? = null
-        var maxVersions = 1000u
+        var maxVersions: UInt? = null
         var includeDeleted = false
         var index = 0
 
         while (index < tokens.size) {
             val token = tokens[index]
-            val lowered = token.lowercase()
+            val option = token.substringBefore('=').lowercase()
             when {
-                lowered == "--include-deleted" -> includeDeleted = true
-                lowered.startsWith("--from-version=") -> {
-                    val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
-                        return ChangesOptionsResult.Error("`--from-version` requires a value.")
+                token.equals("--include-deleted", ignoreCase = true) -> includeDeleted = true
+                option == "--from-version" || option == "--to-version" || option == "--limit" -> {
+                    val supplied = when (option) {
+                        "--from-version" -> fromVersion != null
+                        "--to-version" -> toVersion != null
+                        else -> maxVersions != null
                     }
-                    fromVersion = value.toULongOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--from-version` value: $value")
-                }
-                lowered == "--from-version" -> {
-                    if (index + 1 >= tokens.size) {
-                        return ChangesOptionsResult.Error("`--from-version` requires a value.")
+                    if (supplied) return ChangesOptionsResult.Error("Provide only one `$option`.")
+                    val value = if ('=' in token) token.substringAfter('=') else tokens.getOrNull(++index)
+                    if (value.isNullOrBlank()) return ChangesOptionsResult.Error("`$option` requires a value.")
+                    val invalid = ChangesOptionsResult.Error("Invalid `$option` value: $value")
+                    when (option) {
+                        "--from-version" -> fromVersion = value.toULongOrNull() ?: return invalid
+                        "--to-version" -> toVersion = value.toULongOrNull() ?: return invalid
+                        else -> maxVersions = value.toUIntOrNull() ?: return invalid
                     }
-                    val value = tokens[index + 1]
-                    fromVersion = value.toULongOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--from-version` value: $value")
-                    index += 1
-                }
-                lowered.startsWith("--to-version=") -> {
-                    val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
-                        return ChangesOptionsResult.Error("`--to-version` requires a value.")
-                    }
-                    toVersion = value.toULongOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--to-version` value: $value")
-                }
-                lowered == "--to-version" -> {
-                    if (index + 1 >= tokens.size) {
-                        return ChangesOptionsResult.Error("`--to-version` requires a value.")
-                    }
-                    val value = tokens[index + 1]
-                    toVersion = value.toULongOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--to-version` value: $value")
-                    index += 1
-                }
-                lowered.startsWith("--limit=") -> {
-                    val value = token.substringAfter("=", missingDelimiterValue = "").ifBlank {
-                        return ChangesOptionsResult.Error("`--limit` requires a value.")
-                    }
-                    maxVersions = value.toUIntOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--limit` value: $value")
-                }
-                lowered == "--limit" -> {
-                    if (index + 1 >= tokens.size) {
-                        return ChangesOptionsResult.Error("`--limit` requires a value.")
-                    }
-                    val value = tokens[index + 1]
-                    maxVersions = value.toUIntOrNull()
-                        ?: return ChangesOptionsResult.Error("Invalid `--limit` value: $value")
-                    index += 1
                 }
                 token.startsWith("--") -> return ChangesOptionsResult.Error("Unknown option: $token")
                 else -> return ChangesOptionsResult.Error("Unexpected argument: $token")
@@ -190,11 +149,15 @@ class ChangesCommand : Command {
             index += 1
         }
 
+        val start = fromVersion ?: 0uL
+        if (toVersion != null && start > toVersion) {
+            return ChangesOptionsResult.Error("`--from-version` must not exceed `--to-version`.")
+        }
         return ChangesOptionsResult.Success(
             ChangesOptions(
-                fromVersion = fromVersion,
+                fromVersion = start,
                 toVersion = toVersion,
-                maxVersions = maxVersions,
+                maxVersions = maxVersions ?: 1000u,
                 includeDeleted = includeDeleted,
             )
         )
@@ -211,19 +174,5 @@ class ChangesCommand : Command {
 
         val numericId = token.toUIntOrNull()
         return numericId?.let { dataModelHolder.dataModelsById[it] }
-    }
-
-    private fun sanitizeOutput(value: String): String {
-        if (value.isEmpty()) return value
-        val withoutAnsi = ANSI_ESCAPE.replace(value, "")
-        return withoutAnsi.filter { char ->
-            char == '\n' || char == '\t' || !char.isISOControl()
-        }
-    }
-
-    private companion object {
-        private val ANSI_ESCAPE = Regex(
-            "\\u001B\\[[0-?]*[ -/]*[@-~]|\\u009B[0-?]*[ -/]*[@-~]"
-        )
     }
 }

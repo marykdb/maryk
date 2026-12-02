@@ -36,7 +36,7 @@ class RecordSaveIdentityTest {
                 val metadata = ValuesWithMetaData(key, values, 1uL, 1uL, false)
                 val result = runRecordSubcommand(
                     tokens = listOf("save", folder.toString(), "--json"),
-                    saveContext = buildSaveContext(model, token, values, metadata),
+                    saveContext = RecordExport(model, metadata).saveContext(token),
                     loadContext = LoadContext(model.Meta.name, model, key, stores),
                     deleteContext = null,
                 )

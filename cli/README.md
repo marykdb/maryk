@@ -16,19 +16,23 @@ The CLI supports interactive browsing and editing:
 
 ## Getting Started
 
-Run the CLI from the project root:
+Build the JVM launcher from the project root, then run it directly in your terminal:
 
 ```bash
-./gradlew :cli:runJvm
+./gradlew :cli:installJvmDist
+./cli/build/install/cli-jvm/bin/maryk
 ```
 
-For release builds on macOS, you can run:
+On Windows, run `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
+
+For native use, extract the platform release ZIP and run `bin/maryk` inside it.
+To smoke-test a local macOS Apple Silicon build through Gradle, run:
 
 ```bash
 ./gradlew :cli:runReleaseExecutableMacosArm64
 ```
 
-When executed in a non-interactive environment (like Gradle), the release binary prints the bundled help text and exits cleanly.
+Gradle's run tasks print help and exit in a non-interactive environment.
 
 Once running interactively, type `help` to see the available commands, or `help <command>` for detailed usage. Use `Ctrl+C` to exit the session.
 

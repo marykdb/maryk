@@ -69,6 +69,7 @@ class HelpCommand : Command {
                 "  serve --config <file>",
                 "Notes:",
                 "  - Config files support key/value (`key=value`) and YAML-style (`key: value`) entries.",
+                "  - Pipe a token to `maryk --exec` for `--bearer-token-stdin`. Use a file or environment variable in the interactive CLI.",
                 "  - Non-loopback plaintext binds require --allow-insecure-remote-binding, even with bearer authentication.",
                 "  - Use TLS termination or SSH tunneling to encrypt remote traffic.",
             )
@@ -102,7 +103,7 @@ class HelpCommand : Command {
                 "  --key <base64>          Provide an explicit key for the new record.",
                 "Notes:",
                 "  - YAML/JSON files can contain a list of objects to add multiple records.",
-                "  - Use `-` as the file path to read from stdin.",
+                "  - With `maryk --exec`, use `-` as the file path to read from stdin.",
                 "  - If --key is omitted, the key is derived from values (UUIDv4/UUIDv7 keys generate a new key).",
                 "  - When --meta is used, --key must match the metadata key.",
             )
@@ -116,12 +117,13 @@ class HelpCommand : Command {
                 "  unset <ref> [--if-version <n>]",
                 "  append <ref> <value> [--if-version <n>]",
                 "  remove <ref> <value> [--if-version <n>]",
-                "  delete [--hard]",
+                "  delete [--hard] [--if-version <n>]",
                 "  undelete [--if-version <n>]",
                 "Notes:",
                 "  - Values are parsed as Maryk YAML scalars for the referenced type.",
                 "  - `append`/`remove` only support list or set references.",
-                "  - `--if-version` applies optimistic concurrency checks.",
+                "  - With `maryk --exec`, `load -` reads from stdin.",
+                "  - Edits and deletions check the fetched revision. Use `--if-version` to specify another revision.",
                 "  - Use `--include-deleted` to access soft-deleted records.",
             )
             "changes" -> listOf(
@@ -130,7 +132,7 @@ class HelpCommand : Command {
                 "Options:",
                 "  --from-version <n>  Start version (inclusive, default 0).",
                 "  --to-version <n>    End version (inclusive).",
-                "  --limit <n>         Max versions to return (default 1000).",
+                "  --limit <n>         Stored versions per property, from 1 to 1000 (default 1000).",
                 "  --include-deleted   Include soft-deleted records.",
             )
             "undelete" -> listOf(
@@ -144,6 +146,7 @@ class HelpCommand : Command {
                 "Run SQL on the connected store. Use --write for bounded mutations. SQL quotes and comments are preserved.",
                 "Options: --write, --snapshot, --to-version <n>, --include-deleted, --no-table-scan",
                 "Transactions: sql --write BEGIN; sql --write COMMIT/ROLLBACK; SAVEPOINT and RELEASE are supported interactively.",
+                "Use SQL for record access at the sql> prompt until the transaction ends.",
                 "Recovery: sql --resolve-commit resolves an uncertain write in the interactive session.",
                 "Limits: 10,000 result rows, 8 MiB buffered data, 64 KiB query files.",
                 "Example: sql SELECT category, SUM(amount) FROM Invoice GROUP BY category",
@@ -165,6 +168,7 @@ class HelpCommand : Command {
                 "Viewer commands:",
                 "  get | show <refs> | filter <expr> | save | load | delete | close",
                 "Notes:",
+                "  - Historical scans are read-only. Opening and saving a record use the selected version.",
                 "  - Filter expressions use Maryk YAML tags (e.g. \"!Equals { field: value }\").",
                 "  - For performance, use --order on indexed properties.",
             )

@@ -22,14 +22,17 @@ import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class OneShotModeTest {
     @Test
-    fun parseIgnoresArgsWithoutExec() {
-        val result = parseOneShotArgs(arrayOf("list"))
-        assertNull(result)
+    fun parseRejectsArgumentsWithoutExec() {
+        assertNull(parseOneShotArgs(emptyArray()))
+        assertIs<OneShotParseResult.Error>(parseOneShotArgs(arrayOf("--connect", "rocksdb", "--exe", "list")))
+        assertIs<OneShotParseResult.Error>(parseOneShotArgs(arrayOf("list")))
+        assertEquals(OneShotParseResult.Help, parseOneShotArgs(arrayOf("--help")))
     }
 
     @Test

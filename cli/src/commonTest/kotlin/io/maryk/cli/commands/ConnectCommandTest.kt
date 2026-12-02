@@ -1,5 +1,6 @@
 package io.maryk.cli.commands
 
+import io.maryk.cli.BasicCliEnvironment
 import io.maryk.cli.CliEnvironment
 import io.maryk.cli.CliState
 import io.maryk.cli.DirectoryResolution
@@ -20,6 +21,25 @@ class ConnectCommandTest {
         environment: CliEnvironment,
         registry: CommandRegistry = CommandRegistry(state, environment),
     ): CommandContext = CommandContext(registry, state, environment)
+
+    @Test
+    fun usesTheExactDirectoryPassedAsAnArgumentOrToTheWizard() {
+        val directory = "/data/store "
+        val connector = FakeRocksDbConnector { path ->
+            ConnectCommand.RocksDbConnectionOutcome.Success(RocksDbStoreConnection(path, FakeDataStore()))
+        }
+        val command = ConnectCommand(connector, FakeFoundationDbConnector())
+        val context = buildContext(CliState(), BasicCliEnvironment)
+
+        assertFalse(command.execute(context, listOf("rocksdb", "--dir", directory)).isError)
+        context.state.clearConnection()
+        command.execute(context, emptyList())
+        val selector = requireNotNull(context.state.currentInteraction)
+        val prompt = assertIs<InteractionResult.Continue>(selector.onInput("rocksdb")).next
+        assertIs<InteractionResult.Complete>(prompt.onInput(directory))
+
+        assertEquals(listOf(directory, directory), connector.receivedPaths)
+    }
 
     @Test
     fun startsInteractiveFlowWhenNoArgumentsProvided() {

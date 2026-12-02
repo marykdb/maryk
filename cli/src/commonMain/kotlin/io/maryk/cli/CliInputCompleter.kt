@@ -203,16 +203,16 @@ class CliInputCompleter(
             return completeToken(currentToken, modelNames())
         }
 
-        if (currentToken.startsWith("--")) {
-            return completeToken(currentToken, options)
-        }
-
         val lowered = currentToken.lowercase()
         if (lowered.startsWith("--show=") || lowered.startsWith("--select=") || lowered.startsWith("--order=")) {
             val dataModel = resolveDataModel(tokens[1])
             val referencePaths = dataModel?.let { collectReferencePaths(it) }.orEmpty()
             val value = currentToken.substringAfter("=")
             return completeReferenceListToken(value, referencePaths)
+        }
+
+        if (currentToken.startsWith("--")) {
+            return completeToken(currentToken, options)
         }
 
         val optionTokenIndex = if (endsWithSpace) tokens.lastIndex else tokens.size - 2

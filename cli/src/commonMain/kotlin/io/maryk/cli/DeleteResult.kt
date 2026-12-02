@@ -5,6 +5,7 @@ import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.ServerFail
+import maryk.core.query.responses.statuses.ValidationFail
 
 data class DeleteResult(
     val lines: List<String>,
@@ -34,6 +35,10 @@ internal fun <DM : IsRootDataModel> formatDeleteResult(
             lines = listOf("Delete failed: ${status.reason}"),
             isError = true,
         )
+        is ValidationFail -> {
+            val details = status.exceptions.joinToString("; ") { it.message ?: it.toString() }
+            DeleteResult(lines = listOf("Delete failed: $details"), isError = true)
+        }
         else -> DeleteResult(
             lines = listOf("Delete failed: ${status.statusType}"),
             isError = true,

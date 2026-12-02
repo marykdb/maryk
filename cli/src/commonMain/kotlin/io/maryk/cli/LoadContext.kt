@@ -3,7 +3,6 @@ package io.maryk.cli
 import maryk.core.query.createRequestContext
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
-import maryk.core.models.serializers.IsDataModelSerializer
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSimpleValueDefinition
@@ -11,10 +10,17 @@ import maryk.core.properties.definitions.IsSerializablePropertyDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.references.IsPropertyReferenceWithParent
+import maryk.core.properties.references.TypedValueReference
 import maryk.core.properties.types.Key
+import maryk.core.properties.types.TypedValue
 import maryk.core.query.RequestContext
+import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.change
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.statuses.ChangeSuccess
@@ -24,7 +30,7 @@ import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.rethrowIfFatal
-import maryk.yaml.YamlWriter
+import maryk.datastore.shared.runCatchingNonFatal
 
 data class ApplyResult(
     val message: String,
@@ -49,6 +55,45 @@ data class LoadContext(
     val dataStore: IsDataStore,
     val includeDeleted: Boolean = false,
 ) {
+    private var displayedVersion: ULong? = null
+    private var displayedExport: RecordExport? = null
+    internal val canSaveDisplayedRecord: Boolean get() = displayedExport != null
+
+    internal fun withDisplayedVersion(version: ULong): LoadContext = apply {
+        displayedVersion = version
+    }
+
+    internal fun displayRecord(
+        values: ValuesWithMetaData<IsRootDataModel>,
+        keyToken: String = key.toString(),
+        toVersion: ULong? = null,
+    ): List<String> {
+        val export = RecordExport(dataModel, values)
+        val lines = export.displayLines(keyToken, toVersion, preview = true)
+        displayedVersion = values.lastVersion
+        displayedExport = export
+        return lines
+    }
+
+    internal fun refreshDisplayedRecord(toVersion: ULong? = null): Result<List<String>> = runCatchingNonFatal {
+        displayedExport = null
+        val record = readRecord(toVersion) ?: error(missingRecordMessage())
+        displayRecord(record, toVersion = toVersion)
+    }
+
+    internal fun saveDisplayedRecord(options: SaveOptions, toVersion: ULong?): String {
+        val export = checkNotNull(displayedExport) { "Record export is unavailable. Reopen the record to save it." }
+        return export.save(exportFileStem(toVersion), options)
+    }
+
+    internal fun deleteContext() = DeleteContext(label) { hardDelete -> delete(hardDelete) }
+
+    internal fun delete(hardDelete: Boolean, ifVersion: ULong? = null): DeleteResult {
+        val request = dataModel.delete(key, hardDelete = hardDelete, lastVersion = ifVersion ?: displayedVersion)
+        val response = runBlocking { dataStore.execute(request) }
+        return formatDeleteResult(response, label, hardDelete)
+    }
+
     fun load(
         path: String,
         format: SaveFormat,
@@ -77,7 +122,7 @@ data class LoadContext(
         }
 
         val loaded = try {
-            readRecordValues(dataModel, path, format, useMeta, legacyProtoSchemaPath)
+            readRecordValues(dataModel, path, format, useMeta, legacyProtoSchemaPath, rejectNullJsonFields = true)
         } catch (e: Throwable) {
             e.rethrowIfFatal()
             return ApplyResult(
@@ -94,16 +139,34 @@ data class LoadContext(
             )
         }
 
-        val guardVersion = ifVersion ?: meta?.lastVersion
-
+        var guardVersion = ifVersion ?: meta?.lastVersion ?: displayedVersion
         val values = loaded.values
-        val changes = values.toChanges()
+        var changes = values.toChanges().toList()
         if (changes.isEmpty()) {
             return ApplyResult("No data loaded from $path.", success = false)
         }
 
+        if (changes.any { change ->
+                change is Change && change.referenceValuePairs.any {
+                    (it.reference as? IsPropertyReferenceWithParent<*, *, *, *>)?.parentReference != null
+                }
+            }
+        ) {
+            val current = readRecord(toVersion = null)
+                ?: return ApplyResult("Load failed: ${missingRecordMessage()}", success = false)
+            if (guardVersion != null && guardVersion != current.lastVersion) {
+                return ApplyResult(
+                    "Load failed: $label changed since it was read (expected version $guardVersion, current version ${current.lastVersion}).",
+                    success = false,
+                )
+            }
+            // The parents chosen for this patch must still exist in the same revision when it is applied.
+            guardVersion = current.lastVersion
+            changes = changes.map { if (it is Change) it.prepareNestedLoad(values, current.values) else it }
+        }
+
         return applyChangesResult(
-            changes = changes.toList(),
+            changes = changes,
             ifVersion = guardVersion,
             action = "Loaded",
             target = path,
@@ -146,25 +209,27 @@ data class LoadContext(
             trimmed.first() != '{' &&
             trimmed.first() != '['
 
-        val reader = singleYamlDocumentReader(rawValue, "value")
-        val value = try {
-            reader.nextToken()
-            serializable.readJson(reader, context)
-        } catch (e: Throwable) {
-            e.rethrowIfFatal()
-            if (allowSimpleFallback) {
-                @Suppress("UNCHECKED_CAST")
-                val simple = baseDefinition as IsSimpleValueDefinition<Any, IsPropertyContext>
-                return simple.fromString(rawValue, context)
+        return parseStructuredInput {
+            val reader = singleYamlDocumentReader(rawValue, "value")
+            val value = try {
+                reader.nextToken()
+                serializable.readJson(reader, context)
+            } catch (e: Throwable) {
+                e.rethrowIfFatal()
+                if (allowSimpleFallback) {
+                    @Suppress("UNCHECKED_CAST")
+                    val simple = baseDefinition as IsSimpleValueDefinition<Any, IsPropertyContext>
+                    return@parseStructuredInput simple.fromString(rawValue, context)
+                }
+                throw e
             }
-            throw e
+            ensureJsonInputEnded(reader)
+            value
         }
-        ensureJsonInputEnded(reader)
-        return value
     }
 
     fun applyChangesResult(
-        changes: List<maryk.core.query.changes.IsChange>,
+        changes: List<IsChange>,
         ifVersion: ULong? = null,
         action: String = "Updated",
         target: String? = null,
@@ -173,70 +238,37 @@ data class LoadContext(
             return ApplyResult("No changes to apply.", success = false)
         }
 
-        val request = dataModel.change(key.change(*changes.toTypedArray(), lastVersion = ifVersion))
+        val request = dataModel.change(key.change(*changes.toTypedArray(), lastVersion = ifVersion ?: displayedVersion))
         val response = runBlocking { dataStore.execute(request) }
         return formatStatus(action, target, response)
     }
 
+    internal fun readRecord(toVersion: ULong?): ValuesWithMetaData<IsRootDataModel>? = runBlocking {
+        dataStore.execute(dataModel.get(key, toVersion = toVersion, filterSoftDeleted = !includeDeleted))
+    }.values.firstOrNull()
+
     fun refreshView(): RefreshResult {
-        val response = try {
-            runBlocking {
-                dataStore.execute(dataModel.get(key, filterSoftDeleted = !includeDeleted))
-            }
+        val valuesWithMetaData = try {
+            readRecord(toVersion = null)
         } catch (e: Throwable) {
             e.rethrowIfFatal()
             return RefreshResult.Error("View refresh failed: ${e.message ?: e::class.simpleName}")
-        }
-
-        val valuesWithMetaData = response.values.firstOrNull()
-            ?: return RefreshResult.Error(
-                "No data found for key ${key.toString()} in ${dataModel.Meta.name}."
-            )
-
-        val values = valuesWithMetaData.values
-        @Suppress("UNCHECKED_CAST")
-        val serializer = dataModel.Serializer as IsDataModelSerializer<
-            Values<IsRootDataModel>,
-            IsRootDataModel,
-            IsPropertyContext
-            >
-        val yaml = buildString {
-            val writer = YamlWriter { append(it) }
-            serializer.writeJson(values, writer)
-        }
-
-        val yamlLines = sanitizeOutput(yaml)
-            .trimEnd()
-            .lineSequence()
-            .map { line -> line.filter { it == '\t' || it >= ' ' } }
-            .toList()
+        } ?: return RefreshResult.Error(missingRecordMessage())
 
         val keyToken = key.toString()
-        val lines = buildList {
-            add("Model: ${dataModel.Meta.name}")
-            add("Key: $keyToken")
-            add("First version: ${valuesWithMetaData.firstVersion}")
-            add("Last version: ${valuesWithMetaData.lastVersion}")
-            add("Deleted: ${valuesWithMetaData.isDeleted}")
-            add("Lines: ${yamlLines.size}")
-            add("----- Data -----")
-            if (yamlLines.isEmpty()) {
-                add("<no data>")
-            } else {
-                addAll(yamlLines)
-            }
-            add("----- End of record: ${dataModel.Meta.name} $keyToken -----")
-        }
-
-        val saveContext = buildSaveContext(
-            dataModel = dataModel,
+        val export = RecordExport(dataModel, valuesWithMetaData)
+        val saveContext = export.saveContext(keyToken)
+        val lines = export.displayLines(
             keyToken = keyToken,
-            values = values,
-            valuesWithMetaData = valuesWithMetaData,
+            yaml = saveContext.dataYaml,
         )
 
+        displayedVersion = valuesWithMetaData.lastVersion
+        displayedExport = export
         return RefreshResult.Success(lines, saveContext)
     }
+
+    private fun missingRecordMessage() = "No data found for key $key in ${dataModel.Meta.name}."
 
     private fun createRequestContext(
         reference: IsPropertyReference<*, IsPropertyDefinition<*>, *>? = null,
@@ -252,8 +284,14 @@ data class LoadContext(
         target: String?,
         response: ChangeResponse<IsRootDataModel>,
     ): ApplyResult {
+        val failureAction = when (action) {
+            "Loaded" -> "Load"
+            "Restored" -> "Restore"
+            "Updated" -> "Update"
+            else -> action
+        }
         val status = response.statuses.firstOrNull()
-            ?: return ApplyResult("$action failed: no response status for $label.", success = false)
+            ?: return ApplyResult("$failureAction failed: no response status for $label.", success = false)
         val targetLabel = target?.let { " from $it" }.orEmpty()
         return when (status) {
             is ChangeSuccess -> ApplyResult(
@@ -261,31 +299,36 @@ data class LoadContext(
                 success = true,
             )
             is DoesNotExist -> ApplyResult(
-                "$action failed: $label does not exist.",
+                "$failureAction failed: $label does not exist.",
                 success = false,
             )
             is ValidationFail -> {
                 val details = status.exceptions.joinToString(separator = "; ") { exception ->
                     exception.message ?: exception.toString()
                 }
-                ApplyResult("$action failed: $details", success = false)
+                ApplyResult("$failureAction failed: $details", success = false)
             }
-            is ServerFail -> ApplyResult("$action failed: ${status.reason}", success = false)
-            else -> ApplyResult("$action failed: ${status.statusType}", success = false)
+            is ServerFail -> ApplyResult("$failureAction failed: ${status.reason}", success = false)
+            else -> ApplyResult("$failureAction failed: ${status.statusType}", success = false)
         }
     }
+}
 
-    private fun sanitizeOutput(value: String): String {
-        if (value.isEmpty()) return value
-        val withoutAnsi = ANSI_ESCAPE.replace(value, "")
-        return withoutAnsi.filter { char ->
-            char == '\n' || char == '\t' || !char.isISOControl()
+private fun Change.prepareNestedLoad(incoming: Values<IsRootDataModel>, current: Values<IsRootDataModel>): Change {
+    val pairs = referenceValuePairs.map { pair ->
+        // A whole typed branch is written through its multi type property, including scalar branches.
+        val typedParent = (pair.reference as? TypedValueReference<*, *, *>)?.parentReference
+        val path = pair.reference.unwrap()
+        for (index in 0 until path.lastIndex) {
+            val parent = path[index]
+            val newValue = incoming[parent] ?: continue
+            val oldValue = current[parent]
+            val switchesType = newValue is TypedValue<*, *> && oldValue is TypedValue<*, *> && newValue.type != oldValue.type
+            if (parent == typedParent || oldValue == null || switchesType) {
+                return@map createReferencePair(parent, newValue)
+            }
         }
-    }
-
-    private companion object {
-        private val ANSI_ESCAPE = Regex(
-            "\\u001B\\[[0-?]*[ -/]*[@-~]|\\u009B[0-?]*[ -/]*[@-~]"
-        )
-    }
+        pair
+    }.distinctBy { it.reference }
+    return Change(*pairs.toTypedArray())
 }

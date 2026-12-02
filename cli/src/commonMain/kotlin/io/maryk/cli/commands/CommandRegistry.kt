@@ -22,6 +22,11 @@ class CommandRegistry(
     fun execute(commandName: String, arguments: List<String>): CommandResult {
         val command = commands[commandName]
         return if (command != null) {
+            if (commandName in SQL_ISOLATED_COMMANDS ||
+                commandName == "migrations" && arguments.firstOrNull()?.lowercase() in MIGRATION_MUTATIONS
+            ) {
+                state.sqlRecordAccessRestriction()?.let { return CommandResult(listOf(it), isError = true) }
+            }
             val context = CommandContext(this, state, environment)
             command.execute(context, arguments)
         } else {
@@ -35,6 +40,9 @@ class CommandRegistry(
         }
     }
 }
+
+private val SQL_ISOLATED_COMMANDS = setOf("add", "changes", "get", "scan", "serve", "undelete")
+private val MIGRATION_MUTATIONS = setOf("pause", "resume", "cancel")
 
 fun CommandRegistry.registerAll(vararg commands: Command): CommandRegistry = apply {
     commands.forEach { register(it) }

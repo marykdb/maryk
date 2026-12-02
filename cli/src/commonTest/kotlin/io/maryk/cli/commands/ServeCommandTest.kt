@@ -10,8 +10,81 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.uuid.Uuid
 
 class ServeCommandTest {
+    @Test
+    fun interactiveServeRejectsStdinFromFlagsOrConfiguration() {
+        val direct = assertIs<ServeParseResult.Error>(
+            parseServeOptions(TestServeEnvironment, listOf("rocksdb", "--dir", "/data", "--bearer-token-stdin"), allowStdin = false),
+        )
+        val config = "build/tmp/serve-interactive-stdin.conf"
+        File.writeText(config, "store: rocksdb\ndir: /data\nbearer-token-stdin:")
+        try {
+            val fromFile = assertIs<ServeParseResult.Error>(
+                parseServeOptions(TestServeEnvironment, listOf("--config", config), allowStdin = false),
+            )
+            assertTrue(direct.reason.contains("pipe standard input"))
+            assertEquals(direct.reason, fromFile.reason)
+        } finally {
+            File.delete(config)
+        }
+    }
+
+    @Test
+    fun malformedConfigReportsLineNumberWithoutEchoingTheLine() {
+        val result = assertIs<ConfigParseResult.Error>(parseServeConfig("store: rocksdb\nbearer-token test-token"))
+        assertEquals("Invalid config syntax on line 2.", result.reason)
+    }
+
+    @Test
+    fun configAllowsABomAndPreservesQuotesInsideAQuotedValue() {
+        val result = assertIs<ConfigParseResult.Success>(
+            parseServeConfig("\uFEFFstore: rocksdb\ndir: \"/data/with a quote'\"\nport: '8280'")
+        )
+
+        assertEquals("/data/with a quote'", result.input.directory)
+        assertEquals(8280, result.input.port)
+    }
+
+    @Test
+    fun unclosedConfigQuotesReportLineNumberWithoutEchoingTheValue() {
+        val result = assertIs<ConfigParseResult.Error>(
+            parseServeConfig("store: rocksdb\nbearer-token: \"test-token'")
+        )
+
+        assertEquals("Unclosed quoted value on line 2.", result.reason)
+    }
+
+    @Test
+    fun rejectsClusterFileForRocksDb() {
+        val result = assertIs<ServeParseResult.Error>(
+            parseServeOptions(TestServeEnvironment, listOf("rocksdb", "--dir", "/data", "--cluster", "/fdb.cluster"))
+        )
+
+        assertEquals("Cluster files are only supported for FoundationDB.", result.reason)
+    }
+
+    @Test
+    fun rejectsMalformedUtf8InConfigAndTokenFiles() {
+        val path = "build/tmp/serve-invalid-utf8-${Uuid.random()}"
+        try {
+            File.writeBytes(path, "store: rocksdb\ndir: /data\n# ".encodeToByteArray() + 0xc0.toByte())
+            val configResult = assertIs<ServeParseResult.Error>(
+                parseServeOptions(TestServeEnvironment, listOf("--config", path))
+            )
+            assertEquals("Config file must contain valid UTF-8.", configResult.reason)
+
+            File.writeBytes(path, byteArrayOf(0xc0.toByte()))
+            val tokenResult = assertIs<ServeParseResult.Error>(
+                parseServeOptions(TestServeEnvironment, listOf("rocksdb", "--dir", "/data", "--bearer-token-file", path))
+            )
+            assertEquals("Bearer token file must contain valid UTF-8.", tokenResult.reason)
+        } finally {
+            File.delete(path)
+        }
+    }
+
     @Test
     fun rejectsInvalidBearerTokenEnvironmentName() {
         val result = parseServeOptions(
@@ -27,8 +100,10 @@ class ServeCommandTest {
     @Test
     fun reusesMatchingActiveConnection() {
         var connectorCalled = false
+        val notices = mutableListOf<String>()
         val store = FakeDataStore()
         val state = CliState().apply {
+            commandNoticeRenderer = { notices.addAll(it) }
             replaceConnection(RocksDbStoreConnection("/data", store))
         }
         val command = ServeCommand(
@@ -36,7 +111,10 @@ class ServeCommandTest {
                 connectorCalled = true
                 error("Matching active connection should be reused")
             },
-            serverStarter = { _, _, _, _, _ -> },
+            serverStarter = { _, _, _, _, _ ->
+                assertTrue(notices.any { it.contains("127.0.0.1:8210") })
+                assertTrue(notices.contains("Press Ctrl+C to stop."))
+            },
         )
 
         val result = command.execute(
@@ -47,6 +125,55 @@ class ServeCommandTest {
         assertFalse(result.isError)
         assertFalse(connectorCalled)
         assertFalse(store.closed)
+    }
+
+    @Test
+    fun bindsIpv6WithoutBracketsAndReportsAValidUrl() {
+        for (host in listOf("::1", "[::1]")) {
+            val store = FakeDataStore()
+            val notices = mutableListOf<String>()
+            val state = CliState().apply { commandNoticeRenderer = { notices.addAll(it) } }
+            val command = ServeCommand(
+                rocksDbConnector = RocksDbConnector {
+                    ConnectCommand.RocksDbConnectionOutcome.Success(RocksDbStoreConnection("/data", store))
+                },
+                serverStarter = { _, bindHost, _, _, _ ->
+                    assertEquals("::1", bindHost)
+                },
+            )
+
+            val result = command.execute(
+                CommandContext(CommandRegistry(state, TestServeEnvironment), state, TestServeEnvironment),
+                listOf("rocksdb", "--dir", "/data", "--host", host),
+            )
+
+            assertFalse(result.isError)
+            assertTrue(notices.contains("Starting RocksDB server at http://[::1]:8210"))
+        }
+    }
+
+    @Test
+    fun reusesTheActiveRocksDbStoreForAnotherPathToTheSameDirectory() {
+        val directory = "build/tmp/serve-alias-${Uuid.random()}"
+        val marker = "$directory/test-marker"
+        File.writeText(marker, "fixture")
+        try {
+            val store = FakeDataStore()
+            val state = CliState().apply { replaceConnection(RocksDbStoreConnection(directory, store)) }
+            val command = ServeCommand(
+                rocksDbConnector = RocksDbConnector { error("The active store must be reused for a directory alias") },
+                serverStarter = { _, _, _, _, _ -> },
+            )
+            val result = command.execute(
+                CommandContext(CommandRegistry(state, TestServeEnvironment), state, TestServeEnvironment),
+                listOf("rocksdb", "--dir", "$directory/."),
+            )
+            assertFalse(result.isError)
+            assertFalse(store.closed)
+        } finally {
+            File.delete(marker)
+            File.delete(directory)
+        }
     }
 
     @Test

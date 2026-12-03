@@ -18,6 +18,10 @@ import maryk.core.properties.types.Key
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupCoverage
 import maryk.core.exceptions.StorageException
+import maryk.core.aggregations.Aggregations
+import maryk.core.aggregations.bucket.DateHistogram
+import maryk.core.aggregations.bucket.EnumValues
+import maryk.core.aggregations.bucket.Types
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -57,6 +61,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.writeFully
 import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.RequestAdmissionException
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.migration.StorageFormat
 import maryk.core.models.migration.hasLegacyTransportStorage
@@ -1253,12 +1258,30 @@ private suspend fun ApplicationCall.authorizeRequestModels(
 private fun validateRequestWork(request: Any) {
     val fetchRequest = request as? IsFetchRequest<*, *> ?: return
     fetchRequest.where?.validateFilterWork(MAX_FILTER_WORK)
-    val aggregationCount = fetchRequest.aggregations?.namedAggregations?.size ?: 0
-    if (aggregationCount > MAX_AGGREGATION_COUNT) {
-        throw RequestValidationException(
-            HttpStatusCode.PayloadTooLarge,
-            "Remote query aggregation count exceeds max size: $aggregationCount > $MAX_AGGREGATION_COUNT",
-        )
+    fetchRequest.aggregations?.validateWork()
+}
+
+private fun Aggregations.validateWork() {
+    val pending = ArrayDeque<Aggregations>().apply { addLast(this@validateWork) }
+    var remaining = MAX_AGGREGATION_COUNT
+    while (pending.isNotEmpty()) {
+        val aggregations = pending.removeLast().namedAggregations
+        if (aggregations.size > remaining) {
+            throw RequestValidationException(
+                HttpStatusCode.PayloadTooLarge,
+                "Remote query aggregation count exceeds max size: $MAX_AGGREGATION_COUNT",
+            )
+        }
+        remaining -= aggregations.size
+        for (aggregation in aggregations.values) {
+            val nested = when (aggregation) {
+                is DateHistogram<*> -> aggregation.aggregations
+                is EnumValues<*> -> aggregation.aggregations
+                is Types<*> -> aggregation.aggregations
+                else -> null
+            }
+            if (nested != null) pending.addLast(nested)
+        }
     }
 }
 
@@ -1429,6 +1452,7 @@ private fun resolveRequest(rawRequest: Any, operation: String): IsTransportableR
         rawRequest.toDataObject() as IsTransportableRequest<*>
     } catch (error: Throwable) {
         error.rethrowIfFatal()
+        if (error is RequestAdmissionException) throw RequestValidationException(HttpStatusCode.BadRequest, error.message.orEmpty())
         throw RequestValidationException(
             HttpStatusCode.BadRequest,
             "Remote $operation request contains invalid transportable payload",
@@ -1483,7 +1507,14 @@ private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
 private fun createRequestContext(dataStore: IsDataStore): RequestContext {
     val dataModels = dataStore.dataModelsById.values.associateBy { it.Meta.name }
     val context = DefinitionsContext(dataModels = dataModels.mapValues { DataModelReference(it.value) }.toMutableMap())
-    return RequestContext(context)
+    return RequestContext(context).also {
+        it.remainingProtoBufFields = 100_000
+        it.validateRegexPattern = { pattern ->
+            if (!pattern.isSafeRemoteRegexPattern()) throw RequestAdmissionException(
+                "Remote regular expression exceeds the bounded grammar; use a simple pattern, Matches or MatchesPrefix"
+            )
+        }
+    }
 }
 
 private suspend fun readRequestBytes(
@@ -1561,6 +1592,7 @@ private inline fun <T> decodeRequest(operation: String, decode: () -> T): T {
         decode()
     } catch (error: Throwable) {
         error.rethrowIfFatal()
+        if (error is RequestAdmissionException) throw RequestValidationException(HttpStatusCode.BadRequest, error.message.orEmpty())
         throw RequestValidationException(HttpStatusCode.BadRequest, "Remote $operation payload is invalid")
     }
 }

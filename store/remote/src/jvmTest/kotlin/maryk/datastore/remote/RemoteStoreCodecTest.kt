@@ -1,11 +1,15 @@
 package maryk.datastore.remote
 
 import maryk.core.query.requests.AtomicCapabilities
+import maryk.core.query.requests.Requests
+import maryk.core.query.requests.scan
+import maryk.core.exceptions.RequestException
 import kotlinx.coroutines.CancellationException
 import maryk.core.models.DataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.definitions.DataModelDefinition
+import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.models.serializers.IsObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.boolean
@@ -16,6 +20,8 @@ import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
@@ -29,6 +35,18 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RemoteStoreCodecTest {
+    @Test
+    fun protobufAdmissionBudgetIsCheckedDuringNestedDecode() {
+        val request = Requests(SimpleMarykModel.scan(allowTableScan = true))
+        fun context() = RequestContext(DefinitionsContext(mutableMapOf(
+            SimpleMarykModel.Meta.name to DataModelReference(SimpleMarykModel),
+        )))
+        val bytes = RemoteStoreCodec.encode(Requests.Serializer, request, context())
+        val limited = context().also { it.remainingProtoBufFields = 1 }
+        assertFailsWith<RequestException> { RemoteStoreCodec.decode(Requests.Serializer, bytes, limited) }
+        assertEquals(1, RemoteStoreCodec.decode(Requests.Serializer, bytes, context()).requests.size)
+    }
+
     @Test
     fun schemaAdvertisementRejectsConflictingEmbeddedModelsWithTheSameName() {
         val failure = assertFailsWith<IllegalArgumentException> {

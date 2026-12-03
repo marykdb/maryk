@@ -1,6 +1,7 @@
 package maryk.core.query
 
 import maryk.core.exceptions.RequestException
+import maryk.core.exceptions.RequestAdmissionException
 import maryk.core.inject.Inject
 import maryk.core.inject.InjectWithReference
 import maryk.core.models.IsDataModel
@@ -34,6 +35,18 @@ class RequestContext(
 ) : ContainsDataModelContext<IsDataModel>, ContainsDefinitionsContext by definitionsContext {
     /** Reject unknown protobuf fields and conflicting scalar assignments in lossless decoding paths. */
     var rejectUnknownProtoBufFields: Boolean = false
+
+    /** Optional admission budget shared by all nested ProtoBuf objects in a remote request. */
+    var remainingProtoBufFields: Int? = null
+
+    /** Check a serialized pattern before constructing its Regex object. */
+    var validateRegexPattern: ((String) -> Unit)? = null
+
+    internal fun consumeProtoBufField() {
+        val remaining = remainingProtoBufFields ?: return
+        if (remaining <= 0) throw RequestAdmissionException("ProtoBuf field count exceeds remote request limit")
+        remainingProtoBufFields = remaining - 1
+    }
 
     /** Reject unknown and duplicate fields in JSON or YAML data imports. */
     var requireKnownJsonFields: Boolean = false

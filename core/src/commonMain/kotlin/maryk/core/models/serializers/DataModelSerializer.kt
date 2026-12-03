@@ -449,6 +449,7 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
         seenFields: MutableSet<UInt>,
         remainingLength: () -> Int
     ) {
+        (context as? RequestContext)?.consumeProtoBufField()
         if (key.tag > EMPTY_COLLECTION_TAG_OFFSET && key.tag < EMPTY_COLLECTION_TAG_OFFSET * 2u) {
             val index = key.tag - EMPTY_COLLECTION_TAG_OFFSET
             val wrapper = model[index]

@@ -229,6 +229,7 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
         var emptyMarker = false
 
         while (countingReader.remaining > 0) {
+            if (context is RequestContext && context.remainingProtoBufFields != null) context.consumeProtoBufField()
             val entryField = ProtoBuf.readKey(countingReader.read)
             when (entryField.tag) {
                 1u -> {
@@ -297,6 +298,9 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
         val completedKey = key ?: throw ParseException("Map entry is missing a key")
         if (strict && completedKey in map) throw ParseException("Duplicate value for map key `$completedKey`")
         map[completedKey] = completedValue ?: throw ParseException("Map entry is missing a value")
+        if (context is RequestContext && context.remainingProtoBufFields != null &&
+            maxSize != null && map.size.toUInt() > maxSize!!
+        ) throw ParseException("ProtoBuf map exceeds declared maximum size")
 
         return map
     }

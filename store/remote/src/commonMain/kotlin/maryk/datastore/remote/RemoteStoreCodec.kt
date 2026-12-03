@@ -1,5 +1,6 @@
 package maryk.datastore.remote
 
+import maryk.core.exceptions.RequestAdmissionException
 import maryk.core.models.serializers.IsObjectDataModelSerializer
 import maryk.core.models.IsObjectDataModel
 import maryk.core.properties.IsPropertyContext
@@ -74,6 +75,7 @@ internal object RemoteStoreCodec {
             values.toDataObject()
         } catch (error: Throwable) {
             error.rethrowIfFatal()
+            if (error is RequestAdmissionException) throw error
             throw IllegalStateException("Invalid proto payload or trailing bytes", error)
         }
     }
@@ -103,6 +105,7 @@ internal object RemoteStoreCodec {
             serializer.readProtoBuf(length, reader, context)
         } catch (error: Throwable) {
             error.rethrowIfFatal()
+            if (error is RequestAdmissionException) throw error
             throw IllegalStateException("Invalid proto payload or trailing bytes", error)
         }
         if (index != endIndex) {

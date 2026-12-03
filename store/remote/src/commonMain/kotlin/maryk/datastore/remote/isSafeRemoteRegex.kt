@@ -5,8 +5,10 @@ package maryk.datastore.remote
  * at most one repetition. No groups or alternatives can multiply backtracking paths.
  * This guarantee does not apply to unanchored find/containsMatchIn calls.
  */
-internal fun Regex.isSafeRemoteRegex(): Boolean {
-    val pattern = pattern
+internal fun Regex.isSafeRemoteRegex(): Boolean = pattern.isSafeRemoteRegexPattern()
+
+internal fun String.isSafeRemoteRegexPattern(): Boolean {
+    val pattern = this
     if (pattern.length > 256) return false
     var position = 0
     var repetitions = 0

@@ -1,6 +1,7 @@
 package maryk.core.query.pairs
 
 import maryk.core.models.TypedObjectDataModel
+import maryk.core.inject.AnyInject
 import maryk.core.properties.definitions.string
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
@@ -31,10 +32,12 @@ data class NamedRegexPair internal constructor(
             toSerializable = { value: Regex?, _: RequestContext? -> value?.pattern }
         )
 
-        override fun invoke(values: ObjectValues<NamedRegexPair, Companion>) = NamedRegexPair(
-            name = values(1u),
-            regex = values(2u)
-        )
+        override fun invoke(values: ObjectValues<NamedRegexPair, Companion>): NamedRegexPair {
+            val source = values.original(2u).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
+            (source as? String)?.let { values.context?.validateRegexPattern?.invoke(it) }
+            (source as? Regex)?.let { values.context?.validateRegexPattern?.invoke(it.pattern) }
+            return NamedRegexPair(name = values(1u), regex = values(2u))
+        }
     }
 }
 

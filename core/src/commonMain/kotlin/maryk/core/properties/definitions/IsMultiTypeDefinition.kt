@@ -382,6 +382,7 @@ interface IsMultiTypeDefinition<E : TypeEnum<T>, T: Any, in CX : IsPropertyConte
         var payloadRead = false
 
         while (wrappedReader.remaining > 0) {
+            if (context is RequestContext && context.remainingProtoBufFields != null) context.consumeProtoBufField()
             // Read the proto buf where the key tag is the type
             val key = ProtoBuf.readKey(wrappedReader.read)
 

@@ -259,6 +259,10 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
                     packedType
                 )
 
+                if (context is RequestContext && context.remainingProtoBufFields != null &&
+                    maxSize != null && (collection.size + (earlierValue?.size ?: 0)).toUInt() > maxSize!!
+                ) throw ParseException("ProtoBuf collection exceeds declared maximum size")
+
                 @Suppress("UNCHECKED_CAST")
                 return when(earlierValue) {
                     null -> collection
@@ -277,6 +281,9 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
                     valueDefinition.readTransportBytes(length, reader, context)
                 }
                 if (value != null) collection.add(value)
+                if (requestContext?.remainingProtoBufFields != null && maxSize != null && collection.size.toUInt() > maxSize!!) {
+                    throw ParseException("ProtoBuf collection exceeds declared maximum size")
+                }
 
                 @Suppress("UNCHECKED_CAST")
                 return collection as C
@@ -309,6 +316,12 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
         val collection = this.newMutableCollection(context)
 
         while (byteReader.remaining > 0) {
+            if (context is RequestContext && context.remainingProtoBufFields != null) {
+                context.consumeProtoBufField()
+                if (maxSize != null && collection.size.toUInt() >= maxSize!!) {
+                    throw ParseException("ProtoBuf collection exceeds declared maximum size")
+                }
+            }
             // Varint elements have no individual length, including released NANOS pairs.
             val elementLength = if (packedType == VAR_INT) -1 else byteReader.remaining
             collection += valueDefinition.readTransportBytes(elementLength, byteReader.read, context)

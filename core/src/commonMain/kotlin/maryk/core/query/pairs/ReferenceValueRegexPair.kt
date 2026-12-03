@@ -1,6 +1,7 @@
 package maryk.core.query.pairs
 
 import maryk.core.properties.IsPropertyContext
+import maryk.core.inject.AnyInject
 import maryk.core.models.ReferenceValuePairDataModel
 import maryk.core.properties.definitions.IsChangeableValueDefinition
 import maryk.core.properties.definitions.StringDefinition
@@ -48,10 +49,12 @@ data class ReferenceValueRegexPair internal constructor(
             getter = ReferenceValueRegexPair::regex
         )
 
-        override fun invoke(values: ObjectValues<ReferenceValueRegexPair, Companion>) = ReferenceValueRegexPair(
-            reference = values(1u),
-            regex = values(2u)
-        )
+        override fun invoke(values: ObjectValues<ReferenceValueRegexPair, Companion>): ReferenceValueRegexPair {
+            val source = values.original(2u).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
+            (source as? String)?.let { values.context?.validateRegexPattern?.invoke(it) }
+            (source as? Regex)?.let { values.context?.validateRegexPattern?.invoke(it.pattern) }
+            return ReferenceValueRegexPair(reference = values(1u), regex = values(2u))
+        }
     }
 }
 

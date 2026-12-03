@@ -933,6 +933,35 @@ class RemoteStoreServerTest {
     }
 
     @Test
+    fun executeCountsNestedAggregationsTowardTheWorkLimit() = runBoundedIntegrationTest {
+        val model = HistogramDateModel
+        val dayReference = model.ref { day }
+        fun query(count: Int) = Aggregations(
+            "by millennium" to DateHistogram(dayReference, Millennia, Aggregations(
+                *Array(count) { index -> "count-$index" to ValueCount(dayReference) },
+            )),
+        )
+
+        withServer(dataModelsById = mapOf(1u to model)) { url, _ ->
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = url))
+            try {
+                val inserted = remote.execute(model.add(model.create { day with LocalDate(2000, 1, 1) }))
+                val key = (inserted.statuses.single() as AddSuccess<HistogramDateModel>).key
+                val result = remote.execute(model.get(key, aggregations = query(127)))
+                val histogram = result.aggregations?.namedAggregations?.get("by millennium") as DateHistogramResponse<*>
+                assertEquals(1uL, histogram.buckets.single().count)
+
+                val error = assertFailsWith<RemoteHttpStatusException> {
+                    remote.execute(model.get(key, aggregations = query(128)))
+                }
+                assertEquals(HttpStatusCode.PayloadTooLarge, error.status)
+            } finally {
+                remote.close()
+            }
+        }
+    }
+
+    @Test
     fun executeDoesNotAuthorizeReferenceTargetWhenFilterOnlyComparesItsKey() = runBoundedIntegrationTest {
         val authorizedModels = mutableListOf<String?>()
         withServer(

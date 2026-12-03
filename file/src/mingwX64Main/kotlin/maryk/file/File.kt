@@ -59,6 +59,11 @@ internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onC
     }
 }
 
+internal actual fun createPrivateExportDirectory(path: String) {
+    if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
+    if (CreateDirectoryW(path, null) == 0) throw IllegalStateException("Could not create export directory: $path")
+}
+
 internal actual fun pathExists(path: String): Boolean = GetFileAttributesW(path) != invalidFileAttributes
 
 private fun createParentDirectories(path: String): Boolean {

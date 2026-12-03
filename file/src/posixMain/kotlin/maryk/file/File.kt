@@ -63,7 +63,7 @@ private fun createParentDirectories(path: String): Boolean {
 @OptIn(ExperimentalForeignApi::class)
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
-    val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x1A4)
+    val fd = open(path, O_WRONLY or O_CREAT or O_EXCL, 0x180)
     if (fd < 0) throw IllegalStateException("Could not create temporary file: $path")
     try {
         onClaimed()
@@ -71,6 +71,11 @@ internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onC
     } finally {
         close(fd)
     }
+}
+
+internal actual fun createPrivateExportDirectory(path: String) {
+    if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
+    if (mkdir(path, 0x1C0u) != 0) throw IllegalStateException("Could not create private export directory: $path")
 }
 
 internal actual fun pathExists(path: String): Boolean = fileExists(path)

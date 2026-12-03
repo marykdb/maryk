@@ -27,6 +27,7 @@ expect object File {
 
 /** Writes a new file only when its path was absent at creation time. */
 internal expect fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit = {})
+internal expect fun createPrivateExportDirectory(path: String)
 
 /** Checks whether any directory entry currently occupies [path]. */
 internal expect fun pathExists(path: String): Boolean

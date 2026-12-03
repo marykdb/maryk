@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.PosixFilePermissions
 
 private const val maxFileSize = Int.MAX_VALUE.toLong()
 
@@ -113,10 +114,20 @@ actual object File {
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     val target = Path.of(path)
     target.parent?.let(Files::createDirectories)
-    Files.newByteChannel(target, CREATE_NEW, WRITE).use { channel ->
+    val attributes = if (Files.getFileStore(target.parent ?: Path.of(".")).supportsFileAttributeView("posix"))
+        arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))) else emptyArray()
+    Files.newByteChannel(target, setOf(CREATE_NEW, WRITE), *attributes).use { channel ->
         onClaimed()
         writeFully(channel, contents)
     }
+}
+
+internal actual fun createPrivateExportDirectory(path: String) {
+    val target = Path.of(path)
+    target.parent?.let(Files::createDirectories)
+    if (Files.getFileStore(target.parent ?: Path.of(".")).supportsFileAttributeView("posix")) {
+        Files.createDirectory(target, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    } else Files.createDirectory(target)
 }
 
 internal actual fun managedExportDirectorySyncRequired(): Boolean = File.separatorChar != '\\'

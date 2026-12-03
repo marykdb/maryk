@@ -57,6 +57,7 @@ fun publishManagedRevision(
     require(!pathExists(revisionDirectory)) { "Managed export revision already exists: $revisionId" }
     val stagingDirectory = "$root/revisions/.staging-${Random.nextLong().toString(16)}"
     val staging = ManagedExportStaging(stagingDirectory)
+    createPrivateExportDirectory(stagingDirectory)
     try {
         staging.write()
         return publishStagedRevision(root, revisionDirectory, revisionId, staging, outputAncestors)
@@ -91,6 +92,7 @@ suspend fun publishManagedRevisionStreaming(
     val revisionDirectory = "$root/revisions/$revisionId"
     require(!pathExists(revisionDirectory)) { "Managed export revision already exists: $revisionId" }
     val staging = ManagedExportStaging("$root/revisions/.staging-${Random.nextLong().toString(16)}")
+    createPrivateExportDirectory(staging.directory)
     try {
         staging.write()
         context.ensureActive()
@@ -209,6 +211,7 @@ class ManagedExportStaging internal constructor(
         // Probe the same volume. This also covers paths handed to a streaming caller
         // before it creates either file, without changing that caller's file contents.
         val names = ManagedExportStaging("$directory.names")
+        createPrivateExportDirectory(names.directory)
         try {
             File.writeText("${names.directory}/manifest.sha256", "")
             for (name in paths) {

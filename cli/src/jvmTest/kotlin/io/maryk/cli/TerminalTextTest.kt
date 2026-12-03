@@ -10,5 +10,6 @@ class TerminalTextTest {
             "orders\\n\\u001b[2J\\t\\u007f",
             "orders\n\u001B[2J\t\u007f".toTerminalText(),
         )
+        assertEquals("a\\n\\t\\u009b[2J\\u202e", "a\n\t\u009b[2J\u202e".toTerminalOutput())
     }
 }

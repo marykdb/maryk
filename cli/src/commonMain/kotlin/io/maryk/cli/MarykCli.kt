@@ -36,8 +36,7 @@ fun main(args: Array<String>) {
         exitCode
     } catch (t: Throwable) {
         t.rethrowIfFatal()
-        println("CLI fatal error: ${t::class.simpleName}: ${t.message ?: "no message"}")
-        t.printStackTrace()
+        println("CLI fatal error: ${t::class.simpleName}: ${t.message?.toTerminalText() ?: "no message"}")
         1
     }
     finishCliProcess(status)
@@ -53,7 +52,7 @@ private fun runCli(args: Array<String>): Int {
         }
         is OneShotParseResult.Error -> {
             printOneShotUsage()
-            println("Error: ${oneShot.message}")
+            println("Error: ${oneShot.message.toTerminalOutput()}")
             1
         }
         is OneShotParseResult.Success -> runOneShot(registry, oneShot.options)
@@ -125,7 +124,7 @@ class MarykCli(
             }
             if (rendered.isEmpty()) return
             section {
-                rendered.forEach { line -> textLine(line) }
+                rendered.forEach { line -> textLine(line.toTerminalOutput()) }
             }.run()
         }
 
@@ -225,7 +224,7 @@ class MarykCli(
                 if (!renderActive) return@section
                 val finalLines = finalRenderLines
                 if (finalLines != null) {
-                    finalLines.forEach { line -> textLine(line) }
+                    finalLines.forEach { line -> textLine(line.toTerminalOutput()) }
                     return@section
                 }
                 val introLines = if (state.interactionIntroShown()) emptyList() else currentInteraction.introLines
@@ -235,10 +234,10 @@ class MarykCli(
                     is ScanViewerInteraction -> interaction.promptLines(surroundingLines)
                     else -> interaction.promptLines()
                 }
-                introLines.forEach { line -> textLine(line) }
-                body.forEach { line -> textLine(line) }
-                messageLines.forEach { line -> textLine(line) }
-                text(currentInteraction.promptLabel)
+                introLines.forEach { line -> textLine(line.toTerminalOutput()) }
+                body.forEach { line -> textLine(line.toTerminalOutput()) }
+                messageLines.forEach { line -> textLine(line.toTerminalOutput()) }
+                text(currentInteraction.promptLabel.toTerminalOutput())
                 input(completer = currentInteraction.inputCompleter())
             }
 
@@ -611,7 +610,7 @@ internal fun runOneShot(
     }
     if (closeFailure != null) {
         closeFailure.rethrowIfFatal()
-        println("Store cleanup failed: ${closeFailure.message ?: closeFailure::class.simpleName ?: "Unknown error"}")
+        println("Store cleanup failed: ${closeFailure.message?.toTerminalText() ?: closeFailure::class.simpleName ?: "Unknown error"}")
         return 1
     }
     return execution.getOrThrow()
@@ -626,7 +625,7 @@ private fun executeOneShot(
         val parsed = CommandLineParser.parse(options.commandLine)
         val tokens = when (parsed) {
             is CommandLineParser.ParseResult.Error -> {
-                println("Command parse error: ${parsed.message}")
+                println("Command parse error: ${parsed.message.toTerminalOutput()}")
                 return@run 1
             }
             is CommandLineParser.ParseResult.Success -> parsed.tokens
@@ -643,7 +642,7 @@ private fun executeOneShot(
                 listOf(options.store) + options.connectArgs,
             )
             if (connectionResult.isError) {
-                connectionResult.lines.forEach(::println)
+                connectionResult.lines.forEach { println(it.toTerminalOutput()) }
                 return@run 1
             }
             if (state.hasActiveInteraction()) {
@@ -655,11 +654,11 @@ private fun executeOneShot(
 
         val commandName = tokens.first().lowercase()
         val result = registry.execute(commandName, tokens.drop(1))
-        result.lines.forEach(::println)
+        result.lines.forEach { println(it.toTerminalOutput()) }
 
         if (state.hasActiveInteraction()) {
             state.clearInteraction()
-            println("Command `$commandName` requires interactive mode. Run without --exec to use it.")
+            println("Command `${commandName.toTerminalText()}` requires interactive mode. Run without --exec to use it.")
             return@run 1
         }
 

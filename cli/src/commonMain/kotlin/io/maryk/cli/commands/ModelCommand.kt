@@ -7,6 +7,7 @@ import io.maryk.cli.OptionSelectorInteraction.Option
 import io.maryk.cli.OptionSelectorInteraction.Selection
 import io.maryk.cli.KotlinSaveResult
 import io.maryk.cli.SaveContext
+import io.maryk.cli.toTerminalText
 import maryk.core.definitions.Definitions
 import maryk.core.definitions.MarykPrimitive
 import maryk.core.definitions.PrimitiveType
@@ -114,9 +115,9 @@ class ModelCommand : Command {
                 .take(5)
             return ResolveResult.Error(
                 buildList {
-                    add("Model `$query` is ambiguous (${prefixMatches.size} matches).")
+                    add("Model `${query.toTerminalText()}` is ambiguous (${prefixMatches.size} matches).")
                     add("Be more specific or pick one of:")
-                    suggestions.forEach { add("  - $it") }
+                    suggestions.forEach { add("  - ${it.toTerminalText()}") }
                 },
             )
         }
@@ -129,10 +130,10 @@ class ModelCommand : Command {
 
         return ResolveResult.Error(
             buildList {
-                add("Model `$query` not found in the connected store.")
+                add("Model `${query.toTerminalText()}` not found in the connected store.")
                 if (suggestions.isNotEmpty()) {
                     add("Did you mean:")
-                    suggestions.forEach { add("  - $it") }
+                    suggestions.forEach { add("  - ${it.toTerminalText()}") }
                 }
                 add("Run `list` to see available models.")
             },
@@ -147,7 +148,7 @@ class ModelCommand : Command {
         options = modelsById.entries
             .sortedBy { it.value.Meta.name.lowercase() }
             .map { (id, model) ->
-                Option(model, "${model.Meta.name} (id=$id)")
+                Option(model, "${model.Meta.name.toTerminalText()} (id=$id)")
             },
         promptLabel = "model> ",
         introLines = listOf("Select a model (use up/down arrows and press Enter):"),

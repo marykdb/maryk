@@ -6,6 +6,7 @@ import maryk.core.query.requests.DeleteRequest
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.MutationClockWatermark
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
 
@@ -17,6 +18,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDeleteReques
     version: HLC,
     storeAction: DeleteStoreAction<DM>,
     cache: Cache,
+    watermark: MutationClockWatermark? = null,
 ) {
     val deleteRequest = storeAction.request
     val statuses = ArrayList<IsDeleteResponseStatus<DM>>(deleteRequest.keys.size.coerceAtLeast(4))
@@ -42,6 +44,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDeleteReques
                     historicStoreIndexValuesWalker,
                     cache,
                     lastVersion = deleteRequest.lastVersion,
+                    watermark = watermark,
                 )
             }
         } finally {
@@ -49,6 +52,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDeleteReques
         }
     }
 
+    watermark?.persistIfNeeded()
     storeAction.response.complete(
         DeleteResponse(
             storeAction.request.dataModel,

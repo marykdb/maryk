@@ -1198,27 +1198,39 @@ class RocksDBDataStore private constructor(
                     },
                 ) { storeAction, readContext ->
                     val cache = Cache.forRequest(storeAction.request)
+                    var watermark: MutationClockWatermark? = null
                     try {
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
                             val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
                             val next = nextMutationClock(clock, sourceVersion)
                             if (sourceVersion == null) requireSafeUpdateVersion(next.timestamp)
                             clock = next
-                            persistDurableClockWatermark(
-                                getDataModelId(storeAction.request.dataModel),
-                                clock.timestamp,
-                            )
-                            observeCommittedVersion(clock.timestamp)
+                            val modelId = getDataModelId(storeAction.request.dataModel)
+                            val version = clock.timestamp
+                            val canShareCommit = when (val request = storeAction.request) {
+                                is AddRequest<*> -> request.objects.isNotEmpty()
+                                is ChangeRequest<*> -> request.objects.isNotEmpty()
+                                is DeleteRequest<*> -> !request.hardDelete && request.keys.isNotEmpty()
+                                else -> false
+                            }
+                            if (canShareCommit) {
+                                watermark = MutationClockWatermark(db, getColumnFamilies(modelId).model, clock) {
+                                    observeCommittedVersion(version)
+                                }
+                            } else {
+                                persistDurableClockWatermark(modelId, version)
+                                observeCommittedVersion(version)
+                            }
                         }
 
                         @Suppress("UNCHECKED_CAST")
                         when (storeAction.request) {
                             is AddRequest<*> ->
-                                processAddRequest(clock, storeAction as AnyAddStoreAction)
+                                processAddRequest(clock, storeAction as AnyAddStoreAction, watermark)
                             is ChangeRequest<*> ->
-                                processChangeRequest(clock, storeAction as AnyChangeStoreAction)
+                                processChangeRequest(clock, storeAction as AnyChangeStoreAction, watermark)
                             is DeleteRequest<*> ->
-                                processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, cache)
+                                processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, cache, watermark)
                             is HistoryAllocationsRequest -> {
                                 val request = storeAction.request as HistoryAllocationsRequest
                                 val context = requireNotNull(readContext)
@@ -1315,10 +1327,17 @@ class RocksDBDataStore private constructor(
                             }
                             else -> throw TypeException("Unknown request type ${storeAction.request}")
                         }
-                    } catch (e: CancellationException) {
-                        storeAction.response.cancel(e)
-                        throw e
                     } catch (e: Throwable) {
+                        try {
+                            watermark?.persistIfNeeded()
+                        } catch (persistenceError: Throwable) {
+                            persistenceError.rethrowIfFatal()
+                            e.addSuppressed(persistenceError)
+                        }
+                        if (e is CancellationException) {
+                            storeAction.response.cancel(e)
+                            throw e
+                        }
                         e.rethrowIfFatal()
                         storeAction.response.completeExceptionally(e)
                     }

@@ -116,7 +116,7 @@ import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.setValue
 import maryk.datastore.rocksdb.processors.helpers.unsetNonChangedValues
 import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
-import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.areSameStoredScalarValues
@@ -140,7 +140,6 @@ import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.lib.bytes.combineToByteArray
 import maryk.core.extensions.bytes.invert
 import maryk.lib.extensions.compare.matchesRangePart
-import maryk.lib.recyclableByteArray
 import maryk.rocksdb.ReadOptions
 import kotlin.uuid.Uuid
 
@@ -165,17 +164,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
             keyBytes,
         )?.readReplicationTombstoneVersion()
     } else null
-    val mayExist = transaction.atomicOwner || db.keyMayExist(columnFamilies.keys, keyBytes, null)
-    val creationVersion = if (mayExist) {
-        val valueLength =
-            transaction.get(
-                columnFamilies.keys,
-                defaultReadOptions,
-                keyBytes,
-                recyclableByteArray
-            )
-        recyclableByteArray.readVersionBytesIfExact(valueLength)
-    } else null
+    val creationVersion = readCreationVersion(transaction, columnFamilies, defaultReadOptions, keyBytes)
     checkRecordDirectory(keyBytes, creationVersion != null, { hasPrimaryRecordRows(transaction, columnFamilies, keyBytes) }) {
         return ServerFail(it)
     }

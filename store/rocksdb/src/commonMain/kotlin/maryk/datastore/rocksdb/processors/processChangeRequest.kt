@@ -6,6 +6,7 @@ import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.MutationClockWatermark
 import maryk.datastore.rocksdb.withTransaction
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.updates.Update
@@ -17,6 +18,7 @@ internal typealias AnyChangeStoreAction = ChangeStoreAction<IsRootDataModel>
 internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processChangeRequest(
     version: HLC,
     storeAction: ChangeStoreAction<DM>,
+    watermark: MutationClockWatermark? = null,
 ) {
     val changeRequest = storeAction.request
 
@@ -43,12 +45,13 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processChangeReques
                     updatesToEmit += it
                 }
             }
-            transaction.commit()
+            transaction.commit(watermark)
 
             emitUpdates(updatesToEmit)
         }
     }
 
+    watermark?.persistIfNeeded()
     storeAction.response.complete(
         ChangeResponse(
             storeAction.request.dataModel,

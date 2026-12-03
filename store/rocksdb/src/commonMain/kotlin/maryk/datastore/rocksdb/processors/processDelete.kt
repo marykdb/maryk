@@ -11,9 +11,9 @@ import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.properties.exceptions.InvalidValueException
-import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.MutationClockWatermark
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.Transaction
 import maryk.datastore.rocksdb.model.modelPendingHistoryDeletePrefix
@@ -27,7 +27,7 @@ import maryk.datastore.rocksdb.processors.helpers.isHistoricUniqueOwner
 import maryk.datastore.rocksdb.processors.helpers.deleteUniqueIndexValue
 import maryk.datastore.rocksdb.processors.helpers.getLastVersion
 import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
-import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.recordUnretainedWrite
 import maryk.datastore.rocksdb.processors.helpers.requireVersionedValueSize
 import maryk.datastore.rocksdb.processors.helpers.setLatestVersion
@@ -64,17 +64,15 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
     cache: Cache,
     lastVersion: ULong? = null,
     ignoreIfVersionNotNewer: Boolean = false,
+    watermark: MutationClockWatermark? = null,
 ): IsDeleteResponseStatus<DM> = try {
-    val reader = currentAtomicContext(this)?.transaction as? Transaction ?: DBAccessor(this)
-    val mayExist = reader is Transaction || db.keyMayExist(columnFamilies.keys, key.bytes, null)
+    val reader = currentAtomicContext(this)?.transaction as? Transaction ?: readAccessor
+    val keyBytes = key.bytes
     val history = historicStoreIndexValuesWalker?.columnFamilies
 
-    val creationVersion = if (mayExist) {
-        val valueLength = reader.get(columnFamilies.keys, defaultReadOptions, key.bytes, recyclableByteArray)
-        recyclableByteArray.readVersionBytesIfExact(valueLength)
-    } else null
+    val creationVersion = readCreationVersion(reader, columnFamilies, defaultReadOptions, keyBytes)
 
-    checkRecordDirectory(key.bytes, creationVersion != null, { hasPrimaryRecordRows(reader, columnFamilies, key.bytes) }) {
+    checkRecordDirectory(keyBytes, creationVersion != null, { hasPrimaryRecordRows(reader, columnFamilies, keyBytes) }) {
         return ServerFail(it)
     }
 
@@ -272,7 +270,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                     transaction.writeRecordHistory(columnFamilies, version.timestamp, key.bytes, EMPTY_ARRAY)
                     if (ignoreIfVersionNotNewer) transaction.put(columnFamilies.model, UpdateHistoryReplayRevisionKey.bytes, Uuid.random().toByteArray())
                 }
-                transaction.commit()
+                transaction.commit(watermark)
                 DeleteSuccess(version.timestamp)
             }
 

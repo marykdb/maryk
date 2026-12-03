@@ -10,12 +10,18 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import maryk.core.clock.HLC
 import maryk.core.models.key
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
+import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.executeAtomic
 import maryk.datastore.test.AtomicInterruptionEncryptionProvider
+import maryk.datastore.test.InterruptedAtomicRecord
 import maryk.datastore.test.assertAtomicEncryptionFailureRollsBack
 import maryk.datastore.test.assertInterruptedAtomicState
 import maryk.datastore.test.completeInterruptedAtomicOnce
@@ -28,6 +34,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
@@ -42,6 +49,26 @@ class ProcessCrashRecoveryTest {
     @Test
     fun killedAfterCommitReplaysReceiptWithoutRepeatingAllocations() = runTest(timeout = 2.minutes) {
         runCrashCase("committed", committed = true)
+    }
+
+    @Test
+    fun killedDuringSecondBatchAddKeepsCommittedPrefixAndItsClock() = runTest(timeout = 2.minutes) {
+        val directory = Files.createTempDirectory("maryk-batch-add-crash").toFile()
+        val data = File(directory, "store")
+        try {
+            val signal = killRocksTestProcess(BatchAddProcessChild::class.java, "pending-second", data, directory)
+            val committed = signal.substringAfter('\t').toULong()
+            val store = RocksDBDataStore.open(relativePath = data.absolutePath, dataModelsById = interruptedAtomicModels,
+                fieldEncryptionProvider = AtomicInterruptionEncryptionProvider())
+            try {
+                assertEquals(committed, store.readBatchAddWatermark())
+                val rows = store.execute(InterruptedAtomicRecord.get(interruptedAtomicKey(3), interruptedAtomicKey(4))).values
+                assertEquals(listOf(interruptedAtomicKey(3)), rows.map { it.key })
+                assertEquals(committed, rows.single().lastVersion)
+                val retried = store.execute(InterruptedAtomicRecord.add(interruptedAtomicKey(4) to batchAddRecord(4)))
+                assertTrue(assertIs<AddSuccess<InterruptedAtomicRecord>>(retried.statuses.single()).version > committed)
+            } finally { store.close() }
+        } finally { directory.deleteRecursively() }
     }
 
     @Test
@@ -193,6 +220,40 @@ object ProcessCrashRecoveryChild {
 
 }
 
+private fun RocksDBDataStore.readBatchAddWatermark() =
+    requireNotNull(db.get(getColumnFamilies(1u).model, modelHlcWatermarkKey)).readVersionBytes()
+
+private fun batchAddRecord(id: Int) = InterruptedAtomicRecord.create {
+    group with "added"
+    token with "new-token-$id"
+    items with listOf("first")
+    allocated with mapOf(1u to "first")
+    secret with "encrypted-$id"
+}
+
+object BatchAddProcessChild {
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        val (phase, path, barrier) = args
+        val provider = AtomicInterruptionEncryptionProvider()
+        val store = RocksDBDataStore.open(relativePath = path, dataModelsById = interruptedAtomicModels,
+            fieldEncryptionProvider = provider)
+        val future = HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp
+        seedInterruptedAtomicRecords(store, future)
+        val second = interruptedAtomicKey(4)
+        provider.beforeEncrypt = { context ->
+            if (context?.recordKey?.contentEquals(second.bytes) == true) {
+                publishRocksProcessBarrier(File(barrier), "$phase\t${store.readBatchAddWatermark()}")
+                awaitCancellation()
+            }
+        }
+        store.execute(InterruptedAtomicRecord.add(
+            interruptedAtomicKey(3) to batchAddRecord(3),
+            second to batchAddRecord(4),
+        ))
+        error("Second add did not reach its encryption barrier")
+    }
+}
 
 object PhysicalRestoreProcessChild {
     @JvmStatic

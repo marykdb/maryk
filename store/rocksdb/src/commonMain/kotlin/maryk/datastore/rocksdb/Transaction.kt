@@ -140,13 +140,21 @@ class Transaction(val rocksDBDataStore: RocksDBDataStore): DBAccessor(rocksDBDat
         key: ByteArray
     ) = currentTransaction().getForUpdate(readOptions, columnFamilyHandle, key, true).also { budget(key.size + (it?.size ?: 0)) }
 
-    fun commit() {
+    fun commit() = commit(null)
+
+    internal fun commit(watermark: MutationClockWatermark?) {
         if (atomicOwner) return
         val transaction = nativeTransaction ?: return
         nativeTransaction = null
         try {
-            if (hasWrites) transaction.put(rocksDBDataStore.transactionMetadataHandle, TransactionRevisionKey, Uuid.random().toByteArray())
+            // Adds and soft deletes can commit multiple members of the same request separately.
+            val pendingWatermark = watermark?.takeIf { hasWrites && it.isPending }
+            if (hasWrites) {
+                transaction.put(rocksDBDataStore.transactionMetadataHandle, TransactionRevisionKey, Uuid.random().toByteArray())
+                pendingWatermark?.stage(transaction)
+            }
             transaction.commit()
+            pendingWatermark?.committed()
             hasWrites = false
         } finally {
             transaction.close()

@@ -5,18 +5,24 @@ import kotlinx.datetime.LocalDateTime
 import maryk.core.clock.HLC
 import maryk.core.models.key
 import maryk.core.query.changes.Change
+import maryk.core.query.changes.Check
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.AlreadyExists
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
@@ -25,6 +31,7 @@ import maryk.createTestDBFolder
 import maryk.deleteFolder
 import maryk.datastore.rocksdb.model.modelHlcWatermarkKey
 import maryk.datastore.rocksdb.model.modelTransactionHlcWatermarkRepairCompleteKey
+import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
@@ -39,6 +46,95 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RocksDBReplicationClockTest {
+    @Test
+    fun singleWritesAndRejectedRequestsPersistTheirClock() = runTest {
+        val folder = createTestDBFolder("single-write-clock")
+        val model = Log("original", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+        val key = Log.key(model)
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+        var store = open()
+        fun watermark() = requireNotNull(store.db.get(store.getColumnFamilies(1u).model, modelHlcWatermarkKey)).readVersionBytes()
+        try {
+            val added = assertIs<AddSuccess<Log>>(store.execute(Log.add(model)).statuses.single())
+            assertEquals(added.version, watermark())
+
+            assertIs<AlreadyExists<Log>>(store.execute(Log.add(model)).statuses.single())
+            val rejectedAdd = watermark()
+            assertTrue(rejectedAdd > added.version)
+            assertEquals(added.version, store.execute(Log.get(key)).values.single().lastVersion)
+
+            val changed = assertIs<ChangeSuccess<Log>>(store.execute(Log.change(
+                key.change(Change(Log.ref { message } with "changed")),
+            )).statuses.single())
+            assertTrue(changed.version > rejectedAdd)
+            assertEquals(changed.version, watermark())
+
+            assertIs<ValidationFail<Log>>(store.execute(Log.delete(key, lastVersion = added.version)).statuses.single())
+            val rejectedDelete = watermark()
+            assertTrue(rejectedDelete > changed.version)
+            assertEquals(changed.version, store.execute(Log.get(key)).values.single().lastVersion)
+
+            store.close()
+            store = open()
+            assertEquals(rejectedDelete, watermark())
+            val deleted = assertIs<DeleteSuccess<Log>>(store.execute(Log.delete(key)).statuses.single())
+            assertTrue(deleted.version > rejectedDelete)
+            assertEquals(deleted.version, watermark())
+            assertTrue(store.execute(Log.get(key)).values.isEmpty())
+            assertEquals(changed.version, store.execute(Log.get(key, toVersion = changed.version)).values.single().lastVersion)
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun changeBatchPersistsItsClockAcrossPartialAndTotalFailure() = runTest {
+        val folder = createTestDBFolder("batch-change-clock")
+        val left = Log("left", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+        val right = Log("right", timestamp = LocalDateTime(2026, 2, 2, 1, 0))
+        suspend fun open() = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+        var store = open()
+        fun watermark() = requireNotNull(store.db.get(store.getColumnFamilies(1u).model, modelHlcWatermarkKey)).readVersionBytes()
+        try {
+            val (first, second) = store.execute(Log.add(left, right)).statuses.map { assertIs<AddSuccess<Log>>(it) }
+            val messageRef = Log.ref { message }
+            val partiallyAccepted = store.execute(Log.change(
+                first.key.change(Change(messageRef with "committed")),
+                second.key.change(Change(messageRef with "staged"), Check(messageRef with "different")),
+            ))
+            val committed = assertIs<ChangeSuccess<Log>>(partiallyAccepted.statuses[0])
+            assertIs<ValidationFail<Log>>(partiallyAccepted.statuses[1])
+            assertTrue(committed.version > maxOf(first.version, second.version))
+            assertEquals(committed.version, watermark())
+
+            val rejected = store.execute(Log.change(
+                first.key.change(Change(messageRef with "rejected"), lastVersion = 1uL),
+                second.key.change(Change(messageRef with "rejected"), lastVersion = 1uL),
+            ))
+            rejected.statuses.forEach { assertIs<ValidationFail<Log>>(it) }
+            val reserved = watermark()
+            assertTrue(reserved > committed.version)
+
+            store.close()
+            store = open()
+            assertEquals(reserved, watermark())
+            val values = store.execute(Log.get(first.key, second.key)).values
+            assertEquals(listOf("committed", "right"), values.map { it.values { message } })
+            assertEquals(listOf(committed.version, second.version), values.map { it.lastVersion })
+            assertEquals("left", store.execute(Log.get(first.key, toVersion = first.version)).values.single().values { message })
+            val changed = store.execute(Log.change(
+                first.key.change(Change(messageRef with "next left"), lastVersion = committed.version),
+                second.key.change(Change(messageRef with "next right"), lastVersion = second.version),
+            )).statuses.map { assertIs<ChangeSuccess<Log>>(it) }
+            val finalWatermark = watermark()
+            assertTrue(changed.all { it.version == finalWatermark && it.version > reserved })
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun readOnlyCommitVersionSurvivesReopeningWithoutItsModel() = runTest {
         for (removeLegacyWatermark in listOf(false, true)) {

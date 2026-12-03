@@ -6,6 +6,7 @@ import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.map
 import maryk.core.properties.types.Bytes
@@ -18,7 +19,19 @@ import kotlin.test.assertFalse
 private object ReferenceLeaf : DataModel<ReferenceLeaf>() {
     val secret by string(1u, sensitive = true, unique = true)
     val alias by string(2u, unique = true)
-    val child by embed(3u, required = false, dataModel = { ReferenceLeaf })
+}
+
+private object RecursiveSensitiveLeaf : DataModel<RecursiveSensitiveLeaf>() {
+    val secret by string(1u, sensitive = true)
+    val child by embed(2u, required = false, dataModel = { RecursiveSensitiveLeaf })
+}
+
+private object RecursiveSensitiveRoot : RootDataModel<RecursiveSensitiveRoot>() {
+    val child by embed(1u, dataModel = { RecursiveSensitiveLeaf })
+}
+
+private object CollectionSensitiveRoot : RootDataModel<CollectionSensitiveRoot>() {
+    val children by list(1u, valueDefinition = EmbeddedValuesDefinition(dataModel = { ReferenceLeaf }))
 }
 
 private object ReferenceRoot : RootDataModel<ReferenceRoot>() {
@@ -72,6 +85,18 @@ class ModelStorageReferencesTest {
     fun sensitiveIndexesAreRejectedWithModelContext() {
         val error = assertFailsWith<RequestException> { collectSensitiveReferences(7u, IndexedSecret) }
         assertTrue(error.message.orEmpty().contains("modelId=7"))
+        assertTrue(error.message.orEmpty().contains("secret"))
+    }
+
+    @Test
+    fun recursiveSensitiveSchemasAreRejectedBeforeStorageOpens() {
+        val error = assertFailsWith<RequestException> { collectSensitiveReferences(8u, RecursiveSensitiveRoot) }
+        assertTrue(error.message.orEmpty().contains("recursive embedded"))
+    }
+
+    @Test
+    fun sensitiveFieldsInCollectionMembersAreRejectedBeforeStorageOpens() {
+        val error = assertFailsWith<RequestException> { collectSensitiveReferences(9u, CollectionSensitiveRoot) }
         assertTrue(error.message.orEmpty().contains("secret"))
     }
 

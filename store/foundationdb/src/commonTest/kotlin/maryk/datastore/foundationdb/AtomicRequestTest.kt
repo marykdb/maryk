@@ -179,7 +179,7 @@ class AtomicRequestTest {
     }
 
     @Test
-    fun transactionRejectsVersionThatWouldExhaustTheDurableClock() = runTest {
+    fun transactionStagingHintDoesNotBecomeTheDurableClock() = runTest {
         val store = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",
             directoryPath = listOf("maryk", "transaction-clock-boundary", Random.nextInt().toString()),
@@ -193,11 +193,11 @@ class AtomicRequestTest {
                 stagingVersion = ULong.MAX_VALUE - 2uL, commit = true,
             ))
             val versions = store.execute(SimpleMarykModel.get(key)).values.map { it.lastVersion }
-            assertEquals(emptyList(), versions, "A rejected clock boundary must not install any record")
-            assertEquals(TransactionStatus.Aborted, result.status)
-            assertEquals(AtomicFailureCode.InvalidState, result.failure?.code)
+            assertEquals(TransactionStatus.Committed, result.status)
+            assertTrue(versions.single() < ULong.MAX_VALUE - 2uL)
+            val nextValues = SimpleMarykModel.create { value with "haha-next" }
             assertEquals(AtomicStatus.Committed, store.executeAtomic(AtomicRequest(
-                "clock-still-usable", SimpleMarykModel.add(key to values),
+                "clock-still-usable", SimpleMarykModel.add(SimpleMarykModel.key(nextValues) to nextValues),
             )).status)
         } finally { store.close() }
     }

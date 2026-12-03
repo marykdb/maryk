@@ -3097,8 +3097,8 @@ class FoundationDBDataStore private constructor(
                 // Only replayed scopes need a datastore-wide conflict fence. A request
                 // without an expected revision is protected by its native record/range reads.
                 val revision = transaction.readTransactionRevision(transactionRevisionKey, request.expectedRevision != null)
-                var observedVersion = if (!request.commit && request.stagingVersion == null)
-                    clockWatermarks.readMaximum(transaction) else 0uL
+                val readStoreClock = if (request.commit) request.stagingVersion != null else request.stagingVersion == null
+                var observedVersion = if (readStoreClock) clockWatermarks.readMaximum(transaction) else 0uL
                 // Atomic all-add requests have distinct targets, so the same initial reads
                 // can also serve their add processors. Mixed/repeated-write transactions do not
                 // reuse record reads: later members must see earlier mutations.
@@ -3139,7 +3139,9 @@ class FoundationDBDataStore private constructor(
                 } finally {
                     pendingReads.filterNot { it.isDone }.forEach { it.cancel() }
                 }
-                val executionVersion = if (request.commit) nextTransactionClock(version, maxOf(observedVersion, request.stagingVersion ?: 0uL))
+                // The client's staging version only identifies provisional revisions in its journal.
+                // A durable revision is allocated from the observed store clock.
+                val executionVersion = if (request.commit) nextTransactionClock(version, observedVersion)
                     else HLC(request.stagingVersion ?: nextTransactionClock(version, observedVersion).timestamp)
                 val atomic = AtomicMutationContext(this@FoundationDBDataStore, transaction)
                 val readContext = FoundationDBReadContext(

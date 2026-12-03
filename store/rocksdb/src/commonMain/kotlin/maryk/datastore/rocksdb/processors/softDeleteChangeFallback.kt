@@ -28,6 +28,19 @@ internal fun <DM : IsRootDataModel> addSoftDeleteChangeIfMissing(
     val value = recyclableByteArray
     val valueLength = dbAccessor.get(columnFamilies.table, readOptions, softDeleteQualifier, value)
     if (valueLength == rocksDBNotFound) return objectChange
+    return addCurrentSoftDeleteChangeIfMissing(key, fromVersion, toVersion, maxVersions, objectChange, value, valueLength, sortingKey)
+}
+
+internal fun <DM : IsRootDataModel> addCurrentSoftDeleteChangeIfMissing(
+    key: Key<DM>,
+    fromVersion: ULong,
+    toVersion: ULong?,
+    maxVersions: UInt,
+    objectChange: DataObjectVersionedChange<DM>?,
+    value: ByteArray,
+    valueLength: Int = value.size,
+    sortingKey: ByteArray? = null,
+): DataObjectVersionedChange<DM>? {
     val version = value.currentSoftDeleteVersion(valueLength)
     // A legacy current marker belongs only to its own version window.
     // In finite history, the window is the single indexed revision.

@@ -25,7 +25,9 @@ import maryk.datastore.rocksdb.recordHistoryPrefix
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
+import maryk.datastore.rocksdb.processors.helpers.firstHistoricQualifierWithoutDeleteMarker
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
+import maryk.datastore.rocksdb.processors.helpers.readHistoricalMetadata
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.Cache
@@ -41,6 +43,7 @@ import maryk.datastore.shared.UpdateHistoryPaging
 import maryk.datastore.shared.VerifiedUpdateHistoryRequest
 import maryk.lib.extensions.compare.compareTo
 import maryk.datastore.shared.StoreAction
+import maryk.rocksdb.rocksDBNotFound
 
 internal typealias ScanUpdateHistoryStoreAction<DM> = StoreAction<DM, IsUpdateHistoryRequest<DM>, UpdatesResponse<DM>>
 internal typealias AnyScanUpdateHistoryStoreAction = ScanUpdateHistoryStoreAction<IsRootDataModel>
@@ -64,8 +67,12 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
         throw updateHistoryNotAvailable()
     }
 
-    fun matchesHistoryFilter(accessor: DBAccessor, key: ByteArray, version: ULong, creationVersion: ULong): Boolean =
-        !scanRequest.shouldBeFiltered(accessor, historicColumnFamilies, defaultReadOptions, key, 0, key.size, creationVersion, version)
+    fun matchesHistoryFilter(
+        accessor: DBAccessor, key: ByteArray, version: ULong, creationVersion: ULong, checkSoftDelete: Boolean = true,
+    ): Boolean = !scanRequest.shouldBeFiltered(
+        accessor, historicColumnFamilies, defaultReadOptions, key, 0, key.size, creationVersion, version,
+        checkSoftDelete = checkSoftDelete,
+    )
 
     val readIndex: UpdateHistoryIndexRows = { start, end, checkEligibility, visit ->
         DBAccessor(this).use { accessor ->
@@ -110,9 +117,10 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
     val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val keySize = scanRequest.dataModel.Meta.keyByteSize
+    val pointKey = scanRequest.historyKey.takeUnless { paging.requiresIndexVerification }
 
     DBAccessor(this).use { dbAccessor ->
-        val historicalReader = scanRequest.toVersion?.let { toVersion ->
+        val historicalReader = scanRequest.toVersion?.takeIf { pointKey == null }?.let { toVersion ->
             HistoricalTableReader(dbAccessor, historicColumnFamilies, sequentialReadOptions, toVersion)
         }
         val softDeleteCache = RequestKeySoftDeleteCache(
@@ -122,8 +130,51 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
             scanRequest.toVersion,
             historicalReader
         )
-        historicalReader.use { reader ->
+        historicalReader.use {
         dbAccessor.getIterator(sequentialReadOptions, historicColumnFamilies.historic.table).use { valuesIterator ->
+        val pointSoftDeleteQualifier = pointKey?.bytes?.plus(SOFT_DELETE_INDICATOR)
+        val pointHasCurrentMarker by lazy(LazyThreadSafetyMode.NONE) {
+            pointSoftDeleteQualifier?.let { dbAccessor.keyExists(columnFamilies.table, defaultReadOptions, it) } == true
+        }
+        val pointHasNoSoftDelete by lazy(LazyThreadSafetyMode.NONE) {
+            val keyBytes = pointKey?.bytes ?: return@lazy false
+            if (pointHasCurrentMarker) return@lazy false
+            valuesIterator.seek(keyBytes)
+            // The creation marker and first qualifier also rule out an archived marker.
+            val atMarker = valuesIterator.isValid() && valuesIterator.key().contentEquals(keyBytes)
+            valuesIterator.firstHistoricQualifierWithoutDeleteMarker(keyBytes, atMarker) != null
+        }
+        val pointCurrentMarker by lazy(LazyThreadSafetyMode.NONE) {
+            if (!pointHasCurrentMarker) return@lazy null
+            val bytes = ByteArray(VERSION_BYTE_SIZE + 1)
+            val size = dbAccessor.get(columnFamilies.table, defaultReadOptions, requireNotNull(pointSoftDeleteQualifier), bytes)
+            if (size == rocksDBNotFound) null else bytes to size
+        }
+        var pointStateCutoff: ULong? = null
+        var pointStateCreation: ULong? = null
+        var pointState: HistoricalSoftDeleteState? = null
+        fun pointSoftDeleteState(version: ULong, creationVersion: ULong): HistoricalSoftDeleteState? {
+            if (pointHasNoSoftDelete) return null
+            val cutoff = pointStateCutoff
+            val state = pointState
+            // Within one lifetime, the resolved marker also applies to cutoffs
+            // between its own revision and the cutoff that found it.
+            if (cutoff != null && pointStateCreation == creationVersion &&
+                version <= cutoff && (state == null || version >= state.version)
+            ) return state
+
+            // Row decoding positions the iterator from scratch, so metadata can use it
+            // between revisions without opening another iterator for each cutoff.
+            val marker = pointCurrentMarker
+            return mergeHistoricalSoftDeleteState(marker?.first, version, creationVersion, marker?.second ?: rocksDBNotFound) { read ->
+                valuesIterator.readHistoricalMetadata(requireNotNull(pointSoftDeleteQualifier), version, read)
+            }.also {
+                pointStateCutoff = version
+                pointStateCreation = creationVersion
+                pointState = it
+            }
+        }
+
         fun getSingleValues(
             key: Key<DM>,
             creationVersion: ULong,
@@ -140,14 +191,15 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 toVersion = version,
                 cachedRead = cacheReader
             )?.let { values ->
-                if (scanRequest.filterSoftDeleted) {
+                if (scanRequest.filterSoftDeleted || pointHasNoSoftDelete) {
                     values
                 } else {
-                    values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, version, values.firstVersion))
+                    val state = if (pointKey == null) softDeleteCache.getHistoricalState(key.bytes, version, values.firstVersion)
+                    else pointSoftDeleteState(version, values.firstVersion)
+                    values.withHistoricalSoftDelete(state)
                 }
             }
 
-        val pointKey = scanRequest.historyKey.takeUnless { paging.requiresIndexVerification }
         val pointCreation = pointKey?.let { key ->
             readCreationVersion(dbAccessor, historicColumnFamilies, defaultReadOptions, key.bytes, ULong.MAX_VALUE).also {
                 if (it == null) requireAbsentRecord(dbAccessor, historicColumnFamilies, key.bytes, sequentialReadOptions)
@@ -223,7 +275,11 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 historyIterator.next()
                 continue
             }
-            if (!matchesHistoryFilter(dbAccessor, key.bytes, version, creationVersion)) {
+            val pointSoftDeleted = pointKey != null && scanRequest.filterSoftDeleted &&
+                pointSoftDeleteState(version, creationVersion)?.isDeleted == true
+            if (pointSoftDeleted ||
+                !matchesHistoryFilter(dbAccessor, key.bytes, version, creationVersion, checkSoftDelete = pointKey == null)
+            ) {
                 historyIterator.next()
                 continue
             }
@@ -267,16 +323,24 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
                 readOptions = defaultReadOptions,
                 onRetainedVersion = { if (it == version) hasRetainedVersion = true },
             )
-            val updatedObjectChange = addSoftDeleteChangeIfMissing(
-                dbAccessor = dbAccessor,
-                columnFamilies = historicColumnFamilies,
-                readOptions = defaultReadOptions,
-                key = key,
-                fromVersion = version,
-                toVersion = version,
-                maxVersions = 1u,
-                objectChange = objectChange
-            )
+            val updatedObjectChange = if (pointKey == null) {
+                addSoftDeleteChangeIfMissing(
+                    dbAccessor = dbAccessor,
+                    columnFamilies = historicColumnFamilies,
+                    readOptions = defaultReadOptions,
+                    key = key,
+                    fromVersion = version,
+                    toVersion = version,
+                    maxVersions = 1u,
+                    objectChange = objectChange,
+                )
+            } else if (pointHasNoSoftDelete) {
+                objectChange
+            } else {
+                val marker = pointCurrentMarker
+                if (marker == null) objectChange
+                else addCurrentSoftDeleteChangeIfMissing(key, version, version, 1u, objectChange, marker.first, marker.second)
+            }
             if (updatedObjectChange == null && scanRequest.select == null && !hasRetainedVersion && historyIterator.value().isEmpty()) {
                 throw StorageException("Indexed update-history revision $version for $key is missing from primary history")
             }

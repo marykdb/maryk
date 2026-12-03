@@ -16,16 +16,20 @@ import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdateHistory
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.beginTransaction
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
+import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import maryk.createTestDBFolder
@@ -38,6 +42,51 @@ private object ReadOptimizationModel : RootDataModel<ReadOptimizationModel>() {
 }
 
 class ReadOptimizationTest {
+    @Test
+    fun pointHistoryRetainsProjectionAndCutoffAcrossPages() = runTest {
+        val folder = createTestDBFolder("projected-point-history")
+        val model = ReadOptimizationModel
+        try {
+            RocksDBDataStore.open(
+                relativePath = folder, dataModelsById = mapOf(1u to model), keepAllVersions = true, keepUpdateHistoryIndex = true,
+            ).use {
+                val added = assertIs<AddSuccess<ReadOptimizationModel>>(
+                    execute(model.add(model.create {
+                        label with "first"
+                        note with "initial"
+                        entries with emptyMap()
+                    })).statuses.single()
+                )
+                suspend fun changeLabel(label: String) = assertIs<ChangeSuccess<ReadOptimizationModel>>(
+                    execute(model.change(added.key.change(Change(model.label.ref() with label)))).statuses.single()
+                )
+                val second = changeLabel("second")
+                val _ = execute(model.change(added.key.change(Change(model.note.ref() with "unselected"))))
+                val third = changeLabel("third")
+                val request = model.getUpdateHistory(added.key, select = model.graph { listOf(label) }, limit = 1u)
+                val firstPage = execute(request)
+                val newest = assertIs<ChangeUpdate<ReadOptimizationModel>>(firstPage.updates.single())
+                assertEquals(third.version, newest.version)
+                assertEquals(listOf(Change(model.label.ref() with "third")), newest.changes)
+
+                val _ = execute(model.delete(added.key))
+                val secondPage = execute(request.copy(cursor = assertNotNull(firstPage.nextCursor)))
+                val previous = assertIs<ChangeUpdate<ReadOptimizationModel>>(secondPage.updates.single())
+                assertEquals(second.version, previous.version)
+                assertEquals(listOf(Change(model.label.ref() with "second")), previous.changes)
+                val lastPage = execute(request.copy(cursor = assertNotNull(secondPage.nextCursor)))
+                val creation = assertIs<AdditionUpdate<ReadOptimizationModel>>(lastPage.updates.single())
+                assertEquals(added.version, creation.version)
+                assertEquals(added.version, creation.firstVersion)
+                assertEquals("first", creation.values[model.label.ref()])
+                assertNull(creation.values[model.note.ref()])
+                assertNull(lastPage.nextCursor)
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun distinctFullBatchMatchesSingleReadsAcrossDeletionAndMissingRows() = runTest {
         val folder = createTestDBFolder("distinct-full-reads")

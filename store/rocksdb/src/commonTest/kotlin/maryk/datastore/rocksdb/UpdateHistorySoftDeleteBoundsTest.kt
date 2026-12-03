@@ -1,6 +1,7 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.models.graph
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
@@ -13,6 +14,7 @@ import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.createTestDBFolder
 import maryk.deleteFolder
@@ -20,6 +22,7 @@ import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -104,6 +107,48 @@ class UpdateHistorySoftDeleteBoundsTest {
             assertEquals(listOf(restored.version, deleted.version, changed.version, added.version), history.updates.map { it.version })
             assertEquals(listOf(ObjectSoftDeleteChange(false)), assertIs<ChangeUpdate<SimpleMarykModel>>(history.updates[0]).changes)
             assertEquals(listOf(ObjectSoftDeleteChange(true)), assertIs<ChangeUpdate<SimpleMarykModel>>(history.updates[1]).changes)
+        }
+    }
+
+    @Test
+    fun projectedPointPagesKeepTheirDeletionStateAndCutoffAcrossRestoration() = runTest {
+        withHistoryStore("point-history-projected-soft-delete") { store ->
+            val model = SimpleMarykModel
+            val added = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(model.add(model.create { value with "ha initial" })).statuses.single()
+            )
+            suspend fun changeValue(value: String) = assertIs<ChangeSuccess<SimpleMarykModel>>(
+                store.execute(model.change(added.key.change(Change(model.ref { this.value } with value)))).statuses.single()
+            ).version
+
+            val visible = changeValue("ha visible")
+            val deleted = assertIs<DeleteSuccess<SimpleMarykModel>>(
+                store.execute(model.delete(added.key, hardDelete = false)).statuses.single()
+            ).version
+            val hidden = changeValue("ha hidden")
+            val restored = assertIs<ChangeSuccess<SimpleMarykModel>>(
+                store.execute(model.change(added.key.change(ObjectSoftDeleteChange(false)))).statuses.single()
+            ).version
+            val latest = changeValue("ha latest")
+            val select = model.graph { listOf(value) }
+            val filtered = model.getUpdateHistory(added.key, select = select, limit = 2u)
+            val first = store.execute(filtered)
+            assertEquals(listOf(latest, restored), first.updates.map { it.version })
+            assertEquals(listOf(ObjectSoftDeleteChange(false)), assertIs<ChangeUpdate<SimpleMarykModel>>(first.updates.last()).changes)
+
+            changeValue("ha after the first page")
+            val next = store.execute(filtered.copy(cursor = assertNotNull(first.nextCursor)))
+            assertEquals(listOf(visible, added.version), next.updates.map { it.version })
+            val addition = assertIs<AdditionUpdate<SimpleMarykModel>>(next.updates.last())
+            assertEquals(added.version, addition.firstVersion)
+            assertEquals("ha initial", addition.values { value })
+            assertNull(next.nextCursor)
+
+            val included = store.execute(model.getUpdateHistory(
+                added.key, select = select, limit = 8u, toVersion = latest, filterSoftDeleted = false,
+            ))
+            assertEquals(listOf(latest, restored, hidden, deleted, visible, added.version), included.updates.map { it.version })
+            assertEquals(listOf(ObjectSoftDeleteChange(true)), assertIs<ChangeUpdate<SimpleMarykModel>>(included.updates[3]).changes)
         }
     }
 

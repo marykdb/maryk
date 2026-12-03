@@ -5,10 +5,13 @@ import maryk.datastore.rocksdb.processors.helpers.setUniqueIndexValue
 import maryk.datastore.test.assertUniqueLookupSurvivesStaleToken
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import maryk.core.exceptions.RequestException
@@ -165,6 +168,55 @@ class RocksDBSensitivePropertiesTest {
             assertTrue(closedWithoutReleasingProvider)
             assertIs<StorageException>(mutation.await().exceptionOrNull())
         } finally {
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun synchronousCloseDrainsAnActiveReadBeforeReleasingItsSnapshot() = runTest {
+        val folder = createTestDBFolder("synchronous-close-active-read")
+        val decryptStarted = CompletableDeferred<Unit>()
+        val decryptCancelled = CompletableDeferred<Unit>()
+        val releaseDecrypt = CompletableDeferred<Unit>()
+        val provider = object : ContextualFieldEncryptionProvider by XorFieldEncryptionProvider() {
+            override suspend fun decrypt(context: FieldEncryptionContext, value: ByteArray, offset: Int, length: Int): ByteArray {
+                decryptStarted.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        decryptCancelled.complete(Unit)
+                        releaseDecrypt.await()
+                    }
+                }
+            }
+        }
+        val model = SensitiveRocksModel
+        val models = mapOf(1u to model)
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = models, fieldEncryptionProvider = provider)
+        try {
+            val record = model(Bytes(ByteArray(16) { it.toByte() }), "secret")
+            val added = assertIs<AddSuccess<*>>(store.execute(model.add(record)).statuses.single())
+            val key = Key<SensitiveRocksModel>(added.key.bytes)
+            val read = async { runCatching { store.execute(model.get(key)) } }
+            withContext(Dispatchers.Default) { withTimeout(5_000) { decryptStarted.await() } }
+            val closing = async(Dispatchers.IO) { store.closeResources() }
+            withContext(Dispatchers.Default) { withTimeout(5_000) { decryptCancelled.await() } }
+            assertFalse(closing.isCompleted)
+            releaseDecrypt.complete(Unit)
+            closing.await()
+            assertIs<StorageException>(read.await().exceptionOrNull())
+            store.closeResources()
+
+            val reopened = RocksDBDataStore.open(relativePath = folder, dataModelsById = models, fieldEncryptionProvider = XorFieldEncryptionProvider())
+            try {
+                assertEquals(record, reopened.execute(model.get(key)).values.single().values)
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            releaseDecrypt.complete(Unit)
+            store.close()
             deleteFolder(folder)
         }
     }

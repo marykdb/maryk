@@ -41,9 +41,11 @@ made with WAL disabled. Backups are durably synced; retention runs only when
 requested. Repeated backups share unchanged SST files, so the reported backup
 size is its logical size, not newly allocated disk space.
 
-Use `store.close()` and repository `close()` for cleanup; they wait for active
-backups. The lower-level `closeResources()` refuses an active backup. Native
-backup calls are blocking and do not promise immediate coroutine cancellation.
+Use `store.close()` and repository `close()` for cleanup. They wait for active
+backups and datastore workers. The synchronous `store.closeResources()` drains
+the workers and rejects calls during a backup or snapshot reservation. Call it
+from outside the datastore's own callbacks. Native backup calls are blocking
+and do not promise immediate coroutine cancellation.
 
 ## Restore into a new directory
 

@@ -470,7 +470,7 @@ class RocksDBDataStore private constructor(
             decodeStorageFormat(db.get(handles.first(), StorageFormatMetadataKey), db.get(handles.first(), StorageFormatUpgradeStateKey))
             validateStoredModelsBeforeMigration()
         } catch (e: Throwable) {
-            closeResources()
+            releaseNativeResources()
             throw e
         }
     }
@@ -2117,6 +2117,7 @@ class RocksDBDataStore private constructor(
     override suspend fun close() {
         withContext(NonCancellable) {
             physicalBackupMutex.withLock {
+                physicalBackupState.value = -1
                 cancelPendingMigrations("Datastore closing")
                 try {
                     super.close()
@@ -2124,18 +2125,22 @@ class RocksDBDataStore private constructor(
                     // A native worker can be cancelled before its background migration finalizer runs.
                     // The default lease is process-local, so closing its owner can release it safely here.
                     defaultMigrationLease.releaseOwnedLeases()
-                    closeResources()
+                    releaseNativeResources()
                 }
             }
         }
     }
 
+    /** Close the datastore and wait for its workers. Call from outside the datastore's own callbacks. */
     fun closeResources() {
+        check(physicalBackupState.compareAndSet(0, -1) || physicalBackupState.value == -1) {
+            "Cannot close datastore resources during a backup or snapshot reservation; use suspend close()"
+        }
+        awaitResourceClose { close() }
+    }
+
+    private fun releaseNativeResources() {
         synchronized(synchronousNativeAccess) {
-            if (!physicalBackupState.compareAndSet(0, -1)) {
-                check(physicalBackupState.value == -1) { "Cannot close datastore resources during a backup or snapshot reservation; use suspend close()" }
-                return@synchronized
-            }
             if (resourcesClosed.getAndSet(true)) return@synchronized
 
             columnFamilyHandlesByDataModelIndex.values.forEach {

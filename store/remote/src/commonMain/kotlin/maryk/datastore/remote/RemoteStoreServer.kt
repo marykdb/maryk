@@ -479,6 +479,9 @@ internal fun Application.remoteStoreModule(
                     call.request.headers[RemoteStoreProtocol.executeProtocolHeader] ==
                         RemoteStoreProtocol.batchExecuteProtocol ||
                         rawRequests.size > 1
+                val singleResponse = rawRequests.size == 1
+                val framedSingleResponse = useBatchProtocol && singleResponse
+                val contentType = ContentType.parse(RemoteStoreProtocol.contentType)
                 val allowSharedOrderedView = call.request.headers[RemoteStoreProtocol.orderedViewHeader] ==
                     RemoteStoreProtocol.sharedOrderedViewVersion
                 val preparedRequests = rawRequests.map { rawRequest ->
@@ -512,7 +515,7 @@ internal fun Application.remoteStoreModule(
                         "Remote execute batch is not authorized",
                     )
                 }
-                val responseChunks = ArrayList<ByteArray>(rawRequests.size * 2)
+                val responseChunks = ArrayList<ByteArray>(if (singleResponse) 0 else rawRequests.size * 2)
                 var totalSize = 0
                 for ((index, rawRequest) in rawRequests.withIndex()) {
                     val preparedRequest = preparedRequests[index] ?: try {
@@ -563,6 +566,7 @@ internal fun Application.remoteStoreModule(
                             response as Any,
                             responseContext,
                             MAX_FRAME_SIZE_BYTES,
+                            framed = framedSingleResponse,
                         )
                     } catch (error: Throwable) {
                         error.rethrowIfFatal()
@@ -577,13 +581,23 @@ internal fun Application.remoteStoreModule(
                         }
                         throw error
                     }
-                    if (responseBytes.isEmpty()) {
+                    val payloadSize = responseBytes.size - if (framedSingleResponse) Int.SIZE_BYTES else 0
+                    if (payloadSize == 0) {
                         throw IllegalStateException("Remote execute response cannot be empty")
                     }
-                    if (responseBytes.size > MAX_FRAME_SIZE_BYTES) {
+                    if (payloadSize > MAX_FRAME_SIZE_BYTES) {
                         throw IllegalStateException(
-                            "Remote execute response frame exceeds max size: ${responseBytes.size} > $MAX_FRAME_SIZE_BYTES"
+                            "Remote execute response frame exceeds max size: $payloadSize > $MAX_FRAME_SIZE_BYTES"
                         )
+                    }
+                    if (singleResponse && (!useBatchProtocol || responseBytes.size <= RemoteStoreProtocol.smallBatchResponseBytes)) {
+                        call.respondBytes(responseBytes, contentType)
+                        return@respondValidationErrors
+                    }
+                    if (framedSingleResponse) {
+                        responseChunks.add(responseBytes)
+                        totalSize = responseBytes.size
+                        break
                     }
                     val lengthPrefix = RemoteStoreCodec.lengthPrefix(responseBytes.size)
                     val chunkSize = lengthPrefix.size + responseBytes.size
@@ -606,10 +620,7 @@ internal fun Application.remoteStoreModule(
                     responseChunks.add(responseBytes)
                     totalSize += chunkSize
                 }
-                val contentType = ContentType.parse(RemoteStoreProtocol.contentType)
-                if (!useBatchProtocol) {
-                    call.respondBytes(responseChunks[1], contentType)
-                } else if (totalSize <= RemoteStoreProtocol.smallBatchResponseBytes) {
+                if (totalSize <= RemoteStoreProtocol.smallBatchResponseBytes) {
                     // Tiny responses cost less as one bounded body than a writer coroutine.
                     val bytes = ByteArray(totalSize)
                     var offset = 0

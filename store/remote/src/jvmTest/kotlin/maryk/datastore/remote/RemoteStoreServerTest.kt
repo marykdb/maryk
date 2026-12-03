@@ -27,6 +27,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -54,6 +55,7 @@ import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.TypedObjectDataModel
+import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.models.migration.MigrationMetrics
 import maryk.core.models.migration.MigrationRuntimeState
@@ -1160,6 +1162,40 @@ class RemoteStoreServerTest {
                 testRequestContext(),
             )
             assertEquals(1, decoded.statuses.size)
+        }
+    }
+
+    @Test
+    fun unaryGetFramesFullAndProjectedResponsesByteForByte() = runBoundedIntegrationTest {
+        val model = SimpleMarykModel
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val text = "ha" + "x".repeat(RemoteStoreProtocol.smallBatchResponseBytes)
+        val added = store.execute(model.add(model.create { value with text })).statuses.single() as AddSuccess<SimpleMarykModel>
+        withServer(dataStore = store) { baseUrl, client ->
+            for (select in listOf(null, model.graph { emptyList() })) {
+                val payload = RemoteStoreCodec.encode(Requests.Serializer, Requests(model.get(added.key, select = select)), testRequestContext())
+                suspend fun fetch(framed: Boolean): ByteArray {
+                    val response = client.post("$baseUrl${RemoteStoreProtocol.executePath}") {
+                        header(HttpHeaders.ContentType, RemoteStoreProtocol.contentType)
+                        if (framed) header(RemoteStoreProtocol.executeProtocolHeader, RemoteStoreProtocol.batchExecuteProtocol)
+                        setBody(payload)
+                    }
+                    assertEquals(HttpStatusCode.OK, response.status)
+                    return response.bodyAsChannel().readBuffer().readByteArray()
+                }
+
+                val raw = fetch(framed = false)
+                val framed = fetch(framed = true)
+                val prefix = assertNotNull(RemoteStoreCodec.readLengthPrefix(framed, 0))
+                assertEquals(raw.size, prefix.length)
+                assertEquals(framed.size, prefix.nextOffset + prefix.length)
+                assertContentEquals(raw, framed.copyOfRange(prefix.nextOffset, framed.size))
+                val row = RemoteStoreCodec.decode(ValuesResponse.Serializer, raw, testRequestContext()).values.single()
+                assertEquals(added.key, row.key)
+                assertEquals(added.version, row.firstVersion)
+                assertEquals(added.version, row.lastVersion)
+                assertEquals(text.takeIf { select == null }, row.values.original(model.value.index))
+            }
         }
     }
 

@@ -224,10 +224,19 @@ class RemoteStoreCodecTest {
             supportsSubReferenceFiltering = false,
         )
 
-        val exception = assertFailsWith<IllegalStateException> {
-            RemoteStoreCodec.encode(RemoteStoreInfo.Serializer, info, DefinitionsConversionContext(), maxBytes = 0)
+        val raw = RemoteStoreCodec.encode(RemoteStoreInfo.Serializer, info, DefinitionsConversionContext())
+        for (framed in listOf(false, true)) {
+            val exception = assertFailsWith<RemotePayloadLimitExceeded> {
+                RemoteStoreCodec.encode(
+                    RemoteStoreInfo.Serializer, info, DefinitionsConversionContext(), maxBytes = raw.size - 1, framed = framed,
+                )
+            }
+            assertTrue(exception.message?.contains("exceeds max size") == true)
         }
-        assertTrue(exception.message?.contains("exceeds max size") == true)
+        assertContentEquals(
+            RemoteStoreCodec.lengthPrefix(raw.size) + raw,
+            RemoteStoreCodec.encode(RemoteStoreInfo.Serializer, info, DefinitionsConversionContext(), maxBytes = raw.size, framed = true),
+        )
     }
 
     @Test
@@ -237,6 +246,18 @@ class RemoteStoreCodecTest {
         }
 
         assertTrue(exception.message?.contains("negative") == true)
+    }
+
+    @Test
+    fun framedEncodeRejectsLengthThatWouldOverflowTheAllocation() {
+        val serializer = object : ThrowingSerializer() {
+            override fun calculateObjectProtoBufLength(dataObject: Any, cacher: WriteCacheWriter, context: IsPropertyContext?) =
+                Int.MAX_VALUE
+        }
+
+        assertFailsWith<RemotePayloadLimitExceeded> {
+            RemoteStoreCodec.encode(serializer, Any(), null, framed = true)
+        }
     }
 
     @Test

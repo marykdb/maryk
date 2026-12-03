@@ -14,24 +14,28 @@ internal object RemoteStoreCodec {
         value: DO,
         context: CX?,
         maxBytes: Int? = null,
+        framed: Boolean = false,
     ): ByteArray {
         val cache = WriteCache()
         val length = serializer.calculateObjectProtoBufLength(value, cache, context)
         if (length < 0) {
             throw IllegalStateException("Proto payload length is negative: $length")
         }
-        if (maxBytes != null && length > maxBytes) {
-            throw RemotePayloadLimitExceeded(length, maxBytes)
+        val offset = if (framed) Int.SIZE_BYTES else 0
+        val maxPayloadLength = minOf(maxBytes ?: Int.MAX_VALUE, Int.MAX_VALUE - offset)
+        if (length > maxPayloadLength) {
+            throw RemotePayloadLimitExceeded(length, maxPayloadLength)
         }
-        val bytes = ByteArray(length)
-        var index = 0
+        val bytes = ByteArray(length + offset)
+        if (framed) bytes.writeLengthPrefix(length)
+        var index = offset
         serializer.writeObjectProtoBuf(value, cache, { byte ->
             if (index >= bytes.size) {
-                throw IllegalStateException("Proto length mismatch: attempted to write past ${bytes.size} bytes.")
+                throw IllegalStateException("Proto length mismatch: attempted to write past $length bytes.")
             }
             bytes[index++] = byte
         }, context)
-        check(index == bytes.size) { "Proto length mismatch: wrote $index of ${bytes.size} bytes." }
+        check(index == bytes.size) { "Proto length mismatch: wrote ${index - offset} of $length bytes." }
         return bytes
     }
 
@@ -114,14 +118,14 @@ internal object RemoteStoreCodec {
         return values
     }
 
-    fun lengthPrefix(length: Int): ByteArray {
+    fun lengthPrefix(length: Int): ByteArray = ByteArray(Int.SIZE_BYTES).apply { writeLengthPrefix(length) }
+
+    private fun ByteArray.writeLengthPrefix(length: Int) {
         require(length >= 0) { "Length prefix cannot encode negative lengths." }
-        val bytes = ByteArray(4)
-        bytes[0] = ((length ushr 24) and 0xFF).toByte()
-        bytes[1] = ((length ushr 16) and 0xFF).toByte()
-        bytes[2] = ((length ushr 8) and 0xFF).toByte()
-        bytes[3] = (length and 0xFF).toByte()
-        return bytes
+        this[0] = (length ushr 24).toByte()
+        this[1] = (length ushr 16).toByte()
+        this[2] = (length ushr 8).toByte()
+        this[3] = length.toByte()
     }
 
     fun readLengthPrefix(bytes: ByteArray, offset: Int): LengthResult? {

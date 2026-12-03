@@ -121,6 +121,8 @@ store with safe definitions and retire old database copies and backups.
 
 ## Serializable transaction scopes
 
+New receipts in stores with sensitive models encrypt their request fingerprint and response with the contextual field provider. Existing receipts and browser backups retain their earlier bytes and need a separate migration or retirement. Sensitive fields inside collection members, variants or recursive embedded paths are rejected when the store opens.
+
 IndexedDB previews replay against a private byte-store overlay while the fenced
 writer lease protects Maryk data writers. Commit publishes the final byte batch,
 revision and receipt in one native readwrite transaction. No browser transaction

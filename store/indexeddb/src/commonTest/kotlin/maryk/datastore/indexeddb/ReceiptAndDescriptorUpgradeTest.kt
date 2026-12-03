@@ -10,6 +10,7 @@ import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.dateTime
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.types.TimePrecision.NANOS
 import maryk.core.properties.types.numeric.Float64
@@ -24,6 +25,8 @@ import maryk.datastore.indexeddb.processors.createHistoricCleanupRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
 import maryk.datastore.indexeddb.processors.createIndexRowKey
 import maryk.datastore.shared.AtomicReceiptCodec
+import maryk.datastore.shared.isProtectedTransactionReceipt
+import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.tagReleasedTransactionReceipt
@@ -39,6 +42,10 @@ private object ReceiptNanosRecord : RootDataModel<ReceiptNanosRecord>() {
     val stamp by dateTime(1u, precision = NANOS)
 }
 
+private object ReceiptSensitiveRecord : RootDataModel<ReceiptSensitiveRecord>() {
+    val secret by string(1u, sensitive = true)
+}
+
 private object DescriptorLeaf : DataModel<DescriptorLeaf>() {
     val number by number(1u, type = SInt32)
 }
@@ -51,6 +58,31 @@ private object DescriptorRecord : RootDataModel<DescriptorRecord>(indexes = {
 }
 
 class ReceiptAndDescriptorUpgradeTest {
+    @Test
+    fun sensitiveReceiptIsProtectedAndReplaysAfterReopen() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-protected-receipt-${Random.nextInt()}"
+        val provider = AesGcmHmacSha256EncryptionProvider(
+            ByteArray(32) { it.toByte() }, ByteArray(32) { (it + 32).toByte() },
+        )
+        suspend fun open() = IndexedDbDataStore.open(database, mapOf(1u to ReceiptSensitiveRecord),
+            fieldEncryptionProvider = provider)
+        var store = open()
+        try {
+            val key = ReceiptSensitiveRecord.key(ByteArray(16))
+            val request = TransactionRequest("protected-receipt", listOf(ReceiptSensitiveRecord.add(
+                key to ReceiptSensitiveRecord.create { secret with "private value" },
+            )), commit = true)
+            val committed = store.executeTransaction(request)
+            assertEquals(TransactionStatus.Committed, committed.status)
+            assertTrue(isProtectedTransactionReceipt(assertNotNull(store.byteStore.get("meta",
+                "maryk.transaction/protected-receipt".encodeToByteArray()))))
+            store.close()
+            store = open()
+            assertEquals(committed, store.executeTransaction(request))
+        } finally { store.close() }
+    }
+
     @Test
     fun releasedReceiptRetriesDoNotReexecuteAfterUpgradeAndReopen() = runTest {
         installIndexedDbForTests()

@@ -48,6 +48,7 @@ Notes:
 - Sensitive values are encrypted in table payloads (latest + historic).
 - Reads auto-decrypt based on an encrypted payload marker.
 - Supported for simple value properties.
+- Sensitive fields below collection or variant members, or a recursive embedded path, are rejected at store opening until a storage-safe schema is supplied. New transaction receipts for stores with sensitive models encrypt their fingerprint and response with the contextual provider. Previously written receipts and physical backups retain their original bytes; migrate or retire affected copies separately.
 - Sensitive+`unique` is supported when `fieldEncryptionProvider` also implements
   `maryk.datastore.shared.encryption.SensitiveIndexTokenProvider`.
 - Sensitive properties cannot contribute to primary keys or secondary indexes,

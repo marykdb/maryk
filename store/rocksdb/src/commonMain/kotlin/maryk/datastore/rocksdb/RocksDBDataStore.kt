@@ -97,6 +97,8 @@ import maryk.datastore.shared.TransactionAbort
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.datastore.shared.AtomicReceiptCodec
+import maryk.datastore.shared.openTransactionReceipt
+import maryk.datastore.shared.protectTransactionReceipt
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
 import maryk.datastore.shared.currentTransaction
@@ -2421,7 +2423,8 @@ class RocksDBDataStore private constructor(
         var committed = false
         try {
             transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)?.let { receipt ->
-                return codec.replayTransaction(receipt, fingerprints, request)
+                return codec.replayTransaction(openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider,
+                    fingerprints.current), fingerprints, request)
             }
             val revision = Bytes(transaction.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey)
                 ?: byteArrayOf(0))
@@ -2444,8 +2447,12 @@ class RocksDBDataStore private constructor(
                     }
                 }
             }
-            val receipt = codec.transactionReceipt(fingerprints.current, result)
             if (request.commit) {
+                val receipt = protectTransactionReceipt(
+                    codec.transactionReceipt(fingerprints.current, result), request.transactionId,
+                    requireNotNull(result.version), fieldEncryptionProvider,
+                    sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
+                )
                 transaction.put(transactionMetadataHandle, receiptKey, receipt)
                 val committedVersion = requireNotNull(result.version)
                 val watermark = HLC.toStorageBytes(HLC(committedVersion))

@@ -642,7 +642,10 @@ class IndexedDbDataStore private constructor(
                 val fingerprints = codec.transactionFingerprints(request)
                 val fingerprint = fingerprints.current
                 val receiptKey = "maryk.transaction/".encodeToByteArray() + request.transactionId.encodeToByteArray()
-                nativeByteStore.get("meta", receiptKey)?.let { return@withLock codec.replayTransaction(it, fingerprints, request) }
+                nativeByteStore.get("meta", receiptKey)?.let {
+                    return@withLock codec.replayTransaction(
+                        sensitiveFields.openReceipt(it, request.transactionId, fingerprint), fingerprints, request)
+                }
                 if (!isSchemaCurrent()) {
                     return@withLock TransactionResponse(
                         TransactionStatus.Aborted,
@@ -677,9 +680,11 @@ class IndexedDbDataStore private constructor(
                             response.await() as IsDataModelResponse<*>
                         }
                     }
-                    val receipt = codec.transactionReceipt(fingerprint, result)
                     if (!request.commit) return@withLock result
                     val committedVersion = requireNotNull(result.version)
+                    val receipt = sensitiveFields.protectReceipt(
+                        codec.transactionReceipt(fingerprint, result), request.transactionId, committedVersion,
+                    )
                     val clockFloor = maxOf(persistedClock, mutationClock.timestamp, committedVersion)
                     staged.put("meta", receiptKey, receipt)
                     staged.put("meta", CommitClockMetadataKey, clockFloor.toBigEndianBytes())

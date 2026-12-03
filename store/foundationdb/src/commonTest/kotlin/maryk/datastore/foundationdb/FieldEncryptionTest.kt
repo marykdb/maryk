@@ -26,6 +26,8 @@ import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
@@ -49,6 +51,7 @@ import maryk.datastore.foundationdb.processors.distinctHistoricUniqueReferences
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.shared.TypeIndicator
+import maryk.datastore.shared.isProtectedTransactionReceipt
 import maryk.foundationdb.Range as FDBRange
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -58,9 +61,36 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.random.Random
 import kotlin.uuid.Uuid
 
 class FieldEncryptionTest {
+    @Test
+    fun sensitiveTransactionReceiptIsProtectedAndReplaysAfterReopen() = runBoundedIntegrationTest {
+        val directory = listOf("maryk", "protected-receipt-${Random.nextInt()}")
+        val provider = AesGcmHmacSha256EncryptionProvider(
+            ByteArray(32) { it.toByte() }, ByteArray(32) { (it + 32).toByte() },
+        )
+        suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = directory, dataModelsById = mapOf(1u to SensitiveRecord), fieldEncryptionProvider = provider)
+        var store = open()
+        try {
+            val request = TransactionRequest("protected-receipt", listOf(SensitiveRecord.add(
+                SensitiveRecord(Bytes(ByteArray(16) { 5 }), "public", "private value"),
+            )), commit = true)
+            val committed = store.executeTransaction(request)
+            assertEquals(TransactionStatus.Committed, committed.status)
+            val prefix = store.tc.run { transaction ->
+                store.rootDirectory.open(transaction, listOf("__meta__", "atomic_receipts")).awaitResult().pack()
+            }
+            val stored = assertNotNull(store.tc.run { readAtomicReceipt(it, prefix, request.transactionId) })
+            assertTrue(isProtectedTransactionReceipt(stored))
+            store.close()
+            store = open()
+            assertEquals(committed, store.executeTransaction(request))
+        } finally { store.close() }
+    }
+
     @Test
     fun currentMapValuesUseTheFullMemberQualifier() = runBoundedIntegrationTest {
         val store = FoundationDBDataStore.open(

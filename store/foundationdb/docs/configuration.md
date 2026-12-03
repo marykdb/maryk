@@ -294,6 +294,7 @@ Notes:
 - Sensitive values are encrypted in table value payloads (latest + historic).
 - Reads auto-decrypt based on an encrypted payload marker.
 - Supported for simple value properties.
+- Sensitive fields below collection or variant members, or a recursive embedded path, are rejected at store opening until a storage-safe schema is supplied. New transaction receipts for stores with sensitive models encrypt their fingerprint and response with the contextual provider. Previously written receipts and physical backups retain their original bytes; migrate or retire affected copies separately.
 - Cluster update logging cannot be enabled for models with sensitive properties;
   its persisted update payloads are not encrypted.
 - Sensitive+`unique` is supported when `fieldEncryptionProvider` also implements `SensitiveIndexTokenProvider`.

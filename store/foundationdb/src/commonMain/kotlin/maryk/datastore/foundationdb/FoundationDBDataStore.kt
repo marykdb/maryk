@@ -98,6 +98,8 @@ import maryk.datastore.shared.StoreAction
 import maryk.core.query.responses.IsDataModelResponse
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.AtomicReceiptCodec
+import maryk.datastore.shared.openTransactionReceipt
+import maryk.datastore.shared.protectTransactionReceipt
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
 import maryk.datastore.shared.currentTransaction
@@ -3089,7 +3091,10 @@ class FoundationDBDataStore private constructor(
                     // our own attempt committed the receipt and its updates together.
                     localDeliveryPrepared = localDeliveryPrepared && transaction.get(requireNotNull(localDeliveryReceipt)).awaitResult() != null
                     if (!localDeliveryPrepared) updates = emptyList()
-                    return@runConfigured codec.replayTransaction(receipt, fingerprints, request)
+                    val opened = runBlocking(parentJob) {
+                        openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider, fingerprints.current)
+                    }
+                    return@runConfigured codec.replayTransaction(opened, fingerprints, request)
                 }
                 updates = emptyList()
                 localDeliveryPrepared = false
@@ -3170,8 +3175,14 @@ class FoundationDBDataStore private constructor(
                 } finally {
                     atomicTransactions.update { it - transaction }
                 }
-                val receipt = codec.transactionReceipt(fingerprints.current, result)
                 if (!request.commit) throw TransactionPreview(result)
+                val receipt = runBlocking(parentJob) {
+                    protectTransactionReceipt(
+                        codec.transactionReceipt(fingerprints.current, result), request.transactionId,
+                        requireNotNull(result.version), fieldEncryptionProvider,
+                        sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
+                    )
+                }
                 writeAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId, receipt)
                 result.version?.let { version ->
                     clockWatermarks.recordReceipt(transaction, request.transactionId, version)

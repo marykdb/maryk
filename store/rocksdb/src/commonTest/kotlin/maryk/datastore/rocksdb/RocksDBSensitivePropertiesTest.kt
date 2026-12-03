@@ -51,6 +51,7 @@ import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.SensitiveIndexTokenProvider
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.asTransactionResponse
+import maryk.datastore.shared.isProtectedTransactionReceipt
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.deleteFolder
 import maryk.test.models.SimpleMarykModel
@@ -66,6 +67,34 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
 class RocksDBSensitivePropertiesTest {
+    @Test
+    fun sensitiveTransactionReceiptIsProtectedAndReplaysAfterReopen() = runTest {
+        val folder = createTestDBFolder("protected-sensitive-receipt")
+        val provider = contextualProvider()
+        suspend fun open() = RocksDBDataStore.open(
+            relativePath = folder,
+            dataModelsById = mapOf(1u to SensitiveRocksModel),
+            fieldEncryptionProvider = provider,
+        )
+        var store = open()
+        try {
+            val request = TransactionRequest("protected-receipt", listOf(SensitiveRocksModel.add(
+                SensitiveRocksModel(Bytes(ByteArray(16) { 5 }), "private value"),
+            )), commit = true)
+            val committed = store.executeTransaction(request)
+            assertEquals(TransactionStatus.Committed, committed.status)
+            val stored = assertNotNull(store.db.get(store.transactionMetadataHandle,
+                TransactionReceiptPrefix + request.transactionId.encodeToByteArray()))
+            assertTrue(isProtectedTransactionReceipt(stored))
+            store.close()
+            store = open()
+            assertEquals(committed, store.executeTransaction(request))
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun transactionReceiptAndCommittedDataUseTheSameSubmittedValues() = runTest {
         assertReceiptUsesSubmittedValues(atomic = false)

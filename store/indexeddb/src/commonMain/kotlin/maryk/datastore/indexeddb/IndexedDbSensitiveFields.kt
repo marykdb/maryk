@@ -1,6 +1,8 @@
 package maryk.datastore.indexeddb
 
 import maryk.datastore.shared.collectSensitiveReferences
+import maryk.datastore.shared.openTransactionReceipt
+import maryk.datastore.shared.protectTransactionReceipt
 
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
@@ -21,6 +23,13 @@ internal class IndexedDbSensitiveFieldSupport(
     }
     private val sensitiveReferencePrefixesByModelId = referencesByModelId.mapValues { it.value.sensitiveReferences }
     private val sensitiveUniqueReferencesByModelId = referencesByModelId.mapValues { it.value.sensitiveUniqueReferences }
+
+    suspend fun openReceipt(receipt: ByteArray, transactionId: String, fingerprint: ByteArray): ByteArray =
+        openTransactionReceipt(receipt, transactionId, fieldEncryptionProvider, fingerprint)
+
+    suspend fun protectReceipt(receipt: ByteArray, transactionId: String, version: ULong): ByteArray =
+        protectTransactionReceipt(receipt, transactionId, version, fieldEncryptionProvider,
+            sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() })
 
     init {
         if (sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() } && fieldEncryptionProvider == null) {

@@ -35,7 +35,7 @@ class AtomicReceiptChunksTest {
             }
             assertContentEquals(current, store.tc.run { readAtomicReceipt(it, prefix, "current") })
             assertContentEquals(tagReleasedTransactionReceipt(released), store.tc.run { readAtomicReceipt(it, prefix, "released") })
-            for ((id, manifest) in listOf("oversized-current" to current.size + 1, "oversized-released" to released.size + 1)) {
+            for ((id, manifest) in listOf("oversized-current" to current.size + 4_097, "oversized-released" to released.size + 1)) {
                 store.tc.run { transaction ->
                     val length = ByteArray(4) { index -> (manifest ushr (24 - index * 8)).toByte() }
                     transaction.set(prefix + Tuple.from(id).pack(), if (id == "oversized-released") header + length else length)

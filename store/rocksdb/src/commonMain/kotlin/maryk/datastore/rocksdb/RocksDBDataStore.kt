@@ -1197,7 +1197,7 @@ class RocksDBDataStore private constructor(
                         this@RocksDBDataStore.createFlowSnapshotBoundary()
                     },
                 ) { storeAction, readContext ->
-                    val cache = Cache.forRequest(storeAction.request)
+                    fun requestCache() = Cache.forRequest(storeAction.request)
                     var watermark: MutationClockWatermark? = null
                     try {
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
@@ -1230,7 +1230,7 @@ class RocksDBDataStore private constructor(
                             is ChangeRequest<*> ->
                                 processChangeRequest(clock, storeAction as AnyChangeStoreAction, watermark)
                             is DeleteRequest<*> ->
-                                processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, cache, watermark)
+                                processDeleteRequest(clock, storeAction as AnyDeleteStoreAction, requestCache(), watermark)
                             is HistoryAllocationsRequest -> {
                                 val request = storeAction.request as HistoryAllocationsRequest
                                 val context = requireNotNull(readContext)
@@ -1303,23 +1303,23 @@ class RocksDBDataStore private constructor(
                                 (storeAction.response as CompletableDeferred<VerifyRestoreTargetAbsenceResponse>).complete(VerifyRestoreTargetAbsenceResponse)
                             }
                             is GetRequest<*> ->
-                                processGetRequest(storeAction as AnyGetStoreAction, cache, requireNotNull(readContext))
+                                processGetRequest(storeAction as AnyGetStoreAction, requireNotNull(readContext))
                             is GetChangesRequest<*> ->
-                                processGetChangesRequest(storeAction as AnyGetChangesStoreAction, cache, requireNotNull(readContext))
+                                processGetChangesRequest(storeAction as AnyGetChangesStoreAction, requestCache(), requireNotNull(readContext))
                             is GetUpdatesRequest<*> ->
-                                processGetUpdatesRequest(storeAction as AnyGetUpdatesStoreAction, cache, requireNotNull(readContext))
+                                processGetUpdatesRequest(storeAction as AnyGetUpdatesStoreAction, requestCache(), requireNotNull(readContext))
                             is ScanRequest<*> ->
-                                processScanRequest(storeAction as AnyScanStoreAction, cache, requireNotNull(readContext))
+                                processScanRequest(storeAction as AnyScanStoreAction, requireNotNull(readContext))
                             is ScanChangesRequest<*> ->
-                                processScanChangesRequest(storeAction as AnyScanChangesStoreAction, cache, requireNotNull(readContext))
+                                processScanChangesRequest(storeAction as AnyScanChangesStoreAction, requestCache(), requireNotNull(readContext))
                             is ScanUpdateHistoryRequest<*>, is GetUpdateHistoryRequest<*>, is VerifiedUpdateHistoryRequest<*> ->
-                                processScanUpdateHistoryRequest(storeAction as AnyScanUpdateHistoryStoreAction, cache, requireNotNull(readContext))
+                                processScanUpdateHistoryRequest(storeAction as AnyScanUpdateHistoryStoreAction, requestCache(), requireNotNull(readContext))
                             is ScanUpdatesRequest<*> ->
-                                processScanUpdatesRequest(storeAction as AnyScanUpdatesStoreAction, cache, requireNotNull(readContext))
+                                processScanUpdatesRequest(storeAction as AnyScanUpdatesStoreAction, requestCache(), requireNotNull(readContext))
                             is UpdateResponse<*> -> when(val update = (storeAction.request as UpdateResponse<*>).update) {
                                 is AdditionUpdate<*> -> processAdditionUpdate(storeAction as AnyProcessUpdateResponseStoreAction)
                                 is ChangeUpdate<*> -> processChangeUpdate(storeAction as AnyProcessUpdateResponseStoreAction)
-                                is RemovalUpdate<*> -> processDeleteUpdate(storeAction as AnyProcessUpdateResponseStoreAction, cache)
+                                is RemovalUpdate<*> -> processDeleteUpdate(storeAction as AnyProcessUpdateResponseStoreAction, requestCache())
                                 is InitialChangesUpdate<*> -> processInitialChangesUpdate(storeAction as AnyProcessUpdateResponseStoreAction)
                                 is InitialValuesUpdate<*> -> throw RequestException("Cannot process Values requests into data store since they do not contain all version information, do a changes request")
                                 is OrderedKeysUpdate<*> -> throw RequestException("Cannot process Update requests into data store since they do not contain all change information, do a changes request")
@@ -2335,7 +2335,7 @@ class RocksDBDataStore private constructor(
                         read = { model, key ->
                             val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
                             val getRequest = model.get(key, filterSoftDeleted = false)
-                            processGetRequest(StoreAction(getRequest, response), Cache.forRequest(getRequest), readContext)
+                            processGetRequest(StoreAction(getRequest, response), readContext)
                             response.await().values.singleOrNull().also { current ->
                                 if (current == null) verifyAbsentRestoreKeys(transaction, getColumnFamilies(model),
                                     readContext.sequentialReadOptions, listOf(key),
@@ -2436,8 +2436,8 @@ class RocksDBDataStore private constructor(
                             is AddRequest<*> -> processAddRequest(memberVersion, action as AnyAddStoreAction)
                             is ChangeRequest<*> -> processChangeRequest(memberVersion, action as AnyChangeStoreAction)
                             is DeleteRequest<*> -> processDeleteRequest(memberVersion, action as AnyDeleteStoreAction, Cache.forRequest())
-                            is GetRequest<*> -> processGetRequest(action as AnyGetStoreAction, Cache.forRequest(action.request), readContext)
-                            is ScanRequest<*> -> processScanRequest(action as AnyScanStoreAction, Cache.forRequest(action.request), readContext)
+                            is GetRequest<*> -> processGetRequest(action as AnyGetStoreAction, readContext)
+                            is ScanRequest<*> -> processScanRequest(action as AnyScanStoreAction, readContext)
                             else -> error("Invalid transaction member")
                         }
                         response.await() as IsDataModelResponse<*>

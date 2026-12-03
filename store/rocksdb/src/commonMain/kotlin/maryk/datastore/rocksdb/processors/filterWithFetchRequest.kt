@@ -33,7 +33,8 @@ internal fun <DM : IsRootDataModel> IsFetchRequest<DM, *>.shouldBeFiltered(
     normalizingIndex: IsIndexable? = null,
     checkSoftDelete: Boolean = true,
     historicalReader: HistoricalTableReader? = null,
-    softDeleteCache: RequestKeySoftDeleteCache? = null
+    softDeleteCache: RequestKeySoftDeleteCache? = null,
+    predicateValue: IndexPredicateValue? = null,
 ) = when {
     toVersion != null && createdVersion != null && createdVersion > toVersion -> true
     checkSoftDelete && this.filterSoftDeleted &&
@@ -42,7 +43,10 @@ internal fun <DM : IsRootDataModel> IsFetchRequest<DM, *>.shouldBeFiltered(
     else -> where != null && !matchesFilterWithPresence(
         where,
         valueMatcher = { propertyReference, valueMatcher ->
-            dbAccessor.matchQualifier(columnFamilies, readOptions, key, keyOffset, keyLength, propertyReference, toVersion, historicalReader, valueMatcher)
+            (if (toVersion == null) predicateValue?.matchString(
+                this.dataModel, dbAccessor, columnFamilies, readOptions, key, keyOffset, keyLength, propertyReference, valueMatcher,
+            ) else null)
+                ?: dbAccessor.matchQualifier(columnFamilies, readOptions, key, keyOffset, keyLength, propertyReference, toVersion, historicalReader, valueMatcher)
         },
         presenceMatcher = { propertyReference ->
             dbAccessor.matchQualifierPresence(columnFamilies, readOptions, key.copyOfRange(keyOffset, keyOffset + keyLength), propertyReference, toVersion, historicalReader)

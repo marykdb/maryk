@@ -11,10 +11,12 @@ import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.responses.DataFetchType
 import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.rocksdb.DBAccessor
+import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
+import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
 import maryk.rocksdb.ReadOptions
 
 internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
@@ -28,6 +30,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     var currentSize = 0u
+    // A transaction's point read also tracks optimistic conflicts.
+    val useCursorCreation = scanRequest.toVersion == null && dbAccessor === readAccessor
+    fun readCreation(iterator: DBIterator, key: ByteArray) =
+        if (useCursorCreation) iterator.value().readVersionBytesIfExact()
+        else readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, key, scanRequest.toVersion)
 
     dbAccessor.getIterator(defaultReadOptions, columnFamilies.keys).use { iterator ->
         when (direction) {
@@ -48,34 +55,26 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             iterator.next()
                             continue
                         }
-                        val key = scanRequest.dataModel.key(keyBytes)
-
-                        if (range.keyOutOfRange(key.bytes)) {
+                        if (range.keyOutOfRange(keyBytes)) {
                             break
                         }
 
-                        if (scanRange.keyBeforeStart(key.bytes) || !scanRange.matchesPartials(key.bytes)) {
+                        if (scanRange.keyBeforeStart(keyBytes) || !scanRange.matchesPartials(keyBytes)) {
                             iterator.next()
                             continue
                         }
 
-                        val creationVersion = readCreationVersion(
-                            dbAccessor,
-                            columnFamilies,
-                            defaultReadOptions,
-                            key.bytes,
-                            scanRequest.toVersion
-                        ) ?: run {
+                        val creationVersion = readCreation(iterator, keyBytes) ?: run {
                             iterator.next()
                             continue
                         }
 
-                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, key.bytes, 0, key.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
+                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
                             iterator.next()
                             continue
                         }
 
-                        if (processStoreValue(key, creationVersion, null) && ++currentSize == scanRequest.limit) break
+                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null) && ++currentSize == scanRequest.limit) break
 
                         iterator.next()
                     }
@@ -102,34 +101,26 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             iterator.prev()
                             continue
                         }
-                        val key = scanRequest.dataModel.key(keyBytes)
-
-                        if (range.keyBeforeStart(key.bytes)) {
+                        if (range.keyBeforeStart(keyBytes)) {
                             break
                         }
 
-                        if (range.keyOutOfRange(key.bytes) || scanRange.keyAfterStart(key.bytes) || !scanRange.matchesPartials(key.bytes)) {
+                        if (range.keyOutOfRange(keyBytes) || scanRange.keyAfterStart(keyBytes) || !scanRange.matchesPartials(keyBytes)) {
                             iterator.prev()
                             continue
                         }
 
-                        val creationVersion = readCreationVersion(
-                            dbAccessor,
-                            columnFamilies,
-                            defaultReadOptions,
-                            key.bytes,
-                            scanRequest.toVersion
-                        ) ?: run {
+                        val creationVersion = readCreation(iterator, keyBytes) ?: run {
                             iterator.prev()
                             continue
                         }
 
-                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, key.bytes, 0, key.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
+                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
                             iterator.prev()
                             continue
                         }
 
-                        if (processStoreValue(key, creationVersion, null) && ++currentSize == scanRequest.limit) break
+                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null) && ++currentSize == scanRequest.limit) break
 
                         iterator.prev()
                     }

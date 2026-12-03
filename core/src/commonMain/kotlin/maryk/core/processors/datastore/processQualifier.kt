@@ -26,11 +26,13 @@ fun processQualifiers(
     // Stack of processors to process qualifier and if matched the values.
     // Since definitions are nested we need a stack
     val processorStack = mutableListOf<Pair<Int, QualifierProcessor>>()
+    val cache: CacheProcessor = { index, processor -> processorStack += Pair(index, processor) }
 
     while (qualifierPresent) {
         val qualifierReader = currentQualifierReader ?: throw IllegalStateException("Unexpected null for qualifier bytes")
         // Remove anything from processor stack that does not match anymore
-        lastQualifierReader?.let { lastReader ->
+        val lastReader = lastQualifierReader
+        if (processorStack.isNotEmpty() && lastReader != null) {
             val nonMatchIndex = firstNonMatchIndex(
                 lastReader, lastQualifierLength,
                 qualifierReader, currentQualifierLength
@@ -44,9 +46,7 @@ fun processQualifiers(
 
         // Try to process qualifier with last qualifier processor in list
         processorStack.lastOrNull()?.second?.invoke(qualifierReader, currentQualifierLength)
-            ?: readQualifierAndProcessContent(qualifierReader, currentQualifierLength) { index, processor ->
-                processorStack += Pair(index, processor)
-            }
+            ?: readQualifierAndProcessContent(qualifierReader, currentQualifierLength, cache)
 
         // Last qualifier to remove processors in next iteration
         lastQualifierReader = currentQualifierReader

@@ -71,7 +71,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
         checkExistence(iterator, key)
 
         // Will start by going to next key so will miss the creation timestamp
-        val getQualifier = iterator.nonHistoricQualifierRetriever(key)
+        val getQualifier = iterator.nonHistoricQualifierRetriever(key.bytes)
         var recordHead: ULong? = null
 
         changes = this.readStorageToChanges(

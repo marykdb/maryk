@@ -53,6 +53,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
     historicalReader: HistoricalTableReader? = null,
     scanSetup: ((ScanType) -> Unit)? = null,
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
+    predicateValue: IndexPredicateValue? = null,
     processRecord: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -218,6 +219,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         historicalReader,
                         onIndexWindow,
                         orderedLookup,
+                        predicateValue,
                     ) { key, createdVersion, sortingKey ->
                         processedRecords++
                         processRecord(key, createdVersion, sortingKey)

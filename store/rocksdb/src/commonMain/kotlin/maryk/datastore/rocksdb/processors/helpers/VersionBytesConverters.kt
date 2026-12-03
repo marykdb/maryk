@@ -1,8 +1,6 @@
 package maryk.datastore.rocksdb.processors.helpers
 
 import maryk.core.exceptions.StorageException
-import maryk.core.extensions.bytes.initULong
-import maryk.core.extensions.bytes.toULong
 import maryk.core.extensions.bytes.writeBytes
 import kotlin.experimental.xor
 
@@ -22,7 +20,15 @@ internal fun ByteArray.readVersionBytes(offset: Int = 0): ULong {
     require(offset >= 0 && size - offset >= VERSION_BYTE_SIZE) {
         "Not enough bytes to read version at offset $offset from ${size} bytes"
     }
-    return this.toULong(offset, VERSION_BYTE_SIZE)
+    return readFixedVersionBytes(offset)
+}
+
+private fun ByteArray.readFixedVersionBytes(offset: Int): ULong {
+    var version = 0uL
+    for (index in offset until offset + VERSION_BYTE_SIZE) {
+        version = (version shl 8) or this[index].toUByte().toULong()
+    }
+    return version
 }
 
 internal fun ByteArray.readVersionBytesIfPresent(valueLength: Int, offset: Int = 0): ULong? {
@@ -48,11 +54,7 @@ internal fun ByteArray.readReversedVersionBytes(offset: Int = 0): ULong {
     require(offset >= 0 && size - offset >= VERSION_BYTE_SIZE) {
         "Not enough bytes to read reversed version at offset $offset from ${size} bytes"
     }
-    var readIndex = offset
-    return initULong({
-        // invert value before reading because is stored inverted
-        this[readIndex++] xor -1
-    }, VERSION_BYTE_SIZE)
+    return readFixedVersionBytes(offset).inv()
 }
 
 internal fun ByteArray.readReplicationTombstoneVersion(): ULong =

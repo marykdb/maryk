@@ -1,26 +1,25 @@
 package maryk.datastore.rocksdb.processors.helpers
 
-import maryk.core.properties.types.Key
 import maryk.datastore.rocksdb.DBIterator
 import maryk.lib.extensions.compare.matchesRangePart
 
-/** Find non historic qualifiers on [iterator] for [key] */
+/** Find current qualifiers for [keyBytes], optionally reusing an already positioned entry. */
 internal fun DBIterator.nonHistoricQualifierRetriever(
-    key: Key<*>
+    keyBytes: ByteArray,
+    firstQualifier: ByteArray? = null,
+    onQualifier: ((ByteArray) -> Unit)? = null,
 ): (((Int) -> Byte, Int) -> Unit) -> Boolean {
-    val keyBytes = key.bytes
-    return { resultHandler ->
-        next()
-        if (!isValid()) {
-            false
-        } else {
-            val qualifier: ByteArray = key()
-            if (!qualifier.matchesRangePart(0, keyBytes)) {
-                false
-            } else {
-                resultHandler({ qualifier[keyBytes.size + it] }, qualifier.size - keyBytes.size)
-                true
-            }
+    var pending = firstQualifier
+
+    return retrieve@{ resultHandler ->
+        val qualifier = pending ?: run {
+            next()
+            if (!isValid()) return@retrieve false
+            key().also { if (!it.matchesRangePart(0, keyBytes)) return@retrieve false }
         }
+        pending = null
+        onQualifier?.invoke(qualifier)
+        resultHandler({ qualifier[keyBytes.size + it] }, qualifier.size - keyBytes.size)
+        true
     }
 }

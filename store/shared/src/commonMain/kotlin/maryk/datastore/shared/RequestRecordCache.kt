@@ -40,7 +40,8 @@ class RequestRecordCache<DM : IsRootDataModel> private constructor(private val r
     }
 
     companion object {
-        internal const val MAX_KEYS = 4096
+        /** Largest request for which [create] checks every key for repeats. */
+        const val MAX_KEYS = 4096
         /** Bound planning metadata; very large requests retain their existing streaming path. */
         fun <DM : IsRootDataModel> create(keys: List<Key<DM>>): RequestRecordCache<DM>? {
             if (keys.size !in 2..MAX_KEYS) return null

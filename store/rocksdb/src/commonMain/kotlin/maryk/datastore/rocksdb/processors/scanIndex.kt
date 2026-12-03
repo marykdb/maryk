@@ -71,6 +71,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     historicalReader: HistoricalTableReader? = null,
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     orderedLookup: OrderedIndexLookup<DM>? = null,
+    predicateValue: IndexPredicateValue? = null,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -397,6 +398,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         seenKeys,
                         historicalReader,
                         softDeleteCache,
+                        predicateValue,
                         createGotoNext(scanRequest, iterator, iterator::next)
                     )
                     if (currentSize == scanRequest.limit) break
@@ -457,6 +459,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         seenKeys,
                         historicalReader,
                         softDeleteCache,
+                        predicateValue,
                         createGotoNext(scanRequest, iterator, iterator::prev)
                     )
                     if (currentSize == scanRequest.limit) break
@@ -749,6 +752,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
     seenKeys: MutableSet<ByteArrayKey>,
     historicalReader: HistoricalTableReader?,
     softDeleteCache: RequestKeySoftDeleteCache?,
+    predicateValue: IndexPredicateValue?,
     next: (ByteArray, Int, Int) -> Unit
 ): UInt {
     fun advance() {
@@ -802,7 +806,8 @@ private fun <DM : IsRootDataModel> checkAndProcess(
                         keySize,
                         null,
                         null,
-                        indexScan.index
+                        indexScan.index,
+                        predicateValue = predicateValue,
                     )
                 ) {
                     val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)

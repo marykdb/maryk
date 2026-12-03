@@ -1,6 +1,7 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
@@ -13,16 +14,22 @@ import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.beginTransaction
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import maryk.createTestDBFolder
+import maryk.deleteFolder
 
 private object ReadOptimizationModel : RootDataModel<ReadOptimizationModel>() {
     val label by string(index = 1u)
@@ -31,6 +38,87 @@ private object ReadOptimizationModel : RootDataModel<ReadOptimizationModel>() {
 }
 
 class ReadOptimizationTest {
+    @Test
+    fun distinctFullBatchMatchesSingleReadsAcrossDeletionAndMissingRows() = runTest {
+        val folder = createTestDBFolder("distinct-full-reads")
+        val model = ReadOptimizationModel
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            val added = store.execute(model.add(*Array(3) { index ->
+                model.create {
+                    label with "record-$index"
+                    entries with mapOf("entry" to "value-$index")
+                }
+            })).statuses.map { assertIs<AddSuccess<ReadOptimizationModel>>(it) }
+            val last = added.last()
+            assertIs<DeleteSuccess<ReadOptimizationModel>>(store.execute(model.delete(last.key)).statuses.single())
+            val missing = Key<ReadOptimizationModel>(last.key.bytes.apply { this[0] = (this[0].toInt() xor 127).toByte() })
+            val keys = listOf(last.key, added.first().key, missing, added[1].key)
+            for (version in listOf(null, last.version)) {
+                for (filterDeleted in listOf(false, true)) {
+                    val expected = keys.flatMap { key ->
+                        store.execute(model.get(key, toVersion = version, filterSoftDeleted = filterDeleted)).values
+                    }
+                    val batch = store.execute(model.get(*keys.toTypedArray(), toVersion = version, filterSoftDeleted = filterDeleted))
+                    assertEquals(expected, batch.values)
+                }
+            }
+
+            store.db.delete(store.getColumnFamilies(model).table, last.key.bytes)
+            val repeated = arrayOf(last.key, added.first().key, last.key)
+            assertEquals(
+                store.execute(model.get(added.first().key)).values,
+                store.execute(model.get(*repeated)).values,
+            )
+            assertFailsWith<StorageException> {
+                store.execute(model.get(*repeated, filterSoftDeleted = false))
+            }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun historicalGetsFindAnArchivedOnlyDeletionMarker() = runTest {
+        val folder = createTestDBFolder("archived-only-delete-projection")
+        val model = ReadOptimizationModel
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            val (added, peer) = store.execute(model.add(
+                model.create {
+                    label with "before deletion"
+                    entries with mapOf("a" to "retained")
+                },
+                model.create {
+                    label with "still visible"
+                    entries with mapOf("b" to "retained")
+                },
+            )).statuses.map { assertIs<AddSuccess<ReadOptimizationModel>>(it) }
+            val deleted = assertIs<DeleteSuccess<ReadOptimizationModel>>(store.execute(model.delete(added.key)).statuses.single())
+            val table = store.getColumnFamilies(model).table
+            store.db.delete(table, added.key.bytes + SOFT_DELETE_INDICATOR)
+            val select = model.graph { listOf(label) }
+            val before = store.execute(model.get(added.key, select = select, toVersion = added.version)).values.single()
+            assertEquals(added.version, before.lastVersion)
+            assertEquals("before deletion", before.values[model.label.ref()])
+            assertTrue(store.execute(model.get(added.key, select = select, toVersion = deleted.version)).values.isEmpty())
+            val after = store.execute(model.get(
+                added.key, select = select, toVersion = deleted.version, filterSoftDeleted = false,
+            )).values.single()
+            assertTrue(after.isDeleted)
+            assertEquals(deleted.version, after.lastVersion)
+            val keys = arrayOf(added.key, peer.key, added.key)
+            for (cutoff in listOf(added.version, deleted.version)) {
+                val expected = keys.flatMap { key -> store.execute(model.get(key, select = select, toVersion = cutoff)).values }
+                assertEquals(expected, store.execute(model.get(*keys, select = select, toVersion = cutoff)).values)
+            }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun batchedReadsPreserveOrderDuplicatesMissingAndSelection() = runTest {
         val store = RocksDBDataStore.open(relativePath = createTestDBFolder("read-optimization"), dataModelsById = mapOf(1u to ReadOptimizationModel), keepAllVersions = true)
@@ -84,6 +172,11 @@ class ReadOptimizationTest {
             val old = store.execute(ReadOptimizationModel.get(add.key, toVersion = add.version)).values.single()
             assertEquals("first", old.values[ReadOptimizationModel.label.ref()])
             assertEquals(mapOf("a" to "old", "b" to "retained"), old.values[ReadOptimizationModel.entries.ref()])
+            assertEquals(add.version, old.firstVersion)
+            assertEquals(add.version, old.lastVersion)
+            assertTrue(store.execute(ReadOptimizationModel.get(add.key, toVersion = add.version - 1uL)).values.isEmpty())
+            val missing = ReadOptimizationModel.key(ByteArray(add.key.size))
+            assertTrue(store.execute(ReadOptimizationModel.get(missing, toVersion = add.version)).values.isEmpty())
             val atChange = store.execute(ReadOptimizationModel.get(add.key, toVersion = changed.version)).values.single()
             assertEquals("second", atChange.values[ReadOptimizationModel.label.ref()])
             assertNull(atChange.values[ReadOptimizationModel.note.ref()])
@@ -93,7 +186,20 @@ class ReadOptimizationTest {
             assertEquals("second", projected.values[ReadOptimizationModel.label.ref()])
             assertNull(projected.values[ReadOptimizationModel.note.ref()])
             assertNull(projected.values[ReadOptimizationModel.entries.ref()])
+            assertEquals(add.version, projected.firstVersion)
             assertEquals(changed.version, projected.lastVersion)
+            val deleted = assertIs<DeleteSuccess<ReadOptimizationModel>>(
+                store.execute(ReadOptimizationModel.delete(add.key)).statuses.single()
+            )
+            assertEquals(atChange, store.execute(ReadOptimizationModel.get(add.key, toVersion = changed.version)).values.single())
+            assertTrue(store.execute(ReadOptimizationModel.get(add.key, toVersion = deleted.version)).values.isEmpty())
+            val retained = store.execute(ReadOptimizationModel.get(
+                add.key, toVersion = deleted.version, filterSoftDeleted = false,
+            )).values.single()
+            assertTrue(retained.isDeleted)
+            assertEquals(add.version, retained.firstVersion)
+            assertEquals(deleted.version, retained.lastVersion)
+            assertEquals(mapOf("b" to "retained", "c" to "new"), retained.values[ReadOptimizationModel.entries.ref()])
         } finally { store.close() }
     }
 }

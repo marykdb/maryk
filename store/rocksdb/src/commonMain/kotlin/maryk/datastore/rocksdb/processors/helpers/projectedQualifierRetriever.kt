@@ -4,7 +4,6 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IsSimpleValueDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.graph.RootPropRefGraph
-import maryk.core.properties.types.Key
 import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
@@ -34,11 +33,11 @@ private val recordMetadataQualifiers = listOf(byteArrayOf(SOFT_DELETE_INDICATOR)
 /** Qualifiers contain no record keys and can be reused within one request. */
 internal fun projectedQualifierRetriever(
     iterator: DBIterator,
-    key: Key<*>,
+    keyBytes: ByteArray,
     qualifiers: List<ByteArray>?,
+    onQualifier: (ByteArray) -> Unit,
 ): ((((Int) -> Byte, Int) -> Unit) -> Boolean)? {
     if (qualifiers == null) return null
-    val keyBytes = key.bytes
     val targets = qualifiers.map { keyBytes + it }
     var targetIndex = 0
     return findQualifier@{ resultHandler ->
@@ -53,7 +52,8 @@ internal fun projectedQualifierRetriever(
             }
             if (current.contentEquals(target)) {
                 val qualifier = current
-                resultHandler({ qualifier[key.size + it] }, qualifier.size - key.size)
+                onQualifier(qualifier)
+                resultHandler({ qualifier[keyBytes.size + it] }, qualifier.size - keyBytes.size)
                 return@findQualifier true
             }
         }

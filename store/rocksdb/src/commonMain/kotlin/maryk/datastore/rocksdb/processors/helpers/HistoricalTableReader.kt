@@ -3,6 +3,7 @@ package maryk.datastore.rocksdb.processors.helpers
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
+import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import maryk.lib.extensions.compare.compareToRange
 import maryk.lib.extensions.compare.matchesRange
 import maryk.lib.extensions.compare.matchesRangePart
@@ -11,54 +12,36 @@ import maryk.rocksdb.ReadOptions
 internal class HistoricalTableReader(
     dbAccessor: DBAccessor,
     columnFamilies: HistoricTableColumnFamilies,
-    private val readOptions: ReadOptions,
-    private val toVersion: ULong
+    readOptions: ReadOptions,
+    toVersion: ULong,
 ) : AutoCloseable {
-    private val iterator: DBIterator = dbAccessor.getIterator(readOptions, columnFamilies.historic.table)
+    val iterator: DBIterator = dbAccessor.getIterator(readOptions, columnFamilies.historic.table)
     private val versionBytes = toVersion.toReversedVersionBytes()
+
+    fun seekRecordMarker(key: ByteArray): Boolean {
+        iterator.seek(key)
+        return iterator.isValid() && iterator.key().contentEquals(key)
+    }
+
+    /** Positions the cursor at the first qualifier when the creation marker and qualifier order prove no deletion is archived. */
+    fun firstQualifierWithoutDeleteMarker(key: ByteArray, atRecordMarker: Boolean = false): ByteArray? =
+        iterator.firstHistoricQualifierWithoutDeleteMarker(key, atRecordMarker || seekRecordMarker(key))
+
+    fun currentQualifierWithoutDeleteMarker(key: ByteArray): ByteArray? =
+        iterator.currentHistoricQualifierWithoutDeleteMarker(key)
 
     fun <T : Any> getValue(
         keyAndReference: ByteArray,
         handleResult: (ByteArray, Int, Int) -> T?
-    ): T? = readValue(keyAndReference, skipPropertyDeleteMarkers = true) { result, _, _ ->
+    ): T? = iterator.readHistoricalValue(keyAndReference, versionBytes, skipPropertyDeleteMarkers = true) { result, _, _ ->
         handleResult(result, 0, result.size)
     }
 
     fun <T : Any> getVersionedMetadata(
         keyAndReference: ByteArray,
         handleResult: (ByteArray, ULong) -> T?
-    ): T? = readValue(keyAndReference, skipPropertyDeleteMarkers = false) { result, key, versionOffset ->
+    ): T? = iterator.readHistoricalValue(keyAndReference, versionBytes, skipPropertyDeleteMarkers = false) { result, key, versionOffset ->
         handleResult(result, key.readReversedVersionBytes(versionOffset))
-    }
-
-    private inline fun <T : Any> readValue(
-        keyAndReference: ByteArray,
-        skipPropertyDeleteMarkers: Boolean,
-        handleResult: (ByteArray, ByteArray, Int) -> T?
-    ): T? {
-        val toSeek = keyAndReference + versionBytes
-        positionAtOrSeek(toSeek)
-        while (iterator.isValid()) {
-            val key = iterator.key()
-
-            if (!key.matchesRangePart(0, keyAndReference)) {
-                break
-            }
-
-            val versionOffset = key.size - versionBytes.size
-            if (versionOffset != keyAndReference.size) {
-                iterator.next()
-                continue
-            }
-
-            if (versionBytes.compareToRange(key, versionOffset) <= 0) {
-                val result = iterator.value()
-                if (skipPropertyDeleteMarkers && result.isHistoricDeleteMarker()) return null
-                return handleResult(result, key, versionOffset)
-            }
-            iterator.next()
-        }
-        return null
     }
 
     fun <R : Any> iterateValues(
@@ -67,7 +50,7 @@ internal class HistoricalTableReader(
         handleValue: (ByteArray, Int, Int, ByteArray, Int, Int) -> R?
     ): R? {
         val toSeek = reference + versionBytes
-        positionAtOrSeek(toSeek)
+        iterator.seek(toSeek)
         var lastReferenceBytes: ByteArray? = null
         var lastReferenceLength = 0
         while (iterator.isValid()) {
@@ -109,7 +92,48 @@ internal class HistoricalTableReader(
         iterator.close()
     }
 
-    private fun positionAtOrSeek(target: ByteArray) {
-        iterator.seek(target)
+}
+
+internal fun <T : Any> DBIterator.readHistoricalMetadata(
+    qualifier: ByteArray,
+    cutoff: ULong,
+    handleResult: (ByteArray, ULong) -> T?,
+): T? = readHistoricalValue(qualifier, cutoff.toReversedVersionBytes(), skipPropertyDeleteMarkers = false) { bytes, key, offset ->
+    handleResult(bytes, key.readReversedVersionBytes(offset))
+}
+
+private inline fun <T : Any> DBIterator.readHistoricalValue(
+    qualifier: ByteArray,
+    versionBytes: ByteArray,
+    skipPropertyDeleteMarkers: Boolean,
+    handleResult: (ByteArray, ByteArray, Int) -> T?,
+): T? {
+    seek(qualifier + versionBytes)
+    while (isValid()) {
+        val key = key()
+        if (!key.matchesRangePart(0, qualifier)) break
+        val versionOffset = key.size - versionBytes.size
+        if (versionOffset == qualifier.size && versionBytes.compareToRange(key, versionOffset) <= 0) {
+            val result = value()
+            if (skipPropertyDeleteMarkers && result.isHistoricDeleteMarker()) return null
+            return handleResult(result, key, versionOffset)
+        }
+        next()
+    }
+    return null
+}
+
+internal fun DBIterator.firstHistoricQualifierWithoutDeleteMarker(key: ByteArray, atRecordMarker: Boolean): ByteArray? {
+    if (!atRecordMarker) return null
+    next()
+    return currentHistoricQualifierWithoutDeleteMarker(key)
+}
+
+private fun DBIterator.currentHistoricQualifierWithoutDeleteMarker(key: ByteArray): ByteArray? {
+    if (!isValid()) return null
+    return key().takeIf {
+        it.size > key.size + VERSION_BYTE_SIZE &&
+            it.matchesRangePart(0, key) &&
+            it[key.size] != SOFT_DELETE_INDICATOR
     }
 }

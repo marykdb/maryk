@@ -2,88 +2,102 @@ package maryk.datastore.rocksdb.processors.helpers
 
 import maryk.core.properties.types.Key
 import maryk.datastore.rocksdb.DBIterator
-import maryk.lib.extensions.compare.compareToRange
 import maryk.lib.extensions.compare.matchesRange
 import maryk.lib.extensions.compare.matchesRangePart
-import maryk.lib.extensions.compare.nextByteInSameLength
 
 /** Find historic qualifiers on [iterator] for [key] */
 internal fun DBIterator.historicQualifierRetriever(
     key: Key<*>,
     toVersion: ULong,
     maxVersions: UInt,
-    canSkipQualifier: (ByteArray, Int, Int) -> Boolean = { _, _, _ -> false },
+    firstQualifier: ByteArray? = null,
     handleVersion: (ULong) -> Unit
 ): (((Int) -> Byte, Int) -> Unit) -> Boolean {
+    val keyBytes = key.bytes
+    val offset = keyBytes.size
     var lastQualifier: ByteArray? = null
     var lastQualifierLength = 0
     var counter = 0u
+    var olderVersionsSkipped = 0
+    var newerQualifier: ByteArray? = null
+    var newerVersionsSkipped = 0
     val toVersionBytes = toVersion.toReversedVersionBytes()
     var seekAfter: ByteArray? = null
+    var prefetchedQualifier = firstQualifier
 
     return { resultHandler ->
-        val offset = key.size
-
         var found = false
         qualifierFinder@while (true) {
-            val nextQualifier = seekAfter
-            seekAfter = null
-            if (nextQualifier == null) next() else seek(nextQualifier)
-            if (!isValid()) {
-                break // At end of iterator
+            val pending = prefetchedQualifier
+            val qualifier = if (pending == null) {
+                val nextQualifier = seekAfter
+                seekAfter = null
+                if (nextQualifier == null) next() else seek(nextQualifier)
+                if (!isValid()) break
+                key()
             } else {
-                val qualifier: ByteArray = key()
-                if (!qualifier.matchesRangePart(0, key.bytes, length = key.size)) {
-                    break
-                }
-                val versionOffset = qualifier.size - toVersionBytes.size
-                if (versionOffset < offset) {
+                prefetchedQualifier = null
+                pending
+            }
+            if (!qualifier.matchesRangePart(0, keyBytes)) {
+                break
+            }
+            val versionOffset = qualifier.size - toVersionBytes.size
+            if (versionOffset < offset) {
+                continue@qualifierFinder
+            }
+            val currentLastQualifier = lastQualifier
+            if (currentLastQualifier != null && qualifier.matchesRange(offset, currentLastQualifier, versionOffset - offset, offset, lastQualifierLength)) {
+                if (counter >= maxVersions) {
+                    if (++olderVersionsSkipped == LINEAR_VERSION_STEPS) {
+                        // Seek to the oldest possible version of this exact qualifier.
+                        // The version comparator keeps its child qualifiers after it.
+                        seekAfter = qualifier.apply { fill(-1, versionOffset) }
+                    }
                     continue@qualifierFinder
                 }
-                val currentLastQualifier = lastQualifier
-                if (currentLastQualifier != null && qualifier.matchesRange(offset, currentLastQualifier, versionOffset - offset, offset, lastQualifierLength)) {
-                    if (counter >= maxVersions) {
-                        continue@qualifierFinder // Already returned this qualifier so skip
-                    }
-                } else {
-                    counter = 0u
-                }
+            } else {
+                counter = 0u
+                olderVersionsSkipped = 0
+            }
 
-                if (toVersionBytes.compareToRange(qualifier, versionOffset) <= 0) {
-                    found = true
+            val version = qualifier.readReversedVersionBytes(versionOffset)
+            if (version <= toVersion) {
+                found = true
+                newerQualifier = null
+                newerVersionsSkipped = 0
 
-                    lastQualifier = qualifier
-                    lastQualifierLength = versionOffset - offset
+                lastQualifier = qualifier
+                lastQualifierLength = versionOffset - offset
 
-                    // Return version. Invert it so it is in normal order
-                    handleVersion(
-                        qualifier.readReversedVersionBytes(versionOffset)
+                handleVersion(version)
+
+                resultHandler({ qualifier[offset+it] }, lastQualifierLength)
+
+                counter++
+                break
+            } else {
+                val previous = newerQualifier
+                if (previous != null && qualifier.matchesRange(
+                        offset, previous, versionOffset - offset, offset, previous.size - VERSION_BYTE_SIZE - offset,
                     )
-
-                    resultHandler({ qualifier[offset+it] }, lastQualifierLength)
-
-                    counter++
-                    // Prefix seeking is safe only for scalar leaves. Container prefixes
-                    // also contain child qualifiers, which must remain visible.
-                    if (counter >= maxVersions && canSkipQualifier(qualifier, offset, lastQualifierLength)) {
-                        val prefix = qualifier.copyOfRange(0, versionOffset)
-                        val end = prefix.nextByteInSameLength()
-                        if (!end.contentEquals(prefix)) {
-                            val endLength = end.indexOfLast { it != 0.toByte() } + 1
-                            seekAfter = end.copyOf(endLength) + ByteArray(VERSION_BYTE_SIZE)
-                        }
+                ) {
+                    if (++newerVersionsSkipped == LINEAR_VERSION_STEPS) {
+                        // This skipped key is unused by the decoder and can supply the seek buffer.
+                        seekAfter = qualifier.apply { toVersionBytes.copyInto(this, versionOffset) }
+                        newerQualifier = null
+                        newerVersionsSkipped = 0
                     }
-
-                    break
                 } else {
-                    if (canSkipQualifier(qualifier, offset, versionOffset - offset)) {
-                        seekAfter = qualifier.copyOfRange(0, versionOffset) + toVersionBytes
-                    }
-                    continue
+                    newerQualifier = qualifier
+                    newerVersionsSkipped = 1
                 }
+                continue
             }
         }
 
         found
     }
 }
+
+private const val LINEAR_VERSION_STEPS = 4

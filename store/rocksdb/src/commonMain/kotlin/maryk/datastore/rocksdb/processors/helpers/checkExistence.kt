@@ -10,13 +10,14 @@ internal fun checkExistence(
     iterator: DBIterator,
     key: Key<*>
 ) {
+    val keyBytes = key.bytes
     if (iterator.isValid()) {
         var currentKey = iterator.key()
         when {
-            key.bytes.contentEquals(currentKey) -> return
-            key.bytes compareTo currentKey < 0 -> {
-                iterator.seek(key.bytes)
-                if (iterator.isValid() && key.bytes.contentEquals(iterator.key())) {
+            keyBytes.contentEquals(currentKey) -> return
+            keyBytes compareTo currentKey < 0 -> {
+                iterator.seek(keyBytes)
+                if (iterator.isValid() && keyBytes.contentEquals(iterator.key())) {
                     return
                 }
                 throw StorageException("Key does not exist while it should have existed")
@@ -29,8 +30,8 @@ internal fun checkExistence(
                     }
                     currentKey = iterator.key()
                     when {
-                        key.bytes.contentEquals(currentKey) -> return
-                        key.bytes compareTo currentKey < 0 ->
+                        keyBytes.contentEquals(currentKey) -> return
+                        keyBytes compareTo currentKey < 0 ->
                             throw StorageException("Key does not exist while it should have existed")
                     }
                 }
@@ -38,8 +39,8 @@ internal fun checkExistence(
         }
     }
 
-    iterator.seek(key.bytes)
-    if (!iterator.isValid() || !key.bytes.contentEquals(iterator.key())) {
+    iterator.seek(keyBytes)
+    if (!iterator.isValid() || !keyBytes.contentEquals(iterator.key())) {
         throw StorageException("Key does not exist while it should have existed")
     }
 }

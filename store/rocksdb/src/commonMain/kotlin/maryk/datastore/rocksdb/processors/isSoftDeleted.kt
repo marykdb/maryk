@@ -88,25 +88,38 @@ internal fun DBAccessor.historicalSoftDeleteState(
     qualifier: ByteArray,
     reader: HistoricalTableReader?,
     lower: ULong = 0uL,
+    skipArchivedLookup: (() -> Boolean)? = null,
 ): HistoricalSoftDeleteState? {
     // Older stores can have the latest marker in the current table only.
     val buffer = recyclableByteArray
     val size = get(families.table, options, qualifier, buffer)
+    if (size == rocksDBNotFound && skipArchivedLookup?.invoke() == true) return null
+    return mergeHistoricalSoftDeleteState(buffer, upper, lower, size) { handle ->
+        if (reader != null) reader.getVersionedMetadata(qualifier, handle)
+        else HistoricalTableReader(this, families, options, upper).use { it.getVersionedMetadata(qualifier, handle) }
+    }
+}
+
+internal fun mergeHistoricalSoftDeleteState(
+    current: ByteArray?,
+    upper: ULong,
+    lower: ULong,
+    size: Int = current?.size ?: rocksDBNotFound,
+    readArchived: ((ByteArray, ULong) -> HistoricalSoftDeleteState?) -> HistoricalSoftDeleteState?,
+): HistoricalSoftDeleteState? {
     val currentRevision = if (size == rocksDBNotFound) null
-        else buffer.currentSoftDeleteVersion(size).takeIf { it in lower..upper }
-    val currentFlag = if (size == VERSION_BYTE_SIZE + 1) buffer[VERSION_BYTE_SIZE] else null
+        else requireNotNull(current).currentSoftDeleteVersion(size).takeIf { it in lower..upper }
+    val currentFlag = if (size == VERSION_BYTE_SIZE + 1) requireNotNull(current)[VERSION_BYTE_SIZE] else null
 
     fun currentState() = currentRevision?.let {
         val flag = currentFlag ?: invalidCurrentSoftDeleteLength(size)
         HistoricalSoftDeleteState(it, decodeStoredSoftDeleteFlag(flag))
     }
 
-    fun read(historic: HistoricalTableReader) = historic.getVersionedMetadata(qualifier) { bytes, version ->
+    val archived = readArchived { bytes, version ->
         if (version < lower || currentRevision != null && version < currentRevision) null
         else HistoricalSoftDeleteState(version, bytes.historicalSoftDeleteFlag())
-    }
-    val archived = (if (reader != null) read(reader)
-        else HistoricalTableReader(this, families, options, upper).use(::read)) ?: return currentState()
+    } ?: return currentState()
     if (archived.version == currentRevision && archived.isDeleted != currentState()?.isDeleted) {
         throw StorageException("Conflicting soft-delete states at revision $currentRevision")
     }

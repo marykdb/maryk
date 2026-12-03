@@ -13,6 +13,7 @@ internal class RocksDBReadContext private constructor(
     // Point reads ignore iterator seek flags. All request iterators already bound
     // their ranges, so one immutable snapshot-bound option serves both paths.
     val sequentialReadOptions: ReadOptions get() = defaultReadOptions
+    internal val usesStoreAccessor: Boolean get() = accessor == null
 
     inline fun <T> withAccessor(store: RocksDBDataStore, block: (DBAccessor) -> T): T =
         block(accessor ?: store.readAccessor)

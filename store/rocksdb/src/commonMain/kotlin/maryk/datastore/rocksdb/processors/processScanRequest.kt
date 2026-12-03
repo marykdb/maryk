@@ -12,6 +12,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.createCursor
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.RocksDBReadContext
@@ -29,7 +30,6 @@ internal typealias AnyScanStoreAction = ScanStoreAction<IsRootDataModel>
 /** Processes a ScanRequest in a [storeAction] into a [RocksDBDataStore] */
 internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     storeAction: ScanStoreAction<DM>,
-    cache: Cache,
     readContext: RocksDBReadContext,
 ) {
     val defaultReadOptions = readContext.defaultReadOptions
@@ -38,6 +38,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.toInt().coerceAtLeast(4))
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
+    // Each full row is decoded once from the request snapshot.
+    val cache = if (scanRequest.select == null && readContext.usesStoreAccessor) null else Cache.forRequest(scanRequest)
+    val predicateValue = if (cache == null && scanRequest.toVersion == null && scanRequest.where != null) {
+        IndexPredicateValue()
+    } else null
 
     val aggregator = scanRequest.aggregations?.let {
         Aggregator(it)
@@ -64,7 +69,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
         )
         var projectionPrepared = false
         var projectionQualifiers: List<ByteArray>? = null
-        transaction.getIterator(sequentialReadOptions, columnToScan).use { iterator ->
+        var rowIterator: DBIterator? = null
+        try {
             historicalReader.use { reader ->
                 val dataFetchType = processScan(
                     scanRequest,
@@ -75,8 +81,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     softDeleteCache = softDeleteCache,
                     historicalReader = reader,
                     onIndexWindow = { originalWindow = it },
+                    predicateValue = predicateValue,
                 ) { key, creationVersion, orderKey ->
-                    val cacheReader =
+                    val cacheReader = if (cache == null) readWithoutCache else
                         { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                             cache.readValue(dbIndex, key, reference, version, valueReader)
                         }
@@ -85,6 +92,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         projectionQualifiers = if (scanRequest.toVersion == null) scanRequest.dataModel.prepareProjectedQualifiers(scanRequest.select) else null
                         projectionPrepared = true
                     }
+                    val iterator = rowIterator ?: transaction.getIterator(sequentialReadOptions, columnToScan)
+                        .also { rowIterator = it }
+                    // Index order may jump across many primary rows in either direction.
+                    // Keep the sequential walk for primary-key scans.
+                    if (orderKey != null) iterator.seek(key.bytes)
                     val valuesWithMetaData = scanRequest.dataModel.readTransactionIntoValuesWithMetaDataPrepared(
                         iterator,
                         this,
@@ -94,6 +106,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         scanRequest.select,
                         scanRequest.toVersion,
                         projectionQualifiers,
+                        predicateValue = if (orderKey == null) null else predicateValue?.forRow(key.bytes),
                         cachedRead = cacheReader
                     )?.let { values ->
                         if (scanRequest.toVersion == null) {
@@ -142,6 +155,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     )
                 )
             }
+        } finally {
+            rowIterator?.close()
         }
     }
 }

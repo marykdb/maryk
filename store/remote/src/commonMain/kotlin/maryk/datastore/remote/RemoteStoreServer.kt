@@ -524,7 +524,7 @@ internal fun Application.remoteStoreModule(
                     val request = preparedRequest.request
                     val executableRequest = preparedRequest.executableRequest
                     val storeRequest = preparedRequest.storeRequest
-                    val response = if (preparedRequest.authorized) {
+                    val rawResponse = if (preparedRequest.authorized) {
                         try {
                             if (executableRequest is TransactionRequest) dataStore.executeTransaction(executableRequest)
                             else if (executableRequest is AtomicRequest) dataStore.executeAtomic(executableRequest)
@@ -542,6 +542,7 @@ internal fun Application.remoteStoreModule(
                                 "Remote execute operation is not authorized"
                             )
                     }
+                    val response = redactMutationResponse(rawResponse, config.authorizer, principal)
                     if (request is CollectRequest<*, *>) {
                         requestContext.addToCollect(request.name, request.request)
                         @Suppress("UNCHECKED_CAST")
@@ -999,7 +1000,10 @@ internal fun Application.remoteStoreModule(
                     )
                 }
                 val responseContext = RequestContext(requestContext.definitionsContext, dataModel = updateRequest.dataModel)
-                val remoteResponse = RemoteProcessResponse(response.version, response.result)
+                val remoteResponse = RemoteProcessResponse(
+                    response.version,
+                    redactMutationResponse(response.result, config.authorizer, principal) as IsDataModelResponse<*>,
+                )
                 val responseBytes = RemoteStoreCodec.encode(RemoteProcessResponse.Serializer, remoteResponse, responseContext, MAX_FRAME_SIZE_BYTES)
                 if (responseBytes.isEmpty()) {
                     throw IllegalStateException("Remote process-update response cannot be empty")
@@ -1133,7 +1137,10 @@ private suspend fun ApplicationCall.prepareExecuteRequest(
     val executableRequest = if (request is CollectRequest<*, *>) request.request else request
     validateRequestWork(executableRequest)
     if (executableRequest is TransactionRequest) {
-        val authorized = (executableRequest.requests + executableRequest.initialGuards).all { member ->
+        val members = executableRequest.requests + executableRequest.initialGuards
+        val authorized = if (members.isEmpty()) {
+            authorize(config, principal, RemoteStoreOperation.Execute, RequestType.Transaction, respondOnFailure = false)
+        } else members.all { member ->
             validateRequestWork(member)
             authorizeRequestModels(config, principal, RemoteStoreOperation.Execute, member, member.dataModel.Meta.name)
         }

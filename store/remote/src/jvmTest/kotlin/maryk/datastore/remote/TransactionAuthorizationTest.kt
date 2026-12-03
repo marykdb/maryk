@@ -4,6 +4,7 @@ import java.net.ServerSocket
 import kotlinx.atomicfu.atomic
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.requests.RequestType
 import maryk.core.query.requests.add
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.TransactionResponse
@@ -22,6 +23,30 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class TransactionAuthorizationTest {
+    @Test
+    fun modelLessCommitRequiresTransactionPermission() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
+        var executions = 0
+        val transport = object : IsDataStore by store, TransactionalDataStore by store {
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                executions++
+                return store.executeTransaction(request)
+            }
+        }
+        val server = RemoteStoreServer(transport).start("127.0.0.1", 0, wait = false,
+            config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer {
+                it.requestType != RequestType.Transaction
+            }))
+        try {
+            val remote = RemoteDataStore.connect(RemoteStoreConfig("http://127.0.0.1:${server.awaitBoundPort()}"))
+            try {
+                val response = remote.executeTransaction(TransactionRequest("empty-commit", emptyList(), commit = true))
+                assertEquals(TransactionStatus.OutcomeUnknown, response.status)
+                assertEquals(0, executions)
+            } finally { remote.close() }
+        } finally { server.stop(0, 1000); store.close() }
+    }
+
     @Test
     fun deniedJournalMemberCannotPublishEarlierStaging() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)

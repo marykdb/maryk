@@ -2,15 +2,19 @@ package maryk.datastore.shared
 
 import kotlinx.atomicfu.AtomicBoolean
 import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.atomicfu.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -22,12 +26,12 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.yield
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.query.requests.AtomicCapabilities
@@ -99,7 +103,13 @@ abstract class AbstractDataStore(
     }
 
     override val coroutineContext = coroutineContext + SupervisorJob() + CoroutineName("MarykDataStore")
-    private val readCoroutineContext = readWorkerCoroutineContext
+    // A worker inherits its lifetime from the datastore, including when a backend supplies a scope context.
+    private val readCoroutineContext = readWorkerCoroutineContext.minusKey(Job)
+    private val readSemaphore = Semaphore(maxConcurrentReads)
+    private val readAdmission = SynchronizedObject()
+    private val independentRead = atomic<(suspend (StoreAction<*, *, *>) -> Boolean)?>(null)
+    private var activeIndependentReads = 0
+    private var maintenanceDrain: CompletableDeferred<Unit>? = null
     private val localEmissionSequence = atomic(0L)
 
     private val dataModelRegistry = validatedDataModelRegistry(dataModelsById)
@@ -119,6 +129,63 @@ abstract class AbstractDataStore(
     /** StoreActor to send actions to.*/
     protected val storeChannel = Channel<StoreAction<*, *, *>>(capacity = 64)
 
+    /** True when ordinary reads can acquire their own consistent backend view alongside a writer. */
+    protected open val independentReadSnapshotsReady: Boolean get() = false
+
+    // Listener repairs issue ordinary-looking Gets and Scans from the update processor.
+    private object OrderedReadContext : CoroutineContext.Element, CoroutineContext.Key<OrderedReadContext> {
+        override val key get() = OrderedReadContext
+    }
+
+    private suspend fun tryIndependentRead(action: StoreAction<*, *, *>): Boolean {
+        val read = independentRead.value ?: return false
+        if (!independentReadSnapshotsReady || currentCoroutineContext()[OrderedReadContext] != null) return false
+        // Store ownership lets shutdown cancel and join even a caller-cancelled blocking native read.
+        val worker = async(readCoroutineContext) {
+            readSemaphore.withPermit {
+                synchronized(readAdmission) {
+                    ensureOpen()
+                    if (maintenanceDrain != null || !independentReadSnapshotsReady) return@async false
+                    activeIndependentReads++
+                }
+                try {
+                    read(action)
+                } finally {
+                    val drained = synchronized(readAdmission) {
+                        if (--activeIndependentReads == 0) maintenanceDrain else null
+                    }
+                    drained?.complete(Unit)
+                }
+            }
+        }
+        try {
+            return worker.await()
+        } catch (error: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            ensureOpen()
+            throw error
+        } finally {
+            worker.cancel()
+        }
+    }
+
+    // Some index repairs publish multiple native commits. Finish admitted snapshots and
+    // route subsequent reads through the actor until the complete index is available.
+    private suspend fun <T> withIndependentReadsPaused(block: suspend () -> T): T {
+        if (independentRead.value == null) return block()
+        val drained = CompletableDeferred<Unit>()
+        synchronized(readAdmission) {
+            maintenanceDrain = drained
+            if (activeIndependentReads == 0) drained.complete(Unit)
+        }
+        try {
+            drained.await()
+            return block()
+        } finally {
+            synchronized(readAdmission) { maintenanceDrain = null }
+        }
+    }
+
     /** Reserve the exclusive upper boundary used by historic-change reads. */
     protected suspend fun captureLocalSnapshotVersion(): ULong = reserveSnapshotVersion { current ->
         if (current == ULong.MAX_VALUE) current else current + 1uL
@@ -130,15 +197,20 @@ abstract class AbstractDataStore(
     }
 
     protected suspend fun executeSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck =
-        executeIndexMaintenance(dataModelId) { processSecondaryIndexMaintenance(it, repair) }
+        executeIndexMaintenance(dataModelId, repair) { processSecondaryIndexMaintenance(it, repair) }
 
     protected open suspend fun processSecondaryIndexMaintenance(dataModelId: UInt, repair: Boolean): SecondaryIndexCheck =
         throw RequestException("Secondary index maintenance is unsupported")
 
-    protected suspend fun <T> executeIndexMaintenance(dataModelId: UInt, process: suspend (UInt) -> T): T {
+    protected suspend fun <T> executeIndexMaintenance(dataModelId: UInt, process: suspend (UInt) -> T): T =
+        executeIndexMaintenance(dataModelId, repair = true, process)
+
+    protected suspend fun <T> executeIndexMaintenance(dataModelId: UInt, repair: Boolean, process: suspend (UInt) -> T): T {
         check(currentTransaction(this) == null) { "Index maintenance cannot run inside a transaction" }
         val model = dataModelsById[dataModelId] ?: throw RequestException("Unknown data model ID $dataModelId")
-        return execute(IndexMaintenanceRequest(model, currentCoroutineContext()[Job], process)).result
+        return execute(IndexMaintenanceRequest(model, currentCoroutineContext()[Job]) { id ->
+            if (repair) withIndependentReadsPaused { process(id) } else process(id)
+        }).result
     }
 
     private class IndexMaintenanceRequest<T>(
@@ -193,7 +265,7 @@ abstract class AbstractDataStore(
         field = MutableSharedFlow<IsUpdateAction>(extraBufferCapacity = 64)
 
     open fun startFlows() {
-        this.launch {
+        this.launch(OrderedReadContext) {
             startProcessUpdateFlow(
                 updateSharedFlow,
                 updateSharedFlowHasStarted,
@@ -335,12 +407,16 @@ abstract class AbstractDataStore(
         }
 
         val response = CompletableDeferred<RP>()
+        val action = StoreAction(submitted, response, null, null, requestExecutionContext())
+        if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action)) {
+            currentCoroutineContext().ensureActive()
+            ensureOpen()
+            return response.await()
+        }
 
         trackPendingResponse(response)
         try {
-            storeChannel.send(
-                StoreAction(submitted, response, null, null, requestExecutionContext())
-            )
+            storeChannel.send(action)
             return response.await()
         } catch (error: Throwable) {
             response.completeExceptionally(error)
@@ -691,6 +767,7 @@ abstract class AbstractDataStore(
         processAction = processAction,
     )
 
+    @OptIn(DelicateCoroutinesApi::class)
     protected suspend fun <ReadContext : Any> processStoreActions(
         createReadContext: (suspend () -> ReadContext)?,
         closeReadContext: suspend (ReadContext) -> Unit,
@@ -699,7 +776,21 @@ abstract class AbstractDataStore(
         verifyStateBackupPrimaryData: suspend (ReadContext?) -> Unit,
         processAction: suspend (StoreAction<*, *, *>, ReadContext?) -> Unit,
     ) {
-        val readSemaphore = Semaphore(maxConcurrentReads)
+        if (createReadContext != null) {
+            val actor = requireNotNull(currentCoroutineContext()[Job])
+            independentRead.value = { action ->
+                if (!actor.isActive) false else {
+                    val snapshot = createReadContext()
+                    try {
+                        onBeforeReadBoundary(isFlowSnapshot = false)
+                        processAction(action, snapshot)
+                    } finally {
+                        withContext(NonCancellable) { closeReadContext(snapshot) }
+                    }
+                    true
+                }
+            }
+        }
         val readJobs = mutableListOf<Job>()
 
         suspend fun drainReads() {
@@ -788,9 +879,11 @@ abstract class AbstractDataStore(
                     readSemaphore.release()
                     continue
                 }
-                readJobs += launch(readCoroutineContext, start = CoroutineStart.UNDISPATCHED) {
+                // Dispatch directly to the worker while ensuring it owns cleanup
+                // even if cancellation arrives before it gets to run.
+                readJobs += launch(readCoroutineContext, start = CoroutineStart.ATOMIC) {
                     try {
-                        yield()
+                        ensureActive()
                         val backup = action.request as? StateBackupRequest
                         if (backup == null) {
                             processAction(action, readContext)

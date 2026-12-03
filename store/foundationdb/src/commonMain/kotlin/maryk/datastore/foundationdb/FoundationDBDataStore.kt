@@ -1714,6 +1714,10 @@ class FoundationDBDataStore private constructor(
         }
     }
 
+    override val independentReadSnapshotsReady: Boolean
+        get() = storeInitializationReady.isCompleted && pendingMigrationModelIds.value.isEmpty() &&
+            dependencyWaitingMigrationModelIds.value.isEmpty()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun startFlows() {
         super.startFlows()
@@ -2109,7 +2113,7 @@ class FoundationDBDataStore private constructor(
     internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
 
     override suspend fun verifyUpdateHistoryIndex(dataModelId: UInt): Boolean =
-        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = false) }
+        executeIndexMaintenance(dataModelId, repair = false) { checkUpdateHistoryIndex(it, repair = false) }
 
     override suspend fun repairUpdateHistoryIndex(dataModelId: UInt) {
         executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = true) }

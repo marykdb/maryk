@@ -1,5 +1,10 @@
 package maryk.datastore.test
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
 import maryk.core.properties.definitions.StringDefinition
@@ -18,8 +23,13 @@ import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getUpdateHistory
+import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
+import maryk.core.query.requests.scanChanges
+import maryk.core.query.requests.scanUpdates
+import maryk.core.query.requests.scanUpdateHistory
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.query.responses.AtomicStatus
 import maryk.core.query.responses.ChangeResponse
@@ -33,6 +43,7 @@ import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionContext
 import maryk.datastore.shared.executeAtomic
+import maryk.test.models.Log
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -203,3 +214,45 @@ suspend fun assertAtomicEncryptionFailureRollsBack(store: IsDataStore, provider:
     assertInterruptedAtomicState(store, committed = false)
     completeInterruptedAtomicOnce(store)
 }
+
+/** Queries can finish against the committed view while a multi-record change is still staged. */
+suspend fun assertReadsDuringAtomicWrite(store: IsDataStore, provider: AtomicInterruptionEncryptionProvider) =
+    withContext(Dispatchers.Default) {
+        seedInterruptedAtomicRecords(store)
+        val otherRow = Log("Independent read")
+        val otherKey = assertIs<AddSuccess<Log>>(store.execute(Log.add(otherRow)).statuses.single()).key
+        val model = InterruptedAtomicRecord
+        val firstKey = interruptedAtomicKey(1)
+        suspend fun historyVersions() = listOf(
+            store.execute(model.getUpdates(firstKey)).updates.map { it.version },
+            store.execute(model.scanUpdates(limit = 2u)).updates.map { it.version },
+            store.execute(model.getUpdateHistory(firstKey)).updates.map { it.version },
+            store.execute(model.scanUpdateHistory(limit = 2u)).updates.map { it.version },
+            store.execute(Log.scanChanges(limit = 2u)).changes.flatMap { row -> row.changes.map { it.version } },
+        )
+        val priorHistory = historyVersions()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        provider.beforeEncrypt = {
+            entered.complete(Unit)
+            release.await()
+        }
+        try {
+            val writer = async { store.executeAtomic(interruptedAtomicRequest()) }
+            withTimeout(4_000) {
+                entered.await()
+                val keys = arrayOf(interruptedAtomicKey(1), interruptedAtomicKey(2))
+                val rows = store.execute(InterruptedAtomicRecord.get(*keys)).values
+                assertEquals(listOf("alpha", "beta"), rows.map { it.values { token } })
+                assertEquals("Independent read", store.execute(Log.get(otherKey)).values.single().values { message })
+                assertEquals(priorHistory, historyVersions())
+                assertInterruptedAtomicState(store, committed = false)
+            }
+            release.complete(Unit)
+            assertEquals(AtomicStatus.Committed, writer.await().status)
+            assertInterruptedAtomicState(store, committed = true)
+        } finally {
+            release.complete(Unit)
+            provider.beforeEncrypt = null
+        }
+    }

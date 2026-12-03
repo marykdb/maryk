@@ -8,7 +8,7 @@ Maryk defines a storage‑engine‑independent core. Each engine implements the 
 
 At runtime:
 
-- `FoundationDBDataStore` owns the FDB client and directory tree. Its actor orders actions, dispatches bounded concurrent reads and serializes mutations.
+- `FoundationDBDataStore` owns the FDB client and directory tree. Bounded read workers serve ordinary queries directly from native read transactions. The actor serializes local mutations and orders live subscription openings, backups and maintenance.
 - “Processors” map each request type to concrete reads/writes against FDB.
 - “Helpers” encapsulate encoding/decoding, qualifier matching, version math, and index/unique management.
 - An in‑memory `Cache` helps de‑duplicate value decoding when a request needs the same property multiple times (e.g. aggregations).

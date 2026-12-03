@@ -316,6 +316,9 @@ class RocksDBDataStore private constructor(
     private val declaredUniqueReferencesByModelId: Map<UInt, List<ByteArray>> =
         dataModelsById.mapValues { (_, model) -> collectUniqueReferences(model) }
 
+    override val independentReadSnapshotsReady: Boolean
+        get() = storeInitializationReady.isCompleted && indexKeyFormatReady.value && !anyPendingMigration { it.isNotEmpty() }
+
     override val supportsFuzzyQualifierFiltering: Boolean = true
     override val hasAuthoritativeLiveNotices: Boolean get() = true
     override val supportsSubReferenceFiltering: Boolean = true
@@ -1332,7 +1335,7 @@ class RocksDBDataStore private constructor(
     internal val updateHistoryScanIntegrity = UpdateHistoryScanIntegrity()
 
     override suspend fun verifyUpdateHistoryIndex(dataModelId: UInt): Boolean =
-        executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = false) }
+        executeIndexMaintenance(dataModelId, repair = false) { checkUpdateHistoryIndex(it, repair = false) }
 
     override suspend fun repairUpdateHistoryIndex(dataModelId: UInt) {
         executeIndexMaintenance(dataModelId) { checkUpdateHistoryIndex(it, repair = true) }

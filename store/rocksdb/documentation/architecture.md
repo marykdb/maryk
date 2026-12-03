@@ -92,7 +92,13 @@ Helpers for writing/erasing these entries are in `processors/helpers/*IndexValue
 
 ## Request Flow
 
-`RocksDBDataStore.startFlows()` runs a coroutine actor that receives requests and dispatches to processors:
+Ordinary Get and Scan requests, including their changes and updates variants,
+run on bounded read workers. Each worker acquires a read permit before opening
+its RocksDB snapshot. A waiting reader leaves the write actor available.
+Live subscriptions establish their opening snapshot and update boundary on the
+actor. Migration work and index repairs coordinate reads with schema readiness.
+
+Both paths use the same request processors:
 
 - Add → `processAddRequest` → validates values, writes `keys/table`, uniques, indexes, and emits an `Addition` update.
 - Change → `processChangeRequest` → reads current values as needed, updates values and affected indexes/uniques, emits `Change`.

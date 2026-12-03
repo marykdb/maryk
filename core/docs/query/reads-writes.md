@@ -7,6 +7,22 @@ the request model. Field numbers are local to each model. For example, filtering
 books by a shelf description requires following a declared reference from the
 book to the shelf. The same rule applies to changes sent through `processUpdate`: each named field must belong to the model reached at that point in its path.
 
+## Reading alongside writes
+
+On RocksDB and FoundationDB, an ordinary Get or Scan can open its own committed
+read view while a write is in progress, even on the same model. This also applies
+to projections, filters through references, index scans and one-shot change and
+update queries. A latest-state read that starts after a successful write sees
+that commit or a later state. Historical reads apply their requested cutoff
+within the committed view. Await the write response and check its status when
+the read depends on it. A write submitted from another coroutine can still be in progress when
+the read finishes.
+
+Each request gets its own view. A later page may see subsequent commits.
+Use a historical cutoff for historical paging and a transaction when several
+reads and writes must agree across records or models. Live queries establish a
+separate boundary between the initial result and subsequent updates.
+
 ## Add
 
 With [`AddRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/AddRequest.kt), objects can be

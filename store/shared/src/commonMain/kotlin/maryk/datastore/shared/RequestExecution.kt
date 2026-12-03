@@ -31,6 +31,19 @@ enum class RequestExecutionKind {
     Mutation,
 }
 
+internal val Any.isOrdinaryRead: Boolean
+    get() = when (this) {
+        is GetRequest<*>,
+        is GetChangesRequest<*>,
+        is GetUpdatesRequest<*>,
+        is GetUpdateHistoryRequest<*>,
+        is ScanRequest<*>,
+        is ScanChangesRequest<*>,
+        is ScanUpdateHistoryRequest<*>,
+        is ScanUpdatesRequest<*> -> true
+        else -> false
+    }
+
 val Any.requestExecutionKind: RequestExecutionKind
     get() = when (this) {
         is StateBackupRequest,
@@ -39,19 +52,11 @@ val Any.requestExecutionKind: RequestExecutionKind
         is VerifyRestoreTargetEmptyRequest,
         is RetainedDeletedHistoryRequest,
         is HistoryAllocationsRequest,
-        is GetRequest<*>,
-        is GetChangesRequest<*>,
-        is GetUpdatesRequest<*>,
-        is GetUpdateHistoryRequest<*>,
-        is ScanRequest<*>,
-        is ScanChangesRequest<*>,
-        is ScanUpdateHistoryRequest<*>,
-        is VerifiedUpdateHistoryRequest<*>,
-        is ScanUpdatesRequest<*> -> RequestExecutionKind.Read
+        is VerifiedUpdateHistoryRequest<*> -> RequestExecutionKind.Read
         is AddRequest<*>,
         is ChangeRequest<*>,
         is DeleteRequest<*> -> RequestExecutionKind.Mutation
-        else -> RequestExecutionKind.Mutation
+        else -> if (isOrdinaryRead) RequestExecutionKind.Read else RequestExecutionKind.Mutation
     }
 
 

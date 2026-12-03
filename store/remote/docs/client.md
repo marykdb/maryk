@@ -104,8 +104,8 @@ network outcome.
 
 ## SSH tunneling
 
-Remote store supports SSH port forwarding via the system `ssh` binary.
-Provide an SSH config and the client will open a local tunnel before connecting.
+Remote store supports SSH forwarding through a private Unix-domain socket via the system `ssh` binary.
+Provide an SSH config and the client will open the socket before connecting.
 
 ```kotlin
 val remote = RemoteDataStore.connect(
@@ -115,7 +115,6 @@ val remote = RemoteDataStore.connect(
             host = "remote-host",
             user = "maryk",
             remotePort = 8210,
-            localPort = 9821,
             identityFile = "~/.ssh/id_ed25519",
         )
     )
@@ -124,8 +123,9 @@ val remote = RemoteDataStore.connect(
 
 Notes:
 - `remotePort`/`remoteHost` default to the `baseUrl` host/port if omitted.
-- `localPort` can be omitted to auto-select a free port.
-- Uses `ssh -N -L 127.0.0.1:localPort:remoteHost:remotePort` with `ExitOnForwardFailure=yes`, so the forwarded port is never exposed on other local interfaces.
+- The built-in factory creates an owner-only directory under `/tmp` and forwards through its Unix socket. `localPort` is retained for direct callers of the legacy tunnel factory and is ignored by `RemoteDataStore.connect`.
+- The SSH HTTP client requires the private socket and disables redirects. Custom SSH factories must implement `SshUnixSocketTunnelFactory`. An injected HTTP client cannot be used with SSH. Platforms without POSIX Unix sockets reject this connection mode; use HTTPS there.
+- OpenSSH uses `ExitOnForwardFailure` and reserves `LocalCommand` to confirm that it has bound the socket before the client sends HTTP requests.
 - An SSH tunnel can safely connect to a loopback-bound server without bearer authentication.
 
 ## Update history

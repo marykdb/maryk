@@ -27,6 +27,7 @@ kotlin {
                 api(projects.store.shared)
                 implementation(libs.kotlinx.coroutines.core)
                 api(libs.ktor.client.core)
+                implementation(libs.ktor.client.cio)
                 implementation(libs.ktor.server.core)
                 implementation(libs.ktor.server.cio)
             }

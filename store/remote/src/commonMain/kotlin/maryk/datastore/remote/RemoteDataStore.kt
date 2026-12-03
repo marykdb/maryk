@@ -162,13 +162,13 @@ private data class AddExpectation(val count: Int, val keys: List<Key<*>>?)
 private class SshTunnelReconnect(
     private val config: RemoteSshConfig,
     private val target: SshTarget,
-    private val factory: SshTunnelFactory,
+    private val factory: SshUnixSocketTunnelFactory,
 ) {
     fun reopenIfInactive(tunnel: SshTunnel): SshTunnel {
         if (tunnel.isActive) return tunnel
         tunnel.close()
         return try {
-            factory.open(config.copy(localPort = tunnel.localPort), target)
+            factory.openUnix(config, target)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             error.rethrowIfFatal()
@@ -184,6 +184,7 @@ class RemoteDataStore private constructor(
     private val listeners: RemoteListenerRegistry,
     private var sshTunnel: SshTunnel?,
     private val sshTunnelReconnect: SshTunnelReconnect?,
+    private val updateSshSocketPath: (String?) -> Unit,
     private val ownsClient: Boolean,
     private val bearerToken: String?,
     private val flowRetryPolicy: RemoteFlowRetryPolicy,
@@ -250,7 +251,13 @@ class RemoteDataStore private constructor(
                 throw IllegalArgumentException("Remote store base URL port must be between 1 and 65535.")
             }
 
-            val client = config.httpClient ?: createDefaultHttpClient()
+            if (config.ssh != null && config.httpClient != null) {
+                throw IllegalArgumentException("SSH transport requires the private Unix socket HTTP client")
+            }
+            val sshSocketPath = atomic<String?>(null)
+            val client = if (config.ssh != null) createSshHttpClient {
+                sshSocketPath.value ?: throw IllegalStateException("SSH tunnel has no private socket")
+            } else config.httpClient ?: createDefaultHttpClient()
             val ownsClient = config.httpClient == null
             var tunnel: SshTunnel? = null
             var tunnelReconnect: SshTunnelReconnect? = null
@@ -261,13 +268,13 @@ class RemoteDataStore private constructor(
                         "SSH tunneling over HTTPS is not supported because local forwarding cannot preserve TLS authority validation"
                     }
                     val target = resolveSshTarget(baseUrl, config.ssh)
-                    val factory = config.sshTunnelFactory
-                        ?: throw IllegalArgumentException("SSH tunnel factory is not available on this platform")
-                    tunnel = factory.open(config.ssh, target)
+                    val factory = config.sshTunnelFactory as? SshUnixSocketTunnelFactory
+                        ?: throw IllegalArgumentException("SSH tunnel factory must provide a private Unix socket")
+                    tunnel = factory.openUnix(config.ssh, target)
+                    sshSocketPath.value = tunnel.socketPath
                     tunnelReconnect = SshTunnelReconnect(config.ssh, target, factory)
                     URLBuilder(baseUrl).apply {
                         host = "127.0.0.1"
-                        port = tunnel.localPort
                     }.build()
                 } else {
                     baseUrl
@@ -297,6 +304,7 @@ class RemoteDataStore private constructor(
                     listeners = RemoteListenerRegistry(),
                     sshTunnel = tunnel,
                     sshTunnelReconnect = tunnelReconnect,
+                    updateSshSocketPath = { sshSocketPath.value = it },
                     ownsClient = ownsClient,
                     bearerToken = config.bearerToken,
                     flowRetryPolicy = config.flowRetryPolicy,
@@ -1033,7 +1041,9 @@ class RemoteDataStore private constructor(
     private suspend fun reopenInactiveSshTunnel() {
         sshTunnelMutex.withLock {
             val tunnel = sshTunnel ?: return
-            sshTunnel = sshTunnelReconnect?.reopenIfInactive(tunnel) ?: tunnel
+            val reopened = sshTunnelReconnect?.reopenIfInactive(tunnel) ?: tunnel
+            if (reopened !== tunnel) updateSshSocketPath((reopened as SshUnixSocketTunnel).socketPath)
+            sshTunnel = reopened
         }
     }
 

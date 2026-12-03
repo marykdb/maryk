@@ -11,6 +11,7 @@ import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
@@ -19,6 +20,8 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import platform.posix.AF_INET
+import platform.posix.F_OK
+import platform.posix.EAGAIN
 import platform.posix.ECHILD
 import platform.posix.EINTR
 import platform.posix.INADDR_ANY
@@ -29,80 +32,82 @@ import platform.posix.SIGKILL
 import platform.posix.SIGTERM
 import platform.posix.WNOHANG
 import platform.posix.bind
+import platform.posix.access
 import platform.posix.close
-import platform.posix.connect
 import platform.posix.errno
 import platform.posix.getsockname
 import platform.posix.kill
+import platform.posix.mkdtemp
+import platform.posix.read
+import platform.posix.rmdir
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
 import platform.posix.setsockopt
 import platform.posix.strerror
 import platform.posix.usleep
+import platform.posix.unlink
 import platform.posix.waitpid
+import kotlin.time.TimeSource
+import kotlin.time.Duration.Companion.seconds
 
 actual fun defaultSshTunnelFactory(): SshTunnelFactory? = PosixSshTunnelFactory
 
-private object PosixSshTunnelFactory : SshTunnelFactory {
+private object PosixSshTunnelFactory : SshUnixSocketTunnelFactory {
+    override fun openUnix(config: RemoteSshConfig, target: SshTarget): SshUnixSocketTunnel {
+        val directory = privateSocketDirectory()
+        val socket = "$directory/forward.sock"
+        try {
+            require(socket.encodeToByteArray().size <= 103) { "SSH Unix socket path is too long" }
+            val (pid, stdout) = spawnProcess(sshUnixTunnelCommand(config, target, socket))
+            try {
+                waitForSshForward(pid, stdout, 0)
+                check(access(socket, F_OK) == 0) { "SSH did not create its private Unix socket" }
+                return PosixUnixSshTunnel(pid, directory, socket)
+            } catch (error: Throwable) {
+                terminateProcess(pid)
+                throw error
+            } finally {
+                close(stdout)
+            }
+        } catch (error: Throwable) {
+            unlink(socket)
+            rmdir(directory)
+            throw error
+        }
+    }
+
     override fun open(config: RemoteSshConfig, target: SshTarget): SshTunnel {
         val localPort = config.localPort?.takeIf { it > 0 } ?: allocateLocalPort()
         if (config.localPort != null && !isLocalPortAvailable(localPort)) {
             throw IllegalStateException("SSH local port $localPort is already in use")
         }
-        val command = buildCommand(config, target, localPort)
-        val pid = spawnProcess(command)
+        val (pid, stdout) = spawnProcess(sshTunnelCommand(config, target, localPort))
         try {
-            waitForLocalPort(pid, localPort)
+            waitForSshForward(pid, stdout, localPort)
         } catch (error: Throwable) {
             terminateProcess(pid)
             throw error
+        } finally {
+            close(stdout)
         }
         return PosixSshTunnel(pid, localPort)
     }
 
-    private fun buildCommand(config: RemoteSshConfig, target: SshTarget, localPort: Int): List<String> {
-        val command = mutableListOf(
-            "ssh",
-            "-N",
-            "-T",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            "127.0.0.1:$localPort:${target.host.forSshForwarding()}:${target.port}",
-        )
-
-        if (config.port != 22) {
-            command += listOf("-p", config.port.toString())
-        }
-        config.identityFile?.takeIf { it.isNotBlank() }?.let { file ->
-            command += listOf("-i", file)
-        }
-        if (config.extraArgs.isNotEmpty()) {
-            command += config.extraArgs
-        }
-
-        val hostTarget = config.user?.takeIf { it.isNotBlank() }?.let { user ->
-            "$user@${config.host}"
-        } ?: config.host
-
-        command += hostTarget
-        return command
-    }
-
-    private fun spawnProcess(command: List<String>): Int = memScoped {
+    private fun spawnProcess(command: List<String>): Pair<Int, Int> = memScoped {
         val pid = alloc<IntVar>()
+        val stdout = alloc<IntVar>()
         val argv = allocArray<CPointerVar<ByteVar>>(command.size + 1)
         command.forEachIndexed { index, arg ->
             argv[index] = arg.cstr.ptr
         }
         argv[command.size] = null
 
-        val result = maryk_spawnp(pid.ptr, argv)
+        val result = maryk_spawnp(pid.ptr, argv, stdout.ptr)
         if (result != 0) {
             throw IllegalStateException("Failed to spawn ssh tunnel: ${strerror(result)?.toKString() ?: "errno $result"}")
         }
-        pid.value
+        pid.value to stdout.value
     }
 
     @OptIn(UnsafeNumber::class)
@@ -133,22 +138,48 @@ private object PosixSshTunnelFactory : SshTunnelFactory {
     }
 }
 
-private fun String.forSshForwarding(): String =
-    if (':' in this && !startsWith("[")) "[$this]" else this
+private fun privateSocketDirectory(): String = memScoped {
+    val template = "/tmp/maryk-ssh-XXXXXX"
+    val buffer = allocArray<ByteVar>(template.length + 1)
+    template.forEachIndexed { index, char -> buffer[index] = char.code.toByte() }
+    buffer[template.length] = 0
+    mkdtemp(buffer)?.toKString() ?: throw IllegalStateException("Could not create private SSH socket directory: ${errnoMessage()}")
+}
+
+private class PosixUnixSshTunnel(
+    private val pid: Int,
+    private val directory: String,
+    override val socketPath: String,
+) : SshUnixSocketTunnel {
+    override val localPort: Int = 0
+    override val isActive: Boolean get() = !hasExited(pid)
+
+    override fun close() {
+        terminateProcess(pid)
+        unlink(socketPath)
+        rmdir(directory)
+    }
+}
 
 @OptIn(UnsafeNumber::class)
-private fun waitForLocalPort(pid: Int, localPort: Int) {
-    repeat(200) {
+private fun waitForSshForward(pid: Int, stdout: Int, localPort: Int) = memScoped {
+    val deadline = TimeSource.Monotonic.markNow() + 10.seconds
+    val confirmation = SshForwardConfirmation()
+    val buffer = allocArray<ByteVar>(4096)
+    while (deadline.hasNotPassedNow()) {
         if (hasExited(pid)) {
-            throw IllegalStateException("SSH tunnel process exited before opening local port $localPort")
+            throw IllegalStateException("SSH tunnel process exited before confirming local port $localPort")
         }
-        if (canConnectToLocalPort(localPort)) {
-            waitForStableProcess(pid, localPort)
-            return
+        val count = read(stdout, buffer, 4096.convert()).toInt()
+        if (count < 0 && errno != EAGAIN && errno != EINTR) {
+            throw IllegalStateException("Could not read SSH tunnel confirmation: ${errnoMessage()}")
+        }
+        for (index in 0 until count) {
+            if (confirmation.accept(buffer[index]) && !hasExited(pid)) return@memScoped
         }
         usleep(50_000u)
     }
-    throw IllegalStateException("SSH tunnel did not open local port $localPort within timeout")
+    throw IllegalStateException("SSH tunnel did not confirm local port $localPort within timeout")
 }
 
 private fun hasExited(pid: Int): Boolean = memScoped {
@@ -174,31 +205,6 @@ private fun isLocalPortAvailable(localPort: Int): Boolean = memScoped {
         bind(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().toUInt()) == 0
     } finally {
         close(fd)
-    }
-}
-
-@OptIn(UnsafeNumber::class)
-private fun canConnectToLocalPort(localPort: Int): Boolean = memScoped {
-    val fd = socket(AF_INET, SOCK_STREAM, 0)
-    if (fd < 0) return@memScoped false
-    try {
-        val addr = alloc<sockaddr_in>()
-        addr.sin_family = AF_INET.convert()
-        addr.sin_port = portToNetwork(localPort)
-        addr.sin_addr.s_addr = LOOPBACK_NETWORK_ORDER
-        connect(fd, addr.ptr.reinterpret(), sizeOf<sockaddr_in>().toUInt()) == 0
-    } finally {
-        close(fd)
-    }
-}
-
-@OptIn(UnsafeNumber::class)
-private fun waitForStableProcess(pid: Int, localPort: Int) {
-    repeat(5) {
-        usleep(50_000u)
-        if (hasExited(pid)) {
-            throw IllegalStateException("SSH tunnel process exited after opening local port $localPort")
-        }
     }
 }
 
@@ -238,8 +244,6 @@ private fun waitForExit(pid: Int, attempts: Int, sleepMicros: UInt): Boolean {
 }
 
 private fun errnoMessage(): String = strerror(errno)?.toKString() ?: "errno $errno"
-
-private const val LOOPBACK_NETWORK_ORDER: UInt = 0x0100007Fu
 
 private fun portFromNetwork(port: UShort): Int {
     val value = port.toInt() and 0xFFFF

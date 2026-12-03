@@ -58,6 +58,15 @@ interface SshTunnel {
     fun close()
 }
 
+/** A forwarding endpoint protected by its owner-only socket directory. */
+interface SshUnixSocketTunnel : SshTunnel {
+    val socketPath: String
+}
+
+interface SshUnixSocketTunnelFactory : SshTunnelFactory {
+    fun openUnix(config: RemoteSshConfig, target: SshTarget): SshUnixSocketTunnel
+}
+
 fun interface SshTunnelFactory {
     fun open(config: RemoteSshConfig, target: SshTarget): SshTunnel
 }

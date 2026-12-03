@@ -92,7 +92,7 @@ class SshTunnelNativeTest {
                 *) exit 74 ;;
             esac
             port="${'$'}{remainder%%:*}"
-            exec python3 -c 'import socket, sys; listener = socket.socket(); listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); listener.bind(("127.0.0.1", int(sys.argv[1]))); listener.listen(); [listener.accept()[0].close() for _ in iter(int, 1)]' "${'$'}port"
+            exec python3 -c 'import socket, sys; listener = socket.socket(); listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); listener.bind(("127.0.0.1", int(sys.argv[1]))); listener.listen(); print(sys.argv[2], flush=True); [listener.accept()[0].close() for _ in iter(int, 1)]' "${'$'}port" "$SSH_FORWARD_READY"
             """.trimIndent() + "\n",
         )
         check(chmod(sshPath, 0x1EDu) == 0)

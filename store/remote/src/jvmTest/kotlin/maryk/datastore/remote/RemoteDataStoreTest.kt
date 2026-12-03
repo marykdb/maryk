@@ -368,14 +368,8 @@ class RemoteDataStoreTest {
             RemoteStoreConfig(
                 baseUrl = "http://remote.example:8210",
                 ssh = RemoteSshConfig(host = "ssh.example"),
-                sshTunnelFactory = { _, _ ->
-                    object : SshTunnel {
-                        override val localPort = port
-
-                        override fun close() {
-                            tunnelClosed.set(true)
-                        }
-                    }
+                sshTunnelFactory = testUnixTunnelFactory {
+                    TestUnixSshTunnel(port, onClose = { tunnelClosed.set(true) })
                 },
             )
         )
@@ -920,18 +914,10 @@ class RemoteDataStoreTest {
                 RemoteStoreConfig(
                     baseUrl = "http://remote.example:8210",
                     ssh = RemoteSshConfig(host = "ssh.example"),
-                    sshTunnelFactory = { _, _ ->
+                    sshTunnelFactory = testUnixTunnelFactory {
                         val attempt = tunnelOpens.incrementAndGet()
-                        object : SshTunnel {
-                            override val localPort = port
-                            override val isActive = attempt > 1
-
-                            override fun close() {
-                                if (attempt == 1) {
-                                    firstTunnelClosed.set(true)
-                                }
-                            }
-                        }
+                        TestUnixSshTunnel(port, isActive = attempt > 1,
+                            onClose = { if (attempt == 1) firstTunnelClosed.set(true) })
                     },
                     flowRetryPolicy = RemoteFlowRetryPolicy(
                         maxReconnectAttempts = 1u,
@@ -978,16 +964,12 @@ class RemoteDataStoreTest {
                 RemoteStoreConfig(
                     baseUrl = "http://remote.example:8210",
                     ssh = RemoteSshConfig(host = "ssh.example"),
-                    sshTunnelFactory = { _, _ ->
+                    sshTunnelFactory = testUnixTunnelFactory {
                         val attempt = tunnelOpens.incrementAndGet()
                         if (attempt > 1 && attempt - 1 <= failedReopens) {
                             throw IllegalStateException("SSH tunnel unavailable")
                         }
-                        object : SshTunnel {
-                            override val localPort = port
-                            override val isActive = attempt > 1
-                            override fun close() = Unit
-                        }
+                        TestUnixSshTunnel(port, isActive = attempt > 1)
                     },
                     flowRetryPolicy = RemoteFlowRetryPolicy(
                         maxReconnectAttempts = 3u,
@@ -1897,14 +1879,8 @@ class RemoteDataStoreTest {
                         baseUrl = "http://remote.example:1234",
                         bearerToken = "secret",
                         ssh = RemoteSshConfig(host = "ssh.example"),
-                        sshTunnelFactory = { _, _ ->
-                            object : SshTunnel {
-                                override val localPort = port
-
-                                override fun close() {
-                                    tunnelClosed.set(true)
-                                }
-                            }
+                        sshTunnelFactory = testUnixTunnelFactory {
+                            TestUnixSshTunnel(port, onClose = { tunnelClosed.set(true) })
                         },
                     )
                 )
@@ -1936,15 +1912,11 @@ class RemoteDataStoreTest {
                     RemoteStoreConfig(
                         baseUrl = "http://remote.example:1234",
                         ssh = RemoteSshConfig(host = "ssh.example"),
-                        sshTunnelFactory = { _, _ ->
-                            object : SshTunnel {
-                                override val localPort = port
-
-                                override fun close() {
-                                    tunnelClosed.set(true)
-                                    throw IllegalStateException("close failed")
-                                }
-                            }
+                        sshTunnelFactory = testUnixTunnelFactory {
+                            TestUnixSshTunnel(port, onClose = {
+                                tunnelClosed.set(true)
+                                throw IllegalStateException("close failed")
+                            })
                         },
                     )
                 )

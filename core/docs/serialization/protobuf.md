@@ -37,6 +37,9 @@ An embedded object or embedded values property is a length-delimited field.
 Its payload contains the nested model's fields, each with its own property index
 and wire type. The outer length is the byte size of that payload.
 
+The decoder limits nesting to 128 length-bounded frames. Embedded messages, map
+entries, and typed values can each add a frame.
+
 ## Optimized Writing
 - Precompute message size for buffer allocation: `calculateProtoBufLength(values, cache)`.
 - Use `WriteCache` to reuse computed sizes across nested values.

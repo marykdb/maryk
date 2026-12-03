@@ -200,13 +200,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             .withOpeningIndexWindow(originalWindow)
     }
 
-    if (scanRequest.toVersion != null) {
-        val toVersion = scanRequest.toVersion ?: throw StorageException("Historic scan requires toVersion")
-        data class HistoricIndexRecord(val sort: ByteArray, val keyBytes: ByteArray, val createdVersion: ULong)
-
-        val latestByKey = hashMapOf<ByteArrayKey, HistoricIndexRecord>()
-        val filterCache = mutableMapOf<ByteArrayKey, Pair<ULong, Boolean>>()
+    val toVersion = scanRequest.toVersion
+    if (toVersion != null) {
+        val direction = indexScan.direction
         val continuationStart = startKey.takeIf { continuation != null }
+        val excludedKey = continuation?.key?.bytes
 
         // Equal inclusive endpoints require the encoded index value to start with these bytes.
         // The range and residual checks below still enforce the complete predicate.
@@ -217,137 +215,103 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         val historicEnd = if (valuePrefix == null) indexReferenceUpperBound else bytewisePrefixLimit(historicPrefix)
 
         dbAccessor.getIterator(defaultReadOptions, indexColumnHandle).use { iterator ->
-            iterator.seek(historicIndexPrefixBound(historicPrefix))
-
-            while (iterator.isValid()) {
-                val indexRecord = iterator.key()
-                if (!isKeyInIndexRange(indexRecord, historicPrefix, historicEnd)) {
-                    break
+            val windowBound = originalWindow?.let {
+                val boundary = indexKeyPrefix + it.orderKey.bytes
+                // Forward seeks to an inclusive lower bound. Reverse seeks below an exclusive upper bound.
+                val afterBoundary = if (direction == ASC) !it.includeStart else it.includeStart
+                if (afterBoundary) boundary + 0.toByte() else boundary
+            }
+            when (direction) {
+                ASC -> {
+                    val start = if (windowBound != null && windowBound > historicPrefix) windowBound else historicPrefix
+                    iterator.seek(historicIndexPrefixBound(start))
                 }
+                DESC -> {
+                    val end = if (windowBound != null && (historicEnd == null || windowBound < historicEnd)) windowBound else historicEnd
+                    if (end == null) {
+                        iterator.seekToLast()
+                    } else {
+                        val bound = historicIndexPrefixBound(end)
+                        iterator.seekForPrev(bound)
+                        if (iterator.isValid() && iterator.key().contentEquals(bound)) iterator.prev()
+                    }
+                }
+            }
+
+            while (currentSize < scanRequest.limit && iterator.isValid()) {
+                val indexRecord = iterator.key()
+                if (!isKeyInIndexRange(indexRecord, historicPrefix, historicEnd)) break
 
                 val qualifierSize = indexRecord.size - VERSION_BYTE_SIZE
-                if (qualifierSize <= valueOffset + keySize) {
-                    iterator.next()
-                    continue
-                }
-
                 val valueSize = findIndexValueSize(indexRecord, valueOffset, qualifierSize, keySize, indexPartCount)
                 if (valueSize < 0) {
-                    iterator.next()
+                    iterator.advanceHistoricIndex(direction)
                     continue
                 }
 
-                val keyOffset = qualifierSize - keySize
+                val sortSize = qualifierSize - valueOffset
                 if (
-                    // Canonical entries come from the original window on every page.
-                    originalWindow?.accepts(
-                        indexRecord, indexScan.direction, valueOffset, qualifierSize - valueOffset
-                    ) == false ||
+                    originalWindow?.accepts(indexRecord, direction, valueOffset, sortSize) == false ||
                     indexScanRange.ranges.none { range ->
                         range.matchesIndexValue(indexScanRange, indexRecord, valueSize, valueOffset)
                     } ||
                     !indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, qualifierSize)
                 ) {
-                    skipCurrentHistoricIndexQualifier(iterator, indexRecord)
+                    skipCurrentHistoricIndexQualifier(iterator, indexRecord, direction)
                     continue
                 }
 
-                val resolvedVisibleState = readHistoricIndexState(iterator, indexRecord, toVersion)
+                val state = readHistoricIndexState(iterator, indexRecord, toVersion, direction)
+                if (state == null || !isHistoricIndexVisible(state, !scanRequest.filterSoftDeleted)) continue
 
-                if (resolvedVisibleState != null && isHistoricIndexVisible(resolvedVisibleState, !scanRequest.filterSoftDeleted)) {
-                    if (
-                        !hasAdditionalMatches(
-                            dbAccessor,
-                            indexColumnHandle,
-                            defaultReadOptions,
-                            keySize,
-                            indexPartCount,
-                            indexKeyPrefix,
-                            indexScanRange.valueMatches,
-                            indexRecord,
-                            keyOffset,
-                            keySize,
-                            scanRequest.toVersion,
-                            !scanRequest.filterSoftDeleted
-                        )
-                    ) {
-                        continue
-                    }
-
-                    val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)
-                    val keyRef = ByteArrayKey(keyBytes)
-                    val (createdVersion, shouldFilter) = filterCache.getOrPut(keyRef) {
-                        val createdVersion = softDeleteCache?.getCreationVersion(keyBytes)
-                            ?: readCreationVersion(
-                                dbAccessor,
-                                columnFamilies,
-                                defaultReadOptions,
-                                keyBytes,
-                                scanRequest.toVersion
-                            )
-                            ?: return@getOrPut 0uL to true
-
-                        createdVersion to scanRequest.shouldBeFiltered(
-                            dbAccessor,
-                            columnFamilies,
-                            defaultReadOptions,
-                            keyBytes,
-                            0,
-                            keySize,
-                            createdVersion,
-                            scanRequest.toVersion,
-                            indexScan.index,
-                            historicalReader = historicalReader,
-                            softDeleteCache = softDeleteCache
-                        )
-                    }
-
-                    if (!shouldFilter) {
-                        val record = HistoricIndexRecord(
-                            sort = indexRecord.copyOfRange(valueOffset, qualifierSize),
-                            keyBytes = keyBytes,
-                            createdVersion = createdVersion
-                        )
-                        val previous = latestByKey[keyRef]
-                        if (
-                            previous == null ||
-                            when (indexScan.direction) {
-                                ASC -> record.sort compareTo previous.sort < 0
-                                DESC -> record.sort compareTo previous.sort > 0
-                            }
-                        ) {
-                            latestByKey[keyRef] = record
-                        }
-                    }
+                val keyOffset = qualifierSize - keySize
+                val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)
+                // The first visible matching qualifier is the record's canonical position.
+                // Remember positions before the cursor so later entries of the same record stay excluded.
+                if (!seenKeys.add(ByteArrayKey(keyBytes))) continue
+                if (continuationStart != null) {
+                    val comparison = continuationStart.compareToRange(indexRecord, valueOffset, sortSize)
+                    if (if (direction == ASC) comparison >= 0 else comparison <= 0) continue
                 }
-            }
-        }
+                if (excludedKey?.contentEquals(keyBytes) == true) continue
 
-        val sortedResults = latestByKey.values.sortedWith { a, b -> a.sort compareTo b.sort }
+                if (!hasAdditionalMatches(
+                        dbAccessor,
+                        indexColumnHandle,
+                        defaultReadOptions,
+                        keySize,
+                        indexPartCount,
+                        indexKeyPrefix,
+                        indexScanRange.valueMatches,
+                        keyBytes,
+                        0,
+                        keySize,
+                        toVersion,
+                        !scanRequest.filterSoftDeleted
+                    )
+                ) continue
 
-        val orderedResults = when (indexScan.direction) {
-            ASC -> sortedResults
-            DESC -> sortedResults.asReversed()
-        }
+                val createdVersion = softDeleteCache?.getCreationVersion(keyBytes)
+                    ?: readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, toVersion)
+                    ?: continue
+                if (scanRequest.shouldBeFiltered(
+                        dbAccessor,
+                        columnFamilies,
+                        defaultReadOptions,
+                        keyBytes,
+                        0,
+                        keySize,
+                        createdVersion,
+                        toVersion,
+                        indexScan.index,
+                        historicalReader = historicalReader,
+                        softDeleteCache = softDeleteCache
+                    )
+                ) continue
 
-        for (result in orderedResults) {
-            if (currentSize == scanRequest.limit) {
-                break
+                val sortingKey = if (includeSortingKey) indexRecord.copyOfRange(valueOffset, qualifierSize) else null
+                if (processStoreValue(Key<DM>(keyBytes), createdVersion, sortingKey)) currentSize++
             }
-            if (continuationStart != null) {
-                val comparison = result.sort compareTo continuationStart
-                if (if (indexScan.direction == ASC) comparison <= 0 else comparison >= 0) continue
-            }
-            if (continuation?.key?.bytes?.contentEquals(result.keyBytes) == true) {
-                continue
-            }
-
-            if (processStoreValue(
-                    Key<DM>(result.keyBytes),
-                    result.createdVersion,
-                    if (includeSortingKey) result.sort else null,
-                )
-            ) currentSize++
         }
 
         return FetchByIndexScan(
@@ -509,26 +473,83 @@ private fun ByteArray.hasSameHistoricQualifier(first: ByteArray) =
     size == first.size && size >= VERSION_BYTE_SIZE &&
         matchesRangePart(0, first, length = size - VERSION_BYTE_SIZE)
 
-private fun skipCurrentHistoricIndexQualifier(iterator: DBIterator, first: ByteArray) {
-    do {
+private fun DBIterator.advanceHistoricIndex(direction: Direction) {
+    when (direction) {
+        ASC -> next()
+        DESC -> prev()
+    }
+}
+
+// Walking short chains avoids extra seeks for the common case of one or two revisions.
+private const val HISTORIC_INDEX_LINEAR_STEPS = 8
+
+private fun skipCurrentHistoricIndexQualifier(iterator: DBIterator, first: ByteArray, direction: Direction = ASC) {
+    repeat(HISTORIC_INDEX_LINEAR_STEPS) {
+        iterator.advanceHistoricIndex(direction)
+        if (!iterator.isValid() || !iterator.key().hasSameHistoricQualifier(first)) return
+    }
+    seekPastHistoricIndexQualifier(iterator, first, direction)
+}
+
+private fun seekPastHistoricIndexQualifier(iterator: DBIterator, key: ByteArray, direction: Direction) {
+    val qualifierSize = key.size - VERSION_BYTE_SIZE
+    when (direction) {
+        ASC -> {
+            // Appending zero to the qualifier moves past all of its revisions.
+            val after = key.copyOf(key.size + 1)
+            after.fill(0, qualifierSize)
+            iterator.seek(after)
+        }
+        DESC -> {
+            val first = key.copyOf()
+            first.fill(0, qualifierSize)
+            iterator.seekForPrev(first)
+            // An all-zero reversed revision is valid for ULong.MAX_VALUE.
+            if (iterator.isValid() && iterator.key().contentEquals(first)) iterator.prev()
+        }
+    }
+}
+
+/** Seek to the newest eligible marker. On a miss, the iterator is past the qualifier. */
+private fun seekHistoricIndexMarker(iterator: DBIterator, first: ByteArray, toVersion: ULong): ByteArray? {
+    val target = first.copyOf()
+    toVersion.toReversedVersionBytes().copyInto(target, first.size - VERSION_BYTE_SIZE)
+    iterator.seek(target)
+    while (iterator.isValid() && iterator.key().hasSameHistoricQualifier(first)) {
+        val marker = iterator.value()
+        if (marker.isHistoricIndexMarker()) return marker
         iterator.next()
-    } while (iterator.isValid() && iterator.key().hasSameHistoricQualifier(first))
+    }
+    return null
 }
 
 /** Consume exactly one qualifier and return its newest state at or before the requested version. */
-private fun readHistoricIndexState(iterator: DBIterator, first: ByteArray, toVersion: ULong): ByteArray? {
+private fun readHistoricIndexState(
+    iterator: DBIterator,
+    first: ByteArray,
+    toVersion: ULong,
+    direction: Direction = ASC,
+): ByteArray? {
     val versionOffset = first.size - VERSION_BYTE_SIZE
     var key = first
     var state: ByteArray? = null
-    do {
-        if (state == null && key.readReversedVersionBytes(versionOffset) <= toVersion) {
-            state = iterator.value().takeIf(ByteArray::isHistoricIndexMarker)
+    repeat(HISTORIC_INDEX_LINEAR_STEPS) {
+        // Forward sees the newest eligible marker first. Reverse keeps it as the last eligible marker.
+        if ((direction == DESC || state == null) && key.readReversedVersionBytes(versionOffset) <= toVersion) {
+            val marker = iterator.value()
+            if (marker.isHistoricIndexMarker()) state = marker
         }
-        iterator.next()
-        if (!iterator.isValid()) break
+        iterator.advanceHistoricIndex(direction)
+        if (!iterator.isValid()) return state
         key = iterator.key()
-    } while (key.hasSameHistoricQualifier(first))
-    return state
+        if (!key.hasSameHistoricQualifier(first)) return state
+    }
+
+    // On a long chain, a forward scan may already have the newest marker. Reverse
+    // must seek for it, since the markers seen so far were the oldest.
+    val resolved = if (direction == ASC && state != null) state else seekHistoricIndexMarker(iterator, first, toVersion)
+    if (resolved != null || direction == DESC) seekPastHistoricIndexQualifier(iterator, first, direction)
+    return resolved
 }
 
 private fun findCurrentIndexEntryForKey(

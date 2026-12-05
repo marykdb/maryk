@@ -23,7 +23,18 @@ For broad review-to-fix work:
 - Prefer bounded waits over repeated status polling or large agent-tree dumps. Report only changed status or blockers.
 
 For commits:
-- Use a concise subject followed by a multiline body for every substantive commit. The body must separately state what changed, why it was needed, and relevant compatibility, safety, or verification considerations. Do not use one-line commit messages for review fixes, behavior changes, CI changes, or documentation that records their disposition.
+- Use a concise, imperative subject and a multiline body for every substantive commit,
+  including review fixes, behavior changes, CI changes, and related documentation.
+  Follow the style of recent Maryk commits.
+- Describe the behavior that changes and name the relevant components, commands, or
+  data when it helps orient the reader. Explain the prior behavior or concrete problem,
+  why the change was needed, and why this commit takes the chosen approach when the
+  choice matters. Describe related changes separately when each has its own rationale.
+- Record relevant compatibility or safety effects, such as changes to public APIs,
+  stored data, or on-disk formats. Give the scope and outcome of verification that
+  actually ran, and mention limits that matter when interpreting the result.
+- Keep the message self-contained and use complete sentences. Give enough context
+  for a maintainer reading the history to understand why the commit belongs there.
 - Before committing, inspect staged and unstaged changes separately. Keep each commit concern-based and path-limited; preserve unrelated work in a dirty tree.
 
 Write concisely in complete, readable sentences.

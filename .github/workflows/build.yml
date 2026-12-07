@@ -6,13 +6,15 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    - cron: '17 3 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  group: "${{ github.workflow }} @ ${{ github.event_name == 'schedule' && 'scheduled-correctness' || github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: true
 
 jobs:
@@ -104,7 +106,9 @@ jobs:
         run: |
           work="$(mktemp -d "$RUNNER_TEMP/maryk-release-compatibility.XXXXXX")"
           verification/release-compatibility/prepare.sh "$work"
-          python3 verification/release-compatibility/JvmProbe.py "$work"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--extended); fi
+          python3 verification/release-compatibility/JvmProbe.py "$work" "${args[@]}"
       - name: Back up and recover FoundationDB on disposable clusters
         env:
           FDB_RECOVERY_BIN_DIR: ${{ github.workspace }}/store/foundationdb/bin
@@ -221,6 +225,12 @@ jobs:
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'
         run: python3 verification/lean/scripts/check-conformance.py --reports jvmTest
+
+      - name: Explore generated FoundationDB transaction histories
+        if: github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
+        env:
+          MARYK_TRANSACTION_HISTORY_SEEDS: '32'
+        run: ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun --dependency-verification=strict --console=plain
 
       - name: Upload build reports
         if: always()
@@ -374,7 +384,9 @@ jobs:
         run: |
           work="$(mktemp -d "$RUNNER_TEMP/maryk-indexeddb-compatibility.XXXXXX")"
           verification/release-compatibility/prepare.sh "$work" browser-both
-          node verification/release-compatibility/BrowserProbe.mjs "$work"
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--extended); fi
+          node verification/release-compatibility/BrowserProbe.mjs "$work" "${args[@]}"
 
       - name: Capture browser diagnostics
         if: failure()

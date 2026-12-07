@@ -38,6 +38,7 @@ import maryk.rocksdb.openBackupEngine
 import maryk.rocksdb.RocksDBException
 import maryk.rocksdb.WriteBatch
 import maryk.rocksdb.WriteOptions
+import maryk.rocksdb.mutableColumnFamilyOptionsBuilder
 import maryk.test.models.Log
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -430,6 +431,7 @@ class RocksDBBackupTest {
         val source = RocksDBDataStore.open(relativePath = sourcePath, dataModelsById = mapOf(1u to Log))
         var repository = RocksDBBackupRepository.open(path)
         try {
+            keepSstFilesStable(source)
             val value = Log("healthy recovery point")
             source.execute(Log.add(value))
             val older = repository.createBackup(source)
@@ -502,6 +504,7 @@ class RocksDBBackupTest {
         val source = RocksDBDataStore.open(relativePath = sourcePath, dataModelsById = mapOf(1u to Log))
         val repository = RocksDBBackupRepository.open(path)
         try {
+            keepSstFilesStable(source)
             source.execute(Log.add(Log("modern shared file identity")))
             val first = repository.createBackup(source)
             val second = repository.createBackup(source)
@@ -662,6 +665,14 @@ class RocksDBBackupTest {
 
 }
 
+
+private fun keepSstFilesStable(source: RocksDBDataStore) {
+    // These fixtures assert sharing of the exact SST files between adjacent backups.
+    val options = mutableColumnFamilyOptionsBuilder().setDisableAutoCompactions(true).build()
+    source.columnFamilyHandles.forEach { source.db.setOptions(it, options) }
+    source.db.pauseBackgroundWork()
+    source.db.continueBackgroundWork()
+}
 
 private object PhysicalEncryptedRecord : RootDataModel<PhysicalEncryptedRecord>(name = "PhysicalEncryptedRecord-🧪") {
     val secret by string(1u, sensitive = true)

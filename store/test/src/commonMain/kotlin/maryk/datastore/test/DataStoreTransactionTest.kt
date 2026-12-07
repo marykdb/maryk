@@ -212,6 +212,7 @@ suspend fun runTransactionDataStoreTests(store: IsDataStore) {
         "savepointReuse" to ::savepointRestoresWritesAndCanBeUsedAgain,
         "rollbackAndCallbackFailure" to ::rollbackAndBlockFailurePublishNothing,
         "phantomConflict" to ::concurrentInsertionConflictsWithAnEmptyScan,
+        "serializableHistories" to { assertTransactionHistories(it, it) },
         "missingOpeningRevision" to ::transactionalOpenRequiresARevision,
         "crossModelWriteSkew" to { crossModelWriteSkewConflicts(it, it) },
         "lateDuplicateRollback" to ::duplicateAfterEarlierWriteAbortsTheCompleteTransaction,

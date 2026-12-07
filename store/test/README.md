@@ -80,3 +80,24 @@ assertOrderedReplayStateMachine(replay = "17/1/d1:2/r2:3") { attempt ->
 The test controls write and subscription boundaries through the public
 datastore API. Keep the fixed Lean traces, native journal and snapshot race
 tests, and Remote transport fault tests to cover their respective boundaries.
+
+## Transaction histories and historical queries
+
+The transaction contract runs fixed schedules in which clients overlap on an
+indexed range. The checker compares the recorded reads and committed writes
+with a plain serial model, checks the accompanying cross-model writes, and
+resolves one lost commit response. IndexedDB and FoundationDB also run the
+fixed schedules through separate store handles. To explore more schedules on
+FoundationDB, run the scheduled test with a seed count:
+
+```sh
+MARYK_TRANSACTION_HISTORY_SEEDS=32 ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun
+```
+
+Failures include the seed and the ordered list of operations. Positive actor
+numbers open and stage transactions. Negative numbers submit their commits.
+
+The historical query test builds an independent record-version ledger and
+compares its results with complete scans and concatenated cursor pages. Its
+fixed seeds cover composite indexes, equal index tuples, both sort directions,
+soft deletion and restoration, and reuse of a hard-deleted key.

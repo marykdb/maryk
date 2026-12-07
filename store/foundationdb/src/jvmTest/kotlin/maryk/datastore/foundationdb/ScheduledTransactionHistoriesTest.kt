@@ -1,0 +1,34 @@
+package maryk.datastore.foundationdb
+
+import kotlinx.coroutines.test.runTest
+import maryk.datastore.test.assertTransactionHistories
+import maryk.test.models.Person
+import maryk.test.models.SimpleMarykModel
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.time.Duration.Companion.minutes
+
+class ScheduledTransactionHistoriesTest {
+    @Test
+    fun generatedHistoriesAcrossConnections() = runTest(timeout = 3.minutes) {
+        val seedCount = System.getenv("MARYK_TRANSACTION_HISTORY_SEEDS")?.toInt() ?: return@runTest
+        require(seedCount in 1..100)
+        val directory = listOf("maryk", "transaction-histories-${Random.nextLong()}")
+        suspend fun open() = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = directory,
+            dataModelsById = mapOf(1u to Person, 2u to SimpleMarykModel),
+        )
+        val first = open()
+        try {
+            val second = open()
+            try {
+                assertTransactionHistories(first, second, seedCount)
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+}

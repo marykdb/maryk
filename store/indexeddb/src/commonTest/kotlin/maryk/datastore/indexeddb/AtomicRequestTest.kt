@@ -15,6 +15,7 @@ import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.executeAtomic
 import kotlin.test.assertEquals
 import maryk.datastore.test.testTransactionCompetingStores
+import maryk.datastore.test.assertTransactionHistories
 import maryk.datastore.test.testAtomicCompetingStores
 import maryk.datastore.shared.supportsAtomicRequests
 import kotlin.test.assertTrue
@@ -49,7 +50,13 @@ class AtomicRequestTest {
         val first = IndexedDbDataStore.open(database, dataModelsForTests)
         try {
             val second = IndexedDbDataStore.open(database, dataModelsForTests)
-            try { testAtomicCompetingStores(first, second); testTransactionCompetingStores(first, second) } finally { second.close() }
+            try {
+                testAtomicCompetingStores(first, second)
+                testTransactionCompetingStores(first, second)
+                assertTransactionHistories(first, second)
+            } finally {
+                second.close()
+            }
         } finally { first.close() }
     }
     @Test

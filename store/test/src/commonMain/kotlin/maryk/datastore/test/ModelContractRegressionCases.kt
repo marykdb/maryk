@@ -61,6 +61,12 @@ private object ArchiveLabel : RootDataModel<ArchiveLabel>() {
 val modelContractModels = mapOf(1u to ModelContractModel)
 
 class ModelContractRegressionCases(private val createStore: suspend (String) -> IsDataStore) {
+    suspend fun historyMatchesIndependentCompositeIndexModel() {
+        for (seed in listOf(17, 343)) {
+            withStore("composite-history-$seed") { store -> assertHistoricalQuery(store, seed) }
+        }
+    }
+
     suspend fun inclusiveCompositeDateBoundaryPagesInBothDirections() = withStore("composite-date-boundary") { store ->
         val boundary = LocalDate(2026, 10, 13)
         var snapshot: ULong? = null

@@ -56,6 +56,7 @@ import maryk.datastore.shared.executeAtomic
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import maryk.datastore.test.testTransactionCompetingStores
+import maryk.datastore.test.assertTransactionHistories
 import maryk.datastore.test.testAtomicCompetingStores
 import maryk.datastore.shared.supportsAtomicRequests
 import maryk.datastore.shared.updates.UpdateStreamGapException
@@ -229,7 +230,13 @@ class AtomicRequestTest {
         val first = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory, dataModelsById = dataModelsForTests)
         try {
             val second = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory, dataModelsById = dataModelsForTests)
-            try { testAtomicCompetingStores(first, second); testTransactionCompetingStores(first, second) } finally { second.close() }
+            try {
+                testAtomicCompetingStores(first, second)
+                testTransactionCompetingStores(first, second)
+                assertTransactionHistories(first, second)
+            } finally {
+                second.close()
+            }
         } finally { first.close() }
     }
     @Test

@@ -62,6 +62,11 @@ class ModelContractRegressionTest {
     }
 
     @Test
+    fun historyMatchesIndependentCompositeIndexModel() = runBoundedIntegrationTest {
+        cases.historyMatchesIndependentCompositeIndexModel()
+    }
+
+    @Test
     fun inclusiveCompositeDateBoundaryPagesInBothDirections() = runBoundedIntegrationTest {
         cases.inclusiveCompositeDateBoundaryPagesInBothDirections()
     }

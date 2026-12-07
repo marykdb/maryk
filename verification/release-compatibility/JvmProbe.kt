@@ -13,6 +13,7 @@ import maryk.core.models.DataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.models.migration.MigrationException
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.embed
@@ -34,10 +35,14 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.OrderedKeysUpdate
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.foundationdb.FoundationDBDataStore
+import maryk.datastore.foundationdb.FoundationDBMigrationLeaseConfiguration
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.releasecompat.Original
+import maryk.releasecompat.PhasedMigration
+import maryk.releasecompat.PhasedUpgrade
+import maryk.releasecompat.ReleaseRecord
 import maryk.releasecompat.Revisions
 import maryk.releasecompat.Upgraded
 import maryk.releasecompat.allocateAfterUpgrade
@@ -164,6 +169,13 @@ private object FutureClockRecord : RootDataModel<FutureClockRecord>() {
 }
 
 private suspend fun storage(engine: String, phase: String, work: File) {
+    val phased = phase.takeIf { it.startsWith("phased-") }?.let {
+        PhasedMigration(it) { barrier ->
+            File(work, "$engine-$phase-ready").writeText(barrier)
+            awaitCancellation()
+        }
+    }
+    val leaseMs = System.getProperty("maryk.releaseProbe.migrationLeaseMs", "30000").toLong()
     val uniqueSetCase = phase.startsWith("unique-set-")
     suspend fun open(model: IsRootDataModel, pending: (suspend () -> Unit)? = null): IsDataStore {
         val models = if (engine == "foundationdb" && phase == "seed")
@@ -173,13 +185,18 @@ private suspend fun storage(engine: String, phase: String, work: File) {
             "rocksdb" -> RocksDBDataStore.open(
                 relativePath = File(work, if (uniqueSetCase) "unique-set-store" else "rocks-store").absolutePath,
                 dataModelsById = models,
+                migrationConfiguration = phased?.configuration() ?: MigrationConfiguration(),
                 onlyCheckModelVersion = versionOnly,
                 versionUpdateHandler = pending?.let { action -> { _, _, _ -> action() } },
             )
             "foundationdb" -> FoundationDBDataStore.open(
                 fdbClusterFilePath = File(work, "fdb.cluster").absolutePath,
-                directoryPath = listOf(if (uniqueSetCase) "release-unique-set" else "release-compatibility"),
+                directoryPath = listOf(work.name, if (uniqueSetCase) "release-unique-set" else "release-compatibility"),
+                migrationLeaseConfiguration = FoundationDBMigrationLeaseConfiguration(
+                    migrationLeaseTimeoutMs = leaseMs, migrationLeaseHeartbeatMs = leaseMs / 4,
+                ),
                 dataModelsById = models,
+                migrationConfiguration = phased?.configuration() ?: MigrationConfiguration(),
                 onlyCheckModelVersion = versionOnly,
                 versionUpdateHandler = pending?.let { action -> { _, _, _ -> action() } },
             )
@@ -190,6 +207,47 @@ private suspend fun storage(engine: String, phase: String, work: File) {
     val manifest = File(work, "$engine-revisions")
     val allocation = File(work, "$engine-allocation")
     val clock = File(work, "$engine-legacy-clock")
+    suspend fun verifySource() {
+        val store = open(Original)
+        try {
+            verify(store, Original, Revisions.decode(manifest.readText()), newIndex = false)
+        } finally {
+            store.close()
+        }
+    }
+
+    suspend fun <DM : ReleaseRecord<DM>> verifyUpgrade(model: DM, resume: Boolean) {
+        val store = if (resume) open(model) else open(model) { error("Reopening repeated schema publication") }
+        try {
+            val revisions = Revisions.decode(manifest.readText())
+            val next = if (resume) {
+                verify(store, model, revisions, newIndex = true)
+                allocateAfterUpgrade(store, model).also { next ->
+                    if (engine == "foundationdb") {
+                        val historic = clock.readText().trim().toULong()
+                        assertTrue(next > historic, "First post-upgrade write $next did not exceed legacy clock $historic")
+                    }
+                    allocation.writeText(next.toString())
+                }
+            } else allocation.readText().toULong()
+            verify(store, model, revisions, newIndex = true, nextAllocation = next)
+        } finally {
+            store.close()
+        }
+    }
+
+    if (phased != null) {
+        when (phased.action) {
+            "resume" -> verifyUpgrade(PhasedUpgrade, resume = true)
+            "reopen" -> verifyUpgrade(PhasedUpgrade, resume = false)
+            else -> {
+                open(PhasedUpgrade).close()
+                error("Opening returned before the $phase barrier")
+            }
+        }
+        return
+    }
+
     when (phase) {
         "unique-set-seed" -> {
             val model = UniqueSetRecord
@@ -237,42 +295,15 @@ private suspend fun storage(engine: String, phase: String, work: File) {
             } finally {
                 store.close()
             }
-            val reopened = open(Original)
-            try {
-                verify(reopened, Original, Revisions.decode(manifest.readText()), newIndex = false)
-            } finally {
-                reopened.close()
-            }
+            verifySource()
         }
+        "prepare-phased" -> verifySource()
         "interrupt" -> error("Opening unexpectedly returned: ${open(Upgraded) {
             File(work, "$engine-interrupt-ready").writeText("before schema publication")
             awaitCancellation()
         }}")
-        "resume" -> {
-            val store = open(Upgraded)
-            try {
-                val revisions = Revisions.decode(manifest.readText())
-                verify(store, Upgraded, revisions, newIndex = true)
-                val next = allocateAfterUpgrade(store)
-                if (engine == "foundationdb") {
-                    val historic = clock.readText().trim().toULong()
-                    assertTrue(next > historic, "First post-upgrade write $next did not exceed legacy clock $historic")
-                    println("First post-upgrade revision $next exceeded legacy omitted-model HLC $historic")
-                }
-                verify(store, Upgraded, revisions, newIndex = true, nextAllocation = next)
-                allocation.writeText(next.toString())
-            } finally {
-                store.close()
-            }
-        }
-        "reopen" -> {
-            val store = open(Upgraded) { error("Reopening repeated schema publication") }
-            try {
-                verify(store, Upgraded, Revisions.decode(manifest.readText()), newIndex = true, nextAllocation = allocation.readText().toULong())
-            } finally {
-                store.close()
-            }
-        }
+        "resume" -> verifyUpgrade(Upgraded, resume = true)
+        "reopen" -> verifyUpgrade(Upgraded, resume = false)
         else -> error("Unknown phase: $phase")
     }
 }

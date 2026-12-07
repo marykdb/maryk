@@ -2,6 +2,10 @@ package maryk.releasecompat
 
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
+import maryk.core.models.migration.MigrationConfiguration
+import maryk.core.models.migration.MigrationContext
+import maryk.core.models.migration.MigrationOutcome
+import maryk.core.models.migration.MigrationPhase
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.incrementingMap
 import maryk.core.properties.definitions.string
@@ -27,6 +31,7 @@ import maryk.datastore.shared.IsDataStore
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 internal abstract class ReleaseRecord<DM : ReleaseRecord<DM>>(
@@ -42,6 +47,38 @@ internal object Original : ReleaseRecord<Original>(Version(1), { listOf(Original
 internal object Upgraded : ReleaseRecord<Upgraded>(Version(1, 1), {
     listOf(Upgraded.rank.ref(), Upgraded.label.ref())
 })
+
+internal object PhasedUpgrade : ReleaseRecord<PhasedUpgrade>(Version(2), {
+    listOf(PhasedUpgrade.rank.ref(), PhasedUpgrade.label.ref())
+})
+
+internal class PhasedMigration(phase: String, private val interrupt: suspend (String) -> Nothing) {
+    private val parts = phase.split('-')
+    val action = parts[1]
+    private val first = parts.getOrNull(2)?.let { name ->
+        MigrationPhase.entries.single { it.name.equals(name, ignoreCase = true) }
+    }
+    private var next = first ?: MigrationPhase.Expand
+
+    fun <T> configuration(): MigrationConfiguration<T> = MigrationConfiguration(
+        migrationExpandHandler = { visit(MigrationPhase.Expand, it) },
+        migrationHandler = { visit(MigrationPhase.Backfill, it) },
+        migrationVerifyHandler = { visit(MigrationPhase.Verify, it) },
+        migrationContractHandler = { visit(MigrationPhase.Contract, it) },
+    )
+
+    private suspend fun visit(phase: MigrationPhase, context: MigrationContext<*>): MigrationOutcome {
+        check(action != "reopen") { "Published schema unexpectedly entered $phase" }
+        assertEquals(next, phase, "Migration did not start or progress at the expected durable phase")
+        if (phase == first) {
+            assertEquals(phase, assertNotNull(context.previousState).phase)
+            assertTrue(context.attempt > 1u, "Interrupted phase must resume from its persisted attempt")
+        }
+        if (action.equals(phase.name, ignoreCase = true)) interrupt(phase.name.lowercase())
+        if (phase != MigrationPhase.Contract) next = MigrationPhase.entries[phase.ordinal + 1]
+        return MigrationOutcome.Success
+    }
+}
 
 internal val firstKey = Original.key(ByteArray(16) { 1 })
 internal val secondKey = Original.key(ByteArray(16) { 2 })
@@ -135,9 +172,9 @@ internal suspend fun <DM : ReleaseRecord<DM>> verify(
     }
 }
 
-internal suspend fun allocateAfterUpgrade(store: IsDataStore): ULong {
-    val key = Upgraded.key(firstKey.bytes)
-    return assertIs<ChangeSuccess<Upgraded>>(store.execute(Upgraded.change(key.change(
-        IncMapChange(Upgraded.entries.ref().change(addValues = listOf("after upgrade"))),
+internal suspend fun <DM : ReleaseRecord<DM>> allocateAfterUpgrade(store: IsDataStore, model: DM): ULong {
+    val key = model.key(firstKey.bytes)
+    return assertIs<ChangeSuccess<*>>(store.execute(model.change(key.change(
+        IncMapChange(model.entries.ref().change(addValues = listOf("after upgrade"))),
     ))).statuses.single()).version
 }

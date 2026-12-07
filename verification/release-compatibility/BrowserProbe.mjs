@@ -14,7 +14,7 @@ console.log(`Probe files: ${browserWork}`);
 const require = createRequire(import.meta.url);
 const { chromium } = require("../../store/indexeddb/browser-smoke/node_modules/playwright");
 const chrome = process.env.CHROME_BIN || chromium.executablePath();
-const profile = join(browserWork, "profile");
+const extended = process.argv.includes("--extended");
 
 async function waitFor(read, description, milliseconds = 30000) {
   const until = Date.now() + milliseconds;
@@ -36,8 +36,8 @@ async function bundle(build) {
     globalThis.xdescribe = globalThis.xit = () => {};
     let fixture;
     globalThis.it = (name, body) => { if (name === "releasedIndexedDbCompatibility") fixture = body; };
-    globalThis.releaseUpgradeBarrier = () => {
-      globalThis.beforeSchemaPublication = true;
+    globalThis.releaseUpgradeBarrier = (phase) => {
+      globalThis.migrationBarrier = phase;
       debugger;
     };
     require(${JSON.stringify(testBundle)});
@@ -79,7 +79,7 @@ server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
 
-async function run(build, phase) {
+async function run(build, phase, profile) {
   const portFile = join(profile, "DevToolsActivePort");
   await rm(portFile, { force: true });
   const child = spawn(chrome, [
@@ -105,19 +105,20 @@ async function run(build, phase) {
     debuggerSession.on("Debugger.paused", params => { pause = params; });
     await debuggerSession.send("Debugger.enable");
     await page.goto(`${origin}/?${build}#${phase}`, { waitUntil: "commit" });
-    if (phase === "interrupt") {
+    const barrier = phase === "interrupt" ? "publication" : /^phased-(expand|backfill|verify|contract)(?:-|$)/.exec(phase)?.[1];
+    if (barrier) {
       await Promise.race([
-        waitFor(() => pause, "schema publication barrier"),
+        waitFor(() => pause, `migration barrier ${barrier}`),
         page.waitForFunction(() => globalThis.result, undefined, { timeout: 35000 }).then(async result => {
           throw new Error((await result.jsonValue()).error || "Upgrade returned before the barrier");
         }),
       ]);
       const { result } = await debuggerSession.send("Debugger.evaluateOnCallFrame", {
         callFrameId: pause.callFrames[0].callFrameId,
-        expression: "globalThis.beforeSchemaPublication",
+        expression: "globalThis.migrationBarrier",
         returnByValue: true,
       });
-      if (result.value !== true) throw new Error("Unexpected debugger pause");
+      if (result.value !== barrier) throw new Error(`Unexpected debugger pause for ${result.value}`);
       kill();
       const [, signal] = await exited;
       if (signal !== "SIGKILL") throw new Error(`Chrome exited with ${signal}`);
@@ -136,8 +137,19 @@ async function run(build, phase) {
 }
 
 try {
-  await run("released", "seed");
-  for (const phase of ["interrupt", "resume", "reopen"]) await run("candidate", phase);
+  async function upgrade(scenario, phases) {
+    const profile = join(browserWork, scenario);
+    await run("released", "seed", profile);
+    for (const phase of phases) await run("candidate", phase, profile);
+  }
+  await upgrade("publication", ["interrupt", "resume", "reopen"]);
+  if (extended) {
+    await upgrade("uninterrupted", ["phased-resume", "phased-reopen"]);
+    await upgrade("interrupted", [
+      "phased-expand", "phased-backfill-expand", "phased-verify-backfill", "phased-contract-verify",
+      "phased-resume-contract", "phased-reopen",
+    ]);
+  }
 } finally {
   server.close();
 }

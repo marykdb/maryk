@@ -8,6 +8,9 @@ import tempfile
 import time
 
 
+MIGRATION_LEASE_SECONDS = 3
+
+
 def wait_for(marker, process, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -31,7 +34,7 @@ def free_port():
         return listener.getsockname()[1]
 
 
-def run_matrix(work, cases):
+def run_matrix(work, cases, extended=False):
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin/java") if java_home else "java"
     repo_server = Path(__file__).resolve().parents[2] / "store/foundationdb/bin"
@@ -47,7 +50,9 @@ def run_matrix(work, cases):
     def command(build, *args):
         classpath = (work / build / "release-compatibility-classpath.txt").read_text()
         return [
-            java, f"-Djava.library.path={library}", "-cp", classpath,
+            java, f"-Djava.library.path={library}",
+            f"-Dmaryk.releaseProbe.migrationLeaseMs={MIGRATION_LEASE_SECONDS * 1000}",
+            "-cp", classpath,
             "maryk.datastore.remote.JvmProbeKt", *map(str, args),
         ]
 
@@ -61,20 +66,49 @@ def run_matrix(work, cases):
             finally:
                 stop(process)
 
+    def interrupt(engine, data, phase, barrier):
+        with subprocess.Popen(command("candidate", engine, phase, data)) as process:
+            try:
+                observed = wait_for(data / f"{engine}-{phase}-ready", process)
+                if observed != barrier:
+                    raise RuntimeError(f"{engine} reached {observed!r}, expected {barrier!r}")
+                process.kill()
+                if process.wait(timeout=10) != -9:
+                    raise RuntimeError(f"{engine} did not terminate at {phase}")
+            finally:
+                stop(process)
+        print(f"PASS {engine} interruption at {barrier}", flush=True)
+
+    def verify_upgrade(engine, data, resume, reopen):
+        for phase in (resume, reopen):
+            checked(command("candidate", engine, phase, data), f"{engine} candidate {phase}")
+
     def upgrade(engine, data):
         checked(command("released", engine, "unique-set-seed", data), f"{engine} release unique-set seed")
         checked(command("candidate", engine, "unique-set-check", data), f"{engine} candidate unique-set migration check")
         checked(command("released", engine, "seed", data), f"{engine} release seed")
-        with subprocess.Popen(command("candidate", engine, "interrupt", data)) as process:
-            try:
-                wait_for(data / f"{engine}-interrupt-ready", process)
-                process.kill()
-                if process.wait(timeout=10) != -9:
-                    raise RuntimeError(f"{engine} did not terminate at the upgrade barrier")
-            finally:
-                stop(process)
-        for phase in ("resume", "reopen"):
-            checked(command("candidate", engine, phase, data), f"{engine} candidate {phase}")
+        interrupt(engine, data, "interrupt", "before schema publication")
+        verify_upgrade(engine, data, "resume", "reopen")
+        if extended:
+            for scenario in ("uninterrupted", "interrupted"):
+                target = data / scenario
+                target.mkdir()
+                if engine == "foundationdb":
+                    (target / "fdb.cluster").write_text((data / "fdb.cluster").read_text())
+                checked(command("released", engine, "seed", target), f"{engine} released {scenario} seed")
+                checked(command("candidate", engine, "prepare-phased", target), f"{engine} prepare source layout")
+                resume = "phased-resume"
+                if scenario == "interrupted":
+                    previous = None
+                    for barrier in ("expand", "backfill", "verify", "contract"):
+                        phase = f"phased-{barrier}" + (f"-{previous}" if previous else "")
+                        interrupt(engine, target, phase, barrier)
+                        if engine == "foundationdb":
+                            # SIGKILL prevents the handler from releasing its real lease.
+                            time.sleep(MIGRATION_LEASE_SECONDS + 0.1)
+                        previous = barrier
+                    resume = "phased-resume-contract"
+                verify_upgrade(engine, target, resume, "phased-reopen")
 
     def foundationdb():
         data = run / "foundationdb"
@@ -132,8 +166,9 @@ if __name__ == "__main__":
     parser.add_argument("work", type=Path)
     choices = ("old-client", "old-server", "rocksdb", "foundationdb")
     parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(choices))
+    parser.add_argument("--extended", action="store_true", help="interrupt and resume each persisted migration phase")
     args = parser.parse_args()
     cases = args.cases or choices
     if set(cases) - set(choices):
         parser.error(f"Unknown case in {cases}")
-    run_matrix(args.work.resolve(), cases)
+    run_matrix(args.work.resolve(), cases, args.extended)

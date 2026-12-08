@@ -2,9 +2,6 @@
 
 The Maryk CLI is an interactive terminal client that communicates with Maryk stores. It is built with the [Kotter](https://github.com/varabyte/kotter) terminal UI library to provide a block-oriented command experience. It can connect to both RocksDB and FoundationDB stores.
 
-Native CLI builds support Linux x64 and macOS. Linux ARM64 is not a native CLI
-target because Kotter does not publish that variant; the JVM CLI remains available.
-
 ## Status
 
 The CLI supports interactive browsing and editing:
@@ -25,14 +22,16 @@ Build the JVM launcher from the project root, then run it directly in your termi
 
 On Windows, run `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
 
-For native use, extract the platform release ZIP and run `bin/maryk` inside it.
-To smoke-test a local macOS Apple Silicon build through Gradle, run:
+For a native executable, extract the release ZIP for Linux x64 or macOS ARM64
+(Apple Silicon) and run `bin/maryk`. To smoke-test a local build, run the Gradle
+task for your host:
 
 ```bash
+./gradlew :cli:runReleaseExecutableLinuxX64
 ./gradlew :cli:runReleaseExecutableMacosArm64
 ```
 
-Gradle's run tasks print help and exit in a non-interactive environment.
+The run tasks print help and exit in a non-interactive environment.
 
 Once running interactively, type `help` to see the available commands, or `help <command>` for detailed usage. Use `Ctrl+C` to exit the session.
 

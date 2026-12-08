@@ -77,7 +77,7 @@ See [store/README.md](store/README.md) for the decision guide.
 
 ## Platform Support
 
-Maryk is Kotlin Multiplatform. Platform support depends on the module:
+Platform support varies by module. The Kotlin/Native macOS target is ARM64.
 
 - Core modeling, validation, querying, SQL, JSON/YAML serialization, generator support, Memory Store, shared store logic, test models, and test helpers target JVM, Android, JS, WasmJS, Linux x64 and ARM64, Windows, iOS, macOS, watchOS, tvOS, and Android Native.
 - IndexedDB Store targets JS browser and WasmJS browser for persistent browser storage.

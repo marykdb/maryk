@@ -15,15 +15,13 @@ Build the JVM launcher from the repo root, then run it in your terminal:
 ```
 
 On Windows, use `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
-For native use on macOS or Linux x64, extract the platform release ZIP and run
-`bin/maryk` inside it. The Gradle run tasks provide non-interactive smoke checks:
+For a native executable, extract the release ZIP for Linux x64 or macOS ARM64
+(Apple Silicon) and run `bin/maryk`. For a non-interactive smoke check, run the
+Gradle task for your host:
 
 ```bash
-# macOS Apple Silicon
-./gradlew :cli:runReleaseExecutableMacosArm64
-
-# Linux x64
 ./gradlew :cli:runReleaseExecutableLinuxX64
+./gradlew :cli:runReleaseExecutableMacosArm64
 ```
 
 ## Connect

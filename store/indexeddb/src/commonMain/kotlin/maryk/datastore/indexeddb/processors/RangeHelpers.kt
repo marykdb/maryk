@@ -8,14 +8,15 @@ import maryk.lib.extensions.compare.nextByteInSameLength
 internal fun keyPrefixUpperBound(bytes: ByteArray): ByteArray? =
     bytes.nextByteInSameLength().takeUnless { it === bytes }
 
-internal fun resolveIndexValueSize(indexValue: ByteArray, keySize: Int, indexPartCount: Int): Int? {
-    if (indexPartCount <= 0 || indexValue.size < keySize) return null
+internal fun resolveIndexValueSize(indexValue: ByteArray, keySize: Int, indexPartCount: Int, sourceStart: Int = 0): Int? {
+    if (indexPartCount <= 0 || indexValue.size - sourceStart < keySize) return null
 
     return try {
         val (offset, size) = findByteIndexAndSizeByPartIndex(
             partIndex = indexPartCount - 1,
             indexable = indexValue,
             keySize = keySize,
+            sourceStart = sourceStart,
             indexPartCount = indexPartCount
         )
         offset + size

@@ -795,6 +795,8 @@ class StoredHistoryPayloadIntegrityTest {
             val referencedRows = assertNotNull(store.readStorageRows(SimpleMarykModel, added.key.bytes, upper))
             assertEquals("haha2", decodeStorageRowsToValues(SimpleMarykModel, referencedRows, null)
                 ?.get(SimpleMarykModel.ref { value }))
+            val changes = store.execute(SimpleMarykModel.getChanges(added.key, toVersion = upper, maxVersions = 2u))
+            assertEquals(listOf(added.version, changed), changes.changes.single().changes.map { it.version })
             for (rowKey in malformedKeys) assertContentEquals(oldPayload, store.byteStore.get("ht:1", rowKey))
             assertEquals("haha", store.execute(SimpleMarykModel.get(added.key, toVersion = added.version))
                 .values.single().values[SimpleMarykModel.ref { value }])

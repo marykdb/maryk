@@ -22,6 +22,23 @@ internal interface IndexedDbKeyRangeProbe {
     suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?): Boolean
 }
 
+internal class IndexedDbKeyProbe(val start: ByteArray, val endExclusive: ByteArray? = null, val exact: Boolean = false)
+
+/** Queue key-only probes together so snapshot bodies never cross the browser boundary. */
+internal interface IndexedDbBatchKeyProbe {
+    suspend fun probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>): BooleanArray
+}
+
+internal suspend fun IndexedDbByteStore.probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>): BooleanArray =
+    if (stores.isEmpty() || probes.isEmpty()) BooleanArray(probes.size)
+    else if (this is IndexedDbBatchKeyProbe) probeKeys(stores, probes)
+    else BooleanArray(probes.size).also { results ->
+        for ((index, probe) in probes.withIndex()) {
+            results[index] = if (probe.exact) stores.any { get(it, probe.start) != null }
+            else hasAnyKeyInRange(stores, probe.start, probe.endExclusive)
+        }
+    }
+
 internal suspend fun IndexedDbByteStore.hasAnyKeyInRange(
     stores: List<String>, start: ByteArray?, endExclusive: ByteArray?,
 ): Boolean = if (stores.isEmpty()) false
@@ -43,13 +60,14 @@ internal suspend fun IndexedDbKeyReadStore.scanKeyPages(
     startKey: ByteArray?,
     includeStart: Boolean,
     pageSize: Int,
+    endKey: ByteArray? = null,
     process: suspend (ByteArray) -> Boolean,
 ) {
     var cursor = startKey
     var inclusive = includeStart
     var limit = minOf(256, pageSize)
     while (true) {
-        val keys = getAllKeys(storeName, startKey = cursor, includeStart = inclusive, limit = limit)
+        val keys = getAllKeys(storeName, startKey = cursor, endKey = endKey, includeStart = inclusive, limit = limit)
         for (key in keys) if (!process(key)) return
         if (keys.size < limit) return
         cursor = keys.last()

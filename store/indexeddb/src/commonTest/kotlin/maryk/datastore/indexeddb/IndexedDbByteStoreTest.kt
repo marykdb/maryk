@@ -26,6 +26,25 @@ import kotlin.test.assertTrue
 
 class IndexedDbByteStoreTest {
     @Test
+    fun probesExactKeysAndExclusiveRangesAcrossStores() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("maryk-indexeddb-probes-${Random.nextInt()}", setOf("first", "second"))
+        try {
+            val prefix = byteArrayOf(1)
+            val upperBound = byteArrayOf(2)
+            val exact = IndexedDbKeyProbe(prefix, exact = true)
+            val range = IndexedDbKeyProbe(prefix, upperBound)
+            val probes = listOf(exact, range, IndexedDbKeyProbe(upperBound, exact = true), range)
+            store.put("second", upperBound, byteArrayOf())
+            assertContentEquals(booleanArrayOf(false, false, true, false), store.probeKeys(listOf("first", "second"), probes))
+            store.put("first", byteArrayOf(1, 0), byteArrayOf())
+            assertContentEquals(booleanArrayOf(false, true, true, true), store.probeKeys(listOf("first", "second"), probes))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun pairedPointReadPreservesPositionsAndEmptyValues() = runTest {
         installIndexedDbForTests()
         val store = openIndexedDbByteStore("maryk-indexeddb-pair-${Random.nextInt()}", setOf("first", "second"))
@@ -68,6 +87,10 @@ class IndexedDbByteStoreTest {
 
             val descending = store.scan("scan", reverse = true)
             assertEquals(listOf(3, 2, 1), descending.map { (key, _) -> key.single().toInt() })
+            val limitedDescending = store.scan("scan", endKey = byteArrayOf(3), includeEnd = false, reverse = true, limit = 2u)
+            assertEquals(listOf(2 to 20, 1 to 10), limitedDescending.map { (key, value) ->
+                key.single().toInt() to value.single().toInt()
+            })
 
             val bounded = store.scan(
                 "scan",
@@ -80,6 +103,39 @@ class IndexedDbByteStoreTest {
 
             store.delete("scan", byteArrayOf(2))
             assertNull(store.get("scan", byteArrayOf(2)))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun nativeAddTargetReadsRespectPendingPrimaryRowsAndTombstoneChanges() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("maryk-staged-add-target-${Random.nextInt()}", setOf("directory", "deletions", "rows"))
+        try {
+            val key = byteArrayOf(1)
+            val end = byteArrayOf(2)
+            val row = byteArrayOf(1, 0)
+            store.put("deletions", key, byteArrayOf(20))
+            store.put("rows", row, byteArrayOf(30))
+            val staged = StagedIndexedDbByteStore(store)
+            suspend fun read() = staged.readAddTarget("directory", "deletions", listOf("rows"), key, key, end)
+
+            val native = read()
+            assertNull(native.record)
+            assertContentEquals(byteArrayOf(20), native.tombstone)
+            assertTrue(native.hasPrimaryRows)
+
+            staged.delete("deletions", key)
+            staged.delete("rows", row)
+            val deleted = read()
+            assertNull(deleted.tombstone)
+            assertFalse(deleted.hasPrimaryRows)
+
+            staged.put("rows", byteArrayOf(1, 1), byteArrayOf(40))
+            assertTrue(read().hasPrimaryRows)
+            staged.put("directory", key, byteArrayOf(50))
+            assertContentEquals(byteArrayOf(50), read().record)
         } finally {
             store.close()
         }
@@ -368,9 +424,13 @@ class IndexedDbByteStoreTest {
             store.writeBatch((0..2).map { index ->
                 IndexedDbWriteOperation.Put("rows", byteArrayOf(index.toByte()), byteArrayOf(index.toByte()))
             })
-            val scan = async(start = CoroutineStart.UNDISPATCHED) { store.scan("rows", limit = 256u) }
-            scan.cancel()
-            assertFailsWith<CancellationException> { scan.await() }
+            for (reverse in listOf(false, true)) {
+                val scan = async(start = CoroutineStart.UNDISPATCHED) {
+                    store.scan("rows", reverse = reverse, limit = 256u)
+                }
+                scan.cancel()
+                assertFailsWith<CancellationException> { scan.await() }
+            }
             assertContentEquals(byteArrayOf(2), store.get("rows", byteArrayOf(2)))
         } finally { store.close() }
     }
@@ -380,8 +440,9 @@ class IndexedDbByteStoreTest {
         installIndexedDbForTests()
         val store = openIndexedDbByteStore("maryk-indexeddb-bounded-cursor-${Random.nextInt()}", setOf("rows"))
         try {
-            store.writeBatch((1..5).map { index ->
-                IndexedDbWriteOperation.Put("rows", byteArrayOf(index.toByte()), byteArrayOf(index.toByte()))
+            store.writeBatch((1..260).map { index ->
+                val key = byteArrayOf((index shr 8).toByte(), index.toByte())
+                IndexedDbWriteOperation.Put("rows", key, byteArrayOf(index.toByte()))
             })
 
             suspend fun assertPage(reverse: Boolean, limit: UInt, expected: List<Int>) {
@@ -392,12 +453,15 @@ class IndexedDbByteStoreTest {
                 } finally {
                     calls = restore()
                 }
-                assertEquals(expected, rows.map { (key, _) -> key.single().toInt() })
+                assertEquals(expected, rows.map { (key, _) ->
+                    (key[0].toUByte().toInt() shl 8) or key[1].toUByte().toInt()
+                })
                 assertEquals(maxOf(0, expected.size - 1), calls)
             }
 
             assertPage(reverse = false, limit = 1u, expected = listOf(1))
-            assertPage(reverse = true, limit = 3u, expected = listOf(5, 4, 3))
+            // Limits above a native bulk page use the cursor path on all browsers.
+            assertPage(reverse = true, limit = 257u, expected = (260 downTo 4).toList())
             assertPage(reverse = true, limit = 0u, expected = emptyList())
         } finally {
             store.close()
@@ -421,7 +485,7 @@ class IndexedDbByteStoreTest {
             }
 
             scan = async(start = CoroutineStart.UNDISPATCHED) {
-                store.scan("rows", reverse = true, limit = 3u)
+                store.scan("rows", reverse = true, limit = 257u)
             }
             assertFailsWith<CancellationException> { scan.await() }
             delay(1)

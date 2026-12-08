@@ -53,6 +53,7 @@ import maryk.core.models.RootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.definitions.string
+import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.delete
@@ -791,6 +792,8 @@ class UpdateHistoryMalformedEntryTest {
 
             assertTrue(store.verifyUpdateHistoryIndex(1u))
             assertEquals(listOf(added.version), store.execute(model.getUpdateHistory(added.key)).updates.map { it.version })
+            val filtered = store.execute(model.scanUpdateHistory(where = Equals(model.ref { value } with "secret")))
+            assertEquals(listOf(added.version), filtered.updates.map { it.version })
         } finally {
             store.close()
         }

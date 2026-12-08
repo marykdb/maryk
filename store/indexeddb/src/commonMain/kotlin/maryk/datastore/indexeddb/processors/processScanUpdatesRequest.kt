@@ -27,6 +27,7 @@ import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.firstRowOfSize
@@ -134,12 +135,21 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
     val matchingKeys = rows.map { it.key }
     val replaceChangedRows = !keepAllVersions && !storeAction.isFlowSnapshotRead &&
         request.fromVersion > 0uL && request.orderedKeys != null
+    val prepareShortHistory = keepAllVersions && keepUpdateHistoryIndex && request.toVersion == null &&
+        request.maxVersions == 1u && !reconcileOpening
+    var historyWindow = emptyList<IndexedDbHistoryLogEvidence?>()
+    var historyStart = -4
     rows.forEachIndexed { index, record ->
         if (reconcileOpening) return@forEachIndexed
         if (request.orderedKeysSet?.contains(record.key) == false) return@forEachIndexed
         // A limited or projected delta may omit fields or the row's latest revision.
         // The ordered finite response can replace a cached row with this scan's snapshot.
         if (replaceChangedRows && record.lastVersion >= request.fromVersion) return@forEachIndexed
+        if (prepareShortHistory && index >= historyStart + 4) {
+            historyStart = index
+            val window = rows.subList(index, minOf(index + 4, rows.size))
+            historyWindow = shortHistoryLogWindows(modelId, request.fromVersion, window.map { it.key.bytes }).orEmpty()
+        }
         val versionedChanges = readChangeLog(
             dataModel = request.dataModel,
             record = record,
@@ -148,6 +158,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
             maxVersions = request.maxVersions,
             preserveCreationValues = true,
             select = request.select,
+            shortLog = historyWindow.getOrNull(index - historyStart),
         )
         for (versionedChange in versionedChanges) {
             if (versionedChange.changes.any { it is ObjectCreate }) {

@@ -43,6 +43,8 @@ import maryk.datastore.shared.matchesScanKey
 import maryk.datastore.shared.planTableScan
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.compareTo
+import maryk.lib.extensions.compare.compareToRange
+import maryk.lib.extensions.compare.matchesRange
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.datastore.shared.ascendingIndexStartKey
 
@@ -294,7 +296,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
     var processed = 0u
     val seenKeys = mutableSetOf<Bytes>()
     val keySize = request.dataModel.Meta.keyByteSize
-    val indexPrefix = createIndexKeyPrefix(indexScan.index.referenceStorageByteArray.bytes)
+    val indexReference = indexScan.index.referenceStorageByteArray.bytes
+    val indexPrefix = createIndexKeyPrefix(indexReference)
+    val valueOffset = indexPrefix.size
+    val continuationKey = continuation?.key?.bytes
     val indexKeyScanRange = if (request.startKey == null && continuation == null) {
         keyScanRange
     } else {
@@ -306,7 +311,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
             dataModel = request.dataModel,
             values = emptyList(),
             aggregations = aggregator?.toResponse(),
-            dataFetchType = FetchByIndexScan(indexScan.index.referenceStorageByteArray.bytes, indexScan.direction, null, null),
+            dataFetchType = FetchByIndexScan(indexReference, indexScan.direction, null, null),
         )
     }
 
@@ -388,27 +393,28 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
     for (range in rangeList) {
         if (restrictToPoint && pointRow == null) break
         val startKey = createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction)
-        val endKey = createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction)
+        val endKey = createIndexScanEnd(indexReference, indexPrefix, range, startIndexValue, indexScan.direction)
 
         suspend fun processIndexRow(rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false): Boolean {
             if (!rowKey.matchesRangePart(0, indexPrefix, sourceLength = rowKey.size, length = indexPrefix.size)) return true
-            val valueAndKey = rowKey.copyOfRange(indexPrefix.size, rowKey.size)
-            val valueSize = resolveIndexValueSize(valueAndKey, keySize, indexScan.index.indexPartCount) ?: return true
+            val valueSize = resolveIndexValueSize(rowKey, keySize, indexScan.index.indexPartCount, valueOffset) ?: return true
             if (startIndexValue != null) {
-                val comparison = valueAndKey compareTo startIndexValue
-                if (indexScan.direction == ASC && (comparison < 0 || (comparison == 0 && !keyScanRange.includeStart))) return true
-                if (indexScan.direction == DESC && (comparison > 0 || (comparison == 0 && !keyScanRange.includeStart))) return true
+                val comparison = startIndexValue.compareToRange(rowKey, valueOffset)
+                if (indexScan.direction == ASC && (comparison > 0 || (comparison == 0 && !keyScanRange.includeStart))) return true
+                if (indexScan.direction == DESC && (comparison < 0 || (comparison == 0 && !keyScanRange.includeStart))) return true
             }
             val rangeLength = indexRangeLength(indexRanges, range, valueSize)
 
-            if (indexScan.direction == ASC && range.keyOutOfRange(valueAndKey, length = rangeLength)) return false
-            if (indexScan.direction == DESC && startIndexValue == null && range.keyBeforeStart(valueAndKey, length = rangeLength)) return false
-            if (!indexRanges.matchesPartials(valueAndKey, length = valueSize, sourceEnd = valueAndKey.size)) return true
+            if (indexScan.direction == ASC && range.keyOutOfRange(rowKey, valueOffset, rangeLength)) return false
+            if (indexScan.direction == DESC && startIndexValue == null && range.keyBeforeStart(rowKey, valueOffset, rangeLength)) return false
+            if (!indexRanges.matchesPartials(rowKey, valueOffset, valueSize)) return true
 
-            val keyBytes = valueAndKey.copyOfRange(valueAndKey.size - keySize, valueAndKey.size)
-            if (!indexKeyScanRange.keyWithinRanges(keyBytes, 0) || !indexKeyScanRange.matchesPartials(keyBytes, 0)) return true
-            if (continuation?.key?.bytes?.contentEquals(keyBytes) == true) return true
+            val keyOffset = rowKey.size - keySize
+            if (!indexKeyScanRange.keyWithinRanges(rowKey, keyOffset) ||
+                !indexKeyScanRange.matchesPartials(rowKey, keyOffset, keySize)) return true
+            if (continuationKey != null && rowKey.matchesRange(keyOffset, continuationKey, sourceLength = keySize)) return true
 
+            val keyBytes = rowKey.copyOfRange(keyOffset, rowKey.size)
             val dedupe = Bytes(keyBytes)
             if (dedupe in seenKeys) return true
 
@@ -427,6 +433,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
             if (request.filterSoftDeleted && record.isDeleted) return true
             if (!valuesMatchFilter(record.values, request.where, request.toVersion, indexScan.index)) return true
 
+            val valueAndKey = rowKey.copyOfRange(valueOffset, rowKey.size)
             val validOrderingEntry = if (continuation == null) {
                 indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)
             } else {
@@ -501,7 +508,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
                 values = values,
                 aggregations = aggregator?.toResponse(),
                 dataFetchType = FetchByIndexScan(
-                    index = indexScan.index.referenceStorageByteArray.bytes,
+                    index = indexReference,
                     direction = indexScan.direction,
                     startKey = overallStartKey,
                     stopKey = overallStopKey,
@@ -519,7 +526,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
         values = values,
         aggregations = aggregator?.toResponse(),
         dataFetchType = FetchByIndexScan(
-            index = indexScan.index.referenceStorageByteArray.bytes,
+            index = indexReference,
             direction = indexScan.direction,
             startKey = overallStartKey,
             stopKey = overallStopKey,

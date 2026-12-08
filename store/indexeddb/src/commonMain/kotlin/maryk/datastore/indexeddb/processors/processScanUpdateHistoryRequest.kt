@@ -27,6 +27,7 @@ import maryk.datastore.shared.UpdateHistoryIndexEligibility.Excluded
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.HardDelete as EligibleHardDelete
 import maryk.datastore.shared.UpdateHistoryIndexEligibility.Record
 import maryk.datastore.shared.UpdateHistoryPaging
+import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.VerifiedUpdateHistoryRequest
 import maryk.datastore.shared.usesReferencedHistoryFilter
 
@@ -114,6 +115,31 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
     val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision, replayRevision) else null
     val updates = mutableListOf<IsUpdateResponse<DM>>()
 
+    val batchReader = if (request.where == null) null else retainedHistoryBatchReader()
+    class PendingLog(val key: ByteArray, val complete: suspend (ByteArray?) -> Boolean)
+    val pendingLogs = mutableListOf<PendingLog>()
+    val maxRetainedInputBytes = 256L * 1024
+    var pendingInputBytes = 0L
+
+    suspend fun flushRetainedLogs(): Boolean {
+        if (pendingLogs.isEmpty()) return true
+        val rows = pendingLogs.toList()
+        pendingLogs.clear()
+        pendingInputBytes = 0
+        val retained = try {
+            checkNotNull(batchReader).getBatchValues(changeLogStoreName, rows.map { it.key })
+        } catch (failure: Throwable) {
+            failure.rethrowIfFatal()
+            // Preserve row ordering and error reporting on an abnormal native read.
+            null
+        }
+        for ((index, row) in rows.withIndex()) {
+            val value = if (retained == null) byteStore.get(changeLogStoreName, row.key) else retained[index]
+            if (!row.complete(value)) return false
+        }
+        return true
+    }
+
     suspend fun processEvent(rowKey: ByteArray, prefetchedValue: ByteArray?): Boolean {
         if (!rowKey.isUpdateHistoryRowKey(request.dataModel.Meta.keyByteSize)) return true
         val version = rowKey.readInvertedVersion()
@@ -128,6 +154,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
             ?: throw StorageException("IndexedDB update-history event for $key disappeared at version $version")
         val hardDeleteMarker = rowValue.isHardDeleteTombstone()
         val payload = if (hardDeleteMarker) {
+            if (!flushRetainedLogs()) return false
             // Hard delete erases the change log and snapshots of the deleted lifetime.
             val change = byteStore.get(changeLogStoreName, createChangeLogRowKey(keyBytes, version))
             if (change == null) {
@@ -152,6 +179,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
         } else rowValue
 
         if (payload.isUnserializableChangeLogMarker()) {
+            if (!flushRetainedLogs()) return false
             val historicRecord = readSnapshot(keyBytes, version)
             if (historicRecord?.firstVersion != version || historicRecord.lastVersion != version) {
                 throw RequestException(
@@ -189,20 +217,26 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
         val readTogether = !hardDeleteMarker && request.where == null
         val historicSnapshot: ValuesWithMetaData<DM>?
         val retainedChange: ByteArray?
+        val snapshotRow = createHistoricSnapshotRowKey(keyBytes, version)
+        suspend fun decodeExactSnapshot(bytes: ByteArray): ValuesWithMetaData<DM> {
+            checkSnapshotRevision(snapshotRow, bytes)
+            return decodeHistoricRecord(request.dataModel, keyBytes, bytes, readSelect) { qualifier, value ->
+                sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value)
+            }
+        }
+        var snapshotSize = 0
         if (readTogether) {
-            val snapshotRow = createHistoricSnapshotRowKey(keyBytes, version)
             val (snapshot, retained) = byteStore.getPair(
                 historicTableStoreName, snapshotRow, changeLogStoreName, createChangeLogRowKey(keyBytes, version),
             )
-            historicSnapshot = snapshot?.let {
-                checkSnapshotRevision(snapshotRow, it)
-                decodeHistoricRecord(request.dataModel, keyBytes, it, readSelect) { qualifier, value ->
-                    sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value)
-                }
-            }
+            historicSnapshot = snapshot?.let { decodeExactSnapshot(it) }
             retainedChange = retained
         } else {
-            historicSnapshot = readSnapshot(keyBytes, version)
+            historicSnapshot = if (batchReader != null && !hardDeleteMarker) {
+                val snapshot = byteStore.get(historicTableStoreName, snapshotRow)
+                snapshotSize = snapshot?.size ?: 0
+                snapshot?.let { decodeExactSnapshot(it) }
+            } else readSnapshot(keyBytes, version)
             retainedChange = null
         }
         val historicRecord = historicSnapshot
@@ -211,53 +245,81 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
 
         val versionedChanges = decoded.changes.firstOrNull() ?: return true
         versionedChanges.checkCreationRevision(key, historicRecord.firstVersion)
-        val retained = when {
-            hardDeleteMarker -> null
-            readTogether -> retainedChange
-            else -> byteStore.get(changeLogStoreName, createChangeLogRowKey(keyBytes, version))
-        }
-        if (retained == null) {
-            if (historicRecord.firstVersion != version) {
-                validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload)
+        suspend fun completeEvent(retained: ByteArray?): Boolean {
+            if (retained == null) {
+                if (historicRecord.firstVersion != version) {
+                    validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload)
+                }
+            } else if (!(retained.isUnserializableChangeLogMarker() && historicRecord.firstVersion == version) &&
+                !sameHistoryPayload(modelId, keyBytes, version, payload, retained)
+            ) {
+                throw StorageException("IndexedDB update-history payload conflicts with the change log for $key at version $version")
             }
-        } else if (!(retained.isUnserializableChangeLogMarker() && historicRecord.firstVersion == version) &&
-            !sameHistoryPayload(modelId, keyBytes, version, payload, retained)
-        ) {
-            throw StorageException("IndexedDB update-history payload conflicts with the change log for $key at version $version")
-        }
-        val filteredChanges = if (select == null) versionedChanges.changes else {
-            versionedChanges.changes.projectHistoryChanges(select, version) { boundary, exact ->
-                if (exact) {
-                    if (readSelect === select) historicRecord
-                    else historicRecord.copy(values = historicRecord.values.filterWithSelect(select))
-                } else {
-                    readHistoricRecordDecrypted(
-                        byteStore, request.dataModel, historicTableStoreName, keyBytes, boundary, select,
-                    )
+            val filteredChanges = if (select == null) versionedChanges.changes else {
+                versionedChanges.changes.projectHistoryChanges(select, version) { boundary, exact ->
+                    if (exact) {
+                        if (readSelect === select) historicRecord
+                        else historicRecord.copy(values = historicRecord.values.filterWithSelect(select))
+                    } else {
+                        readHistoricRecordDecrypted(
+                            byteStore, request.dataModel, historicTableStoreName, keyBytes, boundary, select,
+                        )
+                    }
                 }
             }
-        }
-        if (filteredChanges.isEmpty() && (select != null || versionedChanges.changes.isNotEmpty())) return true
+            if (filteredChanges.isEmpty() && (select != null || versionedChanges.changes.isNotEmpty())) return true
 
-        if (filteredChanges.any { it is ObjectCreate }) {
-            val selectedValues = if (readSelect === select) historicRecord.values else historicRecord.values.filterWithSelect(select)
-            updates += AdditionUpdate(
-                key = decoded.key,
-                version = versionedChanges.version,
-                firstVersion = historicRecord.firstVersion,
-                insertionIndex = updates.size,
-                isDeleted = historicRecord.isDeleted,
-                values = selectedValues,
-            )
-        } else {
-            updates += ChangeUpdate(
-                key = decoded.key,
-                version = versionedChanges.version,
-                index = updates.size,
-                changes = filteredChanges,
-            )
+            if (filteredChanges.any { it is ObjectCreate }) {
+                val selectedValues = if (readSelect === select) historicRecord.values else historicRecord.values.filterWithSelect(select)
+                updates += AdditionUpdate(
+                    key = decoded.key,
+                    version = versionedChanges.version,
+                    firstVersion = historicRecord.firstVersion,
+                    insertionIndex = updates.size,
+                    isDeleted = historicRecord.isDeleted,
+                    values = selectedValues,
+                )
+            } else {
+                updates += ChangeUpdate(
+                    key = decoded.key,
+                    version = versionedChanges.version,
+                    index = updates.size,
+                    changes = filteredChanges,
+                )
+            }
+            return updates.size.toUInt() < paging.scanLimit
         }
-        return updates.size.toUInt() < paging.scanLimit
+
+        if (hardDeleteMarker) return completeEvent(null)
+        if (readTogether) return completeEvent(retainedChange)
+        val retainedKey = createChangeLogRowKey(keyBytes, version)
+        if (batchReader == null) return completeEvent(byteStore.get(changeLogStoreName, retainedKey))
+        val retainedInputBytes = snapshotSize.toLong() + payload.size
+        // A wide row retains its single-event behavior. The estimate bounds
+        // input retained by prepared events, including values needed by projection.
+        if (pendingInputBytes + retainedInputBytes > maxRetainedInputBytes && !flushRetainedLogs()) return false
+        if (retainedInputBytes > maxRetainedInputBytes) {
+            return completeEvent(byteStore.get(changeLogStoreName, retainedKey))
+        }
+        pendingInputBytes += retainedInputBytes
+        pendingLogs += PendingLog(retainedKey, ::completeEvent)
+        return true
+
+    }
+
+    suspend fun processBufferedEvent(row: ByteArray, value: ByteArray?): Boolean {
+        val keepScanning = try {
+            processEvent(row, value)
+        } catch (failure: Throwable) {
+            failure.rethrowIfFatal()
+            if (!flushRetainedLogs()) return false
+            throw failure
+        }
+        // Never prepare more accepted rows than could fit before and including lookahead.
+        val capacity = minOf(16u, paging.scanLimit - updates.size.toUInt()).toInt()
+        return if (!keepScanning || pendingLogs.size >= capacity) {
+            flushRetainedLogs() && keepScanning
+        } else true
     }
 
     val point = request.historyKey.takeIf { verified == null }
@@ -291,10 +353,11 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
             includeStart = continuation == null,
             targetLimit = UInt.MAX_VALUE,
             firstBatchSize = firstBatchSize,
-            process = ::processEvent,
+            process = if (batchReader == null) ::processEvent else ::processBufferedEvent,
         )
     }
 
+    flushRetainedLogs()
     if (verified != null) beforeUpdateHistoryPageVerification?.invoke()
     storeAction.response.complete(
         if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))

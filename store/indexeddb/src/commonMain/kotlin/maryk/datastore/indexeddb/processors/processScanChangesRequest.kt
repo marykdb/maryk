@@ -14,6 +14,7 @@ import maryk.core.query.requests.add
 import maryk.core.query.responses.ChangesResponse
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
 import maryk.datastore.indexeddb.scanTableRanges
 import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.indexeddb.scanInBatches
@@ -195,7 +196,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             )
         }
 
-        suspend fun processIndexChangeRow(rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false): Boolean {
+        suspend fun processIndexChangeRow(
+            rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false,
+            history: IndexedDbHistoryLogEvidence? = null,
+        ): Boolean {
             if (!rowKey.matchesRangePart(0, indexPrefix, sourceLength = rowKey.size, length = indexPrefix.size)) return true
             val valueAndKey = rowKey.copyOfRange(indexPrefix.size, rowKey.size)
             val valueSize = resolveIndexValueSize(valueAndKey, keySize, indexScan.index.indexPartCount) ?: return true
@@ -238,6 +242,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
                 toVersion = request.toVersion,
                 maxVersions = request.maxVersions,
                 select = request.select,
+                shortLog = history,
             ).ifEmpty {
                 val creationVersion = record.firstVersion
                 if (keepAllVersions || creationVersion < request.fromVersion || (toVersion != null && creationVersion > toVersion)) {
@@ -268,7 +273,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
                 reverse = indexScan.direction == DESC,
                 remaining = { request.limit - changes.size.toUInt() },
                 prepareSnapshot = { PreparedCurrentSnapshot.prepare(request.dataModel, it, readSelect) },
-                processRow = ::processIndexChangeRow,
+                processRow = { row, head, prefetched -> processIndexChangeRow(row, head, prefetched) },
+                prepareHistory = if (keepAllVersions && keepUpdateHistoryIndex && request.where == null && request.maxVersions == 1u) {
+                    { keys ->
+                        keys.chunked(4).flatMap { window ->
+                            shortHistoryLogWindows(getDataModelId(request.dataModel), request.fromVersion, window)
+                                ?: List(window.size) { null }
+                        }
+                    }
+                } else null,
+                processHistoryRow = ::processIndexChangeRow,
             )
         } else if (historicRows == null) {
             byteStore.scanInBatches(

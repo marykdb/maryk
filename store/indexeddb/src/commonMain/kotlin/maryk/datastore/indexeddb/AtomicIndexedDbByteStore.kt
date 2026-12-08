@@ -18,7 +18,7 @@ internal class AtomicAwareIndexedDbByteStore(
     private val delegate: IndexedDbByteStore,
     private val owner: Any,
 ) : IndexedDbByteStore by delegate, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbKeyRangeProbe,
-    IndexedDbPairReadStore, IndexedDbAddTargetReadStore {
+    IndexedDbPairReadStore, IndexedDbAddTargetReadStore, IndexedDbBatchKeyProbe {
     private suspend fun active() = currentAtomicContext(owner)?.transaction as? StagedIndexedDbByteStore ?: delegate
     override suspend fun <T> transaction(storeNames: Set<String>, mode: IndexedDbTransactionMode, block: suspend (IndexedDbByteStore) -> T): T =
         if (active() !== delegate) block(this) else delegate.transaction(storeNames, mode) { block(this) }
@@ -36,6 +36,8 @@ internal class AtomicAwareIndexedDbByteStore(
         active().getAllKeys(storeName, startKey, endKey, includeStart, limit)
     override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?) =
         active().hasAnyKeyInRange(stores, start, endExclusive)
+    override suspend fun probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>) =
+        active().probeKeys(stores, probes)
     override suspend fun get(storeName: String, key: ByteArray) = active().get(storeName, key)
     override suspend fun put(storeName: String, key: ByteArray, value: ByteArray) =
         writeBatch(listOf(IndexedDbWriteOperation.Put(storeName, key, value)))

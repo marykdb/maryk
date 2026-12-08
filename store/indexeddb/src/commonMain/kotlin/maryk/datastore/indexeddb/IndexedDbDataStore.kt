@@ -62,7 +62,6 @@ import maryk.datastore.indexeddb.processors.addHistoricUniqueRows
 import maryk.datastore.indexeddb.processors.IndexedDbUniqueRow
 import maryk.datastore.indexeddb.processors.put
 import maryk.core.query.requests.get
-import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.updates.ProcessResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -103,6 +102,8 @@ import maryk.core.query.requests.IsUpdateHistoryRequest
 import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.requests.add
 import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.FetchByKey
+import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.indexeddb.processors.AddStoreAction
 import maryk.datastore.indexeddb.processors.ChangeStoreAction
 import maryk.datastore.indexeddb.processors.CurrentStateStoragePlan
@@ -122,6 +123,7 @@ import maryk.datastore.indexeddb.processors.createStoragePlan
 import maryk.datastore.indexeddb.processors.decodeCurrentSnapshotRecord
 import maryk.datastore.indexeddb.processors.readRecordDecrypted
 import maryk.datastore.indexeddb.processors.decodeHistoricSnapshot
+import maryk.datastore.indexeddb.processors.decodeHistoricRecord
 import maryk.datastore.indexeddb.processors.processAddRequest
 import maryk.datastore.indexeddb.processors.processChangeRequest
 import maryk.datastore.indexeddb.processors.processDeleteRequest
@@ -207,6 +209,12 @@ class IndexedDbDataStore private constructor(
     internal val supportsBatchedIndexReads: Boolean get() = nativeByteStore is IndexedDbBatchReadStore
     internal val byteStore: IndexedDbByteStore = AtomicAwareIndexedDbByteStore(byteStore, this)
 
+    internal suspend fun retainedHistoryBatchReader(): IndexedDbBatchReadStore? =
+        (nativeByteStore as? IndexedDbBatchReadStore)?.takeIf { currentAtomicContext(this) == null }
+
+    internal suspend fun historyLogEvidenceReader(): IndexedDbHistoryLogEvidenceStore? =
+        (nativeByteStore as? IndexedDbHistoryLogEvidenceStore)?.takeIf { currentAtomicContext(this) == null }
+
     internal suspend fun historyKeyReader(): IndexedDbKeyReadStore? =
         (nativeByteStore as? IndexedDbKeyReadStore)?.takeIf { currentAtomicContext(this) == null }
     // Startup callbacks run under the startup fence before this successful-open baseline is captured.
@@ -222,11 +230,32 @@ class IndexedDbDataStore private constructor(
 
     private suspend fun isSchemaCurrent(): Boolean = schemaSnapshot?.matches(nativeByteStore) != false
 
+    private suspend fun <DM : IsRootDataModel> readHistoricPointInNativeSnapshot(request: GetRequest<DM>): ValuesResponse<DM>? {
+        val store = nativeByteStore as? IndexedDbSchemaRangeReadStore ?: return null
+        val version = request.toVersion ?: return null
+        if (!keepAllVersions || request.where != null || request.aggregations != null) return null
+        val key = request.keys.singleOrNull()?.bytes ?: return null
+        val id = getDataModelId(request.dataModel)
+        val start = createHistoricSnapshotRowKey(key, version)
+        val read = store.getFirstRowWithSchemaRevision("ht:$id", start, keyPrefixUpperBound(createObjectRowKeyPrefix(key)))
+        if (schemaSnapshot?.matches(nativeByteStore, read.revision) == false) throw RequestException(StaleSchemaMessage)
+        val record = read.row?.let { (rowKey, bytes) ->
+            // Legacy or malformed neighbor keys may precede the canonical row.
+            if (rowKey.size != start.size) return null
+            checkSnapshotRevision(rowKey, bytes)
+            decodeHistoricRecord(request.dataModel, key, bytes, request.select) { qualifier, value ->
+                sensitiveFields.decryptValueIfNeeded(id, key, qualifier, value)
+            }.takeUnless { request.filterSoftDeleted && it.isDeleted }
+        }
+        return ValuesResponse(request.dataModel, listOfNotNull(record), dataFetchType = FetchByKey)
+    }
+
     private suspend fun <T> readAtStableRevision(
         startingSchemaRevision: ByteArray?,
         fenceFinalAttempt: Boolean = false,
         historyModelId: UInt? = null,
-        read: suspend (underWriterFence: Boolean, historyRevisions: IndexedDbHistoryReadRevisions?) -> T,
+        openingHistoryPage: IndexedDbPreparedHistoryPage? = null,
+        read: suspend (underWriterFence: Boolean, historyRevisions: IndexedDbHistoryReadRevisions?, historyPage: IndexedDbPreparedHistoryPage?) -> T,
     ): T {
         val coReadSchema = nativeByteStore is IndexedDbSchemaReadStore
         val revisionKeys = listOf(SchemaRevisionMetadataKey, TransactionRevisionKey)
@@ -239,10 +268,15 @@ class IndexedDbDataStore private constructor(
             if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
             if (schemaRevision == null) schemaRevision = schemaSnapshot?.validatedReadRevision
         }
+        var firstPage = openingHistoryPage
         // Browser reads can span several native transactions even in one Kotlin request.
         // Pin the schema across retries and retry data changes before materialization.
         suspend fun attempt(underWriterFence: Boolean): Result<T>? {
-            val initial = if (coReadSchema) nativeByteStore.getBatch("meta", openingKeys) else null
+            // A retry needs fresh rows as well as a fresh opening revision.
+            val page = firstPage
+            firstPage = null
+            val initial = if (page != null) listOf(page.schemaRevision, page.dataRevision)
+            else if (coReadSchema) nativeByteStore.getBatch("meta", openingKeys) else null
             if (initial != null) {
                 val observed = initial[0]
                 if (schemaRevision == null) {
@@ -256,7 +290,7 @@ class IndexedDbDataStore private constructor(
                 IndexedDbHistoryReadRevisions(initial[2], initial[3], before)
             } else null
             val result = runCatching {
-                read(underWriterFence, historyRevisions).also {
+                read(underWriterFence, historyRevisions, page).also {
                     if (!coReadSchema && schemaSnapshot?.matchesReadRevision(nativeByteStore, schemaRevision) == false) {
                         throw RequestException(StaleSchemaMessage)
                     }
@@ -280,6 +314,21 @@ class IndexedDbDataStore private constructor(
             if (result != null) return result.getOrThrow()
         }
         throw RequestException("IndexedDB changed during the read; retry the request")
+    }
+
+    private suspend fun prepareHistoryPage(request: GetChangesRequest<*>): IndexedDbPreparedHistoryPage? {
+        val store = nativeByteStore as? IndexedDbHistoryPageReadStore ?: return null
+        val toVersion = request.toVersion ?: return null
+        if (!keepAllVersions || request.where != null || request.select != null ||
+            request.maxVersions !in 1u..16u || request.fromVersion > toVersion) return null
+        val key = request.keys.singleOrNull()?.bytes ?: return null
+        return store.prepareHistoryPage(IndexedDbHistoryPageQuery(
+            getDataModelId(request.dataModel), createHistoricSnapshotRowKey(key, toVersion),
+            keyPrefixUpperBound(createObjectRowKeyPrefix(key)),
+            createChangeLogRowKey(key, request.fromVersion), createChangeLogRowKey(key, toVersion),
+            request.maxVersions.toInt() + 1,
+            key.takeIf { keepUpdateHistoryIndex },
+        ))
     }
 
     override val atomicCapabilities: AtomicCapabilities? = if (nativeByteStore is AtomicIndexedDbByteStore)
@@ -1228,6 +1277,7 @@ class IndexedDbDataStore private constructor(
                             prefetchedSnapshots: List<ByteArray?>? = null,
                             preparedSnapshots: MutableMap<Int, DecodedIndexedDbSnapshot>? = null,
                             historyRevisions: IndexedDbHistoryReadRevisions? = null,
+                            historyPage: IndexedDbPreparedHistoryPage? = null,
                         ) {
                             @Suppress("UNCHECKED_CAST")
                             when (action.request) {
@@ -1309,7 +1359,7 @@ class IndexedDbDataStore private constructor(
                                 is GetRequest<*> -> {
                                     needsFinalSchemaCheck = !processGetRequest(action as GetStoreAction<IsRootDataModel>, prefetchedSnapshots, preparedSnapshots)
                                 }
-                                is GetChangesRequest<*> -> processGetChangesRequest(action as GetChangesStoreAction<IsRootDataModel>)
+                                is GetChangesRequest<*> -> processGetChangesRequest(action as GetChangesStoreAction<IsRootDataModel>, historyPage)
                                 is GetUpdatesRequest<*> -> processGetUpdatesRequest(action as GetUpdatesStoreAction<IsRootDataModel>)
                                 is ScanRequest<*> -> processScanRequest(action as ScanStoreAction<IsRootDataModel>)
                                 is ScanChangesRequest<*> -> processScanChangesRequest(action as ScanChangesStoreAction<IsRootDataModel>)
@@ -1395,6 +1445,7 @@ class IndexedDbDataStore private constructor(
                                 prefetched: List<ByteArray?>? = null,
                                 prepared: MutableMap<Int, DecodedIndexedDbSnapshot>? = null,
                                 historyRevisions: IndexedDbHistoryReadRevisions? = null,
+                                historyPage: IndexedDbPreparedHistoryPage? = null,
                             ): IsResponse {
                                 publishHistoryCursorProof = null
                                 val response = CompletableDeferred<IsResponse>()
@@ -1404,7 +1455,7 @@ class IndexedDbDataStore private constructor(
                                     storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary.takeIf { storeAction.isFlowSnapshotRead },
                                     storeAction.executionContext,
                                 )
-                                process(readAction, prefetched, prepared, historyRevisions)
+                                process(readAction, prefetched, prepared, historyRevisions, historyPage)
                                 val result = response.await()
                                 // Complete heads and their schema came from one native snapshot.
                                 // Legacy table fallbacks and other multi-read paths still need a final schema guard.
@@ -1416,7 +1467,8 @@ class IndexedDbDataStore private constructor(
                             val fromNativeSnapshot = guardedHeads?.let { rows ->
                                 val result = readAttempt(rows.subList(1, rows.size), preparedRows)
                                 result.takeUnless { needsFinalSchemaCheck }
-                            }
+                            } ?: getRequest?.takeIf { storeAction.onFlowSnapshotBoundary == null }
+                                ?.let { readHistoricPointInNativeSnapshot(it) }
                             val historyModelId = (storeAction.request as? IsUpdateHistoryRequest<*>)?.let {
                                 getDataModelId(it.dataModel)
                             }
@@ -1426,7 +1478,7 @@ class IndexedDbDataStore private constructor(
                                 val (boundary, snapshot) = readAtStableRevision(
                                     startingSchemaRevision, fenceFinalAttempt = !storeAction.isFlowSnapshotRead,
                                     historyModelId = historyModelId,
-                                ) { underWriterFence, historyRevisions ->
+                                ) { underWriterFence, historyRevisions, _ ->
                                     if (underWriterFence) drainExternalCommits() else pollExternalCommits()
                                     val boundary = createFlowSnapshotBoundary()
                                     beforeFlowSnapshotRead?.invoke(underWriterFence)
@@ -1436,10 +1488,11 @@ class IndexedDbDataStore private constructor(
                                 snapshot
                             } else fromNativeSnapshot ?: readAtStableRevision(
                                 startingSchemaRevision, historyModelId = historyModelId,
-                            ) { _, historyRevisions ->
+                                openingHistoryPage = (storeAction.request as? GetChangesRequest<*>)?.let { prepareHistoryPage(it) },
+                            ) { _, historyRevisions, historyPage ->
                                 // Acquire all records again when a legacy fallback or referenced
                                 // filter needed reads outside the co-read snapshot.
-                                readAttempt(historyRevisions = historyRevisions)
+                                readAttempt(historyRevisions = historyRevisions, historyPage = historyPage)
                             }
                             // A discarded read must not replace evidence for a previously issued cursor.
                             publishHistoryCursorProof?.invoke()

@@ -94,7 +94,8 @@ private class BrowserIndexedDbByteStore(
     private val lockName: String,
     val dataStoreNames: List<String>,
 ) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
-    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore {
+    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore,
+    IndexedDbBatchKeyProbe, IndexedDbSchemaRangeReadStore, IndexedDbHistoryPageReadStore, IndexedDbBackupSnapshotReadStore, IndexedDbHistoryLogEvidenceStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -140,6 +141,212 @@ private class BrowserIndexedDbByteStore(
 
     override suspend fun getRecordsWithSchemaRevision(storeName: String, keys: List<ByteArray>): List<ByteArray?> =
         readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, leadingStore = "meta")
+
+    override suspend fun getFirstRowWithSchemaRevision(
+        store: String, start: ByteArray, endExclusive: ByteArray?,
+    ): IndexedDbSchemaRangeRead = suspendCancellableCoroutine { continuation ->
+        val transaction = database.transaction(arrayOf("meta", store), "readonly")
+        val schema = transaction.objectStore("meta").get(SchemaRevisionMetadataKey.toIndexedDbKey())
+        val request = transaction.objectStore(store).openCursor(createRange(start, true, endExclusive, false))
+        var row: Pair<ByteArray, ByteArray>? = null
+        continuation.invokeOnCancellation { abortTransaction(transaction) }
+        request.onsuccess = { _: dynamic ->
+            val cursor = request.result
+            if (cursor != null && continuation.isActive) {
+                try {
+                    row = toByteArrayKey(cursor.key) to toByteArrayValue(cursor.value)
+                } catch (error: Throwable) {
+                    abortTransaction(transaction)
+                    continuation.resumeWithException(error)
+                }
+            }
+        }
+        transaction.oncomplete = { _: dynamic ->
+            if (continuation.isActive) continuation.resumeWith(runCatching {
+                IndexedDbSchemaRangeRead(if (schema.result == null) null else toByteArrayValue(schema.result), row)
+            })
+        }
+        transaction.onabort = { _: dynamic ->
+            if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB schema range read aborted"))
+        }
+    }
+
+    override suspend fun readShortHistoryLogWindows(
+        modelId: UInt, keys: List<ByteArray>, starts: List<ByteArray>, ends: List<ByteArray>,
+    ): List<IndexedDbHistoryLogEvidence?>? {
+        if (!supportsReverseBulkRead()) return null
+        val log = "c:$modelId"
+        val index = "uh:$modelId"
+        return suspendCancellableCoroutine { continuation ->
+            val transaction = database.transaction(arrayOf(log,index), "readonly")
+            val result = scheduleShortLogWindows(transaction.objectStore(log), transaction.objectStore(index),
+                keys.map { it.toIndexedDbKey() }.toTypedArray(), starts.map { it.toIndexedDbKey() }.toTypedArray(),
+                ends.map { it.toIndexedDbKey() }.toTypedArray())
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    val windows = result()
+                    List(starts.size) { position ->
+                        val window = windows[position]
+                        when {
+                            window == null -> null
+                            window.length == 0 -> IndexedDbHistoryLogEvidence(emptyList(),emptyList())
+                            else -> IndexedDbHistoryLogEvidence(
+                                listOf(toByteArrayKey(window[0]) to toByteArrayValue(window[1])),
+                                listOf(if (window[2] == null) null else toByteArrayValue(window[2])),
+                            )
+                        }
+                    }
+                })
+            }
+            transaction.onabort = { _: dynamic -> if (continuation.isActive) continuation.resume(null) }
+        }
+    }
+
+    private fun scheduleShortLogWindows(
+        log: dynamic, index: dynamic, keys: Array<Array<Int>>, starts: Array<Array<Int>>, ends: Array<Array<Int>>,
+    ): () -> dynamic = js("""
+    var bytes = 0;
+    var oversized = false;
+    var loads = [];
+    starts.forEach((start, position) => {
+        var scan = log.getAllRecords({query: IDBKeyRange.bound(start, ends[position]), count: 2});
+        scan.onsuccess = () => {
+            var rows = scan.result;
+            if (oversized || rows.length === 2) return;
+            if (rows.length === 0) { loads[position] = []; return; }
+            var key = rows[0].key;
+            var payload = rows[0].value;
+            if (key.length !== start.length || payload == null) return;
+            bytes += payload.length;
+            if (bytes > 1024 * 1024) { oversized = true; loads = []; return; }
+            var historyKey = key.slice(-8).map(byte => 255 - byte).concat(keys[position]);
+            var copy = index.get(historyKey);
+            copy.onsuccess = () => {
+                if (oversized) return;
+                if (copy.result != null) bytes += copy.result.length;
+                if (bytes > 1024 * 1024) { oversized = true; loads = []; return; }
+                loads[position] = [key,payload,copy.result == null ? null : copy.result];
+            };
+        };
+    });
+    return () => starts.map((_,position) => loads[position] == null ? null : loads[position]);
+    """)
+
+    override suspend fun readHistoryLogEvidence(
+        modelId: UInt, recordKey: ByteArray, start: ByteArray, end: ByteArray, includeEnd: Boolean, limit: Int,
+    ): IndexedDbHistoryLogEvidence? {
+        if (!supportsReverseBulkRead()) return null
+        val log = "c:$modelId"
+        val index = "uh:$modelId"
+        return suspendCancellableCoroutine { continuation ->
+            val transaction = database.transaction(arrayOf(log, index), "readonly")
+            val options = js("({})")
+            options.query = createRange(start, true, end, includeEnd)
+            options.direction = "prev"
+            options.count = limit
+            val request = transaction.objectStore(log).getAllRecords(options)
+            val read = scheduleHistoryCopies(transaction, request, index, recordKey.toIndexedDbKey(), start.size)
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    IndexedDbHistoryLogEvidence(historyLogRows(request.result), historyLogCopies(read()))
+                })
+            }
+            transaction.onabort = { _: dynamic -> if (continuation.isActive) continuation.resume(null) }
+        }
+    }
+
+    private fun historyLogRows(rows: dynamic) =
+        List(rows.length.unsafeCast<Int>()) { i -> toByteArrayKey(rows[i].key) to toByteArrayValue(rows[i].value) }
+
+    private fun historyLogCopies(copies: dynamic): List<ByteArray?>? =
+        if (copies == null) null else List(copies.length.unsafeCast<Int>()) { i ->
+            if (copies[i] == null) null else toByteArrayValue(copies[i])
+        }
+
+    private fun scheduleHistoryCopies(transaction: dynamic, request: dynamic, indexStore: String,
+        recordKey: Array<Int>, rowSize: Int): () -> dynamic = js("""
+    var probes = null;
+    request.onsuccess = () => {
+        const rows = request.result;
+        // The slow path can still use this range if scheduling a secondary
+        // read would retain a large extra set of cloned values.
+        if (rows.reduce((total,row) => total + (row.value == null ? 0 : row.value.length), 0) > 1024 * 1024) return;
+        const index = transaction.objectStore(indexStore);
+        probes = rows.map(row => {
+            if (row.key.length !== rowSize) return null;
+            const key = row.key.slice(-8).map(byte => 255 - byte).concat(recordKey);
+            return index.get(key);
+        });
+    };
+    return () => probes == null ? null : probes.map(probe => probe == null || probe.result == null ? null : probe.result);
+    """)
+
+    override suspend fun prepareHistoryPage(query: IndexedDbHistoryPageQuery): IndexedDbPreparedHistoryPage? {
+        if (!supportsReverseBulkRead()) return null
+        val snapshotStore = "ht:${query.modelId}"
+        val changeStore = "c:${query.modelId}"
+        return suspendCancellableCoroutine { continuation ->
+            val historyStore = "uh:${query.modelId}"
+            val stores = arrayOf("meta", snapshotStore, changeStore) + listOfNotNull(historyStore.takeIf { query.indexKey != null })
+            val transaction = database.transaction(stores, "readonly")
+            val meta = transaction.objectStore("meta")
+            val schema = meta.get(SchemaRevisionMetadataKey.toIndexedDbKey())
+            val revision = meta.get(TransactionRevisionKey.toIndexedDbKey())
+            val snapshots = transaction.objectStore(snapshotStore)
+            val anchorRange = createRange(query.snapshotStart, true, query.snapshotEnd, false)
+            val anchor = snapshots.openCursor(anchorRange)
+            val snapshotKeys = snapshots.getAllKeys(anchorRange, query.limit)
+            val options = js("({})")
+            options.query = createRange(query.changesStart, true, query.changesEnd, true)
+            options.direction = "prev"
+            options.count = query.limit
+            val changes = transaction.objectStore(changeStore).getAllRecords(options)
+            val read = query.indexKey?.let {
+                scheduleHistoryCopies(transaction, changes, historyStore, it.toIndexedDbKey(), query.changesStart.size)
+            }
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    val cursor = anchor.result
+                    val rows = changes.result
+                    val keys = snapshotKeys.result
+                    val keyCount = keys.length.unsafeCast<Int>()
+                    IndexedDbPreparedHistoryPage(
+                        if (schema.result == null) null else toByteArrayValue(schema.result),
+                        if (revision.result == null) null else toByteArrayValue(revision.result),
+                        if (cursor == null) null else toByteArrayKey(cursor.key) to toByteArrayValue(cursor.value),
+                        historyLogRows(rows),
+                        if (keyCount < query.limit) List(keyCount) { i -> toByteArrayKey(keys[i]) } else null,
+                        historyLogCopies(read?.invoke()),
+                    )
+                })
+            }
+            transaction.onabort = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB history page read aborted"))
+            }
+        }
+    }
+
+    override suspend fun readBackupSnapshotPair(modelId: UInt, creationKey: ByteArray, recordKey: ByteArray): List<ByteArray?> =
+        suspendCancellableCoroutine { continuation ->
+            val historic = "ht:$modelId"
+            val current = "k:$modelId"
+            val transaction = database.transaction(arrayOf("meta", historic, current), "readonly")
+            val schema = transaction.objectStore("meta").get(SchemaRevisionMetadataKey.toIndexedDbKey())
+            val creation = transaction.objectStore(historic).get(creationKey.toIndexedDbKey())
+            val head = transaction.objectStore(current).get(recordKey.toIndexedDbKey())
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    listOf(schema.result, creation.result, head.result).map { if (it == null) null else toByteArrayValue(it) }
+                })
+            }
+            transaction.onabort = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB backup snapshot read aborted"))
+            }
+        }
 
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray): Pair<ByteArray?, ByteArray?> {
         val (first, second) = readBatchValues(secondStore, listOf(firstKey, secondKey), leadingStore = firstStore)
@@ -295,6 +502,25 @@ private class BrowserIndexedDbByteStore(
                     if (range == null) {
                         if (request.result.length.unsafeCast<Int>() != 0) found = true
                     } else if (request.result != null) found = true
+                }
+            }
+        }
+
+    override suspend fun probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>): BooleanArray =
+        suspendCancellableCoroutine { continuation ->
+            val transaction = database.transaction(stores.toTypedArray(), "readonly")
+            val results = BooleanArray(probes.size)
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic -> if (continuation.isActive) continuation.resume(results) }
+            transaction.onabort = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB batch presence check aborted"))
+            }
+            val sources = stores.map { transaction.objectStore(it) }
+            probes.forEachIndexed { index, probe ->
+                val query = if (probe.exact) probe.start.toIndexedDbKey() else createRange(probe.start, true, probe.endExclusive, false)
+                for (source in sources) {
+                    val request = source.getKey(query)
+                    request.onsuccess = { _: dynamic -> if (request.result != null) results[index] = true }
                 }
             }
         }
@@ -485,6 +711,13 @@ private class BrowserIndexedDbByteStore(
         val transaction = database.transaction(arrayOf(storeName), "readonly")
         val store = transaction.objectStore(storeName)
         val range = createRange(startKey, includeStart, endKey, includeEnd)
+        if (reverse && limit in 2u..256u && jsTypeOf(store.getAllRecords) == "function") {
+            val options = js("({})")
+            options.query = range ?: undefined
+            options.count = limit.toInt()
+            options.direction = direction
+            return awaitBulkRecordScan(store.getAllRecords(options), transaction)
+        }
         // Pair both requests in one readonly transaction so keys and values share a view.
         if (!reverse && limit in 2u..256u) return awaitBulkScan(store, transaction, range, limit.toInt())
         val request = if (range == null) {
@@ -495,6 +728,22 @@ private class BrowserIndexedDbByteStore(
 
         return awaitCursorScan(request, transaction, limit)
     }
+
+    private suspend fun awaitBulkRecordScan(request: dynamic, transaction: dynamic): List<Pair<ByteArray, ByteArray>> =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { abortTransaction(transaction) }
+            transaction.oncomplete = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    val records = request.result
+                    List(records.length.unsafeCast<Int>()) { index ->
+                        toByteArrayKey(records[index].key) to toByteArrayValue(records[index].value)
+                    }
+                })
+            }
+            transaction.onabort = { _: dynamic ->
+                if (continuation.isActive) continuation.resumeWithException(IllegalStateException("IndexedDB bulk record scan aborted"))
+            }
+        }
 
     private suspend fun awaitBulkScan(
         store: dynamic,
@@ -597,6 +846,9 @@ private class BrowserIndexedDbByteStore(
 
     override fun currentEpochMillis() = currentTimeMillis().toULong()
 }
+
+private fun supportsReverseBulkRead(): Boolean =
+    js("typeof globalThis.IDBObjectStore === 'function' && typeof globalThis.IDBObjectStore.prototype.getAllRecords === 'function'")
 
 private fun createRange(
     startKey: ByteArray?,

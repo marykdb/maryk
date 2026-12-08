@@ -5,7 +5,9 @@ import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
 import maryk.datastore.indexeddb.IndexedDbBatchReadStore
+import maryk.datastore.indexeddb.getAllKeys
 import maryk.datastore.indexeddb.getBatch
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.datastore.shared.ascendingIndexStartKey
@@ -23,21 +25,30 @@ internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
     remaining: () -> UInt,
     prepareSnapshot: (ByteArray) -> PreparedCurrentSnapshot,
     processRow: suspend (ByteArray, PreparedCurrentSnapshot?, Boolean) -> Boolean,
+    prepareHistory: (suspend (List<ByteArray>) -> List<IndexedDbHistoryLogEvidence?>?)? = null,
+    processHistoryRow: (suspend (ByteArray, PreparedCurrentSnapshot?, Boolean, IndexedDbHistoryLogEvidence?) -> Boolean)? = null,
 ) {
     var pageStart = startKey
     var pageEnd = endKey
     var includePageStart = true
     var includePageEnd = includeEnd
     while (true) {
-        val page = byteStore.scan(indexStoreName, pageStart, includePageStart, pageEnd, includePageEnd,
-            reverse = reverse, limit = 256u)
+        val page = if (reverse) {
+            byteStore.scan(indexStoreName, pageStart, includePageStart, pageEnd, includePageEnd,
+                reverse = true, limit = 256u).map { it.first }
+        } else {
+            // Index scans only use row keys. The inclusive key query can only
+            // return the exclusive upper endpoint as its last result.
+            val keys = byteStore.getAllKeys(indexStoreName, pageStart, pageEnd, includePageStart, limit = 256)
+            if (!includePageEnd && keys.lastOrNull()?.contentEquals(pageEnd) == true) keys.dropLast(1) else keys
+        }
         if (page.isEmpty()) return
         var offset = 0
         while (offset < page.size) {
             val count = minOf(8u, remaining(), (page.size - offset).toUInt()).toInt()
             if (count == 0) return
             val window = page.subList(offset, offset + count)
-            val keys = window.map { (rowKey, _) ->
+            val keys = window.map { rowKey ->
                 if (rowKey.size >= indexPrefix.size + keySize && rowKey.matchesRangePart(0, indexPrefix))
                     rowKey.copyOfRange(rowKey.size - keySize, rowKey.size) else null
             }
@@ -47,11 +58,15 @@ internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
             } else batchStore.getBatch(keyStoreName, keys.filterNotNull()).map { it?.let(prepareSnapshot) }
             var headIndex = 0
             try {
+                val histories = prepareHistory?.invoke(keys.filterNotNull())
                 for (index in window.indices) {
                     val prefetched = keys[index] != null
+                    val position = headIndex
                     val head = if (prefetched) heads[headIndex++] else null
-                    val keepReading = try { processRow(window[index].first, head, prefetched) }
-                        finally { head?.release() }
+                    val keepReading = try {
+                        if (processHistoryRow != null) processHistoryRow(window[index], head, prefetched, histories?.getOrNull(position).takeIf { prefetched })
+                        else processRow(window[index], head, prefetched)
+                    } finally { head?.release() }
                     if (!keepReading) return
                 }
             } finally {
@@ -61,10 +76,10 @@ internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
         }
         if (page.size < 256) return
         if (reverse) {
-            pageEnd = page.last().first
+            pageEnd = page.last()
             includePageEnd = false
         } else {
-            pageStart = page.last().first
+            pageStart = page.last()
             includePageStart = false
         }
     }

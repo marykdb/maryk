@@ -147,11 +147,10 @@ internal fun <DM : IsRootDataModel> materializeChanges(
             }
             latestGeneratedKeyByReference[valueChange.reference] = nextKey
 
-            createIncMapKeyAdditions(
-                valueChange.reference,
-                nextKeys.zip(addValues).map { (key, value) ->
-                    ComparableMapEntry(key, value)
-                }
+            IncMapKeyAdditions(
+                reference = reference,
+                addedKeys = nextKeys,
+                addedValues = addValues.toList(),
             )
         }
 
@@ -389,23 +388,6 @@ internal fun nextComparableKey(
     NumberType.SInt64Type -> (value as Long) + 1L
     else -> throw RequestException("Automatic incrementing-map allocation requires an integer key descriptor")
 } as Comparable<Any>
-
-@Suppress("UNCHECKED_CAST")
-internal fun createIncMapKeyAdditions(
-    reference: IncMapReference<out Comparable<Any>, out Any, *>,
-    addedEntries: List<ComparableMapEntry>,
-): IncMapKeyAdditions<out Comparable<Any>, out Any> {
-    return IncMapKeyAdditions(
-        reference = reference as IncMapReference<Comparable<Any>, Any, *>,
-        addedKeys = addedEntries.map { it.key },
-        addedValues = addedEntries.map { it.value }
-    ) as IncMapKeyAdditions<out Comparable<Any>, out Any>
-}
-
-internal data class ComparableMapEntry(
-    override val key: Comparable<Any>,
-    override val value: Any,
-) : Map.Entry<Comparable<Any>, Any>
 
 internal fun <DM : IsRootDataModel> createAlreadyExistsException(
     dataModel: DM,

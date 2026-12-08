@@ -20,6 +20,8 @@ import maryk.core.query.pairs.with
 import maryk.core.query.requests.change
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
+import maryk.datastore.indexeddb.IndexedDbPreparedHistoryPage
 import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decryptSelectedStorageRows
 import maryk.datastore.indexeddb.decodeStorageRowsToValues
@@ -61,6 +63,17 @@ internal suspend fun IndexedDbByteStore.scanChangeLogRows(
     )
 }
 
+internal suspend fun IndexedDbDataStore.shortHistoryLogWindows(
+    modelId: UInt, fromVersion: ULong, keys: List<ByteArray>,
+): List<IndexedDbHistoryLogEvidence?>? {
+    if (keys.isEmpty()) return emptyList()
+    val reader = historyLogEvidenceReader() ?: return null
+    return reader.readShortHistoryLogWindows(modelId, keys,
+        keys.map { createChangeLogRowKey(it, fromVersion) },
+        keys.map { createChangeLogRowKey(it, ULong.MAX_VALUE) },
+    )
+}
+
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
     dataModel: DM,
     record: ValuesWithMetaData<DM>,
@@ -69,6 +82,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
     maxVersions: UInt,
     select: RootPropRefGraph<DM>?,
     preserveCreationValues: Boolean = false,
+    firstPage: IndexedDbPreparedHistoryPage? = null,
+    shortLog: IndexedDbHistoryLogEvidence? = null,
 ): List<VersionedChanges> {
     val modelId = getDataModelId(dataModel)
     val keyBytes = record.key.bytes
@@ -89,19 +104,24 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
     val changeRowSize = createObjectRowKeyPrefix(keyBytes).size + ULong.SIZE_BYTES
     val loggedVersions = HashSet<ULong>()
 
-    suspend fun processRows(rows: List<Pair<ByteArray, ByteArray>>) {
+    suspend fun processRows(
+        rows: List<Pair<ByteArray, ByteArray>>, indexCopies: List<ByteArray?>? = null,
+    ) {
         if (keepAllVersions && keepUpdateHistoryIndex) {
             // Compare these candidates before projection can hide a conflicting change.
-            val entries = rows.asSequence()
-                .filter { (row, _) -> row.size == changeRowSize }
-                .map { (row, payload) -> row.readTrailingVersion() to payload }
-                .filter { (version, _) -> inWindow(version) }
+            val entries = rows.indices.asSequence().filter { index ->
+                val row = rows[index].first
+                row.size == changeRowSize && inWindow(row.readTrailingVersion())
+            }
             for (batch in entries.chunked(128)) {
-                val indexed = byteStore.getBatch("uh:$modelId", batch.map { (version, _) ->
-                    createUpdateHistoryRowKey(version, keyBytes)
-                })
+                val indexed = if (indexCopies != null) batch.map { indexCopies[it] } else {
+                    byteStore.getBatch("uh:$modelId", batch.map { position ->
+                        createUpdateHistoryRowKey(rows[position].first.readTrailingVersion(), keyBytes)
+                    })
+                }
                 for ((index, copy) in indexed.withIndex()) {
-                    val (version, payload) = batch[index]
+                    val (row, payload) = rows[batch[index]]
+                    val version = row.readTrailingVersion()
                     if (copy == null) {
                         // A surviving change can still be returned when the snapshot is gone.
                         // If there is a snapshot, it must agree before this change is exposed.
@@ -173,17 +193,28 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
         val start = createChangeLogRowKey(keyBytes, fromVersion)
         var end = createChangeLogRowKey(keyBytes, toVersion ?: ULong.MAX_VALUE)
         var includeEnd = true
+        val evidenceReader = if (keepUpdateHistoryIndex && inWindow(fromVersion)) historyLogEvidenceReader() else null
+        var prepared = firstPage?.changes ?: shortLog?.rows
+        var copies = firstPage?.indexedCopies ?: shortLog?.copies
+        // A short native opening page already covers the full requested range.
+        // Its opening data revision is checked again before the response is published.
+        val completePreparedRange = shortLog != null || firstPage != null && firstPage.changes.size.toUInt() < batchSize
         while (nonCreationChanges.size.toUInt() < lookahead) {
-            val batch = byteStore.scan(
+            val evidence = if (prepared == null && (start < end || includeEnd && start.contentEquals(end))) {
+                evidenceReader?.readHistoryLogEvidence(modelId, keyBytes, start, end, includeEnd, batchSize.toInt())
+            } else null
+            val batch = prepared ?: evidence?.rows ?: byteStore.scan(
                 changeStore, startKey = start, endKey = end, includeEnd = includeEnd, reverse = true, limit = batchSize,
             )
-            processRows(batch)
+            processRows(batch, copies ?: evidence?.copies)
+            prepared = null
+            copies = null
             if (batch.size.toUInt() < batchSize) break
             end = batch.last().first
             includeEnd = false
         }
 
-        if (inWindow(record.firstVersion) && record.firstVersion !in loggedVersions) {
+        if (!completePreparedRange && inWindow(record.firstVersion) && record.firstVersion !in loggedVersions) {
             val row = createChangeLogRowKey(keyBytes, record.firstVersion)
             byteStore.get(changeStore, row)?.let { processRows(listOf(row to it)) }
         }
@@ -216,11 +247,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
         val upper = minOf(record.lastVersion, toVersion ?: ULong.MAX_VALUE)
         // The head-only case was already checked against the record above.
         if (lower < upper) {
-            val snapshots = byteStore.getAllKeys(
-                historicTableStoreName,
-                startKey = createHistoricSnapshotRowKey(keyBytes, upper),
-                endKey = createHistoricSnapshotRowKey(keyBytes, lower),
-            )
+            val start = createHistoricSnapshotRowKey(keyBytes, upper)
+            val end = createHistoricSnapshotRowKey(keyBytes, lower)
+            val snapshots = firstPage?.completeSnapshotKeys?.filter { it >= start && it <= end }
+                ?: byteStore.getAllKeys(historicTableStoreName, startKey = start, endKey = end)
             for (row in snapshots) {
                 if (row.size != changeRowSize) continue
                 val version = row.readTrailingInvertedVersion()

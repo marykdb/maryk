@@ -3,6 +3,7 @@ package maryk.datastore.indexeddb.processors
 import maryk.core.aggregations.Aggregator
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.types.Key
 import maryk.core.properties.graph.RootPropRefGraph
@@ -22,6 +23,7 @@ import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.datastore.indexeddb.getBatch
 import maryk.datastore.indexeddb.IndexedDbBatchReadStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
+import maryk.datastore.indexeddb.IndexedDbPreparedHistoryPage
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.updates.buildPointUpdates
 import maryk.datastore.shared.fromReplicationChanges
@@ -126,6 +128,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetRequest
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetChangesRequest(
     storeAction: GetChangesStoreAction<DM>,
+    firstPage: IndexedDbPreparedHistoryPage? = null,
 ) {
     val request = storeAction.request
     request.checkToVersion(keepAllVersions)
@@ -137,14 +140,31 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetChanges
     val keyStoreName = "k:$modelId"
     val historicTableStoreName = "ht:$modelId"
     val changes = mutableListOf<DataObjectVersionedChange<DM>>()
+    // History comes from the change log. Without a filter, the anchor only
+    // supplies revisions and deletion state. Creation still reads its exact snapshot.
+    val anchorSelect = if (keepAllVersions && request.where == null) request.dataModel.graph { emptyList() } else null
 
     for (key in request.keys) {
         val toVersion = request.toVersion
+        val keyBytes = key.bytes
         val record = (if (toVersion != null) {
-            readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, key.bytes, toVersion, null)
+            if (firstPage == null) {
+                readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, anchorSelect)
+            } else {
+                val (row, snapshot) = firstPage.anchor ?: continue
+                if (row.size != createHistoricSnapshotRowKey(keyBytes, toVersion).size) {
+                    // This neighbor can precede a canonical snapshot.
+                    readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, anchorSelect)
+                } else {
+                    checkSnapshotRevision(row, snapshot)
+                    decodeHistoricRecord(request.dataModel, keyBytes, snapshot, anchorSelect) { qualifier, value ->
+                        sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value)
+                    }
+                }
+            }
         } else {
-            readCurrentSnapshotDecrypted(byteStore, request.dataModel, keyStoreName, key.bytes, null)
-                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, "t:$modelId", key.bytes, null)
+            readCurrentSnapshotDecrypted(byteStore, request.dataModel, keyStoreName, keyBytes, anchorSelect)
+                ?: readRecordDecrypted(byteStore, request.dataModel, keyStoreName, "t:$modelId", keyBytes, anchorSelect)
         }) ?: continue
         if (request.filterSoftDeleted && record.isDeleted) continue
         if (!valuesMatchFilter(record.values, request.where, toVersion)) continue
@@ -156,6 +176,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processGetChanges
             toVersion = request.toVersion,
             maxVersions = request.maxVersions,
             select = request.select,
+            firstPage = firstPage,
         )
 
         if (versionedChanges.isEmpty() && !storeAction.isFlowSnapshotRead) continue

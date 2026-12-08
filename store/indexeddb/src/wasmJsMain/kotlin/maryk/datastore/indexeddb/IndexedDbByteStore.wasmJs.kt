@@ -92,7 +92,8 @@ private class WasmIndexedDbByteStore(
     private val databaseName: String,
     private val lockName: String,
 ) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
-    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore {
+    IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore,
+    IndexedDbBatchKeyProbe, IndexedDbSchemaRangeReadStore, IndexedDbHistoryPageReadStore, IndexedDbBackupSnapshotReadStore, IndexedDbHistoryLogEvidenceStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
     private var startupLeaseOwnerId: String? = null
@@ -142,6 +143,110 @@ private class WasmIndexedDbByteStore(
 
     override suspend fun getRecordsWithSchemaRevision(storeName: String, keys: List<ByteArray>): List<ByteArray?> =
         readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, leadingStore = "meta")
+
+    override suspend fun getFirstRowWithSchemaRevision(
+        store: String, start: ByteArray, endExclusive: ByteArray?,
+    ): IndexedDbSchemaRangeRead = suspendCancellableCoroutine { continuation ->
+        readIndexedDbSchemaAndFirstRow(database, store, SchemaRevisionMetadataKey.toIndexedDbKey(),
+            start.toIndexedDbKey(), endExclusive?.toIndexedDbKey(),
+            onSuccess = { schema, key, value ->
+                if (continuation.isActive) continuation.resumeWith(runCatching {
+                    val row = key?.let { it.toByteArrayFromIndexed() to checkNotNull(value).toByteArrayFromIndexed() }
+                    IndexedDbSchemaRangeRead(schema?.toByteArrayFromIndexed(), row)
+                })
+            },
+            onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+            onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+        )
+    }
+
+    override suspend fun readShortHistoryLogWindows(
+        modelId: UInt, keys: List<ByteArray>, starts: List<ByteArray>, ends: List<ByteArray>,
+    ): List<IndexedDbHistoryLogEvidence?>? {
+        if (!supportsReverseBulkRead()) return null
+        fun List<ByteArray>.asNativeKeys() = JsArray<JsArray<JsNumber>>().also { output ->
+            forEachIndexed { index, key -> output[index] = key.toIndexedDbKey() }
+        }
+        return suspendCancellableCoroutine { continuation ->
+            readIndexedDbShortLogWindows(database, "c:$modelId", "uh:$modelId",
+                keys.asNativeKeys(), starts.asNativeKeys(), ends.asNativeKeys(),
+                onSuccess = { windows ->
+                    if (continuation.isActive) continuation.resumeWith(runCatching {
+                        List(starts.size) { index ->
+                            val window = windows[index]?.unsafeCast<JsArray<JsAny?>>()
+                            when {
+                                window == null -> null
+                                window.length == 0 -> IndexedDbHistoryLogEvidence(emptyList(),emptyList())
+                                else -> IndexedDbHistoryLogEvidence(
+                                    listOf(checkNotNull(window[0]).toByteArrayFromIndexed() to checkNotNull(window[1]).toByteArrayFromIndexed()),
+                                    listOf(window[2]?.toByteArrayFromIndexed()),
+                                )
+                            }
+                        }
+                    })
+                },
+                onError = { if (continuation.isActive) continuation.resume(null) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+    }
+
+    override suspend fun readHistoryLogEvidence(
+        modelId: UInt, recordKey: ByteArray, start: ByteArray, end: ByteArray, includeEnd: Boolean, limit: Int,
+    ): IndexedDbHistoryLogEvidence? {
+        if (!supportsReverseBulkRead()) return null
+        return suspendCancellableCoroutine { continuation ->
+            readIndexedDbHistoryLog(database, "c:$modelId", "uh:$modelId",
+                start.toIndexedDbKey(), end.toIndexedDbKey(), includeEnd, limit, recordKey.toIndexedDbKey(), start.size,
+                onSuccess = { rows, copies ->
+                    if (continuation.isActive) continuation.resumeWith(runCatching {
+                        IndexedDbHistoryLogEvidence(rows.toPairList(), copies?.toList()?.map { it?.toByteArrayFromIndexed() })
+                    })
+                },
+                onError = { if (continuation.isActive) continuation.resume(null) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+    }
+
+    override suspend fun prepareHistoryPage(query: IndexedDbHistoryPageQuery): IndexedDbPreparedHistoryPage? {
+        if (!supportsReverseBulkRead()) return null
+        return suspendCancellableCoroutine { continuation ->
+            readIndexedDbHistoryPage(database, "ht:${query.modelId}", "c:${query.modelId}",
+                SchemaRevisionMetadataKey.toIndexedDbKey(), TransactionRevisionKey.toIndexedDbKey(),
+                query.snapshotStart.toIndexedDbKey(), query.snapshotEnd?.toIndexedDbKey(),
+                query.changesStart.toIndexedDbKey(), query.changesEnd.toIndexedDbKey(), query.limit,
+                "uh:${query.modelId}", query.indexKey?.toIndexedDbKey(), query.changesStart.size,
+                onSuccess = { schema, revision, owner, snapshot, changes, keys, copies ->
+                    if (continuation.isActive) continuation.resumeWith(runCatching {
+                        IndexedDbPreparedHistoryPage(
+                            schema?.toByteArrayFromIndexed(), revision?.toByteArrayFromIndexed(),
+                            owner?.let { it.toByteArrayFromIndexed() to checkNotNull(snapshot).toByteArrayFromIndexed() },
+                            changes.toPairList(),
+                            keys?.toList()?.map { it.toByteArrayFromIndexed() },
+                            copies?.toList()?.map { it?.toByteArrayFromIndexed() },
+                        )
+                    })
+                },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+    }
+
+    override suspend fun readBackupSnapshotPair(modelId: UInt, creationKey: ByteArray, recordKey: ByteArray): List<ByteArray?> =
+        suspendCancellableCoroutine { continuation ->
+            readIndexedDbBackupSnapshotPair(database, "ht:$modelId", "k:$modelId",
+                SchemaRevisionMetadataKey.toIndexedDbKey(), creationKey.toIndexedDbKey(), recordKey.toIndexedDbKey(),
+                onSuccess = { schema, creation, head ->
+                    if (continuation.isActive) continuation.resumeWith(runCatching {
+                        listOf(schema, creation, head).map { it?.toByteArrayFromIndexed() }
+                    })
+                },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
 
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray): Pair<ByteArray?, ByteArray?> {
         val (first, second) = readBatchValues(secondStore, listOf(firstKey, secondKey), leadingStore = firstStore)
@@ -218,6 +323,25 @@ private class WasmIndexedDbByteStore(
         return suspendCancellableCoroutine { continuation ->
             probeIndexedDbKeys(database, nativeStores, start?.toIndexedDbKey(), endExclusive?.toIndexedDbKey(),
                 onSuccess = { if (continuation.isActive) continuation.resume(it) },
+                onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
+                onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
+            )
+        }
+    }
+
+    override suspend fun probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>): BooleanArray {
+        val nativeStores = JsArray<JsString>()
+        stores.forEachIndexed { index, store -> nativeStores[index] = store.toJsString() }
+        val queries = JsArray<JsAny>()
+        probes.forEachIndexed { index, probe ->
+            val start = probe.start.toIndexedDbKey()
+            queries[index] = if (probe.exact) start else indexedDbProbeRange(start, probe.endExclusive?.toIndexedDbKey())
+        }
+        return suspendCancellableCoroutine { continuation ->
+            val results = BooleanArray(probes.size)
+            probeIndexedDbKeyBatch(database, nativeStores, queries,
+                onFound = { results[it] = true },
+                onSuccess = { if (continuation.isActive) continuation.resume(results) },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
                 onCancel = { cancel -> continuation.invokeOnCancellation { cancel() } },
             )
@@ -635,6 +759,239 @@ private fun probeIndexedDbKeys(
     )
 }
 
+private fun indexedDbProbeRange(start: JsAny, endExclusive: JsAny?): JsAny =
+    js("endExclusive == null ? IDBKeyRange.lowerBound(start) : IDBKeyRange.bound(start, endExclusive, false, true)")
+
+private fun probeIndexedDbKeyBatch(
+    database: JsAny,
+    stores: JsArray<JsString>,
+    queries: JsArray<JsAny>,
+    onFound: (Int) -> Unit,
+    onSuccess: () -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        const transaction = database.transaction(stores, "readonly");
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.oncomplete = onSuccess;
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB batch presence check aborted");
+        const sources = stores.map(store => transaction.objectStore(store));
+        queries.forEach((query, index) => {
+            for (const source of sources) {
+                const request = source.getKey(query);
+                request.onsuccess = () => { if (request.result !== undefined) onFound(index); };
+            }
+        });
+        """
+    )
+}
+
+private fun supportsReverseBulkRead(): Boolean =
+    js("typeof globalThis.IDBObjectStore === 'function' && typeof globalThis.IDBObjectStore.prototype.getAllRecords === 'function'")
+
+private fun readIndexedDbShortLogWindows(
+    database: JsAny,
+    changeStore: String,
+    indexStore: String,
+    keys: JsArray<JsArray<JsNumber>>,
+    starts: JsArray<JsArray<JsNumber>>,
+    ends: JsArray<JsArray<JsNumber>>,
+    onSuccess: (JsArray<JsAny?>) -> Unit,
+    onError: () -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js("""
+        const transaction = database.transaction([changeStore,indexStore], "readonly");
+        const log = transaction.objectStore(changeStore);
+        const index = transaction.objectStore(indexStore);
+        const result = (() => {
+    var bytes = 0;
+    var oversized = false;
+    var loads = [];
+    starts.forEach((start, position) => {
+        var scan = log.getAllRecords({query: IDBKeyRange.bound(start, ends[position]), count: 2});
+        scan.onsuccess = () => {
+            var rows = scan.result;
+            if (oversized || rows.length === 2) return;
+            if (rows.length === 0) { loads[position] = []; return; }
+            var key = rows[0].key;
+            var payload = rows[0].value;
+            if (key.length !== start.length || payload == null) return;
+            bytes += payload.length;
+            if (bytes > 1024 * 1024) { oversized = true; loads = []; return; }
+            var historyKey = key.slice(-8).map(byte => 255 - byte).concat(keys[position]);
+            var copy = index.get(historyKey);
+            copy.onsuccess = () => {
+                if (oversized) return;
+                if (copy.result != null) bytes += copy.result.length;
+                if (bytes > 1024 * 1024) { oversized = true; loads = []; return; }
+                loads[position] = [key,payload,copy.result == null ? null : copy.result];
+            };
+        };
+    });
+    return () => starts.map((_,position) => loads[position] == null ? null : loads[position]);
+        })();
+        transaction.oncomplete = () => onSuccess(result());
+        transaction.onabort = () => onError();
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+    """)
+}
+
+private fun readIndexedDbHistoryLog(
+    database: JsAny,
+    changeStore: String,
+    indexStore: String,
+    start: JsArray<JsNumber>,
+    end: JsArray<JsNumber>,
+    includeEnd: Boolean,
+    limit: Int,
+    recordKey: JsArray<JsNumber>,
+    rowSize: Int,
+    onSuccess: (JsArray<JsAny>, JsArray<JsAny?>?) -> Unit,
+    onError: () -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js("""
+        const transaction = database.transaction([changeStore, indexStore], "readonly");
+        const rows = transaction.objectStore(changeStore).getAllRecords({
+            query: IDBKeyRange.bound(start, end, false, !includeEnd), direction: "prev", count: limit
+        });
+        const read = (() => {
+            const request = rows;
+    var probes = null;
+    request.onsuccess = () => {
+        const rows = request.result;
+        // The slow path can still use this range if scheduling a secondary
+        // read would retain a large extra set of cloned values.
+        if (rows.reduce((total,row) => total + (row.value == null ? 0 : row.value.length), 0) > 1024 * 1024) return;
+        const index = transaction.objectStore(indexStore);
+        probes = rows.map(row => {
+            if (row.key.length !== rowSize) return null;
+            const key = row.key.slice(-8).map(byte => 255 - byte).concat(recordKey);
+            return index.get(key);
+        });
+    };
+    return () => probes == null ? null : probes.map(probe => probe == null || probe.result == null ? null : probe.result);
+        })();
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.oncomplete = () => onSuccess(rows.result.map(row => [row.key,row.value]), read());
+        transaction.onabort = () => onError();
+    """)
+}
+
+private fun readIndexedDbHistoryPage(
+    database: JsAny,
+    snapshotStore: String,
+    changeStore: String,
+    schemaKey: JsArray<JsNumber>,
+    revisionKey: JsArray<JsNumber>,
+    snapshotStart: JsArray<JsNumber>,
+    snapshotEnd: JsArray<JsNumber>?,
+    changesStart: JsArray<JsNumber>,
+    changesEnd: JsArray<JsNumber>,
+    limit: Int,
+    indexStore: String,
+    recordKey: JsArray<JsNumber>?,
+    rowSize: Int,
+    onSuccess: (JsAny?, JsAny?, JsAny?, JsAny?, JsArray<JsAny>, JsArray<JsAny>?, JsArray<JsAny?>?) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        const names = ["meta", snapshotStore, changeStore];
+        if (recordKey !== null) names.push(indexStore);
+        const transaction = database.transaction(names, "readonly");
+        const meta = transaction.objectStore("meta");
+        const schema = meta.get(schemaKey);
+        const revision = meta.get(revisionKey);
+        const anchorRange = snapshotEnd == null ? IDBKeyRange.lowerBound(snapshotStart)
+            : IDBKeyRange.bound(snapshotStart, snapshotEnd, false, true);
+        const snapshots = transaction.objectStore(snapshotStore);
+        const anchor = snapshots.openCursor(anchorRange);
+        const keys = snapshots.getAllKeys(anchorRange, limit);
+        const changes = transaction.objectStore(changeStore).getAllRecords({
+            query: IDBKeyRange.bound(changesStart, changesEnd), direction: "prev", count: limit
+        });
+        const read = recordKey === null ? () => null : (() => {
+            const request = changes;
+    var probes = null;
+    request.onsuccess = () => {
+        const rows = request.result;
+        // The slow path can still use this range if scheduling a secondary
+        // read would retain a large extra set of cloned values.
+        if (rows.reduce((total,row) => total + (row.value == null ? 0 : row.value.length), 0) > 1024 * 1024) return;
+        const index = transaction.objectStore(indexStore);
+        probes = rows.map(row => {
+            if (row.key.length !== rowSize) return null;
+            const key = row.key.slice(-8).map(byte => 255 - byte).concat(recordKey);
+            return index.get(key);
+        });
+    };
+    return () => probes == null ? null : probes.map(probe => probe == null || probe.result == null ? null : probe.result);
+        })();
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.oncomplete = () => onSuccess(schema.result ?? null, revision.result ?? null,
+            anchor.result?.key ?? null, anchor.result?.value ?? null,
+            changes.result.map(row => [row.key, row.value]), keys.result.length < limit ? keys.result : null, read());
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB history page read aborted");
+        """
+    )
+}
+
+private fun readIndexedDbBackupSnapshotPair(
+    database: JsAny,
+    historic: String,
+    current: String,
+    schemaKey: JsArray<JsNumber>,
+    creationKey: JsArray<JsNumber>,
+    recordKey: JsArray<JsNumber>,
+    onSuccess: (JsAny?, JsAny?, JsAny?) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js("""
+        const transaction = database.transaction(["meta",historic,current], "readonly");
+        const schema = transaction.objectStore("meta").get(schemaKey);
+        const creation = transaction.objectStore(historic).get(creationKey);
+        const head = transaction.objectStore(current).get(recordKey);
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.oncomplete = () => onSuccess(schema.result ?? null, creation.result ?? null, head.result ?? null);
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB backup snapshot read aborted");
+    """)
+}
+
+private fun readIndexedDbSchemaAndFirstRow(
+    database: JsAny,
+    store: String,
+    schemaKey: JsArray<JsNumber>,
+    start: JsArray<JsNumber>,
+    endExclusive: JsArray<JsNumber>?,
+    onSuccess: (JsAny?, JsAny?, JsAny?) -> Unit,
+    onError: (String) -> Unit,
+    onCancel: ((() -> Unit) -> Unit),
+) {
+    js(
+        """
+        const transaction = database.transaction(["meta", store], "readonly");
+        const schema = transaction.objectStore("meta").get(schemaKey);
+        const range = endExclusive == null ? IDBKeyRange.lowerBound(start) : IDBKeyRange.bound(start, endExclusive, false, true);
+        const cursor = transaction.objectStore(store).openCursor(range);
+        let key = null;
+        let value = null;
+        cursor.onsuccess = () => {
+            key = cursor.result?.key ?? null;
+            value = cursor.result?.value ?? null;
+        };
+        onCancel(() => { try { transaction.abort(); } catch (_) {} });
+        transaction.oncomplete = () => onSuccess(schema.result ?? null, key, value);
+        transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB schema range read aborted");
+        """
+    )
+}
+
 private fun readIndexedDbAddTarget(
     database: JsAny,
     directory: String,
@@ -921,6 +1278,14 @@ private fun scanIndexedDbValues(
             range = globalThis.IDBKeyRange.upperBound(endKey, !includeEnd);
         }
 
+        if (reverse && limit > 1 && limit <= 256 && typeof store.getAllRecords === "function") {
+            const request = store.getAllRecords({ query: range ?? undefined, count: limit, direction: "prev" });
+            transaction.oncomplete = () => {
+                if (!cancelled) succeed(request.result.map(record => [record.key, record.value]));
+            };
+            transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB bulk record scan aborted");
+            return cancel;
+        }
         if (!reverse && limit > 1 && limit <= 256) {
             let keys = null;
             let values = null;

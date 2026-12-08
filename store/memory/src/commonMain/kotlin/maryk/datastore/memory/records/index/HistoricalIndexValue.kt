@@ -11,7 +11,9 @@ import maryk.datastore.memory.records.lastVersionIndex
 internal class HistoricalIndexValue<DM : IsRootDataModel, T : Any>(
     override val value: T,
     records: List<IsRecordAtVersion<DM>>,
-    private val orderedByVersion: Boolean = records.indices.all { it == 0 || records[it - 1].version <= records[it].version },
+    private val orderedByVersion: Boolean = records.isSortedWith { first, second ->
+        first.version.compareTo(second.version)
+    },
 ) : IsIndexItem<DM, T> {
     val records = records.toPersistentList()
     private var orderedRecords: PersistentList<IsRecordAtVersion<DM>>? = null

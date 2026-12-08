@@ -13,6 +13,10 @@ internal data class RecordVersionedChanges<DM : IsRootDataModel>(
     val versionedChange: VersionedChanges
 )
 
+private val historyVersionOrder = Comparator<RecordVersionedChanges<*>> { first, second ->
+    first.versionedChange.version.compareTo(second.versionedChange.version)
+}
+
 internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
     select: RootPropRefGraph<DM>?,
     fromVersion: ULong,
@@ -37,8 +41,9 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
         )?.changes.orEmpty()
         return singleRecordVersionedChanges(record, changes, maxVersions, keepAllVersions)
     }
-    val allChanges = historyRecords.flatMap { historyRecord ->
-        recordToObjectChanges(
+    val allChanges = ArrayList<RecordVersionedChanges<DM>>()
+    for (historyRecord in historyRecords) {
+        val changes = recordToObjectChanges(
             select = select,
             fromVersion = fromVersion,
             toVersion = toVersion,
@@ -47,11 +52,15 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
             record = historyRecord,
             keepAllVersions = keepAllVersions,
             projectedQualifiers = projectedQualifiers,
-        )?.changes.orEmpty().map { RecordVersionedChanges(historyRecord, it) }
-    }.sortedBy { it.versionedChange.version }
+        )?.changes.orEmpty()
+        changes.mapTo(allChanges) { RecordVersionedChanges(historyRecord, it) }
+    }
 
     if (allChanges.isEmpty()) {
         return emptyList()
+    }
+    if (!allChanges.isSortedWith(historyVersionOrder)) {
+        allChanges.sortWith(historyVersionOrder)
     }
 
     val creationChanges = allChanges.filter { ObjectCreate in it.versionedChange.changes }
@@ -95,7 +104,7 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
             )
         }
     }
-    return (normalizedCreationChanges + keptNonCreationChanges).sortedBy { it.versionedChange.version }
+    return (normalizedCreationChanges + keptNonCreationChanges).sortedWith(historyVersionOrder)
 }
 
 /** The cell reader already orders one incarnation; only its retained deltas need normalization. */

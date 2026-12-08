@@ -439,17 +439,19 @@ internal class DataStore<DM : IsRootDataModel>(
 
     internal fun hasArchivedLifetime(key: Bytes) = key in archivedByKey
 
-    /** Merge current and archived keys from a page's own boundary, resolving only visited lifetimes. */
-    internal fun historicalRecordsFrom(
+    /** Merge current and archived keys from the page boundary until the visitor returns false. */
+    internal fun forEachHistoricalRecordFrom(
         toVersion: HLC,
         start: ByteArray?,
         inclusive: Boolean,
         reverse: Boolean,
         withinRange: (ByteArray) -> Boolean,
-    ): Sequence<DataRecord<DM>> = sequence {
+        visit: (DataRecord<DM>, ByteArray) -> Boolean,
+    ) {
+        val boundary = start?.let(::Bytes)
         fun <T> PersistentRecordList<T>.startIndex(key: (T) -> Bytes): Int {
-            if (start == null) return if (reverse) lastIndex else 0
-            val found = binarySearch { key(it).bytes compareTo start }
+            if (boundary == null) return if (reverse) lastIndex else 0
+            val found = binarySearch { key(it) compareTo boundary }
             return when {
                 found < 0 -> -found - (if (reverse) 2 else 1)
                 inclusive -> found
@@ -467,12 +469,14 @@ internal class DataStore<DM : IsRootDataModel>(
             val takeCurrent = current != null && (archived == null || comparison <= 0)
             val takeArchived = archived != null && (current == null || comparison >= 0)
             val key = if (takeCurrent) requireNotNull(current).key else archived ?: break
-            if (!withinRange(key.bytes)) break
-            if (takeCurrent && current.firstVersion <= toVersion) {
-                yield(current)
-            } else if (takeArchived) {
-                getHardDeletedRecordByKey(key, toVersion)?.let { yield(it) }
+            val keyBytes = key.bytes
+            if (!withinRange(keyBytes)) break
+            val visible = when {
+                takeCurrent && current.firstVersion <= toVersion -> current
+                takeArchived -> getHardDeletedRecordByKey(key, toVersion)
+                else -> null
             }
+            if (visible != null && !visit(visible, keyBytes)) break
             if (takeCurrent) current = if (currentRecords.hasNext()) currentRecords.next() else null
             if (takeArchived) archived = if (retainedKeys.hasNext()) retainedKeys.next() else null
         }

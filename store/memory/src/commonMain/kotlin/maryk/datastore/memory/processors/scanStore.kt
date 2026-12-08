@@ -3,6 +3,7 @@ package maryk.datastore.memory.processors
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
@@ -12,7 +13,6 @@ import maryk.core.query.responses.DataFetchType
 import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
-import maryk.lib.extensions.compare.compareTo
 
 internal fun <DM : IsRootDataModel> scanStore(
     dataStore: DataStore<DM>,
@@ -27,8 +27,8 @@ internal fun <DM : IsRootDataModel> scanStore(
     val historical = toVersion?.takeIf { dataStore.hasArchivedRecords }
 
     var currentSize = 0u
-    fun include(record: DataRecord<DM>): Boolean =
-        scanRange.matchesPartials(record.key.bytes) &&
+    fun include(record: DataRecord<DM>, key: ByteArray): Boolean =
+        scanRange.matchesPartials(key) &&
             !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
             processStoreValue(record, null) && ++currentSize == scanRequest.limit
 
@@ -38,18 +38,18 @@ internal fun <DM : IsRootDataModel> scanStore(
                 val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
                 val inclusive = !range.keyBeforeStart(startKey) && !scanRange.keyBeforeStart(startKey)
                 if (historical != null) {
-                    for (record in dataStore.historicalRecordsFrom(historical, startKey, inclusive, reverse = false) { key ->
-                        !range.keyOutOfRange(key)
-                    }) {
-                        if (include(record)) break
+                    dataStore.forEachHistoricalRecordFrom(
+                        historical, startKey, inclusive, reverse = false,
+                        withinRange = { key -> !range.keyOutOfRange(key) },
+                    ) { record, key ->
+                        !include(record, key)
                     }
                     if (currentSize == scanRequest.limit) break
                     continue
                 }
 
-                val startIndex = scanRecords.binarySearch {
-                    it.key.bytes compareTo startKey
-                }.let { index ->
+                val start = Bytes(startKey)
+                val startIndex = scanRecords.binarySearch { it.key compareTo start }.let { index ->
                     when {
                         index < 0 -> index * -1 - 1 // If negative start and thus not found at first entry point
                         // The start key has already advanced unless its bytes were at their maximum.
@@ -65,7 +65,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                         break
                     }
 
-                    if (include(record)) break
+                    if (include(record, recordKey)) break
                 }
                 if (currentSize == scanRequest.limit) break
             }
@@ -74,18 +74,19 @@ internal fun <DM : IsRootDataModel> scanStore(
             for (range in scanRange.ranges.reversed()) {
                 val lastKey = range.getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
                 if (historical != null) {
-                    for (record in dataStore.historicalRecordsFrom(historical, lastKey, inclusive = true, reverse = true) { key ->
-                        !range.keyBeforeStart(key)
-                    }) {
-                        val key = record.key.bytes
-                        if (!range.keyOutOfRange(key) && !scanRange.keyAfterStart(key) && include(record)) break
+                    dataStore.forEachHistoricalRecordFrom(
+                        historical, lastKey, inclusive = true, reverse = true,
+                        withinRange = { key -> !range.keyBeforeStart(key) },
+                    ) { record, key ->
+                        range.keyOutOfRange(key) || scanRange.keyAfterStart(key) || !include(record, key)
                     }
                     if (currentSize == scanRequest.limit) break
                     continue
                 }
 
                 val startIndex = lastKey?.let { endRange ->
-                    scanRecords.binarySearch { it.key.bytes compareTo endRange }.let { index ->
+                    val end = Bytes(endRange)
+                    scanRecords.binarySearch { it.key compareTo end }.let { index ->
                         when {
                             index < 0 -> index * -1 - 2 // If negative start before first entry point because it should be before match
                             else -> index
@@ -93,6 +94,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                     }
                 } ?: scanRecords.lastIndex
 
+                var withinUpperBound = false
                 for (record in scanRecords.iterateFrom(startIndex, reverse = true)) {
                     val recordKey = record.key.bytes
 
@@ -100,11 +102,13 @@ internal fun <DM : IsRootDataModel> scanStore(
                         break
                     }
 
-                    if (range.keyOutOfRange(recordKey) || scanRange.keyAfterStart(recordKey)) {
-                        continue
+                    // Once a key passes the upper bounds, every following key is smaller.
+                    if (!withinUpperBound) {
+                        if (range.keyOutOfRange(recordKey) || scanRange.keyAfterStart(recordKey)) continue
+                        withinUpperBound = true
                     }
 
-                    if (include(record)) break
+                    if (include(record, recordKey)) break
                 }
                 if (currentSize == scanRequest.limit) break
             }

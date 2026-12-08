@@ -66,6 +66,12 @@ class SqlConsoleStateTest {
         }
 
         suspend fun nextCompletion(): Runnable = withTimeout(5000) { callbacks.receive() }
+
+        suspend fun finish(state: SqlConsoleState) {
+            // A store call can finish before withContext suspends the console coroutine.
+            if (state.running) nextCompletion().run()
+            assertFalse(state.running)
+        }
     }
 
     private suspend fun withQueuedConsole(store: IsDataStore, block: suspend (SqlConsoleState, ConsoleUiQueue) -> Unit) {
@@ -496,12 +502,21 @@ class SqlConsoleStateTest {
 
     @Test fun cancellationAfterAutocommitKeepsTheReceiptAndReturningRows() = runBlocking {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val allowCommitResponse = CompletableDeferred<Unit>()
+        val transport = object : IsDataStore by store, TransactionalDataStore by store {
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                val response = store.executeTransaction(request)
+                if (request.commit) allowCommitResponse.await()
+                return response
+            }
+        }
         try {
-            withQueuedConsole(store) { state, ui ->
+            withQueuedConsole(transport) { state, ui ->
                 var storeRefreshes = 0
                 state.onStoreChanged = { storeRefreshes++ }
                 state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1) RETURNING __version")
                 state.run(0)
+                allowCommitResponse.complete(Unit)
                 val completion = ui.nextCompletion()
                 val committed = store.execute(ConsoleItem.scan(allowTableScan = true)).values.single()
 
@@ -553,6 +568,7 @@ class SqlConsoleStateTest {
             val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
             val commits = mutableListOf<TransactionRequest>()
             val firstCommit = CompletableDeferred<Unit>()
+            val allowResolvedResponse = CompletableDeferred<Unit>()
             val transport = object : IsDataStore by store, TransactionalDataStore by store {
                 override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
                     if (request.commit) commits += request
@@ -561,6 +577,7 @@ class SqlConsoleStateTest {
                         firstCommit.complete(Unit)
                         awaitCancellation()
                     }
+                    if (request.commit) allowResolvedResponse.await()
                     return result
                 }
             }
@@ -569,12 +586,12 @@ class SqlConsoleStateTest {
                     if (explicit) {
                         state.updateEditor("BEGIN")
                         state.run(0)
-                        ui.nextCompletion().run()
+                        ui.finish(state)
                     }
                     state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (1)")
                     state.run(0)
                     if (explicit) {
-                        ui.nextCompletion().run()
+                        ui.finish(state)
                         state.updateEditor("COMMIT")
                         state.run(0)
                     }
@@ -590,6 +607,7 @@ class SqlConsoleStateTest {
                     assertFalse(state.running)
                     assertEquals(1, commits.size)
                     state.resolveCommit()
+                    allowResolvedResponse.complete(Unit)
                     val completion = ui.nextCompletion()
                     assertEquals(TransactionState.Committed, retained.state)
                     state.cancel()
@@ -611,6 +629,7 @@ class SqlConsoleStateTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
         val commits = mutableListOf<TransactionRequest>()
         val resolving = CompletableDeferred<Unit>()
+        val allowAbortedResponse = CompletableDeferred<Unit>()
         val transport = object : IsDataStore by store, TransactionalDataStore by store {
             override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
                 if (request.commit) {
@@ -623,7 +642,9 @@ class SqlConsoleStateTest {
                         }
                     }
                 }
-                return store.executeTransaction(request)
+                val response = store.executeTransaction(request)
+                if (request.commit && commits.size == 3) allowAbortedResponse.await()
+                return response
             }
         }
         try {
@@ -632,7 +653,7 @@ class SqlConsoleStateTest {
             withQueuedConsole(transport) { state, ui ->
                 state.updateEditor("UPDATE ConsoleItem SET name = 'pending' WHERE id = 1")
                 state.run(0)
-                ui.nextCompletion().run()
+                ui.finish(state)
                 val retained = assertNotNull(state.pendingCommit)
                 state.resolveCommit()
                 withTimeout(5000) { resolving.await() }
@@ -643,6 +664,7 @@ class SqlConsoleStateTest {
 
                 independentSql.execute("UPDATE ConsoleItem SET name = 'other write' WHERE id = 1")
                 state.resolveCommit()
+                allowAbortedResponse.complete(Unit)
                 val completion = ui.nextCompletion()
                 assertEquals(TransactionState.Aborted, retained.state)
                 state.cancel()
@@ -657,7 +679,7 @@ class SqlConsoleStateTest {
                 assertEquals("other write", store.execute(ConsoleItem.scan(allowTableScan = true)).values.single().values { name })
                 state.updateEditor("INSERT INTO ConsoleItem (id) VALUES (2)")
                 state.run(0)
-                ui.nextCompletion().run()
+                ui.finish(state)
                 assertEquals("Affected rows: 1", state.message)
             }
         } finally { store.close() }

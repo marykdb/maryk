@@ -138,11 +138,12 @@ its historic row is missing.
 
 ## JVM historic comparator
 
-On matching macOS, Linux (including Alpine/musl) and Windows x64 JNI builds, a small native comparator avoids JVM
-callbacks during historic comparisons. It retains the `maryk.VersionedComparator`
-name and ordering, including short metadata keys. Unsupported platforms, model
-keys shorter than eight bytes, missing resources and mismatched native binaries
-use the common implementation. No storage migration is needed.
+A native comparator avoids JVM callbacks for historical keys. Maryk ships it
+for macOS ARM64, Linux x64 and ARM64 (glibc and musl), and Windows x64. Intel
+macOS and Windows ARM64 use the common comparator. Maryk also uses that fallback
+for model keys shorter than eight bytes and for missing or incompatible native
+bundles. Both implementations retain the `maryk.VersionedComparator` name and
+key ordering.
 
 The loader verifies the active JNI image against its build manifest. Unix libraries
 link to that same image. The Windows DLL is a standalone MSVC-compatible subclass:
@@ -167,9 +168,6 @@ Publication assembles tested platform resources from the successful Build run
 for the exact source commit and verifies their inputs and checksums again.
 
 ### Cross-compilation on macOS
-
-The JVM bundles are macOS ARM64/x64, Linux glibc ARM64/x64, Linux musl ARM64/x64
-and Windows x64. Windows ARM64 retains the common comparator.
 
 For compilation without running foreign code, install LLVM/LLD and the musl
 cross-compilers, and prepare Kotlin/Native's Linux sysroots:
@@ -212,7 +210,7 @@ Linux, architecture-matched Alpine containers or Windows. Tests require native l
 compare ordering with the common implementation, verify flush/reopen and OPTIONS
 serialization through the JNI engine, and run the RocksDB module suite.
 Only successful test jobs upload resources under the publication artifact names.
-The publication verifier requires all seven platform bundles.
+Publication requires every listed platform bundle.
 
 ## Transactions and Concurrency
 

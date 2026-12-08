@@ -106,7 +106,6 @@ internal fun <DM : IsRootDataModel> scanIndex(
     if (useHistoric && tableDirs !is HistoricTableDirectories) {
         throw StorageException("No historic table stored so toVersion in query cannot be processed")
     }
-    val versionSize = if (useHistoric) VERSION_BYTE_SIZE else 0
     val indexPartCount = indexScan.index.indexPartCount
 
     // Compute response metadata start/stop
@@ -212,8 +211,19 @@ internal fun <DM : IsRootDataModel> scanIndex(
         val baseEnd = Range.startsWith(base).end
         val ranges = indexScanRange.ranges
         var emitted = 0u
-        val seenKeys = mutableSetOf<ByteArrayKey>()
+        val seenKeys = mutableSetOf<Key<DM>>()
+        val additionalMatches = indexScanRange.valueMatches
+        val continuationKey = continuation?.key?.bytes
         val filterQualifiers = filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
+        fun matchesIndexRow(indexKey: ByteArray, valueSize: Int): Boolean {
+            if (startIndexKey != null) {
+                val comparison = compareDefinedRange(indexKey, valueOffset, indexKey.size - valueOffset, startIndexKey)
+                if (comparison == 0 && !keyScanRange.includeStart) return false
+                if (indexScan.direction == ASC && comparison < 0 || indexScan.direction == DESC && comparison > 0) return false
+            }
+            return indexScanRange.matchesPartials(indexKey, valueOffset, valueSize) &&
+                (continuationKey == null || !indexKey.matchesRange(indexKey.size - keySize, continuationKey, sourceLength = keySize))
+        }
 
         when (indexScan.direction) {
             ASC -> {
@@ -243,46 +253,25 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         val result = transactionRunner.run { tr ->
                             tr.forEachCurrentIndexBatch(
                                 Range(nextBegin, end), false, batches.nextSize(), tableDirs,
-                                valueOffset, keySize, indexPartCount, filterQualifiers,
-                            ) { kv, creationRead, filterRead ->
+                                valueOffset, keySize, indexPartCount, filterQualifiers, ::matchesIndexRow,
+                            ) { kv, candidate, filterRead ->
                                 if (emitted >= scanRequest.limit) return@forEachCurrentIndexBatch false
+                                (val keyBytes, val creationRead) = candidate
                                 val indexKeyBytes = kv.key
                                 val totalLen = indexKeyBytes.size
-                                val valueSize = findIndexValueSize(
-                                    indexKeyBytes,
-                                    valueOffset,
-                                    totalLen - versionSize,
-                                    keySize,
-                                    indexPartCount
-                                )
-                                if (valueSize < 0) return@forEachCurrentIndexBatch true
-                                if (!indexScanRange.matchesPartials(indexKeyBytes, valueOffset, valueSize, totalLen - versionSize)) return@forEachCurrentIndexBatch true
-                                val keyOffset = totalLen - keySize - versionSize
-                                var keyReadIndex = keyOffset
-                                val key = scanRequest.dataModel.key { indexKeyBytes[keyReadIndex++] }
-                                if (continuation?.key?.bytes?.contentEquals(key.bytes) == true) return@forEachCurrentIndexBatch true
-                                if (!hasAdditionalMatches(transactionRunner, tr, tableDirs, indexReference, key.bytes, indexScanRange.valueMatches, null)) return@forEachCurrentIndexBatch true
-                                val createdVersion = creationRead?.awaitResult()?.readHLCTimestampIfExact()
+                                if (additionalMatches.isNotEmpty() &&
+                                    !hasAdditionalMatches(transactionRunner, tr, tableDirs, indexReference, keyBytes, additionalMatches, null)
+                                ) return@forEachCurrentIndexBatch true
+                                val createdVersion = creationRead.awaitResult()?.readHLCTimestampIfExact()
                                     ?: return@forEachCurrentIndexBatch true
-                                if (scanRequest.shouldBeFiltered(tr, tableDirs, key.bytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
+                                if (scanRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
                                     return@forEachCurrentIndexBatch true
                                 }
-                                if (effectiveStartKey != null) {
-                                    val cmp = compareDefinedRange(
-                                        indexKeyBytes,
-                                        valueOffset,
-                                        totalLen - versionSize - valueOffset,
-                                        effectiveStartKey
-                                    )
-                                    if (cmp < 0) return@forEachCurrentIndexBatch true
-                                    if (!keyScanRange.includeStart && cmp == 0) return@forEachCurrentIndexBatch true
-                                }
-
                                 if (continuation != null) {
                                     val getter = createIndexValuesGetter(
                                         tr = tr,
                                         tableDirs = tableDirs,
-                                        keyBytes = key.bytes,
+                                        keyBytes = keyBytes,
                                         toVersion = null,
                                         decryptValue = decryptValue,
                                     )
@@ -290,19 +279,21 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                         valuesGetter = getter,
                                         index = indexScan.index,
                                         direction = indexScan.direction,
-                                        keyBytes = key.bytes,
+                                        keyBytes = keyBytes,
                                         indexScanRange = indexScanRange,
                                         window = originalWindow,
                                     )
-                                    val currentIndexValue = indexKeyBytes.copyOfRange(valueOffset, totalLen)
-                                    if (canonicalIndexValue?.contentEquals(currentIndexValue) != true) {
+                                    if (canonicalIndexValue == null ||
+                                        !indexKeyBytes.matchesRange(valueOffset, canonicalIndexValue, sourceLength = totalLen - valueOffset)
+                                    ) {
                                         return@forEachCurrentIndexBatch true
                                     }
                                 }
 
-                                if (!seenKeys.add(key.bytes.asByteArrayKey(copy = true))) return@forEachCurrentIndexBatch true
+                                val key = scanRequest.dataModel.key(keyBytes)
+                                if (!seenKeys.add(key)) return@forEachCurrentIndexBatch true
 
-                                val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen - versionSize)
+                                val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
                                 if (processStoreValue(tr, key, createdVersion, sortingKey)) emitted++
                                 emitted < scanRequest.limit
                             }
@@ -355,45 +346,25 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         val result = transactionRunner.run { tr ->
                             tr.forEachCurrentIndexBatch(
                                 Range(begin, nextEnd), true, batches.nextSize(), tableDirs,
-                                valueOffset, keySize, indexPartCount, filterQualifiers,
-                            ) { kv, creationRead, filterRead ->
+                                valueOffset, keySize, indexPartCount, filterQualifiers, ::matchesIndexRow,
+                            ) { kv, candidate, filterRead ->
                                 if (emitted >= scanRequest.limit) return@forEachCurrentIndexBatch false
+                                (val keyBytes, val creationRead) = candidate
                                 val indexKeyBytes = kv.key
                                 val totalLen = indexKeyBytes.size
-                                val valueSize = findIndexValueSize(
-                                    indexKeyBytes,
-                                    valueOffset,
-                                    totalLen - versionSize,
-                                    keySize,
-                                    indexPartCount
-                                )
-                                if (valueSize < 0) return@forEachCurrentIndexBatch true
-                                if (startIndexKey != null) {
-                                    val cmp = compareDefinedRange(
-                                        indexKeyBytes,
-                                        valueOffset,
-                                        totalLen - versionSize - valueOffset,
-                                        startIndexKey
-                                    )
-                                    if (cmp > 0) return@forEachCurrentIndexBatch true
-                                    if (!keyScanRange.includeStart && cmp == 0) return@forEachCurrentIndexBatch true
-                                }
-                                if (!indexScanRange.matchesPartials(indexKeyBytes, valueOffset, valueSize, totalLen - versionSize)) return@forEachCurrentIndexBatch true
-                                val keyOffset = totalLen - keySize - versionSize
-                                var keyReadIndex = keyOffset
-                                val key = scanRequest.dataModel.key { indexKeyBytes[keyReadIndex++] }
-                                if (continuation?.key?.bytes?.contentEquals(key.bytes) == true) return@forEachCurrentIndexBatch true
-                                if (!hasAdditionalMatches(transactionRunner, tr, tableDirs, indexReference, key.bytes, indexScanRange.valueMatches, null)) return@forEachCurrentIndexBatch true
-                                val createdVersion = creationRead?.awaitResult()?.readHLCTimestampIfExact()
+                                if (additionalMatches.isNotEmpty() &&
+                                    !hasAdditionalMatches(transactionRunner, tr, tableDirs, indexReference, keyBytes, additionalMatches, null)
+                                ) return@forEachCurrentIndexBatch true
+                                val createdVersion = creationRead.awaitResult()?.readHLCTimestampIfExact()
                                     ?: return@forEachCurrentIndexBatch true
-                                if (scanRequest.shouldBeFiltered(tr, tableDirs, key.bytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
+                                if (scanRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
                                     return@forEachCurrentIndexBatch true
                                 }
                                 if (continuation != null) {
                                     val getter = createIndexValuesGetter(
                                         tr = tr,
                                         tableDirs = tableDirs,
-                                        keyBytes = key.bytes,
+                                        keyBytes = keyBytes,
                                         toVersion = null,
                                         decryptValue = decryptValue,
                                     )
@@ -401,18 +372,20 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                         valuesGetter = getter,
                                         index = indexScan.index,
                                         direction = indexScan.direction,
-                                        keyBytes = key.bytes,
+                                        keyBytes = keyBytes,
                                         indexScanRange = indexScanRange,
                                         window = originalWindow,
                                     )
-                                    val currentIndexValue = indexKeyBytes.copyOfRange(valueOffset, totalLen)
-                                    if (canonicalIndexValue?.contentEquals(currentIndexValue) != true) {
+                                    if (canonicalIndexValue == null ||
+                                        !indexKeyBytes.matchesRange(valueOffset, canonicalIndexValue, sourceLength = totalLen - valueOffset)
+                                    ) {
                                         return@forEachCurrentIndexBatch true
                                     }
                                 }
-                                if (!seenKeys.add(key.bytes.asByteArrayKey(copy = true))) return@forEachCurrentIndexBatch true
+                                val key = scanRequest.dataModel.key(keyBytes)
+                                if (!seenKeys.add(key)) return@forEachCurrentIndexBatch true
 
-                                val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen - versionSize)
+                                val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
                                 if (processStoreValue(tr, key, createdVersion, sortingKey)) emitted++
                                 emitted < scanRequest.limit
                             }
@@ -1120,6 +1093,11 @@ private fun qualifierMatches(
     return left.matchesRange(leftOffset, right, sourceLength = leftLength, offset = rightOffset, length = rightLength)
 }
 
+private class CurrentIndexCandidate(
+    val keyBytes: ByteArray,
+    val creationRead: FdbFuture<ByteArray?>,
+)
+
 /** Read independent candidate metadata together, and decode/filter in index order. */
 private fun Transaction.forEachCurrentIndexBatch(
     range: Range,
@@ -1130,35 +1108,38 @@ private fun Transaction.forEachCurrentIndexBatch(
     keySize: Int,
     indexPartCount: Int,
     filterQualifiers: List<ByteArray>,
-    process: (KeyValue, FdbFuture<ByteArray?>?, PreparedFilterRead?) -> Boolean,
+    matchesIndexRow: (ByteArray, Int) -> Boolean,
+    process: (KeyValue, CurrentIndexCandidate, PreparedFilterRead?) -> Boolean,
 ): RangeBatchResult {
-    val creations = mutableMapOf<ByteArrayKey, FdbFuture<ByteArray?>>()
-    val filters = mutableMapOf<ByteArrayKey, PreparedFilterRead>()
-    var batch: List<KeyValue> = emptyList()
+    val candidates = ArrayList<CurrentIndexCandidate?>()
+    val filters = if (filterQualifiers.isEmpty()) null else arrayOfNulls<PreparedFilterRead>(8)
     var position = 0
     try {
         return forEachInRangeBatch(range, reverse, batchSize, prepareBatch = { rows ->
-            batch = rows
             for (row in rows) {
-                if (findIndexValueSize(row.key, valueOffset, row.key.size, keySize, indexPartCount) < 0) continue
-                val key = row.key.copyOfRange(row.key.size - keySize, row.key.size)
-                creations[row.key.asByteArrayKey()] = get(packKey(directories.keysPrefix, key))
-            }
-        }) { row ->
-            if (position % 8 == 0 && filterQualifiers.isNotEmpty()) {
-                filters.values.forEach { it.cancel() }
-                filters.clear()
-                for (index in position until minOf(position + 8, batch.size)) {
-                    val candidate = batch[index]
-                    if (findIndexValueSize(candidate.key, valueOffset, candidate.key.size, keySize, indexPartCount) < 0) continue
-                    val key = candidate.key.copyOfRange(candidate.key.size - keySize, candidate.key.size)
-                    filters[candidate.key.asByteArrayKey()] = PreparedFilterRead(this, directories, key, filterQualifiers)
+                val indexKey = row.key
+                val valueSize = findIndexValueSize(indexKey, valueOffset, indexKey.size, keySize, indexPartCount)
+                candidates += if (valueSize < 0 || !matchesIndexRow(indexKey, valueSize)) null else {
+                    val key = indexKey.copyOfRange(indexKey.size - keySize, indexKey.size)
+                    CurrentIndexCandidate(key, get(packKey(directories.keysPrefix, key)))
                 }
             }
-            position++
-            process(row, creations[row.key.asByteArrayKey()], filters[row.key.asByteArrayKey()])
+        }) { row ->
+            val filterSlot = position % 8
+            if (filterSlot == 0 && filters != null) {
+                for (slot in filters.indices) {
+                    filters[slot]?.cancel()
+                    filters[slot] = null
+                }
+                for (index in position until minOf(position + filters.size, candidates.size)) {
+                    val candidate = candidates[index] ?: continue
+                    filters[index - position] = PreparedFilterRead(this, directories, candidate.keyBytes, filterQualifiers)
+                }
+            }
+            val candidate = candidates[position++]
+            candidate == null || process(row, candidate, filters?.get(filterSlot))
         }
     } finally {
-        try { filters.values.forEach { it.cancel() } } finally { creations.values.forEach { it.cancel() } }
+        try { filters?.forEach { it?.cancel() } } finally { candidates.forEach { it?.creationRead?.cancel() } }
     }
 }

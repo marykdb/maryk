@@ -42,8 +42,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
 
     val pending = ArrayList<PendingScanRecord<DM>>(8)
     fun materialize(tr: Transaction, record: PendingScanRecord<DM>) {
-        val (key, creationVersion, orderKey, preparedRead) = record
-        val keyBytes = key.bytes
+        (val key, val creationVersion, val orderKey, val preparedRead = read) = record
         val cacheReader = cache.cachedValueReader(dbIndex, key)
 
         val vwm = scanRequest.dataModel.readTransactionIntoValuesWithMetaData(
@@ -64,18 +63,21 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             lastEmittedOrderKey = orderKey
         }
 
-        aggregator?.aggregate {
-            @Suppress("UNCHECKED_CAST")
-            vwm?.values?.get(it as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>)
-                ?: tr.getValue(
-                    tableDirs = tableDirs,
-                    toVersion = scanRequest.toVersion,
-                    keyBytes = keyBytes,
-                    referenceBytes = it.toStorageByteArray(),
-                    decryptValue = valueDecryptor
-                ) { valueBytes, offset, length ->
-                    valueBytes.convertToAggregationValue(it, offset, length)
-                }
+        if (aggregator != null) {
+            val keyBytes = key.bytes
+            aggregator.aggregate {
+                @Suppress("UNCHECKED_CAST")
+                vwm?.values?.get(it as IsPropertyReference<Any, IsPropertyDefinition<Any>, *>)
+                    ?: tr.getValue(
+                        tableDirs = tableDirs,
+                        toVersion = scanRequest.toVersion,
+                        keyBytes = keyBytes,
+                        referenceBytes = it.toStorageByteArray(),
+                        decryptValue = valueDecryptor
+                    ) { valueBytes, offset, length ->
+                        valueBytes.convertToAggregationValue(it, offset, length)
+                    }
+            }
         }
     }
     fun drain(tr: Transaction) {

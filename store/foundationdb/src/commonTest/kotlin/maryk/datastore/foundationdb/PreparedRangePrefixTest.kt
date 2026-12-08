@@ -5,6 +5,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
+import maryk.datastore.foundationdb.processors.helpers.PreparedRecordRead
 import maryk.datastore.foundationdb.processors.helpers.PreparedRangeRead
 import maryk.foundationdb.FdbFuture
 import maryk.foundationdb.FutureCancellation
@@ -91,6 +92,50 @@ class PreparedRangePrefixTest {
             assertEquals(expected, read.awaitRows())
             assertEquals(1, iterator.closes)
         }
+    }
+
+    @Test fun historicalRangeOverflowClosesEveryRangeAndOnlyChargesTheMarker() = runBlocking<Unit> {
+        val iterators = listOf(Rows(listOf(first)), Rows(listOf(last)), Rows(listOf(deleted)))
+        val requestBudget = FoundationDBReadBudget(100)
+        val recordBudget = FoundationDBReadBudget(8, requestBudget)
+        val markerRead = completedFdbFuture<ByteArray?>(marker.value)
+        val read = PreparedRecordRead(
+            listOf(marker.key to markerRead),
+            iterators.map { PreparedRangeRead(it, recordBudget) },
+            recordBudget,
+            historicQualifierPrefixes = listOf(first.key, last.key, deleted.key),
+            readHistoricFallbackMarker = { KeyValue(marker.key, requireNotNull(markerRead.await())) },
+        )
+
+        assertEquals(listOf(marker), read.awaitRows())
+        assertEquals(3L, recordBudget.consumedBytes)
+        assertEquals(3L, requestBudget.consumedBytes)
+        assertEquals(listOf(1, 1, 0), iterators.map { it.index })
+        assertEquals(listOf(1, 1, 1), iterators.map { it.closes })
+        read.release()
+        assertEquals(listOf(1, 1, 1), iterators.map { it.closes })
+    }
+
+    @Test fun historicalMetadataRangeDiscardsPayloadBeforeChargingThePage() = runBlocking<Unit> {
+        val requestBudget = FoundationDBReadBudget(17)
+        repeat(3) {
+            val recordBudget = FoundationDBReadBudget(17, requestBudget)
+            val iterator = Rows(listOf(marker, first))
+            val read = PreparedRecordRead(
+                emptyList(), listOf(PreparedRangeRead(iterator, recordBudget)), recordBudget,
+                historicQualifierPrefixes = listOf(marker.key),
+                readHistoricFallbackMarker = { marker },
+                historicMetadataOnly = true,
+            )
+            val rows = read.awaitRows()
+            assertEquals(marker, rows.first())
+            assertContentEquals(first.key, rows.last().key)
+            assertTrue(rows.last().value.isEmpty())
+            assertEquals(5L, recordBudget.consumedBytes)
+            assertEquals(1, iterator.closes)
+            read.release()
+        }
+        assertEquals(15L, requestBudget.consumedBytes)
     }
 
     @Test fun cancellationWhilePeekingClosesIteratorAndCancelsItsPendingFuture() = runBlocking<Unit> {

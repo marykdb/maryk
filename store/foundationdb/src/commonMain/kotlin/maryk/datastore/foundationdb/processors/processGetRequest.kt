@@ -176,27 +176,34 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processCurrentF
 ) {
     val request = storeAction.request
     val key = request.keys.single()
+    val keyBytes = key.bytes
     var creation: FdbFuture<ByteArray?>? = null
+    var prepared: PreparedRecordRead? = null
     try {
         runReadTransactionSuspending(readContext, dbIndex, prepare = { tr ->
             creation?.cancel()
-            creation = tr.get(packKey(tableDirs.keysPrefix, key.bytes))
+            prepared?.release()
+            creation = tr.get(packKey(tableDirs.keysPrefix, keyBytes))
+            // An unfiltered point read consumes the range as soon as the
+            // creation marker and schema check pass. Start it in the same wave.
+            prepared = if (request.where == null) {
+                prepareCurrentFullRecordRead(tr, tableDirs, keyBytes, readContext.readBudget, request.filterSoftDeleted)
+            } else null
         }) { tr ->
             val version = creation?.await()?.readHLCTimestampIfExact()
-            var prepared: PreparedRecordRead? = null
             val record = try {
                 if (version == null) null else {
-                    prepared = prepareCurrentFullRecordRead(
-                        tr, tableDirs, key.bytes, readContext.readBudget, request.filterSoftDeleted,
-                    )
+                    val rows = prepared ?: prepareCurrentFullRecordRead(
+                        tr, tableDirs, keyBytes, readContext.readBudget, request.filterSoftDeleted,
+                    ).also { prepared = it }
                     val softDeleted = if (request.filterSoftDeleted) {
-                        isCurrentSoftDeleted(prepared.awaitCurrentSoftDeleteValue())
+                        isCurrentSoftDeleted(rows.awaitCurrentSoftDeleteValue())
                     } else null
-                    if (request.shouldBeFiltered(tr, tableDirs, key.bytes, 0, key.size, version, null, valueDecryptor,
+                    if (request.shouldBeFiltered(tr, tableDirs, keyBytes, 0, key.size, version, null, valueDecryptor,
                             preparedSoftDeleted = softDeleted)) {
                         null
                     } else {
-                        prepared.awaitRowsSuspending()
+                        rows.awaitRowsSuspending()
                         request.dataModel.readTransactionIntoValuesWithMetaData(
                             tr = tr,
                             creationVersion = version,
@@ -206,13 +213,14 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processCurrentF
                             toVersion = null,
                             cachedRead = cache.cachedValueReader(dbIndex, key),
                             decryptValue = valueDecryptor,
-                            preparedRead = prepared,
+                            preparedRead = rows,
                             readBudget = readContext.readBudget,
                         )
                     }
                 }
             } finally {
                 prepared?.release()
+                prepared = null
             }
             storeAction.response.complete(ValuesResponse(
                 dataModel = request.dataModel,
@@ -221,6 +229,6 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processCurrentF
             ))
         }
     } finally {
-        creation?.cancel()
+        try { creation?.cancel() } finally { prepared?.release() }
     }
 }

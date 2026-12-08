@@ -29,6 +29,7 @@ import maryk.datastore.foundationdb.processors.helpers.FDBIterator
 import maryk.datastore.foundationdb.processors.helpers.HistoricProjectedQualifierReader
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.boundedRows
+import maryk.datastore.foundationdb.processors.helpers.fullHistoricSelection
 import maryk.datastore.foundationdb.processors.helpers.prepareStructuralRecordRead
 import maryk.datastore.foundationdb.processors.helpers.PreparedRecordRead
 import maryk.datastore.foundationdb.processors.helpers.prepareRecordRead
@@ -72,11 +73,16 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
     // Current cells omit removed qualifiers. Incremental readers of retained
     // history must see their tombstones even for an unbounded, one-version read.
     val changeReadVersion = tableDirs.changeReadVersion(fromVersion, toVersion)
-    val ownedRead = if (preparedRead == null && maxVersions == 1u) {
-        prepareRecordRead(
+    val ownedRead = when {
+        preparedRead != null -> null
+        maxVersions == 1u -> prepareRecordRead(
             tr, tableDirs, key.bytes, prepareChangeSelection(select, changeReadVersion, fromVersion), changeReadVersion, readBudget,
         )
-    } else null
+        select == null && tableDirs is HistoricTableDirectories -> prepareRecordRead(
+            tr, tableDirs, key.bytes, fullHistoricSelection, changeReadVersion ?: ULong.MAX_VALUE, readBudget,
+        )
+        else -> null
+    }
     val effectiveRead = preparedRead ?: ownedRead
     try {
         val recordBudget = effectiveRead?.readBudget
@@ -213,14 +219,6 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
             val qualifiers = if (effectiveRead == null) {
                 select?.let { prepareChangeSelection(it, upperVersion, fromVersion).qualifiers }
             } else null
-            val historyReader = if (effectiveRead != null) {
-                effectiveRead.historicQualifierReader(tr, prefixWithKeyRange, upperVersion, fromVersion, maxVersions)
-            } else if (qualifiers == null) {
-                HistoricProjectedQualifierReader(
-                    tr, prefixWithKeyRange, upperVersion, { recordBudget.consumeMemoizedBytes(it.toLong()) },
-                    fromVersion, maxVersions,
-                )
-            } else null
             val rows = when {
                 effectiveRead != null -> effectiveRead.awaitRows()
                 qualifiers != null -> tr.readHistoricChangeRows(
@@ -230,6 +228,14 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                     listOf(KeyValue(prefixWithKeyRange, value).also(recordBudget::consume))
                 }.orEmpty()
             }
+            val historyReader = if (effectiveRead != null) {
+                effectiveRead.historicQualifierReader(tr, prefixWithKeyRange, upperVersion, fromVersion, maxVersions)
+            } else if (qualifiers == null) {
+                HistoricProjectedQualifierReader(
+                    tr, prefixWithKeyRange, upperVersion, { recordBudget.consumeMemoizedBytes(it.toLong()) },
+                    fromVersion, maxVersions,
+                )
+            } else null
             val iterator = FDBIterator(rows.iterator())
 
             checkExistence(iterator, prefixWithKeyRange)
@@ -241,7 +247,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                 Unit
             }
             val getQualifier = if (historyReader == null) {
-                iterator.historicQualifierRetriever(prefixWithKeyRange, upperVersion, maxVersions, recordVersion)
+                iterator.historicQualifierRetriever(prefixWithKeyRange, upperVersion, maxVersions, fromVersion, recordVersion)
             } else {
                 { emit: ((Int) -> Byte, Int) -> Unit ->
                     historyReader.next(emit).also { if (it) recordVersion(historyReader.version) }

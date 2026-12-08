@@ -74,7 +74,7 @@ internal fun <T : Any> Transaction.matchQualifier(
                     } else tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId).getPropertyReferenceByStorageBytes(
                         qualifierMatcher.qualifier.size, { qualifierMatcher.qualifier[index++] }
                     )
-                    if (!hasActiveStoredType(tableDirs, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, decryptValue)) return matcher(null)
+                    if (!hasActiveStoredType(tableDirs, key, keyOffset, keyLength, actualReference, toVersion, decryptValue)) return matcher(null)
                     if (requiresStoredReferenceStructure(actualReference)) {
                         @Suppress("UNCHECKED_CAST")
                         return matcher(readFilterStructure(tableDirs, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, decryptValue) as T?)
@@ -124,7 +124,7 @@ internal fun <T : Any> Transaction.matchQualifier(
                         var index = refOffset
                         val actualReference = tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId)
                             .getPropertyReferenceByStorageBytes(refLength, { referenceBytes[index++] })
-                        if (!hasActiveStoredType(tableDirs, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, decryptValue)) return@iterateValues null
+                        if (!hasActiveStoredType(tableDirs, key, keyOffset, keyLength, actualReference, toVersion, decryptValue)) return@iterateValues null
                         if (!hasStoredValuePayload(actualReference.comparablePropertyDefinition, valueBytes, valOffset, valLength)) return@iterateValues null
                         val matches = when (val referencedMatcher = qualifierMatcher.referencedQualifierMatcher) {
                             null -> {
@@ -174,7 +174,7 @@ private fun <T : Any> Transaction.matchReferenced(
     var index = keyLength
     val actualReference = tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId)
         .getPropertyReferenceByStorageBytes(qualifier.size - keyLength, { qualifier[index++] })
-    if (!hasActiveStoredType(tableDirs, qualifier.copyOfRange(0, keyLength), actualReference, toVersion, decryptValue)) return false
+    if (!hasActiveStoredType(tableDirs, qualifier, 0, keyLength, actualReference, toVersion, decryptValue)) return false
     val referencedKey = this.getValue(
         tableDirs,
         toVersion,

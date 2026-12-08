@@ -10,6 +10,7 @@ import maryk.datastore.foundationdb.FoundationDBReadLimitExceededException
 import maryk.datastore.foundationdb.foundationDbFuture
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
+import maryk.datastore.foundationdb.processors.EMPTY_BYTEARRAY
 import maryk.datastore.foundationdb.processors.REPLAY_WATERMARK_INDICATOR
 import maryk.datastore.foundationdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.shared.simpleScalarReadProperty
@@ -31,6 +32,7 @@ internal class PreparedRecordRead(
     private val currentSoftDeleteKey: ByteArray? = null,
     private var historicQualifierPrefixes: List<ByteArray>? = null,
     private val readHistoricFallbackMarker: (suspend () -> KeyValue?)? = null,
+    private val historicMetadataOnly: Boolean = false,
 ) {
     private var preparedRows: List<KeyValue>? = null
     private var historicalProjectionBytes = 0L
@@ -87,21 +89,40 @@ internal class PreparedRecordRead(
     }
 
     private suspend fun awaitHistoricalSnapshot(readMarker: suspend () -> KeyValue?): List<KeyValue> {
-        // The usual small range stays batched. A range that cannot fit is released
-        // before falling back to the visible qualifiers in the same transaction.
+        // A structural read starts the marker separately. A whole-record range includes it.
+        val marker = if (points.isEmpty()) null else readMarker()
+        // Charge only the completed range read or the qualifier fallback.
         val trial = FoundationDBReadBudget(budget.remainingBytes)
         val rows = try {
-            ranges.single().awaitRows(trial)
-        } catch (_: FoundationDBReadLimitExceededException) {
+            if (marker == null && ranges.size == 1) ranges.single().awaitRows(trial)
+            else buildList {
+                if (marker != null) {
+                    trial.consume(marker)
+                    add(marker)
+                }
+                for (range in ranges) addAll(range.awaitRows(trial))
+            }
+        } catch (error: FoundationDBReadLimitExceededException) {
+            if (error.suppressedExceptions.isNotEmpty()) throw error
             null
         }
         if (rows != null) {
-            budget.consumeMemoizedBytes(trial.consumedBytes)
             historicQualifierPrefixes = null
-            return rows
+            if (!historicMetadataOnly) {
+                budget.consumeMemoizedBytes(trial.consumedBytes)
+                return rows
+            }
+            // Metadata needs the anchor and qualifier versions. Discard values
+            // after the bounded trial so they do not consume the scan page's budget.
+            ranges = emptyList()
+            return rows.mapIndexed { index, row ->
+                (if (index == 0) row else KeyValue(row.key, EMPTY_BYTEARRAY)).also(budget::consume)
+            }
         }
+        ranges.forEach { it.cancel() }
         ranges = emptyList()
-        return listOfNotNull(readMarker()?.also(budget::consume))
+        val fallbackMarker = if (points.isEmpty()) readMarker() else marker
+        return listOfNotNull(fallbackMarker?.also(budget::consume))
     }
 
     /** Current ranges already contain this marker; retain their prefix rows for later decoding. */
@@ -137,11 +158,13 @@ internal data class PreparedRecordSelection(
     val walkHistoricQualifiers: Boolean = false,
     val historicFromVersion: ULong = 0uL,
     val tryHistoricRange: Boolean = false,
+    val historicMetadataOnly: Boolean = false,
 )
 
 private val fullRecordSelection = PreparedRecordSelection(null, null)
 private val historicQualifierSelection = PreparedRecordSelection(null, null, walkHistoricQualifiers = true)
-private val fullHistoricSelection = historicQualifierSelection.copy(tryHistoricRange = true)
+internal val fullHistoricSelection = historicQualifierSelection.copy(tryHistoricRange = true)
+private val historicMetadataSelection = fullHistoricSelection.copy(historicMetadataOnly = true)
 
 /** Structural replay needs complete selected subtrees, not unrelated record payloads. */
 internal fun <DM : IsRootDataModel> DM.prepareStructuralRecordRead(
@@ -161,19 +184,21 @@ internal fun <DM : IsRootDataModel> DM.prepareStructuralRecordRead(
     val qualifiers = select.properties.map { node ->
         (this[node.index] ?: throw RequestException("Unknown structural root ${node.index}")).ref().toStorageByteArray()
     } + listOf(byteArrayOf(SOFT_DELETE_INDICATOR))
+    val prefixes = qualifiers.map { qualifier ->
+        packKey(recordPrefix, if (toVersion == null) qualifier else encodeZeroFreeUsing01(qualifier))
+    }.distinctBy(::Bytes).sortedWith { first, second -> first.compareTo(second) }
     val marker = recordPrefix to tr.get(recordPrefix)
-    if (toVersion != null) {
-        val prefixes = qualifiers.map { packKey(recordPrefix, encodeZeroFreeUsing01(it)) }
-            .distinctBy(::Bytes)
-            .sortedWith { first, second -> first.compareTo(second) }
-        return PreparedRecordRead(listOf(marker), emptyList(), budget, historicQualifierPrefixes = prefixes)
-    }
-    val ranges = ArrayList<PreparedRangeRead>(qualifiers.size)
+    val ranges = ArrayList<PreparedRangeRead>(prefixes.size)
     try {
-        for (qualifier in qualifiers) {
-            ranges += tr.prepareBoundedRows(Range.startsWith(packKey(recordPrefix, qualifier)), budget)
+        for (qualifierPrefix in prefixes) {
+            ranges += tr.prepareBoundedRows(Range.startsWith(qualifierPrefix), budget)
         }
-        return PreparedRecordRead(listOf(marker), ranges, budget)
+        return if (toVersion == null) PreparedRecordRead(listOf(marker), ranges, budget)
+        else PreparedRecordRead(
+            listOf(marker), ranges, budget,
+            historicQualifierPrefixes = prefixes,
+            readHistoricFallbackMarker = { marker.second.await()?.let { KeyValue(recordPrefix, it) } },
+        )
     } catch (error: Throwable) {
         try { marker.second.cancel() } finally { ranges.forEach { it.cancel() } }
         throw error
@@ -185,7 +210,9 @@ internal fun <DM : IsRootDataModel> DM.prepareRecordSelection(
     select: RootPropRefGraph<DM>?,
     toVersion: ULong?,
 ): PreparedRecordSelection {
-    if (toVersion != null && select != null) return historicQualifierSelection
+    if (toVersion != null && select != null) {
+        return if (select.properties.isEmpty()) historicMetadataSelection else historicQualifierSelection
+    }
     return prepareScalarSelection(
         select, toVersion, if (toVersion == null) fullRecordSelection else fullHistoricSelection,
     )
@@ -287,6 +314,7 @@ internal fun <DM : IsRootDataModel> DM.prepareRecordRead(
                 emptyList(), listOf(tr.prepareBoundedRows(Range.startsWith(recordPrefix), budget)), budget,
                 historicQualifierPrefixes = listOf(recordPrefix),
                 readHistoricFallbackMarker = { tr.get(recordPrefix).await()?.let { KeyValue(recordPrefix, it) } },
+                historicMetadataOnly = selection.historicMetadataOnly,
             )
         }
         return PreparedRecordRead(
@@ -334,26 +362,55 @@ internal fun Transaction.readHistoricChangeRows(
         budget.consume(marker)
         rows.add(marker)
     }
-    if (fromVersion > toVersion) return rows
+    val maxRows = maxVersions.toInt()
+    if (fromVersion > toVersion || maxRows <= 0) return rows
     val reversedTo = toVersion.toReversedVersionBytes()
     val reversedBeforeFrom = if (fromVersion == 0uL) null else (fromVersion - 1uL).toReversedVersionBytes()
-    for (qualifier in qualifiers) {
-        val prefix = packKey(recordPrefix, encodeZeroFreeUsing01(qualifier))
-        val keySize = prefix.size + 1 + VERSION_BYTE_SIZE
-        var range = historicQualifierRange(prefix, reversedTo, reversedBeforeFrom)
-        var remaining = maxVersions.toInt()
-        while (remaining > 0) {
-            val batch = boundedRows(range, budget, remaining).awaitResult()
-            val exhausted = batch.size < remaining
-            for (row in batch) {
-                if (row.key.size == keySize) {
-                    rows.add(row)
-                    remaining--
+    runBlocking {
+        // Start a small number of independent exact ranges together. Admit their
+        // rows in qualifier order against the original shared read budget.
+        for (window in qualifiers.chunked(4)) {
+            val prefixes = window.map { packKey(recordPrefix, encodeZeroFreeUsing01(it)) }
+            val ranges = prefixes.map { historicQualifierRange(it, reversedTo, reversedBeforeFrom) }
+            val prepared = ArrayList<PreparedRangeRead>(ranges.size)
+            var failure: Throwable? = null
+            try {
+                for (range in ranges) prepared += prepareBoundedRows(range, budget, maxRows)
+                for ((index, prefix) in prefixes.withIndex()) {
+                    val keySize = prefix.size + 1 + VERSION_BYTE_SIZE
+                    var range = ranges[index]
+                    var remaining = maxRows
+                    var batch = prepared[index].awaitRows()
+                    while (true) {
+                        val exhausted = batch.size < remaining
+                        for (row in batch) {
+                            if (row.key.size == keySize) {
+                                rows.add(row)
+                                remaining--
+                            }
+                        }
+                        if (exhausted || remaining == 0) break
+                        // A malformed key took a place in this batch.
+                        range = Range(packKey(batch.last().key, byteArrayOf(0)), range.end)
+                        batch = prepareBoundedRows(range, budget, remaining).awaitRows()
+                    }
                 }
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                var cleanupFailure: Throwable? = failure
+                for (read in prepared) {
+                    try {
+                        read.cancel()
+                    } catch (cleanup: Throwable) {
+                        val primary = cleanupFailure
+                        if (primary == null) cleanupFailure = cleanup
+                        else if (cleanup !== primary) primary.addSuppressed(cleanup)
+                    }
+                }
+                if (failure == null) cleanupFailure?.let { throw it }
             }
-            if (exhausted || remaining == 0) break
-            // A malformed key took a place in this batch. Continue to the next eligible version.
-            range = Range(packKey(batch.last().key, byteArrayOf(0)), range.end)
         }
     }
     rows.sortWith { first, second -> first.key.compareTo(second.key) }

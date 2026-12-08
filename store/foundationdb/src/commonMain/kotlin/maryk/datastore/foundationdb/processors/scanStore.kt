@@ -26,6 +26,7 @@ import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
 import maryk.datastore.foundationdb.processors.helpers.TransactionRunner
 import maryk.lib.extensions.compare.compareDefinedRange
+import maryk.lib.extensions.compare.compareToRange
 import kotlin.math.min
 
 internal fun <DM : IsRootDataModel> scanStore(
@@ -40,12 +41,26 @@ internal fun <DM : IsRootDataModel> scanStore(
     val batches = AdaptiveRangeBatch(scanRequest.limit)
     val prefix = tableDirs.keysPrefix
     val prefixSize = prefix.size
+    val keySize = scanRange.keySize
     val prefixEnd = Range.startsWith(prefix).end
-    val filterQualifiers = if (scanRequest.toVersion == null) {
+    val toVersion = scanRequest.toVersion
+    val filterQualifiers = if (toVersion == null) {
         filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
     } else emptyList()
 
     val limit = scanRequest.limit
+
+    fun processCandidate(tr: Transaction, row: KeyValue, filterRead: PreparedFilterRead?): Boolean {
+        val packedKey = row.key
+        val historicKey = toVersion?.let { packedKey.copyOfRange(prefixSize, packedKey.size) }
+        // Current key rows already contain the creation version.
+        val creationVersion = (if (historicKey == null) row.value.readHLCTimestampIfExact()
+            else tr.readCreationVersion(tableDirs, historicKey, toVersion)) ?: return false
+        if (scanRequest.shouldBeFiltered(tr, tableDirs, packedKey, prefixSize, keySize, creationVersion, toVersion, decryptValue,
+                preparedValues = filterRead)) return false
+        val key = scanRequest.dataModel.key(historicKey ?: packedKey.copyOfRange(prefixSize, packedKey.size))
+        return processStoreValue(tr, key, creationVersion, null)
+    }
 
     when (direction) {
         ASC -> {
@@ -87,30 +102,20 @@ internal fun <DM : IsRootDataModel> scanStore(
                 while (streamed < limit) {
                     val result = transactionRunner.run { tr ->
                         tr.forEachTableBatch(Range(nextBegin, end), false, batches.nextSize(), tableDirs, prefixSize,
-                            scanRange.keySize, filterQualifiers) { kv, filterRead ->
+                            keySize, filterQualifiers) { kv, filterRead ->
                             if (streamed >= limit) return@forEachTableBatch false
-                            val modelKeyBytes = kv.key.copyOfRange(prefixSize, kv.key.size)
+                            val packedKey = kv.key
 
-                            if (!scanRange.keyWithinRanges(modelKeyBytes, 0)) return@forEachTableBatch true
-                            if (!scanRange.matchesPartials(modelKeyBytes)) return@forEachTableBatch true
+                            if (!scanRange.keyWithinRanges(packedKey, prefixSize)) return@forEachTableBatch true
+                            if (!scanRange.matchesPartials(packedKey, prefixSize, keySize)) return@forEachTableBatch true
 
                             if (effectiveStart != null) {
-                                val cmp = modelKeyBytes.compareDefinedRange(effectiveStart, 0, scanRange.keySize)
-                                if (cmp < 0) return@forEachTableBatch true
+                                val cmp = effectiveStart.compareToRange(packedKey, prefixSize, keySize)
+                                if (cmp > 0) return@forEachTableBatch true
                                 if (!effectiveInclude && cmp == 0) return@forEachTableBatch true
                             }
 
-                            val key = scanRequest.dataModel.key(modelKeyBytes)
-                            // Current key rows already contain the creation version.
-                            val creationVersion = (if (scanRequest.toVersion == null) kv.value.readHLCTimestampIfExact()
-                                else tr.readCreationVersion(tableDirs, key.bytes, scanRequest.toVersion))
-                                ?: return@forEachTableBatch true
-                            if (scanRequest.shouldBeFiltered(tr, tableDirs, key.bytes, 0, key.size, creationVersion, scanRequest.toVersion, decryptValue,
-                                preparedValues = filterRead)) {
-                                return@forEachTableBatch true
-                            }
-
-                            if (processStoreValue(tr, key, creationVersion, null)) streamed++
+                            if (processCandidate(tr, kv, filterRead)) streamed++
                             streamed < limit
                         }
                     }
@@ -136,7 +141,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                 val range = scanRange.ranges[rangeIndex]
 
                 if (!startUpperBoundApplied && startKeyFilter != null &&
-                    range.keyBeforeStart(startKeyFilter, 0, scanRange.keySize)
+                    range.keyBeforeStart(startKeyFilter, 0, keySize)
                 ) {
                     continue
                 }
@@ -149,7 +154,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                 }
 
                 val end = if (!startUpperBoundApplied && startKeyFilter != null &&
-                    !range.keyOutOfRange(startKeyFilter, 0, scanRange.keySize)
+                    !range.keyOutOfRange(startKeyFilter, 0, keySize)
                 ) {
                     startUpperBoundApplied = true
                     packDescendingExclusiveEnd(includeStartFilter, prefix, startKeyFilter)
@@ -171,30 +176,20 @@ internal fun <DM : IsRootDataModel> scanStore(
                 while (emitted < limit) {
                     val result = transactionRunner.run { tr ->
                         tr.forEachTableBatch(Range(begin, nextEnd), true, batches.nextSize(), tableDirs, prefixSize,
-                            scanRange.keySize, filterQualifiers) { kv, filterRead ->
+                            keySize, filterQualifiers) { kv, filterRead ->
                             if (emitted >= limit) return@forEachTableBatch false
-                            val modelKeyBytes = kv.key.copyOfRange(prefixSize, kv.key.size)
+                            val packedKey = kv.key
 
                             if (startKeyFilter != null) {
-                                val cmp = modelKeyBytes.compareDefinedRange(startKeyFilter, 0, scanRange.keySize)
-                                if (cmp > 0) return@forEachTableBatch true
+                                val cmp = startKeyFilter.compareToRange(packedKey, prefixSize, keySize)
+                                if (cmp < 0) return@forEachTableBatch true
                                 if (!includeStartFilter && cmp == 0) return@forEachTableBatch true
                             }
 
-                            if (!scanRange.keyWithinRanges(modelKeyBytes, 0)) return@forEachTableBatch true
-                            if (!scanRange.matchesPartials(modelKeyBytes)) return@forEachTableBatch true
+                            if (!scanRange.keyWithinRanges(packedKey, prefixSize)) return@forEachTableBatch true
+                            if (!scanRange.matchesPartials(packedKey, prefixSize, keySize)) return@forEachTableBatch true
 
-                            val key = scanRequest.dataModel.key(modelKeyBytes)
-                            // Current key rows already contain the creation version.
-                            val creationVersion = (if (scanRequest.toVersion == null) kv.value.readHLCTimestampIfExact()
-                                else tr.readCreationVersion(tableDirs, key.bytes, scanRequest.toVersion))
-                                ?: return@forEachTableBatch true
-                            if (scanRequest.shouldBeFiltered(tr, tableDirs, key.bytes, 0, key.size, creationVersion, scanRequest.toVersion, decryptValue,
-                                preparedValues = filterRead)) {
-                                return@forEachTableBatch true
-                            }
-
-                            if (processStoreValue(tr, key, creationVersion, null)) emitted++
+                            if (processCandidate(tr, kv, filterRead)) emitted++
                             emitted < limit
                         }
                     }

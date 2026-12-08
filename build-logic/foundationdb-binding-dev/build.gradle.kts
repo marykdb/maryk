@@ -19,14 +19,6 @@ val nativeTestLibraryPath = rootProject.file("store/foundationdb/bin/lib").absol
 val testClusterFile = rootProject.file("store/foundationdb/fdb.cluster").absolutePath
 val bindingHeaders = bindingSource.resolve("build/foundationdb/headers/include")
 
-val configureBindingTestCluster = tasks.register<Exec>("configureBindingTestCluster") {
-    dependsOn(":store:foundationdb:resetFoundationDBTestData", ":store:foundationdb:startFoundationDBForTests")
-    environment("FDB_CLUSTER_FILE", testClusterFile)
-    commandLine(rootProject.file("store/foundationdb/bin/fdbcli"), "--timeout", "15",
-        "--exec", "configure tenant_mode=optional_experimental")
-    finalizedBy(":store:foundationdb:stopFoundationDBForTests")
-}
-
 kotlin {
     compilerOptions {
         allWarningsAsErrors = false
@@ -54,7 +46,7 @@ kotlin {
         compilations.getByName("main").cinterops.create("foundationdb") {
             defFile(bindingSource.resolve("src/nativeInterop/cinterop/foundationdb.def"))
             includeDirs(bindingHeaders)
-            compilerOpts("-I${bindingHeaders.absolutePath}", "-DFDB_API_VERSION=730")
+            compilerOpts("-I${bindingHeaders.absolutePath}", "-DFDB_API_VERSION=800")
         }
     }
 }
@@ -71,7 +63,7 @@ tasks.withType<Test>().configureEach {
     environment("DYLD_LIBRARY_PATH", nativeTestLibraryPath)
     environment("LD_LIBRARY_PATH", nativeTestLibraryPath)
     environment("FDB_CLUSTER_FILE", testClusterFile)
-    dependsOn(configureBindingTestCluster)
+    dependsOn(":store:foundationdb:resetFoundationDBTestData", ":store:foundationdb:startFoundationDBForTests")
     finalizedBy(":store:foundationdb:stopFoundationDBForTests")
 }
 
@@ -82,6 +74,6 @@ tasks.withType<KotlinNativeTest>().configureEach {
     val filter = providers.gradleProperty("foundationDbBindingNativeTestFilter").orNull
         ?: "*-maryk.foundationdb.LegacyApiVersionTest.*:maryk.foundationdb.LegacyVersionstampApiTest.*:maryk.foundationdb.MetricsBenchmarkNativeTest.*"
     args = args + "--ktest_filter=$filter"
-    dependsOn(configureBindingTestCluster)
+    dependsOn(":store:foundationdb:resetFoundationDBTestData", ":store:foundationdb:startFoundationDBForTests")
     finalizedBy(":store:foundationdb:stopFoundationDBForTests")
 }

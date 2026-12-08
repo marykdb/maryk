@@ -40,7 +40,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$url" == *.sha256 ]] && exit 22
-printf 'untrusted artifact' > "$output"
+printf '%s' "${FAKE_DOWNLOADED_CONTENT:-untrusted artifact}" > "$output"
 EOF
 
 cat > "$FAKE_BIN/pkgutil" <<'EOF'
@@ -105,7 +105,7 @@ if output="$(FDB_TARGET_ARCH=arm64 FAKE_UNAME_OS=Linux FAKE_UNAME_ARCH=x86_64 PA
   echo "Expected the cross-target ARM64 artifact to fail checksum verification in the fixture." >&2
   exit 1
 fi
-grep -Fq 'foundationdb-clients_7.3.81-1_aarch64.deb' <<< "$output" || {
+grep -Fq 'foundationdb-clients_8.0.1-1_aarch64.deb' <<< "$output" || {
   echo "Expected FDB_TARGET_ARCH=arm64 to select the ARM64 FoundationDB package, got:" >&2
   echo "$output" >&2
   exit 1
@@ -118,13 +118,28 @@ while read -r artifact expected; do
     exit 1
   }
 done <<'EOF'
-FoundationDB-7.3.81_arm64.pkg cfa81beae6ac36410f3110f832b582f820cea4f43d7dbf0cb60a24da1824c56f
-FoundationDB-7.3.81_x86_64.pkg 5718fc8cce59ee11e538c3a3c54f3224a362c4cfc7cfcf1415c5de6956b50c60
-foundationdb-clients_7.3.81-1_aarch64.deb 7b6437e23137672a576ce0cdbefb5d866cd32aac1ed5e0d88be76dc6bd493035
-foundationdb-clients_7.3.81-1_amd64.deb 28bb8291c6b32647d1149286cd2b6b5204360833a42e39e7799d80be57cbfa87
-foundationdb-server_7.3.81-1_aarch64.deb 61fef33b59db860d421bf8fec4586e29fa2960de4509ab49c508cbc4ed4bdc0a
-foundationdb-server_7.3.81-1_amd64.deb 232370c0be6c185c8a2c3225f61a56d7fe37c7bb9a197f94a23ee0dda6820ef4
+FoundationDB-8.0.1_arm64.pkg 3db18e13f22d097b054ac5ccdf12025424b971bfe13e36ead8bb59a70e438ee3
+FoundationDB-8.0.1_x86_64.pkg fd740cb1c79952ad702660bbdd384091564af9d94018c4399f091d30b020758b
+foundationdb-clients_8.0.1-1_aarch64.deb 14542ae2a383c4615456065261bbc68b5c5f1d21a8f0869dd08e4ba40679631e
+foundationdb-clients_8.0.1-1_amd64.deb 8b76d1a786ff271ffd76beca7532c8aaf0a045875faf6b1a12f7c408cacc0b54
+foundationdb-server_8.0.1-1_aarch64.deb fb3c5f6ee668cc7b171791db9aab375b06841cb4c31544e95d5ccf7c66563af6
+foundationdb-server_8.0.1-1_amd64.deb fcaa2386f9116d8780dc0767b774e917473969c92a6998062f0045eb4574e887
 EOF
+
+# FoundationDB 8 packages can use one executable for all three recovery tools.
+# Reinstalling from a bundle with a separate agent must replace the alias.
+RECOVERY_ROOT="$TEST_ROOT/recovery"
+mkdir -p "$RECOVERY_ROOT/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$RECOVERY_ROOT/fdbbackup"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$RECOVERY_ROOT/separate-agent"
+chmod +x "$RECOVERY_ROOT/fdbbackup" "$RECOVERY_ROOT/separate-agent"
+ln -s fdbbackup "$RECOVERY_ROOT/backup_agent"
+bash -c 'source "$1"; BIN_DIR="$2/bin"; install_recovery_tools "$2/fdbbackup" "$2/backup_agent"' _ "$INSTALLER" "$RECOVERY_ROOT"
+[[ "$RECOVERY_ROOT/bin/backup_agent" -ef "$RECOVERY_ROOT/bin/fdbbackup" ]]
+[[ "$RECOVERY_ROOT/bin/fdbrestore" -ef "$RECOVERY_ROOT/bin/fdbbackup" ]]
+bash -c 'source "$1"; BIN_DIR="$2/bin"; install_recovery_tools "$2/fdbbackup" "$2/separate-agent"' _ "$INSTALLER" "$RECOVERY_ROOT"
+cmp "$RECOVERY_ROOT/separate-agent" "$RECOVERY_ROOT/bin/backup_agent"
+cmp "$RECOVERY_ROOT/fdbbackup" "$RECOVERY_ROOT/bin/fdbbackup"
 
 if bash -c 'source "$1"; pinned_sha256 unsupported-artifact' _ "$INSTALLER" >/dev/null; then
   echo "Expected an unknown artifact to have no pinned checksum." >&2
@@ -171,7 +186,7 @@ grep -Fq 'Checksum mismatch' <<< "$output" || {
 # Even a forged manifest cannot make arbitrary cached binaries reusable.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$CACHED_BIN/fdbserver"
 chmod +x "$CACHED_BIN/fdbserver"
-printf 'version 7.3.81\n%s fdbserver\n' "$(shasum -a 256 "$CACHED_BIN/fdbserver" | awk '{print $1}')" > "$CACHED_BIN/.maryk-foundationdb-integrity"
+printf 'version 8.0.1\n%s fdbserver\n' "$(shasum -a 256 "$CACHED_BIN/fdbserver" | awk '{print $1}')" > "$CACHED_BIN/.maryk-foundationdb-integrity"
 if output="$(PATH="$FAKE_BIN:/usr/bin:/bin" bash "$CACHED_SCRIPTS/install-foundationdb.sh" 2>&1)"; then
   echo "Expected a forged cached FoundationDB bundle to be rejected, but it succeeded." >&2
   exit 1
@@ -181,3 +196,26 @@ grep -Fq 'Checksum mismatch' <<< "$output" || {
   echo "$output" >&2
   exit 1
 }
+
+# Only a cached release package that still matches the pinned digest can skip the download.
+PACKAGE_TEST_ROOT="$TEST_ROOT/packages"
+mkdir -p "$PACKAGE_TEST_ROOT/cache" "$PACKAGE_TEST_ROOT/extract"
+printf 'damaged fixture' > "$PACKAGE_TEST_ROOT/cache/release.pkg"
+PATH="$FAKE_BIN:/usr/bin:/bin" bash -s -- "$INSTALLER" "$PACKAGE_TEST_ROOT" <<'EOF'
+source "$1"
+PACKAGE_CACHE_DIR="$2/cache"
+destination="$2/extract/release.pkg"
+export FAKE_DOWNLOADED_CONTENT='pinned fixture'
+fixture_digest=$(printf '%s' "$FAKE_DOWNLOADED_CONTENT" | shasum -a 256 | awk '{print $1}')
+pinned_sha256() { printf '%s\n' "$fixture_digest"; }
+get_release_package 'https://unused.invalid/release.pkg' "$destination" > "$2/refresh.log"
+grep -Fq 'Downloading release.pkg' "$2/refresh.log"
+cmp "$destination" "$PACKAGE_CACHE_DIR/release.pkg"
+[[ $(cat "$destination") == 'pinned fixture' ]]
+
+curl() { return 1; }
+rm "$destination"
+get_release_package 'https://unused.invalid/release.pkg' "$destination" > "$2/reuse.log"
+grep -Fq 'Using checksum-verified cached package release.pkg' "$2/reuse.log"
+cmp "$destination" "$PACKAGE_CACHE_DIR/release.pkg"
+EOF

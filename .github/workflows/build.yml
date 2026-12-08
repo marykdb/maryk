@@ -31,6 +31,8 @@ jobs:
           bash .github/scripts/verify-build-provenance.test.sh
           bash .github/scripts/verify-publish-provenance.test.sh
           bash .github/scripts/verify-installer-publication.test.sh
+      - name: Check FoundationDB installer
+        run: bash store/foundationdb/scripts/install-foundationdb.test.sh
 
   lean-verification:
     name: Lean verification
@@ -83,7 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      FDB_VERSION: '7.3.81'
+      FDB_VERSION: '8.0.1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,7 +147,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout_minutes || 60 }}
     env:
-      FDB_VERSION: '7.3.81'
+      FDB_VERSION: '8.0.1'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -182,14 +184,12 @@ jobs:
           restore-keys: |
             konan-deps-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Cache FoundationDB binaries
+      - name: Cache FoundationDB release packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            store/foundationdb/bin/**
-          key: fdb-${{ runner.os }}-${{ runner.arch }}-${{ env.FDB_VERSION }}-${{ hashFiles('store/foundationdb/scripts/install-foundationdb.sh') }}
-          restore-keys: |
-            fdb-${{ runner.os }}-${{ runner.arch }}
+            store/foundationdb/bin/packages
+          key: fdb-packages-${{ runner.os }}-${{ runner.arch }}-${{ env.FDB_VERSION }}
 
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:

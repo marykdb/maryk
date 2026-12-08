@@ -24,6 +24,11 @@ import kotlin.uuid.Uuid
 
 class FoundationDBApiImprovementsTest {
     @Test
+    fun selectsFoundationDbApi800() {
+        assertEquals(800, foundationDbApi.getAPIVersion())
+    }
+
+    @Test
     fun atomicWatermarksKeepUnsignedMaximumWithoutReadConflicts() = runTest {
         val store = openStore()
         try {

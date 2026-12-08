@@ -108,6 +108,8 @@ val foundationDbTestServerLease = gradle.sharedServices.registerIfAbsent(
 val installFoundationDB = tasks.register("installFoundationDB", Exec::class) {
     group = "foundationdb"
     description = "Install or link FoundationDB binaries into store/foundationdb/bin"
+    usesService(foundationDbTestServerLease)
+    doFirst { foundationDbTestServerLease.get().acquire() }
     if (os.isWindows) {
         commandLine("powershell", "-ExecutionPolicy", "Bypass", "-File", scriptsDir.resolve("install-foundationdb.ps1").absolutePath)
     } else {
@@ -131,6 +133,8 @@ val startFoundationDBForTests = tasks.register("startFoundationDBForTests", Exec
 val stopFoundationDBForTests = tasks.register("stopFoundationDBForTests", Exec::class) {
     group = "verification"
     description = "Stop the local fdbserver started for tests"
+    usesService(foundationDbTestServerLease)
+    doFirst { foundationDbTestServerLease.get().acquire() }
     if (!os.isWindows) {
         commandLine("bash", scriptsDir.resolve("stop-fdb-for-tests.sh").absolutePath)
         isIgnoreExitValue = true
@@ -150,6 +154,7 @@ val resetFoundationDBTestData = tasks.register("resetFoundationDBTestData", Dele
     group = "verification"
     description = "Stop local fdbserver and reset FoundationDB test data directory"
     doNotTrackState("Always reset FoundationDB test data before local runs.")
+    usesService(foundationDbTestServerLease)
     delete(
         rootProject.layout.buildDirectory.dir("testdatastore/data"),
         rootProject.layout.buildDirectory.dir("testdatastore/logs"),

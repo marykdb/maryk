@@ -40,6 +40,7 @@ import maryk.test.models.ValueMarykObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 private object NestedCollectionDefaults : RootDataModel<NestedCollectionDefaults>() {
@@ -800,8 +801,22 @@ class GenerateKotlinForRootDataModelTest {
         assertTrue(output.contains("Double.NaN"))
         assertTrue(output.contains("Double.POSITIVE_INFINITY"))
         assertTrue(output.contains("Double.NEGATIVE_INFINITY"))
-        assertTrue(output.contains("Float.fromBits(2143289369)"))
-        assertTrue(output.contains("Double.fromBits(9221120237041090585L)"))
+        // JS engines can canonicalize a NaN before it reaches the generator.
+        // Check the bits that the model actually supplies to code generation.
+        val floatBits = assertNotNull(NonFiniteFloatingPointValues.floatPayload.definition.default).toRawBits()
+        val doubleBits = assertNotNull(NonFiniteFloatingPointValues.doublePayload.definition.default).toRawBits()
+        val floatLiteral = if (floatBits == Float.NaN.toRawBits()) "Float.NaN" else "Float.fromBits($floatBits)"
+        val doubleLiteral = if (doubleBits == Double.NaN.toRawBits()) "Double.NaN" else "Double.fromBits(${doubleBits}L)"
+        fun defaultFor(property: String) = output
+            .substringAfter("val $property by number(", missingDelimiterValue = "")
+            .substringBefore("\n    )")
+            .lineSequence()
+            .map(String::trim)
+            .first { it.startsWith("default = ") }
+            .removePrefix("default = ")
+            .removeSuffix(",")
+        assertEquals(floatLiteral, defaultFor("floatPayload"))
+        assertEquals(doubleLiteral, defaultFor("doublePayload"))
     }
 
     @Test

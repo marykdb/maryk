@@ -132,6 +132,26 @@ internal fun SqlValue.display(): String = when (this) {
     is SqlValue.Collection -> toString()
 }
 
-internal fun asciiLower(text: String): String = buildString(text.length) {
-    text.forEach { append(if (it in 'A'..'Z') it + ('a' - 'A') else it) }
+internal fun asciiLower(text: String): String {
+    val firstUppercase = text.indexOfFirst { it in 'A'..'Z' }
+    if (firstUppercase < 0) return text
+
+    return buildString(text.length) {
+        append(text, 0, firstUppercase)
+        for (index in firstUppercase until text.length) {
+            append(text[index].asciiLowercase())
+        }
+    }
 }
+
+internal fun String.equalsAsciiIgnoreCase(other: String): Boolean {
+    if (length != other.length) return false
+    for (index in indices) {
+        val left = this[index]
+        val right = other[index]
+        if (left != right && left.asciiLowercase() != right.asciiLowercase()) return false
+    }
+    return true
+}
+
+private fun Char.asciiLowercase(): Char = if (this in 'A'..'Z') this + ('a' - 'A') else this

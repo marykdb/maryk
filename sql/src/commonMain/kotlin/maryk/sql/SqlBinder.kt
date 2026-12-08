@@ -231,7 +231,7 @@ internal class SqlBinder(
             if (source.name.size !in 1..2) fail("Use table or schema.table names")
             val name = source.name.last()
             val schema = source.name.dropLast(1).singleOrNull()
-            catalog.tables.singleOrNull { matches(name, it.name) && if (schema != null) matches(schema, it.schema) else asciiLower(it.schema) == asciiLower(options.defaultSchema) }
+            catalog.tables.singleOrNull { matches(name, it.name) && if (schema != null) matches(schema, it.schema) else it.schema.equalsAsciiIgnoreCase(options.defaultSchema) }
                 ?: fail("Unknown table '${source.name.joinToString(".") { it.text }}'")
         }
         if (relation != null) {
@@ -733,7 +733,8 @@ internal class SqlBinder(
     private fun unsupported(message: String, expression: SqlExpr): Nothing = throw SqlException(SqlErrorCode.UNSUPPORTED, message, expression.position)
 }
 
-internal fun matches(name: SqlName, candidate: String): Boolean = if (name.quoted) name.text == candidate else name.normalized == asciiLower(candidate)
+internal fun matches(name: SqlName, candidate: String): Boolean =
+    if (name.quoted) name.text == candidate else name.text.equalsAsciiIgnoreCase(candidate)
 
 internal fun literalValue(literal: SqlExpr.Literal): SqlValue = try {
     when (literal.kind) {

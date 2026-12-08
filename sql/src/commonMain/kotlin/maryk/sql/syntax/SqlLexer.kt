@@ -1,5 +1,7 @@
 package maryk.sql.syntax
 
+import maryk.sql.equalsAsciiIgnoreCase
+
 internal enum class SqlTokenKind {
     IDENTIFIER,
     QUOTED_IDENTIFIER,
@@ -173,15 +175,3 @@ internal class SqlLexer(
 private fun Char.isIdentifierStart(): Boolean = this == '_' || isLetter() || code >= 0x80
 
 private fun Char.isIdentifierPart(): Boolean = isIdentifierStart() || isDigit() || this == '$'
-
-private fun String.equalsAsciiIgnoreCase(other: String): Boolean {
-    if (length != other.length) return false
-    for (index in indices) {
-        val left = this[index].asciiLowercase()
-        val right = other[index].asciiLowercase()
-        if (left != right) return false
-    }
-    return true
-}
-
-private fun Char.asciiLowercase(): Char = if (this in 'A'..'Z') this + ('a' - 'A') else this

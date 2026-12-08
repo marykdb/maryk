@@ -1,5 +1,6 @@
 package maryk.sql.syntax
 
+import maryk.sql.matches
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -20,6 +21,11 @@ class SqlParserLexingTest {
         assertTrue(quoted.quoted)
         assertEquals("ÅngstrÖm", nonAscii.normalized)
         assertEquals("My.Schema", query.from?.name?.single()?.text)
+        assertTrue(matches(unquoted, "MIXED"))
+        assertTrue(matches(quoted, "MiXeD"))
+        assertFalse(matches(quoted, "MIXED"))
+        assertTrue(matches(nonAscii, "ÅngstrÖm"))
+        assertFalse(matches(nonAscii, "ångström"))
     }
 
     @Test

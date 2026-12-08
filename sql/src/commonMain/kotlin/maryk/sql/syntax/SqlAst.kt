@@ -1,11 +1,12 @@
 package maryk.sql.syntax
 
+import maryk.sql.asciiLower
+
 internal data class SqlName(
     val text: String,
     val quoted: Boolean = false,
 ) {
-    val normalized: String
-        get() = if (quoted) text else text.asciiLowercase()
+    val normalized: String = if (quoted) text else asciiLower(text)
 }
 
 internal data class SqlQuery(
@@ -227,12 +228,6 @@ internal data class SqlCastType(
     val precision: Int? = null,
     val scale: Int? = null,
 )
-
-private fun String.asciiLowercase(): String = buildString(length) {
-    for (character in this@asciiLowercase) {
-        append(if (character in 'A'..'Z') character + ('a' - 'A') else character)
-    }
-}
 
 internal data class SqlConflict(val columns: List<SqlName>, val assignments: List<Pair<SqlName, SqlExpr>> = emptyList())
 

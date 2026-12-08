@@ -8,12 +8,15 @@ plugins {
     id("maryk.conventions.kotlin-multiplatform-base")
 }
 
+val karmaConfigDirectory = rootProject.layout.projectDirectory.dir("karma.config.d")
+
 extensions.configure<KotlinMultiplatformExtension> {
     js {
         browser {
             testTask {
+                inputs.dir(karmaConfigDirectory).withPathSensitivity(PathSensitivity.RELATIVE)
                 useKarma {
-                    useConfigDirectory(rootProject.file("karma.config.d"))
+                    useConfigDirectory(karmaConfigDirectory.asFile)
                     useChromeHeadless()
                     useFirefoxHeadless()
                 }
@@ -30,8 +33,9 @@ extensions.configure<KotlinMultiplatformExtension> {
     wasmJs {
         browser {
             testTask {
+                inputs.dir(karmaConfigDirectory).withPathSensitivity(PathSensitivity.RELATIVE)
                 useKarma {
-                    useConfigDirectory(rootProject.file("karma.config.d"))
+                    useConfigDirectory(karmaConfigDirectory.asFile)
                     useChromeHeadless()
                     useFirefoxHeadless()
                 }

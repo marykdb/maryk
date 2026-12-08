@@ -12,6 +12,7 @@ import maryk.core.exceptions.StorageException
 import maryk.core.properties.types.Key
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.processors.helpers.checkExistence
+import maryk.datastore.shared.DISPATCHER as storeDispatcher
 import maryk.deleteFolder
 import maryk.rocksdb.DBOptions
 import maryk.rocksdb.FlushOptions
@@ -36,7 +37,7 @@ class RocksDBOptimizationTest {
         val release = CompletableDeferred<Unit>()
         try {
             // Both the sample and close can block while holding or waiting for the native lock.
-            val sample = async(Dispatchers.IO) {
+            val sample = async(storeDispatcher) {
                 store.withSynchronousNativeResources {
                     entered.complete(Unit)
                     runBlocking { release.await() }
@@ -44,7 +45,7 @@ class RocksDBOptimizationTest {
                 }
             }
             entered.await()
-            val closing = async(Dispatchers.IO) { store.close() }
+            val closing = async(storeDispatcher) { store.close() }
             withContext(Dispatchers.Default) {
                 withTimeout(5.seconds) { checkNotNull(store.coroutineContext[Job]).join() }
             }

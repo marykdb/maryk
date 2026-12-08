@@ -134,15 +134,26 @@ internal fun nativeAccess(plan: BoundQuery, source: BoundSource): NativeAccess {
         if (expression !is SqlExpr.Binary || expression.operator !in setOf("=", "<", "<=", ">", ">=")) return
         val left = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
         val right = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
-        val (column, value, operator) = when {
-            left?.sourceId == source.id && candidateOperand(expression.right) -> Triple(left, expression.right, expression.operator)
-            right?.sourceId == source.id && candidateOperand(expression.left) -> Triple(right, expression.left, when (expression.operator) { "<" -> ">"; "<=" -> ">="; ">" -> "<"; ">=" -> "<="; else -> "=" })
+        val predicate = when {
+            left?.sourceId == source.id && candidateOperand(expression.right) ->
+                NativePredicate(column = left, operator = expression.operator, expression = expression.right)
+            right?.sourceId == source.id && candidateOperand(expression.left) -> {
+                val reversed = when (expression.operator) {
+                    "<" -> ">"
+                    "<=" -> ">="
+                    ">" -> "<"
+                    ">=" -> "<="
+                    else -> "="
+                }
+                NativePredicate(column = right, operator = reversed, expression = expression.left)
+            }
             else -> return
         }
+        (val column, val operator, val value = expression) = predicate
         if (preserveUnknown && (column.column.nullable || !nonNullLiteral(value))) return
         if (column.isKey && column.outputIndex == null) {
             if (operator == "=") keys = listOf(value)
-        } else filters += NativePredicate(column, operator, value)
+        } else filters += predicate
     }
     // Filtering a nullable right input using WHERE can turn an unmatched LEFT row into a match.
     // Keep such predicates entirely after joins. Single-table access remains maximally useful.

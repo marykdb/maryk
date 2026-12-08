@@ -82,6 +82,9 @@ class SqlRelationalTest {
         val exact = sql.query("VALUES (1) UNION VALUES (1.00)")
         assertEquals(SqlType.DECIMAL, exact.columns.single().type)
         assertEquals(SqlType.DECIMAL, exact.rows.single()[0].type)
+        val streaming = sql.query("VALUES (3) UNION ALL VALUES (2.50)")
+        assertEquals(SqlType.DECIMAL, streaming.columns.single().type)
+        assertEquals(listOf("3.00", "2.50"), streaming.rows.map { it[0].decimal().rescaleExact(2u).toString() })
         assertEquals(listOf(SqlValue.Int64(2), SqlValue.Int64(3)), sql.query("(VALUES (2), (1) ORDER BY 1 DESC LIMIT 1) UNION ALL VALUES (3) ORDER BY 1").rows.map { it[0] })
     } }
 

@@ -187,23 +187,28 @@ internal class SqlRuntime(
                 downstream = emit(values)
                 return downstream && produced < limit
             }
-            suspend fun projected(values: List<SqlValue>, row: InputRow, group: List<InputRow>? = null): Boolean {
-                val normalized = values.zip(plan.columns).map { (value, column) -> coerceSqlValue(value, column.type) }
-                if (!blocking) return deliver(normalized)
+            fun normalize(values: List<SqlValue>) = values.zip(plan.columns) { value, column -> coerceSqlValue(value, column.type) }
+            suspend fun emitProjection(values: List<SqlValue>, row: InputRow, group: List<InputRow>? = null): Boolean {
+                if (!blocking) return deliver(values)
                 val order = orderBy.map { evaluator.eval(it.expression, row, group) }
-                val outputRow = OutputRow(normalized, order, sequence++)
+                val outputRow = OutputRow(values, order, sequence++)
                 if (top != null) top.add(outputRow) else {
                     memory.retain(outputRow.bytes)
                     outputs += outputRow
                 }
                 return true
             }
+            suspend fun project(row: InputRow, group: List<InputRow>? = null): Boolean {
+                val values = if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row, group) }
+                return emitProjection(normalize(values), row, group)
+            }
             when {
                 query.values != null || plan.setOperands != null || plan.body != null -> {
                     suspend fun accept(values: List<SqlValue>): Boolean {
-                        val normalized = values.zip(plan.columns).map { (value, column) -> coerceSqlValue(value, column.type) }
-                        val row = plan.sources.single().columns.associateWith { normalized[it.outputIndex!!] }
-                        return projected(normalized, row)
+                        val normalized = normalize(values)
+                        val row = if (orderBy.isEmpty()) emptyMap()
+                            else plan.sources.single().columns.associateWith { normalized[it.outputIndex!!] }
+                        return emitProjection(normalized, row)
                     }
                     if (plan.body != null) {
                         produce(plan.body, childOutput, outerRow) { values -> accept(values) }
@@ -278,7 +283,7 @@ internal class SqlRuntime(
                             }
                             return true
                         }
-                        return projected(if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row) }, row)
+                        return project(row)
                     }
                     if (!rejectsRowsWithoutEvaluation(query.where)) {
                         if (plan.sources.isEmpty()) consume(emptyMap()) else joinRows(plan, inputs, evaluator, ::consume)
@@ -287,20 +292,20 @@ internal class SqlRuntime(
                         val results = calculateWindows(windows.distinct(), retained, evaluator, budget, memory)
                         for ((index, row) in retained.withIndex()) {
                             evaluator.windowResults = results.mapValues { it.value[index] }
-                            if (!projected(if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row) }, row)) break
+                            if (!project(row)) break
                         }
                         evaluator.windowResults = emptyMap()
                     } else if (plan.aggregate) {
                         suspend fun projectGroup(group: List<InputRow>) {
                             val row = group.firstOrNull().orEmpty()
                             if (query.having != null && evaluator.eval(query.having, row, group).truth() != true) return
-                            projected(if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row, group) }, row, group)
+                            project(row, group)
                         }
                         if (aggregateCalls != null) {
                             for ((row, states) in aggregateGroups.values) {
                                 evaluator.aggregateResults = aggregateCalls.zip(states.map { it.result() }).toMap()
                                 if (query.having == null || evaluator.eval(query.having, row).truth() == true) {
-                                    projected(if (discardProjection) emptyProjection else query.select.map { evaluator.eval(it.expression, row) }, row)
+                                    project(row)
                                 }
                             }
                             evaluator.aggregateResults = null
@@ -382,7 +387,7 @@ internal class SqlRuntime(
                     val key = domainValue(value, binding, SqlErrorCode.TYPE) as SqlValue.Key
                     if (keys.add(Key(key.value.bytes))) memory.retain(64L + key.value.size)
                 }
-                for (batch in keys.toList().chunked(sql.options.pageSize)) {
+                for (batch in keys.asSequence().chunked(sql.options.pageSize)) {
                     budget.checkpoint()
                     snapshot()
                     budget.request()

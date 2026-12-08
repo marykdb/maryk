@@ -22,22 +22,15 @@ prepare() {
         if [[ "$1" == released ]]; then
             git -C "$root" archive "$release" | tar -xf - -C "$checkout"
         else
-            python3 - "$root" "$checkout" <<'PY'
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-source, destination = map(Path, sys.argv[1:])
-paths = subprocess.check_output(
-    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=source,
-)
-for name in sorted(set(paths.decode().split("\0")) - {""}):
-    original = source / name
-    if original.is_file() or original.is_symlink():
-        copied = destination / name
-        copied.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(original, copied, follow_symlinks=False)
-PY
+            git -C "$root" ls-files -z --cached --others --exclude-standard |
+                while IFS= read -r -d '' name; do
+                    source="$root/$name"
+                    if [[ -f "$source" || -L "$source" ]]; then
+                        destination="$checkout/$name"
+                        mkdir -p "${destination%/*}"
+                        cp -pP "$source" "$destination"
+                    fi
+                done
         fi
     fi
     if [[ "$phase" == browser-* ]]; then

@@ -53,8 +53,13 @@ jobs:
       - name: Check Lean proof foundations
         working-directory: verification/lean
         run: lake env lean CheckProofAxioms.lean
+      - name: Setup JDK 21 for Lean verification tools
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: zulu
+          java-version: 21
       - name: Check Lean-to-Kotlin conformance evidence
-        run: python3 verification/lean/scripts/check-conformance.py
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain
       - name: Verify checked-in Kotlin vectors against Lean
         working-directory: verification/lean
         shell: bash
@@ -72,11 +77,6 @@ jobs:
           lake env lean --run HistoricMarkerVectors.lean |
             diff -u ../../store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LeanHistoricMarkerVectors.kt -
 
-      - name: Setup JDK 21 for replay oracle
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
-        with:
-          distribution: zulu
-          java-version: 21
       - name: Check generated replay traces against Lean
         run: ./gradlew :store:shared:verifyOrderedReplayOracle --dependency-verification=strict
 
@@ -110,7 +110,7 @@ jobs:
           verification/release-compatibility/prepare.sh "$work"
           args=()
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--extended); fi
-          python3 verification/release-compatibility/JvmProbe.py "$work" "${args[@]}"
+          ./gradlew :verification:tools:runJvmCompatibility --dependency-verification=strict --console=plain --args="\"$work\" ${args[*]}"
       - name: Back up and recover FoundationDB on disposable clusters
         env:
           FDB_RECOVERY_BIN_DIR: ${{ github.workspace }}/store/foundationdb/bin
@@ -196,6 +196,10 @@ jobs:
           cache-cleanup: on-success
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
+      - name: Install the Native SSH test listener
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get install -y netcat-openbsd
+
       - name: Run Gradle tasks
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
@@ -204,7 +208,7 @@ jobs:
 
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'
-        run: python3 verification/lean/scripts/check-conformance.py --reports jvmTest
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jvmTest'
 
       - name: Explore generated FoundationDB transaction histories
         if: github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
@@ -344,7 +348,7 @@ jobs:
         run: ./gradlew wasmJsTest jsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution --dependency-verification=strict --stacktrace --build-cache --no-parallel
 
       - name: Require Lean-linked browser test results
-        run: python3 verification/lean/scripts/check-conformance.py --reports jsBrowserTest --reports wasmJsBrowserTest --require-webkit
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jsBrowserTest --reports wasmJsBrowserTest --require-webkit'
 
       - name: Run native WebKit Maryk IndexedDB smoke
         working-directory: store/indexeddb/browser-smoke

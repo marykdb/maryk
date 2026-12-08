@@ -80,6 +80,7 @@ include(
     ":generator",
     ":generator:gradle-plugin",
     ":generator:jvmTest",
+    ":verification:tools",
     ":store:test",
     ":store:shared",
     ":store:indexeddb",

@@ -92,7 +92,22 @@ class SshTunnelNativeTest {
                 *) exit 74 ;;
             esac
             port="${'$'}{remainder%%:*}"
-            exec python3 -c 'import socket, sys; listener = socket.socket(); listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); listener.bind(("127.0.0.1", int(sys.argv[1]))); listener.listen(); print(sys.argv[2], flush=True); [listener.accept()[0].close() for _ in iter(int, 1)]' "${'$'}port" "$SSH_FORWARD_READY"
+            nc -4 -lk 127.0.0.1 "${'$'}port" </dev/null >/dev/null &
+            listener=${'$'}!
+            trap 'kill "${'$'}listener" 2>/dev/null; wait "${'$'}listener" 2>/dev/null' EXIT
+            trap 'exit 143' TERM
+            attempt=0
+            while [ "${'$'}attempt" -lt 100 ]; do
+                kill -0 "${'$'}listener" 2>/dev/null || exit 75
+                if nc -4 -z -w 1 127.0.0.1 "${'$'}port"; then
+                    printf '%s\n' "$SSH_FORWARD_READY"
+                    wait "${'$'}listener"
+                    exit "${'$'}?"
+                fi
+                attempt=${'$'}((attempt + 1))
+                sleep 0.05
+            done
+            exit 75
             """.trimIndent() + "\n",
         )
         check(chmod(sshPath, 0x1EDu) == 0)
@@ -104,8 +119,11 @@ class SshTunnelNativeTest {
                 RemoteSshConfig(host = "ssh.example"),
                 SshTarget(host = "127.0.0.1", port = 1),
             )
-            assertTrue(tunnel.isActive)
-            tunnel.close()
+            try {
+                assertTrue(tunnel.isActive)
+            } finally {
+                tunnel.close()
+            }
             assertFalse(tunnel.isActive)
             assertFalse(tunnel.isActive)
 

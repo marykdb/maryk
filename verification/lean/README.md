@@ -34,23 +34,30 @@ From `verification/lean`, use the toolchain pinned in `lean-toolchain`:
 ```sh
 lake build --wfail
 lake env lean CheckProofAxioms.lean
-python3 scripts/check-conformance.py
 ```
 
 The proof foundation check follows every imported Maryk theorem's dependencies
 transitively and allows only `propext`, `Quot.sound`, and `Classical.choice`.
 
-The checker can print the relevant Gradle test selectors for JVM, JS and Wasm:
+From the repository root, check the contract registry and the linked Kotlin
+sources and tests:
 
 ```sh
-python3 scripts/check-conformance.py --gradle-args
+./gradlew :verification:tools:checkLeanConformance
+```
+
+To print the Gradle test selectors for JVM, JS and Wasm as JSON:
+
+```sh
+./gradlew --quiet :verification:tools:checkLeanConformance --args='--gradle-args'
 ```
 
 After running the Kotlin tests, verify their Gradle XML reports, including the
 same registered IndexedDB selections in both JS and Wasm browsers:
 
 ```sh
-python3 scripts/check-conformance.py --reports jvmTest --reports jsBrowserTest --reports wasmJsBrowserTest
+./gradlew :verification:tools:checkLeanConformance \
+  --args='--reports jvmTest --reports jsBrowserTest --reports wasmJsBrowserTest'
 ```
 
 Pass `--require-webkit` when the IndexedDB suites ran with

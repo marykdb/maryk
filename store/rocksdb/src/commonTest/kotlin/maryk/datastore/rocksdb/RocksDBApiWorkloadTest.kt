@@ -68,6 +68,10 @@ class RocksDBApiWorkloadTest {
                 assertEquals(keys, result.values.map { it.key })
                 assertEquals("changed-0", result.values.first().values { message })
             }
+            val missing = Log.key(Log("missing", timestamp = LocalDateTime(2026, 11, 5, 0, 0)))
+            val repeatedAndMissing = keys.take(31) + listOf(missing, keys.first(), keys[31], missing)
+            val actualKeys = store.execute(Log.get(*repeatedAndMissing.toTypedArray())).values.map { it.key }
+            assertEquals(repeatedAndMissing.filter { it != missing }, actualKeys)
             val disk = store.storageDiagnostics()
             assertTrue(disk.liveSstFiles > 0)
             assertTrue(disk.liveSstBytes > 0)

@@ -15,6 +15,7 @@ import maryk.datastore.rocksdb.DBIterator
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.TableColumnFamilies
 import maryk.datastore.rocksdb.processors.helpers.HistoricalTableReader
+import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
 import maryk.rocksdb.ReadOptions
@@ -32,9 +33,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
     var currentSize = 0u
     // A transaction's point read also tracks optimistic conflicts.
     val useCursorCreation = scanRequest.toVersion == null && dbAccessor === readAccessor
-    fun readCreation(iterator: DBIterator, key: ByteArray) =
-        if (useCursorCreation) iterator.value().readVersionBytesIfExact()
-        else readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, key, scanRequest.toVersion)
+    val keyBytes = ByteArray(scanRange.keySize)
+    val versionBytes = if (useCursorCreation) ByteArray(VERSION_BYTE_SIZE) else null
+    fun readCreation(iterator: DBIterator) =
+        if (versionBytes != null) versionBytes.readVersionBytesIfExact(iterator.readValue(versionBytes))
+        else readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, scanRequest.toVersion)
 
     dbAccessor.getIterator(defaultReadOptions, columnFamilies.keys).use { iterator ->
         when (direction) {
@@ -45,13 +48,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                     iterator.seek(startKey)
 
                     // Skip if value should not be included
-                    if (iterator.isValid() && !range.startInclusive && range.start.contentEquals(iterator.key())) {
+                    if (iterator.isValid() && !range.startInclusive && iterator.readKey(keyBytes) == keyBytes.size && range.start.contentEquals(keyBytes)) {
                         iterator.next()
                     }
 
                     while (iterator.isValid()) {
-                        val keyBytes = iterator.key()
-                        if (keyBytes.size != scanRange.keySize) {
+                        if (iterator.readKey(keyBytes) != keyBytes.size) {
                             iterator.next()
                             continue
                         }
@@ -64,7 +66,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        val creationVersion = readCreation(iterator, keyBytes) ?: run {
+                        val creationVersion = readCreation(iterator) ?: run {
                             iterator.next()
                             continue
                         }
@@ -91,13 +93,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                     } ?: iterator.seekToLast()
 
                     // Skip if value should not be included
-                    if (iterator.isValid() && !range.endInclusive && range.end?.contentEquals(iterator.key()) == true) {
+                    val end = range.end
+                    if (end != null && !range.endInclusive && iterator.isValid() &&
+                        iterator.readKey(keyBytes) == keyBytes.size && end.contentEquals(keyBytes)
+                    ) {
                         iterator.prev()
                     }
 
                     while (iterator.isValid()) {
-                        val keyBytes = iterator.key()
-                        if (keyBytes.size != scanRange.keySize) {
+                        if (iterator.readKey(keyBytes) != keyBytes.size) {
                             iterator.prev()
                             continue
                         }
@@ -110,7 +114,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        val creationVersion = readCreation(iterator, keyBytes) ?: run {
+                        val creationVersion = readCreation(iterator) ?: run {
                             iterator.prev()
                             continue
                         }

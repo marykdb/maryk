@@ -111,7 +111,7 @@ private fun <T : Any> DBAccessor.matchQualifierWithReader(
                     } else dataStore.dataModelsById.getValue(columnFamilies.modelId).getPropertyReferenceByStorageBytes(
                         qualifierMatcher.qualifier.size, { qualifierMatcher.qualifier[index++] }
                     )
-                    if (!hasActiveStoredType(columnFamilies, readOptions, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, historicalReader)) return matcher(null)
+                    if (!hasActiveStoredType(columnFamilies, readOptions, key, keyOffset, keyLength, actualReference, toVersion, historicalReader)) return matcher(null)
                     if (requiresStoredReferenceStructure(actualReference)) {
                         @Suppress("UNCHECKED_CAST")
                         return matcher(readFilterStructure(columnFamilies, readOptions, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion, historicalReader) as T?)
@@ -140,7 +140,7 @@ private fun <T : Any> DBAccessor.matchQualifierWithReader(
                         val actualReference = dataStore.dataModelsById.getValue(columnFamilies.modelId)
                             .getPropertyReferenceByStorageBytes(refLength, { referenceBytes[index++] })
                         // Do not move the iterator backing this fuzzy scan while reading its parent markers.
-                        if (!hasActiveStoredType(columnFamilies, readOptions, key.copyOfRange(keyOffset, keyOffset + keyLength), actualReference, toVersion)) return@iterateValues null
+                        if (!hasActiveStoredType(columnFamilies, readOptions, key, keyOffset, keyLength, actualReference, toVersion)) return@iterateValues null
                         if (!hasStoredValuePayload(actualReference.comparablePropertyDefinition, valueBytes, valOffset, valLength)) return@iterateValues null
                         val matches = when (val referencedMatcher = qualifierMatcher.referencedQualifierMatcher) {
                             null -> {
@@ -191,7 +191,7 @@ private fun <T : Any> DBAccessor.matchReferenced(
     var index = keyLength
     val actualReference = dataStore.dataModelsById.getValue(columnFamilies.modelId)
         .getPropertyReferenceByStorageBytes(qualifier.size - keyLength, { qualifier[index++] })
-    if (!hasActiveStoredType(columnFamilies, readOptions, qualifier.copyOfRange(0, keyLength), actualReference, toVersion, historicalReader)) return false
+    if (!hasActiveStoredType(columnFamilies, readOptions, qualifier, 0, keyLength, actualReference, toVersion, historicalReader)) return false
     val referencedKey = this.getValue(columnFamilies, readOptions, toVersion, qualifier, historicalReader) { valueBytes, offset, length ->
         valueBytes.convertToValue(referencedMatcher.reference, offset, length)
     }

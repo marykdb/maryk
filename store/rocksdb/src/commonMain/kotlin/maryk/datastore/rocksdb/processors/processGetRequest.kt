@@ -30,6 +30,8 @@ import maryk.datastore.shared.helpers.convertToAggregationValue
 import maryk.rocksdb.ReadOptions
 
 internal typealias GetStoreAction<DM> = StoreAction<DM, GetRequest<DM>, ValuesResponse<DM>>
+private const val CREATION_READ_BATCH_SIZE = 32
+
 internal typealias AnyGetStoreAction = GetStoreAction<IsRootDataModel>
 
 /** Processes a GetRequest in a [storeAction] into a [RocksDBDataStore] */
@@ -90,19 +92,31 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetRequest(
         var iterator: DBIterator? = null
         fun recordIterator() = iterator
             ?: dbAccessor.getIterator(readContext.sequentialReadOptions, columnToScan).also { iterator = it }
+        // The Native binding benefits from array MultiGet for small metadata values.
+        // Use the request snapshot and leave transaction reads on the accessor so they track conflicts.
+        val batchCreations = prefersBatchedCreationReads && readContext.usesStoreAccessor &&
+            getRequest.toVersion == null && getRequest.keys.size >= CREATION_READ_BATCH_SIZE
+        var batchStart = 0
+        var creationBatch = emptyList<ByteArray?>()
+        fun creationVersionAt(index: Int, key: Key<DM>): ULong? {
+            if (!batchCreations) {
+                return readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, key.bytes, getRequest.toVersion)
+            }
+            if (index >= batchStart + creationBatch.size) {
+                batchStart = index
+                val end = minOf(index + CREATION_READ_BATCH_SIZE, getRequest.keys.size)
+                val keys = getRequest.keys.subList(index, end).map { it.bytes }
+                creationBatch = db.multiGetAsList(defaultReadOptions, List(keys.size) { columnFamilies.keys }, keys)
+            }
+            return creationBatch[index - batchStart]?.readVersionBytesIfExact()
+        }
         try {
             historicalReader.use { reader ->
-                keyWalk@ for (key in getRequest.keys) {
+                keyWalk@ for ((index, key) in getRequest.keys.withIndex()) {
                     val valuesWithMetaData = if (records?.contains(key) == true) {
                         records.get(key) ?: continue@keyWalk
                     } else {
-                        val creationVersion = (if (singleKey != null) singleCreation else readCreationVersion(
-                            dbAccessor,
-                            columnFamilies,
-                            defaultReadOptions,
-                            key.bytes,
-                            getRequest.toVersion
-                        )) ?: run { records?.put(key, null); continue@keyWalk }
+                        val creationVersion = (if (singleKey != null) singleCreation else creationVersionAt(index, key)) ?: run { records?.put(key, null); continue@keyWalk }
                         if (reader != null && directHistoricalReads) {
                             readHistoricalRecord(
                                 getRequest, key, creationVersion, columnFamilies as HistoricTableColumnFamilies,

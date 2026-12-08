@@ -14,8 +14,23 @@ internal fun DBAccessor.hasActiveStoredType(
     reference: AnyPropertyReference,
     toVersion: ULong?,
     historicalReader: HistoricalTableReader? = null,
+): Boolean = hasActiveStoredType(families, readOptions, key, 0, key.size, reference, toVersion, historicalReader)
+
+internal fun DBAccessor.hasActiveStoredType(
+    families: TableColumnFamilies,
+    readOptions: ReadOptions,
+    key: ByteArray,
+    keyOffset: Int,
+    keyLength: Int,
+    reference: AnyPropertyReference,
+    toVersion: ULong?,
+    historicalReader: HistoricalTableReader? = null,
 ): Boolean = hasActiveStoredType(reference) { parent ->
-    getValue(families, readOptions, toVersion, key + parent.toStorageByteArray(), historicalReader) { bytes, offset, length ->
+    val parentBytes = parent.toStorageByteArray()
+    val qualifier = ByteArray(keyLength + parentBytes.size)
+    key.copyInto(qualifier, 0, keyOffset, keyOffset + keyLength)
+    parentBytes.copyInto(qualifier, keyLength)
+    getValue(families, readOptions, toVersion, qualifier, historicalReader) { bytes, offset, length ->
         storedTypeIndex(bytes, offset, length)
     }
 }

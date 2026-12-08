@@ -3,9 +3,9 @@ package maryk.datastore.rocksdb
 import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.ReadOptions
 import maryk.rocksdb.Slice
+import maryk.rocksdb.copyPortableOptions
 
-/** Bounds use this column family's comparator order. Snapshot ownership stays with [source]. */
-@Suppress("DEPRECATION") // Preserve caller settings for the legacy range-tombstone option.
+/** Derives bounds from an unbounded [source], which retains ownership of its snapshot. */
 internal inline fun <T> DBAccessor.withBoundedIterator(
     source: ReadOptions,
     family: ColumnFamilyHandle,
@@ -14,21 +14,10 @@ internal inline fun <T> DBAccessor.withBoundedIterator(
     block: (DBIterator) -> T,
 ): T = lower?.let(::Slice).use { lowerSlice ->
     upper?.let(::Slice).use { upperSlice ->
-        ReadOptions().use { options ->
-            options.setTotalOrderSeek(true)
-            options.setFillCache(source.fillCache())
-            options.setVerifyChecksums(source.verifyChecksums())
-            options.setReadTier(source.readTier())
-            options.setTailing(source.tailing())
-            options.setReadaheadSize(source.readaheadSize())
-            options.setAsyncIo(source.asyncIo())
-            options.setDeadline(source.deadline())
-            options.setIoTimeout(source.ioTimeout())
-            options.setBackgroundPurgeOnIteratorCleanup(source.backgroundPurgeOnIteratorCleanup())
-            options.setIgnoreRangeDeletions(source.ignoreRangeDeletions())
-            options.setMaxSkippableInternalKeys(source.maxSkippableInternalKeys())
-            options.setPinData(source.pinData())
-            source.snapshot()?.let { options.setSnapshot(it) }
+        source.copyPortableOptions().use { options ->
+            options.setPrefixSameAsStart(false)
+                .setAutoPrefixMode(false)
+                .setTotalOrderSeek(true)
             lowerSlice?.let { options.setIterateLowerBound(it) }
             upperSlice?.let { options.setIterateUpperBound(it) }
             getIterator(options, family).use(block)

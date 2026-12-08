@@ -89,6 +89,12 @@ open class DBIterator(
      */
     open fun value(): ByteArray = rocksIterator.value()
 
+    /** Copies the current key into [target] and returns its full size. */
+    internal open fun readKey(target: ByteArray): Int = rocksIterator.key(target)
+
+    /** Copies the current value into [target] and returns its full size. */
+    internal fun readValue(target: ByteArray): Int = rocksIterator.value(target)
+
     override fun close() {
         try {
             // Native transactions can already have closed their child iterators at commit.

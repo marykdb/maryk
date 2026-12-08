@@ -1189,7 +1189,7 @@ class RocksDBDataStore private constructor(
                                 iterator.seek(prefix)
                                 while (iterator.isValid()) {
                                     val metadataKey = iterator.key()
-                                    if (metadataKey.size < prefix.size || !metadataKey.copyOfRange(0, prefix.size).contentEquals(prefix)) break
+                                    if (!metadataKey.matchesRangePart(0, prefix)) break
                                     collector.add(metadataKey.copyOfRange(prefix.size, metadataKey.size), iterator.value())
                                     iterator.next()
                                 }
@@ -1686,6 +1686,9 @@ class RocksDBDataStore private constructor(
                     val keySize = tableColumnFamilies.keyByteSize
                     fun visitHistoricRecords(historicIterator: DBIterator) {
                         val sharesKeyIterator = historicIterator === keyIterator
+                        // The independent directory already owns its key. Read common
+                        // qualifier shapes into one buffer while walking its history.
+                        val historicKeyBuffer = ByteArray(keySize + 64)
                         var nextRow: ByteArray? = null
                         while (keyIterator.isValid()) {
                             checkActive()
@@ -1716,13 +1719,17 @@ class RocksDBDataStore private constructor(
                             var historicKey = if (sharesKeyIterator) row else null
                             while (historicIterator.isValid()) {
                                 checkActive()
-                                val current = historicKey ?: historicIterator.key()
+                                val storedSize = if (sharesKeyIterator) 0 else historicIterator.readKey(historicKeyBuffer)
+                                val current = historicKey ?: if (!sharesKeyIterator && storedSize <= historicKeyBuffer.size) {
+                                    historicKeyBuffer
+                                } else historicIterator.key()
+                                val currentSize = if (current === historicKeyBuffer) storedSize else current.size
                                 historicKey = null
-                                if (!current.matchesRangePart(0, keyBytes)) {
+                                if (!current.matchesRangePart(0, keyBytes, sourceLength = currentSize)) {
                                     if (sharesKeyIterator) nextRow = current
                                     break
                                 }
-                                val versionOffset = current.size - ULong.SIZE_BYTES
+                                val versionOffset = currentSize - ULong.SIZE_BYTES
                                 if (versionOffset > keySize) {
                                     val version = current.readReversedVersionBytes(versionOffset)
                                     if (includeVersion(version)) visit(key, version)

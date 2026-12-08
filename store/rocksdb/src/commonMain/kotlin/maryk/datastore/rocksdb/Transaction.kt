@@ -131,6 +131,7 @@ class Transaction(val rocksDBDataStore: RocksDBDataStore): DBAccessor(rocksDBDat
     override fun getIterator(readOptions: ReadOptions, columnFamilyHandle: ColumnFamilyHandle) =
         if (atomicOwner) object : DBIterator(currentTransaction().getIterator(readOptions, columnFamilyHandle)) {
             override fun key() = super.key().also { budget(it.size) }
+            override fun readKey(target: ByteArray) = super.readKey(target).also(::budget)
             override fun value() = super.value().also { budget(it.size) }
         } else DBIterator(currentTransaction().getIterator(readOptions, columnFamilyHandle))
 

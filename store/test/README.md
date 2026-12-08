@@ -97,6 +97,10 @@ MARYK_TRANSACTION_HISTORY_SEEDS=32 ./gradlew :store:foundationdb:jvmTest --tests
 Failures include the seed and the ordered list of operations. Positive actor
 numbers open and stage transactions. Negative numbers submit their commits.
 
+FoundationDB and IndexedDB also test two competing cross-model commits through
+separate handles. A reader spanning the commits must see a consistent state or
+receive an explicit conflict. A fresh reader must see both writes from the winner.
+
 The historical query test builds an independent record-version ledger and
 compares its results with complete scans and concatenated cursor pages. Its
 fixed seeds cover composite indexes, equal index tuples, both sort directions,

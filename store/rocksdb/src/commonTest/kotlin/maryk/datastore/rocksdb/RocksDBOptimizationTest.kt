@@ -35,7 +35,8 @@ class RocksDBOptimizationTest {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         try {
-            val sample = async(Dispatchers.Default) {
+            // Both the sample and close can block while holding or waiting for the native lock.
+            val sample = async(Dispatchers.IO) {
                 store.withSynchronousNativeResources {
                     entered.complete(Unit)
                     runBlocking { release.await() }
@@ -43,7 +44,7 @@ class RocksDBOptimizationTest {
                 }
             }
             entered.await()
-            val closing = async(Dispatchers.Default) { store.close() }
+            val closing = async(Dispatchers.IO) { store.close() }
             withContext(Dispatchers.Default) {
                 withTimeout(5.seconds) { checkNotNull(store.coroutineContext[Job]).join() }
             }

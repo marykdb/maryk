@@ -381,32 +381,30 @@ suspend fun IsDataStore.restore(
                 model, staged.snapshotLastChunk(chunk.modelName, stagedCount), uniqueOwnership.takeIf { model in uniqueMergeModels },
             )
         } else if (creationVerifier != null) {
-            val stagedChunk = staged.snapshotLastChunk(chunk.modelName, stagedCount)
-            for (batch in stagedChunk.records.chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
-                creationVerifier.verifyRestoreTargetCreation(model, batch.associate { it.key to it.changes.first().version })
+            for (batch in staged.creationBatches(stagedCount, RestoreTargetKeysTransportCodec.MAX_KEYS)) {
+                creationVerifier.verifyRestoreTargetCreation(model, batch)
             }
         }
     }
     currentCoroutineContext().ensureActive()
     uniqueOwnership?.verify(this)
-    val replay = staged.replay(currentCoroutineContext()::ensureActive)
+    fun validateCreation(name: String, key: Key<IsRootDataModel>, creation: VersionedChanges) {
+        if (ObjectCreate in creation.changes) {
+            val values = models.getValue(name).fromReplicationChanges(null, normalizeReplicationChanges(creation.changes))
+            validateBackupRecord(key, values)
+        }
+    }
+    val replay = staged.replay(currentCoroutineContext()::ensureActive, ::validateCreation)
     val capabilities = requireNotNull(target.restoreCapabilities)
     val maxMutations = minOf(capabilities.maxMutations, MAX_ATOMIC_OPERATIONS)
     val maxUpdateBytes = minOf(options.maxReplayBytes.toLong(), capabilities.maxRequestBytes.toLong(), MAX_ATOMIC_BYTES.toLong())
     fun updatesFor(byModel: Map<String, List<RestoreEvent>>, checkCreations: Boolean): List<UpdateResponse<IsRootDataModel>> =
         byModel.map { (name, records) ->
-            val model = models.getValue(name)
             val changes = records.map(codec::decode)
             if (checkCreations) {
-                for (record in changes) {
-                    val revision = record.changes.single().changes
-                    if (ObjectCreate in revision) {
-                        val values = model.fromReplicationChanges(null, normalizeReplicationChanges(revision))
-                        validateBackupRecord(record.key, values)
-                    }
-                }
+                changes.forEach { validateCreation(name, it.key, it.changes.single()) }
             }
-            UpdateResponse(model, InitialChangesUpdate(manifest.snapshotVersion, changes))
+            UpdateResponse(models.getValue(name), InitialChangesUpdate(manifest.snapshotVersion, changes))
         }
 
     fun allocationsFor(byModel: Map<String, List<RestoreEvent>>) = byModel.mapNotNull { (name, modelEvents) ->
@@ -448,7 +446,7 @@ suspend fun IsDataStore.restore(
     for (events in replay.groups(maxMutations)) {
         currentCoroutineContext().ensureActive()
         val group = planGroup(events)
-        if (group.optimisticUpdateSize > group.updateByteLimit || events.any { it.createsRecord }) {
+        if (group.optimisticUpdateSize > group.updateByteLimit) {
             group.checkedUpdateSize(updatesFor(group.byModel, checkCreations = true))
         }
     }

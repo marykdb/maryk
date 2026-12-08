@@ -1,8 +1,12 @@
 package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsRootDataModel
+import maryk.core.properties.types.Key
+import maryk.datastore.indexeddb.processors.toBigEndianBytes
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.RestoreTargetKeysTransportCodec
 import maryk.datastore.test.allocationOnlyRestoreModels
 import maryk.datastore.test.atomicRestoreModels
 import maryk.datastore.test.assertEquivalentScalarDoesNotAdvanceArchivedHead
@@ -25,10 +29,29 @@ import maryk.datastore.test.checkInvalidAtomicRestore
 import maryk.datastore.test.seedCompactedRestoreDeletion
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.minutes
 import kotlin.random.Random
 
 class AtomicRestoreTest {
+    @Test
+    fun checksDeletionFloorAfterTheFirstRestoreKeyBatch() = runTest {
+        installIndexedDbForTests()
+        val model = SimpleMarykModel
+        val store = IndexedDbDataStore.open("maryk-restore-batch-${Random.nextInt()}", mapOf(1u to model), keepAllVersions = true)
+        try {
+            val keys = List(RestoreTargetKeysTransportCodec.MAX_KEYS + 1) { index ->
+                Key<IsRootDataModel>(ByteArray(model.Meta.keyByteSize).also { it[0] = index.toByte() })
+            }
+            val creations = keys.associateWith { 100uL }
+            store.verifyRestoreTargetCreation(model, creations)
+            store.byteStore.put("meta", restoreDeletionKey(1u, keys.last().bytes), 100uL.toBigEndianBytes())
+            assertFailsWith<StorageException> { store.verifyRestoreTargetCreation(model, creations) }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun historyMergeRespectsCompactedDeletionAfterReopen() = runTest(timeout = 3.minutes) {
         installIndexedDbForTests()

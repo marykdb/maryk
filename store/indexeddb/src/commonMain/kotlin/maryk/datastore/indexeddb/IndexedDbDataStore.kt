@@ -55,6 +55,7 @@ import maryk.datastore.indexeddb.processors.keyPrefixUpperBound
 import maryk.datastore.shared.RestoreVersionRequest
 import maryk.datastore.shared.RestoreCreationContext
 import maryk.datastore.shared.RestoreTargetCreationVerifier
+import maryk.datastore.shared.RestoreTargetKeysTransportCodec
 import maryk.datastore.shared.checkRestoreCreationVersion
 import maryk.datastore.shared.VerifyRestoreTargetAbsenceRequest
 import maryk.datastore.shared.VerifyRestoreTargetAbsenceResponse
@@ -63,7 +64,6 @@ import maryk.datastore.indexeddb.processors.createUniqueRowKey
 import maryk.datastore.indexeddb.processors.addHistoricUniqueRows
 import maryk.datastore.indexeddb.processors.IndexedDbUniqueRow
 import maryk.datastore.indexeddb.processors.put
-import maryk.core.query.requests.get
 import maryk.core.query.responses.updates.ProcessResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -198,6 +198,7 @@ import maryk.lib.extensions.compare.nextByteInSameLength
 
 internal var hardDeleteTombstoneMigrationBeforeWrite: (suspend (UInt, ByteArray, ULong) -> Unit)? = null
 internal var replicationTombstoneCompactionAfterScan: (suspend (UInt) -> Unit)? = null
+private val restoreMetadataKeys = listOf(SchemaRevisionMetadataKey, CommitJournalFloorMetadataKey, CommitClockMetadataKey)
 
 class IndexedDbDataStore private constructor(
     byteStore: IndexedDbByteStore,
@@ -627,22 +628,52 @@ class IndexedDbDataStore private constructor(
     }
 
     private suspend fun verifyAbsentRestoreKeys(modelId: UInt, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
-        for (key in keys) {
+        if (keys.size == 1) {
+            val key = keys.single()
+            val bytes = key.bytes
             creations[key]?.let { creation ->
-                checkRestoreCreationVersion(key, creation,
-                    byteStore.readRestoreDeletion(modelId, key.bytes, retainsRestoreDeletions, keepUpdateHistoryIndex))
+                checkRestoreCreationVersion(key, creation, byteStore.readRestoreDeletion(
+                    modelId, bytes, retainsRestoreDeletions, keepUpdateHistoryIndex,
+                ))
             }
-            requireAbsentRecord(byteStore, modelId, key.bytes)
+            requireAbsentRecord(byteStore, modelId, bytes)
+            return
+        }
+        val primaryStores = primaryRecordStoreNames(modelId)
+        for (batch in keys.asSequence().chunked(RestoreTargetKeysTransportCodec.MAX_KEYS)) {
+            val keyBytes = batch.map { it.bytes }
+            val primary = byteStore.probeKeys(primaryStores, keyBytes.map {
+                val start = createObjectRowKeyPrefix(it)
+                IndexedDbKeyProbe(start, keyPrefixUpperBound(start))
+            })
+            val creationKeys = if (creations.isEmpty()) emptyList() else batch.filter { it in creations }
+            val deletionFloors = if (creationKeys.isEmpty()) emptyMap() else
+                byteStore.readRestoreDeletions(modelId, creationKeys, retainsRestoreDeletions, keepUpdateHistoryIndex)
+            for ((index, key) in batch.withIndex()) {
+                creations[key]?.let { creation ->
+                    checkRestoreCreationVersion(key, creation, deletionFloors[key])
+                }
+                checkRecordDirectory(keyBytes[index], directoryPresent = false, { primary[index] })
+            }
         }
     }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) {
         nativeByteStore.transaction(setOf("meta", CommitJournalStoreName), IndexedDbTransactionMode.READWRITE) {
             journalCursorMutex.withLock {
-                if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
-                drainExternalCommitsLocked()
+                // This restore group already holds the writer fence. Read the
+                // schema, journal floor and commit clock in one native snapshot.
+                val metadata = if (nativeByteStore is SchemaRevisionAwareIndexedDbStore) {
+                    nativeByteStore.getBatch("meta", restoreMetadataKeys)
+                } else null
+                val currentSchema = if (metadata == null) isSchemaCurrent()
+                else schemaSnapshot?.matches(nativeByteStore, metadata[0]) != false
+                if (!currentSchema) throw RequestException(StaleSchemaMessage)
+                val floor = if (metadata == null) byteStore.get("meta", CommitJournalFloorMetadataKey) else metadata[1]
+                drainJournalLocked(floor)
                 validateJournalConsumersLocked()
-                val persisted = nativeByteStore.get("meta", CommitClockMetadataKey)?.readBigEndianULong() ?: 0uL
+                val clock = if (metadata == null) nativeByteStore.get("meta", CommitClockMetadataKey) else metadata[2]
+                val persisted = clock?.readBigEndianULong() ?: 0uL
                 mutationClock = nextMutationClock(HLC(), maxOf(persisted, request.version))
                 journalSequence = 0u
                 val staged = StagedIndexedDbByteStore(nativeByteStore)
@@ -650,14 +681,18 @@ class IndexedDbDataStore private constructor(
                 withContext(atomic + RestoreCreationContext(request)) {
                     applyRestoreVersion(request,
                         read = { model, key ->
-                            val response = CompletableDeferred<ValuesResponse<IsRootDataModel>>()
-                            processGetRequest(StoreAction(model.get(key, filterSoftDeleted = false), response))
-                            response.await().values.singleOrNull().also { current ->
-                                if (current == null) {
-                                    val creation = request.creationVersion(model, key)
-                                    verifyAbsentRestoreKeys(getDataModelId(model), listOf(key),
-                                        creation?.let { mapOf(key to it) }.orEmpty())
-                                }
+                            val id = getDataModelId(model)
+                            val keyBytes = key.bytes
+                            val directory = "k:$id"
+                            val snapshot = staged.get(directory, keyBytes)
+                            if (snapshot == null) {
+                                val creation = request.creationVersion(model, key)
+                                verifyAbsentRestoreKeys(id, listOf(key), creation?.let { mapOf(key to it) }.orEmpty())
+                                null
+                            } else {
+                                decodeCurrentSnapshotRecord(model, keyBytes, snapshot, select = null) { qualifier, value ->
+                                    sensitiveFields.decryptValueIfNeeded(id, keyBytes, qualifier, value)
+                                } ?: readRecordDecrypted(staged, model, directory, "t:$id", keyBytes, select = null)
                             }
                         },
                         clearUnique = { claims -> claims.forEach { claim ->
@@ -1020,7 +1055,10 @@ class IndexedDbDataStore private constructor(
             failAllListeners(failure)
             throw failure
         }
-        val floor = byteStore.get("meta", CommitJournalFloorMetadataKey)
+        drainJournalLocked(byteStore.get("meta", CommitJournalFloorMetadataKey))
+    }
+
+    private suspend fun drainJournalLocked(floor: ByteArray?) {
         val cursor = lastJournalKey
         if (floor != null && cursor != null && floor.compareTo(cursor) > 0) {
             val latest = byteStore.scan(CommitJournalStoreName, reverse = true, limit = 1u).firstOrNull()?.first

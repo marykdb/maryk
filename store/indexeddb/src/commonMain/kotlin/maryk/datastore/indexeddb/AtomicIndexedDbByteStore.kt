@@ -53,7 +53,8 @@ internal class AtomicAwareIndexedDbByteStore(
         active().scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
 }
 
-internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore) : IndexedDbByteStore by delegate {
+internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore) : IndexedDbByteStore by delegate,
+    IndexedDbPairReadStore, IndexedDbKeyRangeProbe, IndexedDbAddTargetReadStore {
     private val pending = linkedMapOf<Pair<String, Bytes>, IndexedDbWriteOperation>()
     val operations: List<IndexedDbWriteOperation> get() = pending.values.toList()
     var journalKey: ByteArray? = null
@@ -68,6 +69,44 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
             is IndexedDbWriteOperation.Delete -> null
             null -> delegate.get(storeName, key)?.also { budget(it.size.toLong() + key.size) }
         }
+
+    override suspend fun getPair(
+        firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray,
+    ): Pair<ByteArray?, ByteArray?> {
+        if (delegate !is IndexedDbPairReadStore ||
+            (firstStore to Bytes(firstKey)) in pending || (secondStore to Bytes(secondKey)) in pending
+        ) return get(firstStore, firstKey) to get(secondStore, secondKey)
+        val result = delegate.getPair(firstStore, firstKey, secondStore, secondKey)
+        result.first?.let { budget(it.size.toLong() + firstKey.size) }
+        result.second?.let { budget(it.size.toLong() + secondKey.size) }
+        return result
+    }
+
+    override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?): Boolean {
+        if (stores.isEmpty()) return false
+        if (delegate is IndexedDbKeyRangeProbe && pending.keys.none { it.first in stores }) {
+            return delegate.hasAnyKeyInRange(stores, start, endExclusive)
+        }
+        return stores.any { scan(it, startKey = start, endKey = endExclusive, includeEnd = false, limit = 1u).isNotEmpty() }
+    }
+
+    override suspend fun readAddTarget(
+        directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
+    ): IndexedDbAddTarget {
+        // A fenced read can reuse the native transaction while all relevant
+        // stores still reflect the same view as the staged transaction.
+        if (delegate is IndexedDbAddTargetReadStore && pending.keys.none {
+            it.first == directory || it.first == tombstones || it.first in primary
+        }) {
+            val result = delegate.readAddTarget(directory, tombstones, primary, key, start, end)
+            result.record?.let { budget(it.size.toLong() + key.size) }
+            result.tombstone?.let { budget(it.size.toLong() + key.size) }
+            return result
+        }
+        val (record, tombstone) = getPair(directory, key, tombstones, key)
+        return IndexedDbAddTarget(record, tombstone, record == null && hasAnyKeyInRange(primary, start, end))
+    }
+
     override suspend fun put(storeName: String, key: ByteArray, value: ByteArray) =
         writeBatch(listOf(IndexedDbWriteOperation.Put(storeName, key, value)))
     override suspend fun delete(storeName: String, key: ByteArray) =

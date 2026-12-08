@@ -91,7 +91,7 @@ private class ReplayCursor(private val record: StagedReplayRecord, private val r
         } else -1
         val maxima = allocation?.takeIf { it.key == revision }?.value
         return RestoreEvent(record.modelName, revision, record.key, record.sortingKey, record.bytes,
-            if (hasFrame) frames.offset else -1, length, hasFrame && revision == record.creationVersion,
+            if (hasFrame) frames.offset else -1, length,
             upperBound, maxima?.let { HistoryRestoreAllocation(record.creationVersion, it) })
     }
 

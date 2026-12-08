@@ -114,7 +114,6 @@ internal data class RestoreEvent(
     val bytes: ByteArray,
     val changeOffset: Int,
     val changeLength: Int,
-    val createsRecord: Boolean,
     val serializedRecordBytes: Int,
     val allocations: HistoryRestoreAllocation?,
 )
@@ -124,7 +123,13 @@ internal class StagedBackupReader(
     private val codec: RestoreCodec,
     private val options: DataStoreRestoreOptions,
 ) {
-    private data class StagedRecord(val modelName: String, val bytes: ByteArray, val allocations: HistoryBackupAllocations)
+    private data class StagedRecord(
+        val modelName: String,
+        val key: Key<IsRootDataModel>,
+        val creationVersion: ULong,
+        val bytes: ByteArray,
+        val allocations: HistoryBackupAllocations,
+    )
 
     private val records = mutableListOf<StagedRecord>()
     private var bytes = 0
@@ -175,9 +180,13 @@ internal class StagedBackupReader(
         }
         val ownedAllocations = if (allocations.isEmpty()) emptyMap() else stageAllocations(model, record, allocations, snapshotVersion)
         val encoded = codec.encode(modelName, record, options.maxStagedBytes - bytes)
-        records += StagedRecord(modelName, encoded, ownedAllocations)
+        records += StagedRecord(modelName, record.key, record.changes.first().version, encoded, ownedAllocations)
         bytes += encoded.size
     }
+
+    fun creationBatches(recordCount: Int, batchSize: Int): Sequence<Map<Key<IsRootDataModel>, ULong>> =
+        records.subList(records.size - recordCount, records.size).asSequence()
+            .chunked(batchSize) { batch -> batch.associate { it.key to it.creationVersion } }
 
     /** Merge checks must inspect the owned bytes that will be replayed. */
     fun snapshotLastChunk(modelName: String, recordCount: Int): DataStoreBackupChunk {
@@ -209,12 +218,17 @@ internal class StagedBackupReader(
         return collector.snapshot()
     }
 
-    fun replay(checkActive: () -> Unit = {}): StagedBackupReplay = StagedBackupReplay(
-        records.map { (modelName, bytes, allocations) ->
+    fun replay(
+        checkActive: () -> Unit = {},
+        validateStableCreation: (String, Key<IsRootDataModel>, VersionedChanges) -> Unit = { _, _, _ -> },
+    ): StagedBackupReplay = StagedBackupReplay(
+        records.map { (modelName, _, _, bytes, allocations) ->
             checkActive()
             val record = codec.decode(modelName, bytes)
+            val stable = record.hasStableStringPayload()
+            if (stable) validateStableCreation(modelName, record.key, record.changes.first())
             StagedReplayRecord(modelName, record.key, record.sortingKey, bytes, record.changes.first().version,
-                record.changes.size, record.hasStableStringPayload(), allocations)
+                record.changes.size, stable, allocations)
         },
         checkActive,
     )

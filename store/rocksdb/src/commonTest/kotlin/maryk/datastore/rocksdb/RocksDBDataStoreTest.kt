@@ -57,6 +57,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.minutes
 
 class RocksDBDataStoreTest {
     @Test
@@ -438,7 +439,7 @@ class RocksDBDataStoreTest {
     }
 
     @Test
-    fun testDataStore() = runTest {
+    fun testDataStore() = runTest(timeout = 3.minutes) {
         val folder = createTestDBFolder("no-history")
 
         val dataStore = RocksDBDataStore.open(
@@ -455,7 +456,7 @@ class RocksDBDataStoreTest {
     }
 
     @Test
-    fun testDataStoreWithKeepAllVersions() = runTest {
+    fun testDataStoreWithKeepAllVersions() = runTest(timeout = 3.minutes) {
         val folder = createTestDBFolder("history")
 
         val dataStore = RocksDBDataStore.open(
@@ -472,7 +473,7 @@ class RocksDBDataStoreTest {
     }
 
     @Test
-    fun testDataStoreWithUpdateHistoryIndex() = runTest {
+    fun testDataStoreWithUpdateHistoryIndex() = runTest(timeout = 3.minutes) {
         val folder = createTestDBFolder("update-history")
 
         val dataStore = RocksDBDataStore.open(

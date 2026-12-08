@@ -21,7 +21,8 @@ Notes:
   five times with bounded exponential backoff. A retry can repeat opening data.
 - After a server restart, read-only batches and flows with reconnect enabled can
   refresh their route binding when the server advertises the same definitions
-  and capabilities. Create a fresh client before resuming writes or restore.
+  and capabilities. Any datastore identity advertised on connection must still
+  match. Create a fresh client for writes, restores, or a switch to another store.
 - A `ScanUpdates` flow rebuilds the view on automatic reconnect after its first
   ordered header. Apply the retry's empty `InitialValuesUpdate` before the
   following snapshot rows. The query checkpoint stays at or above the previous
@@ -200,5 +201,13 @@ Remote carries normalized transaction journals through the same request protocol
 
 The [shared contract](../../../core/docs/query.md#serializable-transactions) describes
 read-your-own-writes, savepoints, conservative revision conflicts, deadlines and
-commit resolution. Query and mutation APIs shipped in 0.12.1 retain their existing
-contracts outside an explicit transaction.
+commit resolution.
+
+If a commit is uncertain, call `resolveCommit()` on the same transaction. The
+client can retry the exact commit on its original server binding. After a restart,
+it can look up the receipt without applying writes if the advertised schema,
+capabilities, and store identity still match. The lookup confirms only receipts
+from the server generation that accepted the commit.
+
+A physical backup can confirm the commit when it contains that receipt and the
+same store identity. If the receipt is missing, the outcome remains uncertain.

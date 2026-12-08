@@ -103,8 +103,17 @@ expanded representation. Both forms use the same per-frame limit.
 The client confirms a commit when every submitted mutation has its corresponding
 success statuses in order, including the submitted add keys and any generated
 incrementing-map keys. An incomplete acknowledgement yields an unknown outcome.
-Retry the same transaction or change-set ID with the same request to recover
-the recorded result.
+On the original binding, retry the same transaction or change-set ID with the
+same request to recover the recorded result.
+
+After the binding changes, a retained transaction sends its exact commit request
+to `POST /v1/transaction-receipt`, using the usual schema-bound execute format.
+Send the current binding in `X-Maryk-State-Schema`, the original binding in
+`X-Maryk-Receipt-Origin`, and the original `X-Maryk-Receipt-Store` from
+`GET /v1/info`. The server authorizes the transaction members and looks up the
+receipt without executing the journal. The receipt and its origin are stored
+atomically. If no receipt matches the identity, origin, and request, the outcome
+remains uncertain.
 
 ## State archive transport
 

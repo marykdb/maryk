@@ -12,6 +12,8 @@ import maryk.core.models.graph
 import maryk.core.processors.datastore.StorageTypeEnum
 import maryk.core.processors.datastore.writeToStorage
 import maryk.core.properties.definitions.IsSimpleValueDefinition
+import maryk.core.properties.definitions.ListDefinition
+import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
@@ -26,6 +28,7 @@ import maryk.core.query.requests.get
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.values.Values
+import maryk.datastore.shared.helpers.isStrictlyIncreasingBy
 import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 import maryk.lib.bytes.combineToByteArray
 
@@ -61,6 +64,21 @@ data class DataStoreBackupChunk(
         records: List<DataObjectVersionedChange<IsRootDataModel>> = this.records,
     ): DataStoreBackupChunk = DataStoreBackupChunk(modelName, records, allocations)
 }
+
+/**
+ * Optional provider for an exact creation and a complete live head co-read with
+ * the guarded schema. The caller still verifies history and the final inventory.
+ */
+interface HistoryBackupSnapshotSource {
+    suspend fun readBackupSnapshots(
+        model: IsRootDataModel, key: Key<IsRootDataModel>, creation: ULong, last: ULong, deleted: Boolean,
+    ): HistoryBackupSnapshots?
+}
+
+data class HistoryBackupSnapshots(
+    val creation: ValuesWithMetaData<IsRootDataModel>,
+    val head: ValuesWithMetaData<IsRootDataModel>,
+)
 
 /**
  * Streaming destination. Implementations can write files, object storage, or a network stream.
@@ -198,10 +216,13 @@ suspend fun IsDataStore.backup(
             scanWithEvidence(model, lastIncludedVersion, minOf(batchSize, HISTORY_BACKUP_SCAN_PAGE_SIZE), filterSoftDeleted = false,
                 select = model.graph { emptyList() },
                 materialize = { value ->
+                    val snapshots = (this@backup as? HistoryBackupSnapshotSource)?.readBackupSnapshots(
+                        model, value.key, value.firstVersion, value.lastVersion, value.isDeleted,
+                    )
                     val history = readCompleteRecordHistory(model, value.key, lastIncludedVersion, maxHistoryVersionsPerRecord,
-                        select = null, maxHistoryBytes = maxHistoryBytesPerRecord)
+                        select = null, maxHistoryBytes = maxHistoryBytesPerRecord, exactCreation = snapshots?.creation)
                         ?: throw RequestException("Backup record ${value.key} is missing its history")
-                    val record = verifyBackupHistoryAtCutoff(model, history, lastIncludedVersion, maxHistoryVersionsPerRecord)
+                    val record = verifyBackupHistoryAtCutoff(model, history, lastIncludedVersion, maxHistoryVersionsPerRecord, snapshots?.head)
                     if (record.changes.first().version != value.firstVersion) {
                         throw RequestException("Backup record creation version differs from the scanned record")
                     }
@@ -516,7 +537,7 @@ private suspend fun IsDataStore.verifyOverlappingHistory(
         }
         if (actual == null || actual.key != head.key || actual.firstVersion != head.firstVersion ||
             actual.lastVersion != revision.version || actual.isDeleted != deleted ||
-            actual.values.storedHistoryCells() != expected.storedHistoryCells()) {
+            !actual.values.hasSameHistoryBackupValues(expected)) {
             throw RequestException("History restore cannot verify revision ${revision.version} for `${model.Meta.name}` record ${head.key}")
         }
     }
@@ -551,7 +572,36 @@ private fun Values<IsRootDataModel>.storedHistoryCells() = buildMap {
 
 /** Compare two replay snapshots by persisted qualifiers and encoded values. */
 fun Values<IsRootDataModel>.hasSameHistoryBackupValues(other: Values<IsRootDataModel>): Boolean =
-    storedHistoryCells() == other.storedHistoryCells()
+    hasEqualStringStorageValues(other) || storedHistoryCells() == other.storedHistoryCells()
+
+/** Identical strings in the same qualifiers necessarily have identical storage encodings. */
+private fun Values<IsRootDataModel>.hasEqualStringStorageValues(other: Values<IsRootDataModel>): Boolean {
+    if (dataModel !== other.dataModel || size != other.size) return false
+    val otherItems = other.iterator()
+    for ((index, value) in this) {
+        val (otherIndex, otherValue) = otherItems.next()
+        if (index != otherIndex) return false
+        when (val definition = dataModel[index]?.definition) {
+            is StringDefinition -> {
+                if (value !is String || otherValue !is String || value != otherValue) return false
+                definition.calculateStorageByteLength(value)
+            }
+            is ListDefinition<*, *> -> {
+                val itemDefinition = definition.valueDefinition
+                if (itemDefinition !is StringDefinition || value !is List<*> ||
+                    otherValue !is List<*> || value.size != otherValue.size) return false
+                val otherIterator = otherValue.iterator()
+                for (item in value) {
+                    val otherItem = otherIterator.next()
+                    if (item !is String || otherItem !is String || item != otherItem) return false
+                    itemDefinition.calculateStorageByteLength(item)
+                }
+            }
+            else -> return false
+        }
+    }
+    return true
+}
 
 private fun validateBackupRecords(
     modelName: String,
@@ -573,7 +623,7 @@ private fun validateBackupRecords(
                 throw RequestException("Backup record for `$modelName` exceeds its snapshot version")
             }
         }
-        if (record.changes.zipWithNext().any { (previous, next) -> previous.version >= next.version }) {
+        if (!record.changes.isStrictlyIncreasingBy { it.version }) {
             throw RequestException("Backup record for `$modelName` has unordered or duplicate versions")
         }
     }
@@ -588,6 +638,15 @@ suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
     record: DataObjectVersionedChange<IsRootDataModel>,
     toVersion: ULong?,
     maxHistoryVersions: UInt = DEFAULT_HISTORY_VERSIONS_PER_RECORD,
+): DataObjectVersionedChange<IsRootDataModel> =
+    verifyBackupHistoryAtCutoff(model, record, toVersion, maxHistoryVersions, null)
+
+private suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
+    model: IsRootDataModel,
+    record: DataObjectVersionedChange<IsRootDataModel>,
+    toVersion: ULong?,
+    maxHistoryVersions: UInt,
+    suppliedHead: ValuesWithMetaData<IsRootDataModel>?,
 ): DataObjectVersionedChange<IsRootDataModel> {
     val creation = record.changes.firstOrNull()
         ?.takeIf { ObjectCreate in it.changes }
@@ -599,10 +658,11 @@ suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
 
     val key = record.key
     // A live head is evidence only while it still belongs to this lifetime and cutoff.
-    val live = execute(model.get(key, filterSoftDeleted = false))
-    val matchingLive = live.values.singleOrNull()?.takeIf {
-        live.dataModel == model && it.key == key && it.firstVersion == creation.version &&
-            it.lastVersion >= latestArchivedVersion && (toVersion == null || it.lastVersion <= toVersion)
+    fun eligible(head: ValuesWithMetaData<IsRootDataModel>): Boolean =
+        head.values.dataModel == model && head.key == key && head.firstVersion == creation.version &&
+            head.lastVersion >= latestArchivedVersion && (toVersion == null || head.lastVersion <= toVersion)
+    val matchingLive = suppliedHead?.takeIf(::eligible) ?: execute(model.get(key, filterSoftDeleted = false)).let { response ->
+        response.values.singleOrNull()?.takeIf { response.dataModel == model && eligible(it) }
     }
     val snapshot = if (matchingLive == null && toVersion != null) {
         val response = execute(model.get(key, toVersion = toVersion, filterSoftDeleted = false))
@@ -617,8 +677,8 @@ suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
         normalizeReplicationChanges(revision.changes)
     }
     val isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted == true
-    val restoredCells = model.fromReplicationChanges(null, changes).storedHistoryCells()
-    if (isDeleted != head.isDeleted || restoredCells != head.values.storedHistoryCells()) {
+    val restored = model.fromReplicationChanges(null, changes)
+    if (isDeleted != head.isDeleted || !restored.hasSameHistoryBackupValues(head.values)) {
         throw RequestException("Backup history does not reproduce the record at the requested cutoff")
     }
     if (head.lastVersion == latestArchivedVersion) return record
@@ -628,7 +688,7 @@ suspend fun IsDataStore.verifyBackupHistoryAtCutoff(
     val archived = response.values.singleOrNull()
     if (response.dataModel != model || archived == null || archived.key != key ||
         archived.firstVersion != head.firstVersion || archived.lastVersion != latestArchivedVersion ||
-        archived.isDeleted != isDeleted || archived.values.storedHistoryCells() != restoredCells) {
+        archived.isDeleted != isDeleted || !restored.hasSameHistoryBackupValues(archived.values)) {
         throw RequestException("Backup history is missing a revision required for the requested cutoff")
     }
     if (record.changes.size.toUInt() >= maxHistoryVersions) {

@@ -16,6 +16,7 @@ import maryk.core.query.responses.IsDataModelResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.datastore.shared.helpers.isStrictlyIncreasingBy
 
 /** Confirm an ordinary Add reply before treating its per-record statuses as evidence. */
 fun AddResponse<*>.requireMatchingAddAcknowledgements(
@@ -101,7 +102,7 @@ class CommittedResponseShape(requests: List<IsStoreRequest<*, *>>) {
             val keys = allocation.addedKeys ?: return@all false
             val input = expected[index]
             if (Bytes(allocation.reference.toStorageByteArray()) != input.address || keys.size != input.count ||
-                keys.zipWithNext().any { (first, second) -> first >= second }
+                !keys.isStrictlyIncreasingBy { it }
             ) return@all false
             val previous = latestByAddress.put(input.address, keys.last())
             previous == null || keys.first() > previous

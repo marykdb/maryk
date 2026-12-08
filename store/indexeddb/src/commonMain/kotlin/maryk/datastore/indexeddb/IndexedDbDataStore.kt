@@ -38,6 +38,8 @@ import maryk.datastore.shared.HistoryAllocationsRequest
 import maryk.datastore.shared.HistoryAllocationsResponse
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupCoverage
+import maryk.datastore.shared.HistoryBackupSnapshotSource
+import maryk.datastore.shared.HistoryBackupSnapshots
 import maryk.datastore.shared.HistoryBackupCoverageRequest
 import maryk.datastore.shared.HistoryBackupCoverageResponse
 import maryk.datastore.shared.HistoryBackupAllocations
@@ -203,7 +205,7 @@ class IndexedDbDataStore private constructor(
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
     internal val sensitiveFields: IndexedDbSensitiveFieldSupport,
-) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
+) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, HistoryBackupSnapshotSource, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
 
     private val nativeByteStore = byteStore
     internal val supportsBatchedIndexReads: Boolean get() = nativeByteStore is IndexedDbBatchReadStore
@@ -352,6 +354,7 @@ class IndexedDbDataStore private constructor(
 
     private suspend fun verifyPrimaryDirectoryOwners(
         store: IndexedDbByteStore, modelId: UInt, keySize: Int, historyCutoff: ULong? = null,
+        verifyOwnersFromRows: Boolean = true,
     ) {
         val lengthPrefix = keySize.toVarBytes()
         val ownerEnd = lengthPrefix.size + keySize
@@ -375,13 +378,13 @@ class IndexedDbDataStore private constructor(
             verifyRow: suspend (ByteArray) -> Unit,
         ) {
             var previousOwner: ByteArray? = null
-            store.scanInBatches(
-                storeName, startKey = lengthPrefix, endKey = keyPrefixUpperBound(lengthPrefix),
-                includeEnd = false, targetLimit = UInt.MAX_VALUE,
-            ) { row, _ ->
+            val end = keyPrefixUpperBound(lengthPrefix)
+            suspend fun verifyOwner(row: ByteArray): Boolean {
                 context.ensureActive()
-                if (!isScopedRow(row) || !row.matchesRangePart(0, lengthPrefix)) return@scanInBatches true
+                if (!row.matchesRangePart(0, lengthPrefix)) return false
+                if (!isScopedRow(row)) return true
                 verifyRow(row)
+                if (!verifyOwnersFromRows) return true
                 val previous = previousOwner
                 if (previous == null || !row.matchesRangePart(lengthPrefix.size, previous)) {
                     val owner = row.copyOfRange(lengthPrefix.size, ownerEnd)
@@ -389,13 +392,19 @@ class IndexedDbDataStore private constructor(
                     owners += owner
                     if (owners.size == 32) verifyOwners()
                 }
-                true
+                return true
+            }
+            if (store is IndexedDbKeyReadStore) {
+                store.scanKeyPages(storeName, lengthPrefix, includeStart = true, pageSize = 256, endKey = end, process = ::verifyOwner)
+            } else {
+                store.scanInBatches(storeName, startKey = lengthPrefix, endKey = end,
+                    includeEnd = false, targetLimit = UInt.MAX_VALUE) { row, _ -> verifyOwner(row) }
             }
             verifyOwners()
         }
 
         val snapshotKeys = ArrayList<ByteArray>(32)
-        verifyRows("t:$modelId", { it.size > ownerEnd }) {}
+        if (verifyOwnersFromRows) verifyRows("t:$modelId", { it.size > ownerEnd }) {}
         // A fieldless record has a creation event but no qualifier rows.
         verifyRows("c:$modelId", { it.size == ownerEnd + ULong.SIZE_BYTES }) { row ->
             if (historyCutoff != null) {
@@ -413,9 +422,9 @@ class IndexedDbDataStore private constructor(
         store: IndexedDbByteStore, modelId: UInt, keySize: Int, snapshotKeys: MutableList<ByteArray>,
     ) {
         if (snapshotKeys.isEmpty()) return
-        val snapshots = store.getBatch("ht:$modelId", snapshotKeys)
-        for ((index, snapshot) in snapshots.withIndex()) {
-            if (snapshot == null) {
+        val snapshots = store.probeKeys(listOf("ht:$modelId"), snapshotKeys.map { IndexedDbKeyProbe(it, exact = true) })
+        for ((index, present) in snapshots.withIndex()) {
+            if (!present) {
                 val row = snapshotKeys[index]
                 val key = Bytes(requireNotNull(recordKeyFromVersionedRow(row, keySize)))
                 throw StorageException("Retained IndexedDB change for $key has no snapshot at revision ${row.readTrailingInvertedVersion()}")
@@ -481,6 +490,7 @@ class IndexedDbDataStore private constructor(
 
     private suspend fun verifyRetainedBackupTransitions(
         store: IndexedDbByteStore, modelId: UInt, model: IsRootDataModel, toVersion: ULong,
+        directoryCheck: PrimaryDirectoryCheck?,
     ) {
         data class RetainedSnapshot(val key: ByteArray, val version: ULong, val bytes: ByteArray, val meta: IndexedDbRecordMeta)
 
@@ -489,17 +499,36 @@ class IndexedDbDataStore private constructor(
         var previous: ValuesWithMetaData<IsRootDataModel>? = null
         val changeStore = "c:$modelId"
         val keyStore = "k:$modelId"
-        suspend fun verifyBatch() {
-            val (creations, transitions) = batch.partition { it.meta.firstVersion == it.version }
-            val payloads = store.getBatch(changeStore, transitions.map { createChangeLogRowKey(it.key, it.version) })
-            val creationVersions = if (store is IndexedDbBatchReadStore) {
-                store.mapBatchValues(keyStore, creations.map(RetainedSnapshot::key)) { _, snapshot ->
-                    snapshot?.let(::decodeRecordMeta)?.firstVersion
+        var directoryRows = emptyList<Pair<ByteArray, ByteArray>>().iterator()
+        var directoryEnd: ByteArray? = null
+        var directoryExhausted = false
+        suspend fun nextCreation(): Pair<ByteArray, ULong>? {
+            while (true) {
+                context.ensureActive()
+                if (!directoryRows.hasNext()) {
+                    if (directoryExhausted) return null
+                    val rows = store.scan(keyStore, endKey = directoryEnd, includeEnd = false, reverse = true, limit = 16u)
+                    if (rows.isEmpty()) return null
+                    directoryRows = rows.iterator()
+                    directoryEnd = rows.last().first
+                    directoryExhausted = rows.size < 16
                 }
-            } else {
-                creations.map { store.get(keyStore, it.key)?.let(::decodeRecordMeta)?.firstVersion }
+                val (key, snapshot) = directoryRows.next()
+                if (key.size != model.Meta.keyByteSize) continue
+                val version = decodeRecordMeta(snapshot).firstVersion
+                directoryCheck?.includeDirectoryKey(key)
+                if (version <= toVersion) return key to version
             }
-            var creationIndex = 0
+        }
+        fun missingCreation(key: ByteArray): Nothing =
+            throw StorageException("Primary table is missing its retained creation snapshot for ${Bytes(key)}")
+
+        // The two tables share descending owner order. Each required creation
+        // must be present in the snapshot walk, and every creation must match its directory.
+        var expectedCreation = nextCreation()
+        suspend fun verifyBatch() {
+            val transitions = batch.filter { it.meta.firstVersion != it.version }
+            val payloads = store.getBatch(changeStore, transitions.map { createChangeLogRowKey(it.key, it.version) })
             var payloadIndex = 0
             for ((key, version, snapshot, meta) in batch) {
                 context.ensureActive()
@@ -507,11 +536,16 @@ class IndexedDbDataStore private constructor(
                     sensitiveFields.decryptValueIfNeeded(modelId, key, qualifier, value)
                 } ?: throw StorageException("Invalid retained IndexedDB snapshot for ${Bytes(key)}")
                 val last = previous?.takeIf { it.key == current.key }
+                val expected = expectedCreation
+                if (last == null && expected != null) {
+                    val order = expected.first.compareTo(key)
+                    if (order > 0 || order == 0 && version != expected.second) missingCreation(expected.first)
+                }
                 if (meta.firstVersion == version) {
-                    val creationVersion = creationVersions[creationIndex++]
-                    if (last != null || creationVersion != version) {
+                    if (last != null || expected == null || !expected.first.contentEquals(key) || expected.second != version) {
                         throw StorageException("Retained creation snapshot does not match the directory for ${current.key}")
                     }
+                    expectedCreation = nextCreation()
                 } else {
                     val stored = payloads[payloadIndex++]
                         ?: throw RequestException("Backup is missing the IndexedDB change for ${current.key} at revision $version")
@@ -544,6 +578,30 @@ class IndexedDbDataStore private constructor(
             true
         }
         verifyBatch()
+        expectedCreation?.let { missingCreation(it.first) }
+        directoryCheck?.finish()
+    }
+
+    override suspend fun readBackupSnapshots(
+        model: IsRootDataModel, key: Key<IsRootDataModel>, creation: ULong, last: ULong, deleted: Boolean,
+    ): HistoryBackupSnapshots? {
+        val reader = nativeByteStore as? IndexedDbBackupSnapshotReadStore ?: return null
+        if (currentAtomicContext(this) != null) return null
+        val id = getDataModelId(model)
+        val creationKey = createHistoricSnapshotRowKey(key.bytes, creation)
+        val (schema, archived, current) = reader.readBackupSnapshotPair(id, creationKey, key.bytes)
+        if (schemaSnapshot?.matches(nativeByteStore, schema) == false) throw RequestException(StaleSchemaMessage)
+        if (archived == null || current == null) return null
+        val decrypt: suspend (ByteArray, ByteArray) -> ByteArray = { qualifier, value ->
+            sensitiveFields.decryptValueIfNeeded(id, key.bytes, qualifier, value)
+        }
+        val head = decodeCurrentSnapshotRecord(model, key.bytes, current, select = null, decryptValue = decrypt)
+            ?: return null
+        if (head.firstVersion != creation || head.lastVersion != last || head.isDeleted != deleted) return null
+        checkSnapshotRevision(creationKey, archived)
+        val original = decodeHistoricRecord(model, key.bytes, archived, null, decrypt)
+        if (original.firstVersion != creation) return null
+        return HistoryBackupSnapshots(original, head)
     }
 
     override suspend fun readHistoryAllocations(
@@ -1337,10 +1395,13 @@ class IndexedDbDataStore private constructor(
                                         nativeByteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
                                             if (!isSchemaCurrent()) throw RequestException(StaleSchemaMessage)
                                             val cutoff = request.historyCutoff
-                                            verifyPrimaryDirectoryOwners(store, id, keySize, cutoff)
+                                            val directoryCheck = if (cutoff != null && store is IndexedDbBatchKeyProbe) {
+                                                PrimaryDirectoryCheck(store, id, keySize)
+                                            } else null
+                                            verifyPrimaryDirectoryOwners(store, id, keySize, cutoff,
+                                                verifyOwnersFromRows = directoryCheck == null)
                                             if (cutoff != null) {
-                                                verifyRetainedCreationSnapshots(store, id, keySize, cutoff)
-                                                verifyRetainedBackupTransitions(store, id, request.dataModel, cutoff)
+                                                verifyRetainedBackupTransitions(store, id, request.dataModel, cutoff, directoryCheck)
                                                 if (keepUpdateHistoryIndex) {
                                                     checkUpdateHistoryIndexEvidence(store, id, keySize, cutoff) { key, version ->
                                                         throw missingIndexedHistorySnapshot(key, version)
@@ -1652,9 +1713,9 @@ class IndexedDbDataStore private constructor(
         suspend fun checkSnapshots() {
             if (revisions.isEmpty()) return
             val rows = revisions.map { (key, version) -> createHistoricSnapshotRowKey(key, version) }
-            val snapshots = store.getBatch("ht:$modelId", rows)
-            for ((index, snapshot) in snapshots.withIndex()) {
-                if (snapshot != null) continue
+            val present = store.probeKeys(listOf("ht:$modelId"), rows.map { IndexedDbKeyProbe(it, exact = true) })
+            for ((index, exists) in present.withIndex()) {
+                if (exists) continue
                 val (key, version) = revisions[index]
                 if (hasRetainedLifetimeAt(store, modelId, key, version)) missingSnapshot(key, version)
             }

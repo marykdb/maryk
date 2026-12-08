@@ -7,6 +7,7 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
@@ -51,6 +52,7 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     select: RootPropRefGraph<IsRootDataModel>?,
     fromVersion: ULong = 0uL,
     maxHistoryBytes: Int? = null,
+    exactCreation: ValuesWithMetaData<IsRootDataModel>? = null,
 ): DataObjectVersionedChange<IsRootDataModel>? {
     require(maxHistoryVersions > 0u) { "History limit must be at least 1" }
     require(maxHistoryBytes == null || maxHistoryBytes > 0) { "History byte limit must be at least 1" }
@@ -167,11 +169,16 @@ internal suspend fun IsDataStore.readCompleteRecordHistory(
     if (newestFirst.lastOrNull()?.let { it.version <= firstVersion } == true) {
         throw RequestException("Record history contains a change at or before creation for $key")
     }
-    val response = execute(model.get(key, toVersion = firstVersion, select = select, filterSoftDeleted = false))
-    val creation = response.values.singleOrNull()
-    if (response.dataModel != model || creation == null || creation.key != key ||
-        creation.firstVersion != firstVersion || creation.lastVersion != firstVersion
-    ) throw RequestException("Creation values do not match the history identity and version for $key")
+    val creation = exactCreation?.takeIf {
+        it.values.dataModel == model && it.key == key && it.firstVersion == firstVersion && it.lastVersion == firstVersion
+    } ?: run {
+        val response = execute(model.get(key, toVersion = firstVersion, select = select, filterSoftDeleted = false))
+        val snapshot = response.values.singleOrNull()
+        if (response.dataModel != model || snapshot == null || snapshot.key != key ||
+            snapshot.firstVersion != firstVersion || snapshot.lastVersion != firstVersion
+        ) throw RequestException("Creation values do not match the history identity and version for $key")
+        snapshot
+    }
     val initial = VersionedChanges(firstVersion, buildList {
         add(ObjectCreate)
         addAll(creation.values.toChanges())

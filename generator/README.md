@@ -68,12 +68,13 @@ The Gradle integration uses the same parser and Kotlin generator.
 
 ## Gradle plugin
 
-Apply the plugin and configure the schema roots, generated package, output, and
-compatibility baseline:
+Add the Maryk plugin to the Gradle project that owns the schemas. The example
+assumes a Kotlin/JVM project. Make Maven Central available for plugin and
+dependency resolution in the build. Keep the Kotlin plugin declaration in your
+existing build configuration.
 
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.4.21" // or Android/Kotlin Multiplatform
     id("io.maryk.generator") version "<maryk-version>"
 }
 
@@ -95,8 +96,14 @@ and removes stale files only from its managed output directory. The first run
 creates a `.maryk-generator-output` ownership marker; later runs refuse to
 replace a non-empty directory without that marker. Use a dedicated generated
 directory (normally under `build/`), never a source or project root; an output
-directory itself cannot be a symbolic link. The output is
-wired into JVM/Android `main`, or Kotlin Multiplatform `commonMain`.
+directory itself cannot be a symbolic link.
+
+Maryk wires the output into `main` for Kotlin/JVM and Android projects with
+Kotlin support, or into `commonMain` for Kotlin Multiplatform. Apply the relevant
+project plugin in the same Gradle project to enable this wiring. Declare the
+`maryk-core` dependency in `commonMain` for Multiplatform. To generate sources
+without compiling them, apply only the Maryk plugin and run
+`./gradlew marykGenerateModels`.
 
 Generation fails with the schema path and reason for missing input, malformed
 definitions, or duplicate model names. Generated source is cacheable and

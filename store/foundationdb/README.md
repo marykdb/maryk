@@ -6,10 +6,9 @@ It supports JVM and desktop Native targets where `libfdb_c` is available.
 
 ## Getting started
 
-Install a compatible FoundationDB client and connect to a running cluster.
-The current source targets client **7.3.81**, API version **730**, and Kotlin
-multiplatform binding **7.3.81.1**. See [local setup](docs/local-testing.md)
-for the managed development cluster.
+Install a FoundationDB client that supports API **800** and connect to a running
+cluster. For a managed development cluster, follow the
+[local setup guide](docs/local-testing.md).
 
 Define a model and open a store with stable model IDs and a directory path:
 

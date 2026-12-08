@@ -4,26 +4,23 @@ For an isolated native backup/restore rehearsal using separate disposable cluste
 see the [recovery drill](backups.md#local-recovery-drill). It runs independently
 of the managed test-server lifecycle described below.
 
-This module can automatically install and run a local FoundationDB server for JVM and desktop native tests.
-
-- **Automatic test lifecycle:** macOS/Linux only. `scripts/run-fdb-for-tests.sh` starts `fdbserver` on `127.0.0.1:4500`, writes logs to `build/testdatastore/logs`, and PID to `build/testdatastore/fdbserver.pid`; `scripts/stop-fdb-for-tests.sh` stops that managed server and removes the test database directory.
-- **Windows:** unsupported for Maryk FoundationDB JVM tests. `scripts/install-foundationdb.ps1` exits intentionally because the required release artifacts and checksums are not pinned. Do not use it as an installer; use macOS/Linux for the managed local test lifecycle.
-- **Install location:** Binaries are placed under `store/foundationdb/bin` and native libs under `store/foundationdb/bin/lib`.
-  The Gradle JVM test task sets `java.library.path` and `DYLD_LIBRARY_PATH`/`LD_LIBRARY_PATH` to this location.
+On macOS and Linux, Gradle can install and run a local FoundationDB server for JVM
+and desktop Native tests. It places tools under `store/foundationdb/bin` and adds
+`bin/lib` to the JVM test process's native library paths.
 
 ### Gradle Integration
 
-- **Auto start/stop:** JVM and supported native test tasks acquire the shared test-server lease, reset test data, start FDB, and finalize by stopping it. The lease prevents another Gradle invocation in the same checkout from resetting the server during a test run.
+- **Test server lifecycle:** JVM and supported Native test tasks reset the test database, start the server, and stop it afterward. The lease coordinates binary installation, data reset, and shutdown across Gradle invocations in the same checkout.
 - **Native client shutdown:** The Native test launcher calls `FDB.instance().shutdown()` after all selected tests finish, before process teardown. Test filters and failure exit codes are preserved. See [process lifecycle](architecture.md#process-lifecycle) for the host application contract.
-- **Native target selection:** `allTests` includes only the exact host native architecture (for example, `macosArm64Test` on Apple Silicon), alongside JVM tests. The installed C client matches that host. Explicit target checks such as `compileTestKotlinLinuxX64` and `linkDebugTestLinuxX64` remain available; linking requires a C client for that target. CI continues to run each supported native test task on its matching runner/client architecture.
+- **Native target selection:** `allTests` runs JVM tests and the Native suite for the host OS and architecture. Explicit tasks such as `compileTestKotlinLinuxX64` and `linkDebugTestLinuxX64` remain available. Linking requires a C client for the selected target.
 - **Tasks:**
-    - `installFoundationDB`: installs or links FDB locally.
+    - `installFoundationDB`: installs the release tools and client library.
     - `startFoundationDBForTests`: starts the local server.
     - `stopFoundationDBForTests`: stops the server and cleans data.
 
 ### Configuration
 
-- **`FDB_VERSION`:** Optional FoundationDB release selector. Pinned releases are `7.3.81` (default) and `7.3.79`; other versions fail before local/system installation, download, or extraction. If unset, scripts use the project default matching the client dependency.
+- **`FDB_VERSION`:** Selects the server and C client release. The default (`8.0.1`) matches the project dependency. Use the default for Maryk tests. The installer accepts other releases only when it has pinned checksums for them.
 - **`FDB_CLEAN_MODE`:** Post‑test cleanup (default `data`). Options:
     - `data`: delete `build/testdatastore/data` (database wiped).
     - `all`: delete `build/testdatastore/data` and `build/testdatastore/logs`.
@@ -34,18 +31,16 @@ This module can automatically install and run a local FoundationDB server for JV
 ### Manual Usage
 
 - **Install (macOS/Linux):** `bash scripts/install-foundationdb.sh`.
-- **Install (Windows):** not supported by Maryk. The PowerShell script exits intentionally; it does not install or configure a test runtime.
+- **Windows:** The PowerShell installer exits because Maryk does not pin Windows release artifacts for the test runtime.
 - **Start/stop (macOS/Linux only):** `bash scripts/run-fdb-for-tests.sh` and `bash scripts/stop-fdb-for-tests.sh` (respects `FDB_CLEAN_MODE`).
 
-Notes:
-- On macOS, the installer downloads and extracts the FoundationDB `.pkg` from GitHub releases if `fdbserver` is not on the `PATH`, and copies `libfdb_c.*` into `bin/lib`.
-- On Linux, if no package manager is detected, the installer downloads and extracts `.deb` artifacts locally.
-- Windows FoundationDB testing is not supported by this module's local tooling until release artifacts and checksums are pinned.
+The installer verifies official release packages against pinned SHA-256 checksums
+before extracting the tools and C client under `bin`. It rechecks cached packages
+in `bin/packages` and downloads a fresh copy if verification fails.
 
 ## Binding development and performance probes
 
-The store targets FoundationDB client **7.3.81**, API version **730**, and Kotlin
-multiplatform binding **7.3.81.1**. Run the JVM suite from the repository root:
+Run the JVM suite from the repository root:
 
 ```bash
 ./gradlew :store:foundationdb:jvmTest

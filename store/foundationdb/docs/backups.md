@@ -95,19 +95,17 @@ requirements; use a deployment-specific rehearsal for production assurance.
 
 ## Local recovery drill
 
-On macOS/Linux, install matching `fdbserver`, `fdbcli`, `fdbbackup`, `fdbrestore`
-and `backup_agent` on `PATH`, or together in `FDB_RECOVERY_BIN_DIR`:
+On macOS and Linux, install the repository's matching server, client, and
+recovery tools, then run the drill from the repository root:
 
 ```sh
-./gradlew :store:foundationdb:installFoundationDB --quiet
-./gradlew :store:foundationdb:runFoundationDBRecoveryDrill --quiet
+FDB_INSTALL_RECOVERY_TOOLS=1 ./gradlew :store:foundationdb:installFoundationDB --quiet
+FDB_RECOVERY_BIN_DIR="$PWD/store/foundationdb/bin" ./gradlew :store:foundationdb:runFoundationDBRecoveryDrill --quiet
 ```
 
-On Linux, set `FDB_INSTALL_RECOVERY_TOOLS=1` when installing to include the
-official backup and restore programs. Set `FDB_RECOVERY_BIN_DIR` to the
-resulting `store/foundationdb/bin` directory when running the drill. On macOS,
-install the matching recovery programs separately. Local tooling pins server
-7.3.81 and API 730.
+You can also provide matching `fdbserver`, `fdbcli`, `fdbbackup`, `fdbrestore`,
+and `backup_agent` on `PATH` or in `FDB_RECOVERY_BIN_DIR`. See
+[local setup](local-testing.md#configuration) for the default release.
 
 The drill creates two disposable SSD-backed loopback clusters and its own
 agents. It does not use the application cluster, `FDB_CLUSTER_FILE` or managed

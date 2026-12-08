@@ -95,6 +95,9 @@ the new settings. No compression migration or forced compaction runs at startup.
 Any other binary opening newly written files must also support LZ4 and Zstandard;
 this does not guarantee downgrade compatibility with older codec-limited builds.
 
+Maryk writes block-based SST format 7 to keep new SST files readable by RocksDB
+builds that support that format and the configured codecs.
+
 ## Table settings
 
 Existing `open(...)` calls need no extra configuration. New SST files use a shared
@@ -203,6 +206,8 @@ Iterator read failures propagate instead of appearing as successful exhaustion.
 `diagnostics()` returns approximate memory accounting, cache usage and pins,
 compaction backlog, immutable memtables, write-stop state, and cumulative cache
 and write-stall counters when Maryk owns the statistics configuration.
+`configurationDiagnostics()` returns the engine version, Maryk’s SST write
+format, and the active configuration of each open column family.
 `verifyStorageChecksums()` checks RocksDB's SST files on the IO dispatcher and throws on corruption.
 Call these while the store is open and coordinate them with store shutdown.
 

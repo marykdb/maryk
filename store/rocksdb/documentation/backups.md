@@ -99,14 +99,13 @@ guarded destination contains only failed restore output before discarding it.
 `backups()` lists backups with supported, readable Maryk metadata.
 `unreadableBackupIds()` lists other engine-readable backups, and
 `corruptedBackupIds()` reports structural corruption known to RocksDB. One bad
-backup does not block healthy recovery. Empty error lists are not a full
-checksum verification: rehearse an actual restore and run `verifyStorageChecksums()`.
+backup does not block healthy recovery. Use `verifyBackup(id)` to restore a
+temporary copy in the repository, open it read-only, and verify SST checksums.
+The source store can be offline.
 
 Use `deleteBackup(id)` or `purgeOldBackups(keep)` for retention. Purging
-checks the newest candidates with temporary restores before deleting older
-backups. Checksum failures and unreadable metadata are excluded from the
-requested number of recovery points. Leave room for one temporary restored
-database in the repository's filesystem.
+verifies enough recovery points before deleting older backups. Leave room for
+one temporary restored database on the repository filesystem.
 
 Copy the complete repository off-device while its owner is closed or quiescent.
 Keep shared files and metadata together. The API needs a writable local directory;

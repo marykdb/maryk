@@ -9,7 +9,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import maryk.core.models.IsRootDataModel
@@ -78,8 +80,14 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
         }
     }
 
+    // Shared flows do not replay actions sent before this actor subscribes.
+    val actions = if (updateSendChannel is SharedFlow) {
+        updateSendChannel.onSubscription { updateSendChannelHasStarted.complete(Unit) }
+    } else {
+        updateSendChannel.onStart { updateSendChannelHasStarted.complete(Unit) }
+    }
     try {
-        updateSendChannel.onStart { updateSendChannelHasStarted.complete(Unit) }.collect { update ->
+        actions.collect { update ->
             when (update) {
                 is FlowUpdate -> {
                     dispatchFlowUpdate(update)

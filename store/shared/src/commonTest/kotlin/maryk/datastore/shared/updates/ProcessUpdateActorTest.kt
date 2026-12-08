@@ -2,12 +2,16 @@ package maryk.datastore.shared.updates
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
@@ -41,6 +45,28 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class ProcessUpdateActorTest {
+    @Test
+    fun actorIsSubscribedWhenItSignalsReadinessWithAnExistingObserver() = runTest {
+        val actions = MutableSharedFlow<IsUpdateAction>(extraBufferCapacity = 1)
+        val observer = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            actions.collect {}
+        }
+        val started = CompletableDeferred<Unit>()
+        val subscribersAtStart = CompletableDeferred<Int>()
+        started.invokeOnCompletion { subscribersAtStart.complete(actions.subscriptionCount.value) }
+        val actor = launch { TestDataStore.startProcessUpdateFlow(actions, started) }
+
+        try {
+            assertEquals(2, subscribersAtStart.await())
+            val removed = CompletableDeferred<Unit>()
+            actions.emit(RemoveAllUpdateListenersAction(removed))
+            removed.await()
+        } finally {
+            actor.cancelAndJoin()
+            observer.cancelAndJoin()
+        }
+    }
+
     @Test
     fun pendingActivationReportsTheBackendGap() = runTest {
         val key = SimpleMarykModel.key(ByteArray(16))

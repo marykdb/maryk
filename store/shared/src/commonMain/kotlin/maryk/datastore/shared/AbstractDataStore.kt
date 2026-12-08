@@ -20,7 +20,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.joinAll
@@ -284,7 +283,6 @@ abstract class AbstractDataStore(
         if (!initIsDone.value) {
             storeActorHasStarted.await()
             updateSharedFlowHasStarted.await()
-            updateSharedFlow.subscriptionCount.first { it > 0 }
             initIsDone.value = true
         }
         ensureOpen()

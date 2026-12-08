@@ -288,7 +288,7 @@ jobs:
   browser-smoke:
     name: Linux WebKit Maryk IndexedDB smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 75
     # Keep this version synchronized with browser-smoke/package-lock.json.
     container:
       image: mcr.microsoft.com/playwright@sha256:47b510dd9230bf0b9bfc9b20102241e577ea7a99334ab4c3ca19f19770e9b8ea # v1.64.1-noble

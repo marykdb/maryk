@@ -62,16 +62,21 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processBulkAdd
 ): AddResponse<DM> = coroutineScope {
     val model = request.dataModel
     val directories = getTableDirs(model)
-    val statuses = mutableListOf<IsAddResponseStatus<DM>>()
-    for (batch in request.request.objects.withIndex().toList().chunked(request.concurrency)) {
-        val completed = batch.map { (index, values) -> async {
-            val pending = FoundationDBBulkImportContext(this@processBulkAdd)
-            val status = withContext(pending) {
-                processAdd(directories, model, request.request.keysForObjects!![index],
-                    HLC(version.timestamp + index.toULong() + 1uL), values)
+    val objects = request.request.objects
+    val keys = checkNotNull(request.request.keysForObjects)
+    val statuses = ArrayList<IsAddResponseStatus<DM>>(objects.size)
+    for (batchStart in objects.indices step request.concurrency) {
+        val batchEnd = minOf(batchStart + request.concurrency, objects.size)
+        val completed = (batchStart until batchEnd).map { index ->
+            async {
+                val pending = FoundationDBBulkImportContext(this@processBulkAdd)
+                val status = withContext(pending) {
+                    processAdd(directories, model, keys[index],
+                        HLC(version.timestamp + index.toULong() + 1uL), objects[index])
+                }
+                status to pending.updates
             }
-            status to pending.updates
-        } }.awaitAll()
+        }.awaitAll()
         beforeBulkUpdatePublication.value?.invoke()
         // Bound retained notification payloads to one concurrency window.
         for ((status, updates) in completed) {

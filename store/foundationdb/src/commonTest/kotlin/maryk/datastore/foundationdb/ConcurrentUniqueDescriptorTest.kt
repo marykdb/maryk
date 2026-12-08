@@ -7,13 +7,16 @@ import maryk.core.properties.definitions.map
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
+import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
 import maryk.foundationdb.Range
 import kotlin.test.Test
@@ -28,6 +31,30 @@ private object ConcurrentUniqueRecord : RootDataModel<ConcurrentUniqueRecord>() 
 }
 
 class ConcurrentUniqueDescriptorTest {
+    @Test
+    fun atomicAddCreatesTheDynamicDescriptorAndProtectsItsClaim() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "test", "atomic-unique-descriptor", Uuid.random().toString())
+        val store = FoundationDBDataStore.open(directoryPath = directory,
+            dataModelsById = mapOf(1u to ConcurrentUniqueRecord), keepAllVersions = true)
+        try {
+            val claimedEntries = mapOf("dynamic-slot" to "reserved")
+            fun addDynamicClaim() = ConcurrentUniqueRecord.add(ConcurrentUniqueRecord.create {
+                entries with claimedEntries
+            })
+
+            val first = store.executeTransaction(TransactionRequest("claim", listOf(addDynamicClaim()), commit = true))
+            assertEquals(TransactionStatus.Committed, first.status)
+            val second = store.executeTransaction(TransactionRequest("duplicate", listOf(addDynamicClaim()), commit = true))
+            assertEquals(TransactionStatus.Aborted, second.status)
+
+            val descriptorRange = Range.startsWith(store.getTableDirs(ConcurrentUniqueRecord).uniquePrefix + byteArrayOf(0))
+            val descriptors = store.runTransaction { it.getRange(descriptorRange).asList().awaitResult() }
+            assertEquals(1, descriptors.size)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun hardDeleteDiscoversDynamicUniqueHistoryCreatedByAnotherOpenWriter() = runTest(timeout = 3.minutes) {
         val directory = listOf("maryk", "test", "concurrent-unique-descriptor", Uuid.random().toString())

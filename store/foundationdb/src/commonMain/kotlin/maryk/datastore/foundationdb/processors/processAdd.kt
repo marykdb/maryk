@@ -5,6 +5,7 @@ import maryk.datastore.foundationdb.transactionReceiptFloorKey
 import kotlinx.coroutines.currentCoroutineContext
 import maryk.datastore.shared.RestoreCreationContext
 import maryk.foundationdb.FdbFuture
+import maryk.foundationdb.KeyValue
 import maryk.core.clock.HLC
 import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toVarBytes
@@ -33,7 +34,6 @@ import maryk.datastore.foundationdb.FoundationDBBulkAddContext
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
-import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
@@ -56,6 +56,10 @@ import maryk.datastore.foundationdb.clusterlog.ClusterLogAddition
 import maryk.core.properties.types.Bytes
 import kotlin.uuid.Uuid
 import maryk.datastore.foundationdb.model.modelUpdateHistoryLifetimePrefix
+
+private const val ADD_UNIQUE_READ_WINDOW_SIZE = 16
+
+private class AddUniqueCheck(val reference: ByteArray, val qualifier: ByteArray)
 
 internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
     tableDirs: IsTableDirectories,
@@ -86,22 +90,29 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
         } else null
         var tombstoneRead: FdbFuture<ByteArray?>? = null
+        var primaryReads = emptyList<FdbFuture<List<KeyValue>>>()
         val existing: ByteArray?
         val tombstoneVersion: ULong?
         val acknowledged: ULong
         try {
             tombstoneRead = if (initialState == null) tr.get(tombstoneKey) else null
             existing = if (initialState != null) initialState.existing else requireNotNull(existingRead).await()
+            if (initialState == null && existing == null) {
+                primaryReads = readPrimaryRecordRows(tr, tableDirs, keyBytes)
+            }
             tombstoneVersion = if (initialState != null) initialState.tombstoneVersion
                 else requireNotNull(tombstoneRead).await()?.readReplicationTombstoneVersion()
             acknowledged = receiptFloor?.await()?.readReplicationTombstoneVersion() ?: 0uL
+            checkRecordDirectory(keyBytes, existing != null, {
+                initialState?.hasPrimaryRows ?: primaryReads.any { it.await().isNotEmpty() }
+            }) {
+                return@runRequestTransaction ServerFail(it)
+            }
         } finally {
             existingRead?.cancel()
             tombstoneRead?.cancel()
             receiptFloor?.cancel()
-        }
-        checkRecordDirectory(keyBytes, existing != null, { initialState?.hasPrimaryRows ?: hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {
-            return@runRequestTransaction ServerFail(it)
+            primaryReads.forEach { it.cancel() }
         }
         if (ignoreIfVersionNotNewer) {
             val currentVersion = if (existing != null) {
@@ -123,8 +134,10 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
             } else version
             requireSafeUpdateVersion(writeVersion.timestamp)
             val versionBytes = HLC.toStorageBytes(writeVersion)
-            if (tombstoneVersion != null) tr.recordHardDelete(tableDirs, tombstoneVersion, keyBytes, repair = true)
-            tr.clear(tombstoneKey)
+            if (tombstoneVersion != null) {
+                tr.recordHardDelete(tableDirs, tombstoneVersion, keyBytes, repair = true)
+                tr.clear(tombstoneKey)
+            }
 
             // Store first and last version markers
             setCreatedVersion(tr, tableDirs, keyBytes, versionBytes)
@@ -136,7 +149,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
                 if (ignoreIfVersionNotNewer) tr.set(packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes), Uuid.random().toByteArray())
             }
 
-            var checks: MutableList<() -> Unit>? = null
+            var uniqueChecks: MutableList<AddUniqueCheck>? = null
             var uniqueWrites: MutableList<ByteArray>? = null
 
             // Indexes
@@ -160,23 +173,13 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
 
                         // Unique handling
                         if (!isDeleted && (definition is IsComparableDefinition<*, *>) && definition.unique) {
-                            val uniqueRefs = mapUniqueValueByteCandidates(dataModelId, reference, valueBytes)
-                                .map { uniqueValue -> reference + uniqueValue }
-                            val uniqueRef = uniqueRefs.first()
+                            val candidates = mapUniqueValueByteCandidates(dataModelId, reference, valueBytes)
+                            val uniqueRef = reference + candidates.first()
                             createUniqueIndexIfNotExists(dataModelId, tableDirs.uniquePrefix, reference, tr)
-                            val pendingChecks = checks ?: ArrayList<() -> Unit>().also { checks = it }
-                            pendingChecks += {
-                                for (candidateRef in uniqueRefs) {
-                                    val uniqueKey = packKey(tableDirs.uniquePrefix, candidateRef)
-                                    val uniqueExists = tr.get(uniqueKey).awaitResult()
-                                    if (uniqueExists?.size == VERSION_BYTE_SIZE + keyBytes.size) {
-                                        val existingKeyBytes = uniqueExists.copyOfRange(
-                                            VERSION_BYTE_SIZE,
-                                            uniqueExists.size
-                                        )
-                                        throw UniqueException(reference, Key<DM>(existingKeyBytes))
-                                    }
-                                }
+                            val pendingChecks = uniqueChecks ?: ArrayList<AddUniqueCheck>().also { uniqueChecks = it }
+                            pendingChecks += AddUniqueCheck(reference, uniqueRef)
+                            for (index in 1 until candidates.size) {
+                                pendingChecks += AddUniqueCheck(reference, reference + candidates[index])
                             }
                             // Defer writing unique index until after checks to avoid read-your-writes conflicts
                             val pendingWrites = uniqueWrites ?: ArrayList<ByteArray>().also { uniqueWrites = it }
@@ -225,8 +228,24 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
                 )
             }
 
-            // Run uniqueness checks right before commit to keep all reads in txn
-            checks?.forEach { it() }
+            // Read claims concurrently, but resolve conflicts in the same order as the properties.
+            uniqueChecks?.let { checks ->
+                for (offset in checks.indices step ADD_UNIQUE_READ_WINDOW_SIZE) {
+                    val batch = checks.subList(offset, minOf(checks.size, offset + ADD_UNIQUE_READ_WINDOW_SIZE))
+                    val reads = batch.map { tr.get(packKey(tableDirs.uniquePrefix, it.qualifier)) }
+                    try {
+                        for (index in reads.indices) {
+                            val owner = reads[index].await()
+                            if (owner?.size == VERSION_BYTE_SIZE + keyBytes.size) {
+                                val existingKey = Key<DM>(owner.copyOfRange(VERSION_BYTE_SIZE, owner.size))
+                                throw UniqueException(batch[index].reference, existingKey)
+                            }
+                        }
+                    } finally {
+                        reads.forEach { if (!it.isDone) it.cancel() }
+                    }
+                }
+            }
 
             // After all checks pass, write unique index values
             uniqueWrites?.let { pendingWrites ->

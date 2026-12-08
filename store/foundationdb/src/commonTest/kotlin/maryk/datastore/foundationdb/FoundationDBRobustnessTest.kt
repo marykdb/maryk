@@ -354,7 +354,8 @@ class FoundationDBRobustnessTest {
     fun bulkImportPreservesStatusOrderAndUniqueConstraints() = runBoundedIntegrationTest {
         val store = openStore()
         try {
-            val objects = (0 until 40).map { RobustRecord.create { label with "bulk-$it" } }
+            // Exercise a final batch smaller than the concurrency setting.
+            val objects = (0 until 41).map { RobustRecord.create { label with "bulk-$it" } }
             val keys = objects.map { RobustRecord.key(it) }
             val response = store.bulkAdd(RobustRecord.add(*keys.zip(objects).toTypedArray()), concurrency = 8)
             assertEquals(keys, response.statuses.map { assertIs<AddSuccess<RobustRecord>>(it).key })
@@ -450,7 +451,7 @@ class FoundationDBRobustnessTest {
                     maintenanceConcurrency = 4))
             try {
                 val progress = after.maintenanceProgress(1u)!!
-                assertTrue(progress.partitions > 1, "Wide source rows should produce several whole-record partitions: $progress")
+                assertTrue(progress.partitions in 2..128, "Expected between 2 and 128 whole-record partitions: $progress")
                 assertEquals(progress.partitions, progress.completedPartitions)
                 val scan = after.execute(MaintenanceAfter.scan(order = MaintenanceAfter.label.ref().ascending(), limit = 256u,
                     select = MaintenanceAfter.graph { listOf(label) }))

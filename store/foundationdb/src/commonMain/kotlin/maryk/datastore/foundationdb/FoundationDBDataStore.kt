@@ -2911,7 +2911,7 @@ class FoundationDBDataStore private constructor(
     private fun Transaction.readPrimaryRows(table: ByteArray, key: ByteArray) =
         getRange(Range.startsWith(packKey(table, key)), 1).asList()
 
-    private fun readPrimaryRecordRows(
+    internal fun readPrimaryRecordRows(
         transaction: Transaction,
         dirs: IsTableDirectories,
         key: ByteArray,
@@ -2946,24 +2946,36 @@ class FoundationDBDataStore private constructor(
     }
 
     private fun verifyAbsentRestoreKeys(transaction: Transaction, dirs: IsTableDirectories, keys: List<Key<*>>, creations: Map<out Key<*>, ULong> = emptyMap()) {
+        class DeletionReads(
+            val key: Key<*>,
+            val tombstone: FdbFuture<ByteArray?>,
+            val retainedDeletion: FdbFuture<ByteArray?>,
+        )
+
         // Pipeline bounded requests. Include the exact head as well as its qualifier rows.
         for (batch in keys.chunked(32)) {
             val deletionReads = batch.filter { it in creations }.map { key ->
-                Triple(key, transaction.get(packKey(dirs.replicationTombstonePrefix, key.bytes)),
-                    transaction.get(packKey(dirs.modelPrefix, retainedRestoreDeletionKey(key.bytes))))
+                DeletionReads(
+                    key = key,
+                    tombstone = transaction.get(packKey(dirs.replicationTombstonePrefix, key.bytes)),
+                    retainedDeletion = transaction.get(packKey(dirs.modelPrefix, retainedRestoreDeletionKey(key.bytes))),
+                )
             }
             val reads = batch.map { key -> key to readPrimaryRecordRows(transaction, dirs, key.bytes) }
             try {
-                for ((key, tombstone, evidence) in deletionReads) {
+                for ((val key, val tombstone, val retainedDeletion) in deletionReads) {
                     val deletion = tombstone.awaitResult()?.readReplicationTombstoneVersion()
-                    val retained = evidence.awaitResult()?.readReplicationTombstoneVersion()
+                    val retained = retainedDeletion.awaitResult()?.readReplicationTombstoneVersion()
                     checkRestoreCreationVersion(key, creations[key], deletion?.let { maxOf(it, retained ?: it) } ?: retained)
                 }
                 for ((key, rows) in reads) {
                     checkRecordDirectory(key.bytes, directoryPresent = false, { rows.any { it.awaitResult().isNotEmpty() } })
                 }
             } finally {
-                deletionReads.forEach { (_, tombstone, evidence) -> tombstone.cancel(); evidence.cancel() }
+                for ((val tombstone, val retainedDeletion) in deletionReads) {
+                    tombstone.cancel()
+                    retainedDeletion.cancel()
+                }
                 reads.forEach { (_, rows) -> rows.forEach { it.cancel() } }
             }
         }
@@ -3611,18 +3623,20 @@ class FoundationDBDataStore private constructor(
     internal fun createUniqueIndexIfNotExists(dbIndex: UInt, uniquePrefix: ByteArray, uniqueName: ByteArray, transaction: Transaction) {
         if (transaction !in atomicTransactions.value) {
             createUniqueIndexIfNotExists(dbIndex, uniquePrefix, uniqueName)
-        } else if (getUniqueIndices(dbIndex, uniquePrefix, transaction).none { it.contentEquals(uniqueName) }) {
-            transaction.set(packKey(uniquePrefix, byteArrayOf(0) + uniqueName), EMPTY_BYTEARRAY)
+        } else if (declaredUniqueReferencesByModelId[dbIndex].orEmpty().none { it.contentEquals(uniqueName) }) {
+            val descriptor = packKey(uniquePrefix, byteArrayOf(0), uniqueName)
+            if (transaction.get(descriptor).awaitResult() == null) transaction.set(descriptor, EMPTY_BYTEARRAY)
         }
     }
 
     internal fun createUniqueIndexIfNotExists(dbIndex: UInt, uniquePrefix: ByteArray, uniqueName: ByteArray) {
+        if (declaredUniqueReferencesByModelId[dbIndex].orEmpty().any { it.contentEquals(uniqueName) }) return
         val existingDbUniques = getUniqueIndices(dbIndex, uniquePrefix)
         val existingValue = existingDbUniques.find { it.contentEquals(uniqueName) }
 
         if (existingValue == null) {
             runTransaction { tr ->
-                tr.set(packKey(uniquePrefix, byteArrayOf(0) + uniqueName), EMPTY_BYTEARRAY)
+                tr.set(packKey(uniquePrefix, byteArrayOf(0), uniqueName), EMPTY_BYTEARRAY)
             }
 
             uniqueIndicesByDataModelIndex.value =
@@ -3631,26 +3645,20 @@ class FoundationDBDataStore private constructor(
     }
 
     private fun searchExistingUniqueIndices(uniquePrefix: ByteArray, transaction: Transaction) = buildList {
-        val iterator = transaction.getRange(Range.startsWith(uniquePrefix)).iterator()
-        while (iterator.hasNext()) {
-            val kv = iterator.nextBlocking()
-            if (kv.key.size <= uniquePrefix.size || kv.key[uniquePrefix.size] != 0.toByte()) break
-            add(kv.key.copyOfRange(uniquePrefix.size + 1, kv.key.size))
+        val descriptorPrefix = packKey(uniquePrefix, byteArrayOf(0))
+        val iterator = transaction.getRange(Range.startsWith(descriptorPrefix)).iterator()
+        try {
+            while (iterator.hasNext()) {
+                val key = iterator.nextBlocking().key
+                add(key.copyOfRange(descriptorPrefix.size, key.size))
+            }
+        } finally {
+            iterator.cancel()
         }
     }
 
-    private fun searchExistingUniqueIndices(uniquePrefix: ByteArray) = buildList {
-        runTransaction { tr ->
-            val iterator = tr.getRange(Range.startsWith(uniquePrefix)).iterator()
-            while (iterator.hasNext()) {
-                val kv = iterator.nextBlocking()
-                if (kv.key.size <= uniquePrefix.size || kv.key[uniquePrefix.size] != 0.toByte()) {
-                    break
-                }
-                this += kv.key.copyOfRange(uniquePrefix.size + 1, kv.key.size)
-            }
-        }
-    }
+    private fun searchExistingUniqueIndices(uniquePrefix: ByteArray) =
+        runTransaction { tr -> searchExistingUniqueIndices(uniquePrefix, tr) }
 
     private fun isSensitiveReference(modelId: UInt, reference: ByteArray): Boolean {
         val prefixes = sensitiveReferencePrefixesByModelId[modelId] ?: return false

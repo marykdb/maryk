@@ -3,7 +3,9 @@ package maryk.datastore.foundationdb
 import kotlinx.coroutines.test.runTest
 import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.RootDataModel
+import maryk.core.models.key
 import maryk.core.properties.definitions.number
+import maryk.core.properties.exceptions.AlreadyExistsException
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.changes.Change
@@ -23,6 +25,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import kotlin.random.Random
@@ -33,6 +36,41 @@ private object RawScalarRecord : RootDataModel<RawScalarRecord>() {
 }
 
 class FloatingScalarChangeIdentityTest {
+    @Test
+    fun insertReportsTheFirstUniqueConflictAndLeavesNoRecord() = runTest {
+        val directory = listOf("maryk", "floating-scalar-conflicts-${Random.nextInt()}")
+        val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+            dataModelsById = mapOf(1u to RawScalarRecord), keepAllVersions = true)
+        try {
+            val first = assertIs<AddSuccess<RawScalarRecord>>(store.execute(RawScalarRecord.add(
+                RawScalarRecord.create {
+                    double with 1.5
+                    float with 10f
+                },
+            )).statuses.single())
+            assertIs<AddSuccess<RawScalarRecord>>(store.execute(RawScalarRecord.add(
+                RawScalarRecord.create {
+                    double with 2.5
+                    float with 20f
+                },
+            )).statuses.single())
+
+            val key = RawScalarRecord.key(ByteArray(RawScalarRecord.Meta.keyByteSize) { 42 })
+            val result = store.execute(RawScalarRecord.add(
+                key to RawScalarRecord.create {
+                    double with 1.5
+                    float with 20f
+                },
+            )).statuses.single()
+            val conflict = assertIs<AlreadyExistsException>(assertIs<ValidationFail<RawScalarRecord>>(result).exceptions.single())
+            assertEquals(RawScalarRecord.ref { double }, conflict.reference)
+            assertEquals(first.key, conflict.key)
+            assertTrue(store.execute(RawScalarRecord.get(key)).values.isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun rawNanChangesMoveUniqueOwnershipAndSurviveHistoryAndReopen() = runTest {
         val doubles = listOf(0x7ff8000000000001L, 0x7ff8000000000002L, 0x7ff8000000000003L).map(Double::fromBits)

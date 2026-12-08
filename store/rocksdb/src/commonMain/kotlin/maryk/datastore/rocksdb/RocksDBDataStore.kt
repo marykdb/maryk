@@ -2050,17 +2050,7 @@ class RocksDBDataStore private constructor(
 
         persistedNames
             .filter { Bytes(it) !in configuredNames }
-            .forEach { name ->
-                val tableType = name.firstOrNull()?.let { TableType.entries.firstOrNull { type -> type.byte == it } }
-                val modelId = name.decodeVarUInt(startIndex = 1)
-                val keySize = modelId?.let { storeMeta.models[it]?.keySize }
-                val columnFamilyOptions = when (tableType) {
-                    HistoricTable -> blockCache.createVersionedColumnFamilyOptions(keySize ?: 0)
-                    HistoricIndex, HistoricUnique -> blockCache.createVersionedColumnFamilyOptions(keySize ?: 0, metadata = true)
-                    else -> blockCache.createColumnFamilyOptions(metadata = tableType != null && tableType != Table)
-                }
-                descriptors += ColumnFamilyDescriptor(name, columnFamilyOptions)
-            }
+            .forEach { name -> descriptors += blockCache.retainedDescriptor(name, storeMeta.models) }
     }
 
     private fun retainedFamily(modelId: UInt, type: TableType): ColumnFamilyHandle? {

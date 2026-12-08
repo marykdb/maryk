@@ -9,16 +9,22 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import maryk.core.base64.Base64Maryk
 import maryk.datastore.shared.runCatchingNonFatal
+import maryk.datastore.rocksdb.metadata.StoreMeta
 import maryk.datastore.rocksdb.metadata.parseStoreMeta
 import maryk.file.File
 import maryk.rocksdb.BackupEngine
 import maryk.rocksdb.BackupEngineOptions
 import maryk.rocksdb.BackupInfo
+import maryk.rocksdb.ColumnFamilyHandle
+import maryk.rocksdb.DBOptions
+import maryk.rocksdb.Options
 import maryk.rocksdb.RocksDBException
 import maryk.rocksdb.RestoreOptions
 import maryk.rocksdb.getDefaultEnv
+import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.loadRocksDBLibrary
 import maryk.rocksdb.openBackupEngine
+import maryk.rocksdb.openReadOnlyRocksDB
 import kotlin.uuid.Uuid
 
 /** Copied information about a complete physical backup, including the settings needed to reopen it. */
@@ -93,43 +99,73 @@ class RocksDBBackupRepository private constructor(
     /** Structural corruption reported by the engine; an empty result is not a full checksum verification. */
     suspend fun corruptedBackupIds(): List<Int> = access { engine.getCorruptedBackups().toList() }
 
-    /** Retains at least [keep] checksum-verified recovery points before deleting older backups. */
+    /** Restores temporarily, opens read-only, and checks SST checksums. */
+    suspend fun verifyBackup(id: Int) = access {
+        val backup = engine.getBackupInfo().singleOrNull { it.backupId() == id }
+            ?: throw IllegalArgumentException("Backup $id is unavailable: missing or structurally corrupt")
+        val metadata = decodeBackupMetadata(backup.appMetadata())
+        verifyBackupCopy(parseStoreMeta(metadata.storeMeta)) { path ->
+            openBackupEngine(getDefaultEnv(), options).use { restoreFiles(it, id, path) }
+        }
+    }
+
+    /** Retains at least [keep] backups that can be restored, opened, and checksum-verified. */
     suspend fun purgeOldBackups(keep: Int) = access {
         require(keep > 0) { "Retain at least one backup" }
-        val candidates = engine.getBackupInfo().mapNotNull { it.readableInfo() }.sortedByDescending { it.id }
+        val candidates = engine.getBackupInfo().filter { it.readableInfo() != null }.sortedByDescending { it.backupId() }
         if (candidates.size <= keep) return@access
         var verified = 0
         var verifier: BackupEngine? = null
         try {
-            // The multiplatform engine only exposes verification through restore.
-            // Leave checksum failures available for diagnosis without counting them.
             for ((index, candidate) in candidates.withIndex()) {
                 if (index == candidates.lastIndex) break
-                val path = "$directory/.maryk-verify-${Uuid.random()}"
-                createNewBackupDirectory(path)
-                val valid = try {
-                    val active = verifier ?: openBackupEngine(getDefaultEnv(), options).also { verifier = it }
-                    try {
-                        restoreFiles(active, candidate.id, path)
-                        true
-                    } catch (error: Throwable) {
-                        // RocksDB can return on the first failure while other copy jobs still run.
-                        // Closing the dedicated engine drains its workers before removing the output.
-                        verifier = null
-                        active.close()
-                        if (error !is RocksDBException) throw error
-                        false
+                val metadata = decodeBackupMetadata(candidate.appMetadata())
+                try {
+                    verifyBackupCopy(parseStoreMeta(metadata.storeMeta)) { path ->
+                        val active = verifier ?: openBackupEngine(getDefaultEnv(), options).also { verifier = it }
+                        try {
+                            restoreFiles(active, candidate.backupId(), path)
+                        } catch (failure: Throwable) {
+                            // A failed restore can return while copy workers are still running.
+                            verifier = null
+                            active.close()
+                            throw failure
+                        }
                     }
-                } finally {
-                    removeBackupVerificationDirectory(path)
+                } catch (_: RocksDBException) {
+                    continue
                 }
-                if (valid && ++verified == keep) {
-                    for (older in candidates.subList(index + 1, candidates.size)) engine.deleteBackup(older.id)
+                if (++verified == keep) {
+                    for (older in candidates.subList(index + 1, candidates.size)) engine.deleteBackup(older.backupId())
                     break
                 }
             }
         } finally {
             verifier?.close()
+        }
+    }
+
+    private inline fun verifyBackupCopy(metadata: StoreMeta, restore: (String) -> Unit) {
+        val path = "$directory/.maryk-verify-${Uuid.random()}"
+        createNewBackupDirectory(path)
+        try {
+            restore(path)
+            val names = Options().use { listColumnFamilies(it, path) }
+            RocksDBBlockCache(manageMemtableBudget = false).use { cache ->
+                DBOptions().use { dbOptions ->
+                    val descriptors = names.map { cache.retainedDescriptor(it, metadata.models) }
+                    val handles = mutableListOf<ColumnFamilyHandle>()
+                    openReadOnlyRocksDB(dbOptions, path, descriptors, handles).use { restored ->
+                        try {
+                            restored.verifyChecksum()
+                        } finally {
+                            handles.forEach { it.close() }
+                        }
+                    }
+                }
+            }
+        } finally {
+            removeBackupVerificationDirectory(path)
         }
     }
 

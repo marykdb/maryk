@@ -1,10 +1,13 @@
 package maryk.datastore.rocksdb
 
+import maryk.core.extensions.bytes.decodeVarUInt
+import maryk.datastore.rocksdb.metadata.ModelMeta
 import maryk.rocksdb.AbstractComparator
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.rocksdb.BlockBasedTableConfig
 import maryk.rocksdb.BloomFilter
 import maryk.rocksdb.Cache
+import maryk.rocksdb.ColumnFamilyDescriptor
 import maryk.rocksdb.ColumnFamilyOptions
 import maryk.rocksdb.ComparatorOptions
 import maryk.rocksdb.IndexSearchType
@@ -19,7 +22,7 @@ internal class RocksDBBlockCache(
     private val tuning: RocksDBTuning = RocksDBTuning(),
     private val tableConfiguration: RocksDBTableConfiguration = RocksDBTableConfiguration(),
     private val manageMemtableBudget: Boolean = true,
-) {
+) : AutoCloseable {
     init { loadRocksDBLibrary() }
     internal val cache: Cache = LRUCache(tuning.blockCacheBytes, cacheShardBits(tuning.blockCacheBytes))
     // Write-buffer reservations can exceed a smaller read cache, pinning its
@@ -41,7 +44,23 @@ internal class RocksDBBlockCache(
             configure()
         }
 
-    private fun createOptions(bytewiseComparator: Boolean, metadata: Boolean, configure: ColumnFamilyOptions.() -> Unit): ColumnFamilyOptions {
+    fun retainedDescriptor(name: ByteArray, models: Map<UInt, ModelMeta>): ColumnFamilyDescriptor {
+        val type = TableType.entries.firstOrNull { it.byte == name.firstOrNull() }
+        val modelId = name.decodeVarUInt(startIndex = 1)
+        val keySize = modelId?.let { models[it]?.keySize } ?: 0
+        val options = when (type) {
+            TableType.HistoricTable -> createVersionedColumnFamilyOptions(keySize)
+            TableType.HistoricIndex, TableType.HistoricUnique -> createVersionedColumnFamilyOptions(keySize, metadata = true)
+            else -> createColumnFamilyOptions(metadata = type != null && type != TableType.Table)
+        }
+        return ColumnFamilyDescriptor(name, options)
+    }
+
+    private fun createOptions(
+        bytewiseComparator: Boolean,
+        metadata: Boolean,
+        configure: ColumnFamilyOptions.() -> Unit,
+    ): ColumnFamilyOptions {
         // Native attempts from the public API are serialized. Retain a margin
         // above bounded atomic work instead of two 64 MiB buffers per family.
         val options = createPlatformColumnFamilyOptions(
@@ -76,7 +95,7 @@ internal class RocksDBBlockCache(
         return createPlatformVersionedComparator(options, keySize).also(comparators::add)
     }
 
-    fun close() {
+    override fun close() {
         columnFamilyOptions.forEach { it.close() }
         comparators.forEach { it.close() }
         comparatorOptions.forEach { it.close() }

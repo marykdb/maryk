@@ -159,6 +159,7 @@ class RocksDBBackupTest {
                 repository.close()
                 repository = RocksDBBackupRepository.open(repositoryPath)
                 assertEquals(listOf(backup), repository.backups())
+                repository.verifyBackup(backup.id)
                 repository.restoreBackup(backup.id, destination)
                 assertEquals(expectedMeta, readStoreMetaFile(destination))
                 val restored = RocksDBDataStore.open(relativePath = destination, dataModelsById = mapOf(1u to Log),
@@ -362,6 +363,7 @@ class RocksDBBackupTest {
             File.writeBytes("$repositoryPath/$sst", bytes)
             repository = RocksDBBackupRepository.open(repositoryPath, options)
             assertFailsWith<RocksDBException> { repository.restoreBackup(backup.id, destination) }
+            assertFailsWith<RocksDBException> { repository.verifyBackup(backup.id) }
             repository.purgeOldBackups(1)
             assertTrue(repository.backups().any { it.id == older.id })
             assertFalse(repository.backups().any { it.id == oldest.id })

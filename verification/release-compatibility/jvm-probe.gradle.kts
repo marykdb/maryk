@@ -1,7 +1,9 @@
 
 kotlin.sourceSets.getByName("jvmTest").dependencies {
     implementation(project(":store:rocksdb"))
-    implementation(project(":store:foundationdb"))
+    if (!providers.gradleProperty("maryk.combinedRecoveryProbe").isPresent) {
+        implementation(project(":store:foundationdb"))
+    }
 }
 
 tasks.register("releaseCompatibilityClasspath") {

@@ -53,19 +53,31 @@ PY
     local module="$checkout/store/remote"
     local sources="$module/src/jvmTest/kotlin/maryk/releasecompat"
     mkdir -p "$sources"
-    cp "$probe/ReleaseRecords.kt" "$probe/JvmProbe.kt" "$sources/"
+    local args=(--quiet --console=plain --max-workers=4 --dependency-verification=strict)
+    if [[ "$phase" == combined* ]]; then
+        cp "$probe/CombinedRecoveryProbe.kt" "$sources/"
+        if [[ "$1" == released ]]; then
+            cp "$root/store/remote/src/jvmTest/kotlin/maryk/datastore/remote/LoopbackRemoteFaultProxy.kt" "$sources/"
+        else
+            cp "$probe/ReceiptRecoveryBoundaryProbe.kt" "$sources/"
+        fi
+        args+=(-Pmaryk.combinedRecoveryProbe)
+    else
+        cp "$probe/ReleaseRecords.kt" "$probe/JvmProbe.kt" "$sources/"
+    fi
     if ! grep -q 'tasks.register("releaseCompatibilityClasspath")' "$module/build.gradle.kts"; then
         cat "$probe/jvm-probe.gradle.kts" >> "$module/build.gradle.kts"
     fi
     (
         cd "$checkout"
-        ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict :store:remote:releaseCompatibilityClasspath
+        ./gradlew "${args[@]}" :store:remote:releaseCompatibilityClasspath
     )
 }
 
 case "$phase" in
     released|candidate) prepare "$phase" ;;
     browser-released|browser-candidate) prepare "${phase#browser-}" ;;
-    both|browser-both) prepare released; prepare candidate ;;
+    combined-released|combined-candidate) prepare "${phase#combined-}" ;;
+    both|browser-both|combined) prepare released; prepare candidate ;;
     *) echo "Unknown build phase: $phase" >&2; exit 2 ;;
 esac

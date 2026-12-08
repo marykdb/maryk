@@ -251,6 +251,9 @@ import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
 import maryk.datastore.shared.requireSafeUpdateVersion
+import maryk.datastore.shared.TRANSACTION_RECEIPT_STORE_ID_KEY
+import maryk.datastore.shared.transactionReceiptOriginKey
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.updates.Update
 import maryk.file.File
 import maryk.rocksdb.ColumnFamilyDescriptor
@@ -384,6 +387,8 @@ class RocksDBDataStore private constructor(
         } else null
 
     internal val db: OptimisticTransactionDB
+    override var transactionReceiptStoreId: String? = null
+        private set
 
     internal val defaultWriteOptions = WriteOptions()
     internal val defaultReadOptions = ReadOptions().apply {
@@ -579,6 +584,14 @@ class RocksDBDataStore private constructor(
             }
         }
         initializeDurableClockWatermark()
+        if (!onlyCheckModelVersion) {
+            val identityKey = TRANSACTION_RECEIPT_STORE_ID_KEY.encodeToByteArray()
+            val identity = db.get(transactionMetadataHandle, defaultReadOptions, identityKey)
+                ?: Uuid.random().toByteArray().also { bytes ->
+                    WriteOptions().setSync(true).use { db.put(transactionMetadataHandle, it, identityKey, bytes) }
+                }
+            transactionReceiptStoreId = Uuid.fromByteArray(identity).toString()
+        }
         for (families in columnFamilyHandlesByDataModelIndex.values) backfillRetainedRestoreDeletions(families)
         // Compatible schemas can convert legacy index bytes before dependency version hooks
         // use the normal request API. Incompatible schemas must still backfill first.
@@ -2413,18 +2426,33 @@ class RocksDBDataStore private constructor(
         processTransactionRequest(TransactionRequest(request.changeSetId, request.requests, commit = true,
             initialGuards = request.guards, initialStateChecks = true), version).asAtomicResponse()
 
-    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse {
+    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
+        processTransaction(request, version)
+
+    override suspend fun processTransactionRequestWithReceiptOrigin(
+        request: TransactionRequest, version: HLC, origin: Uuid,
+    ): TransactionResponse = processTransaction(request, version, origin)
+
+    override suspend fun processTransactionReceiptRequest(request: TransactionRequest, origin: Uuid?): TransactionResponse =
+        processTransaction(request, version = null, origin = origin)
+
+    private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse {
         val codec = AtomicReceiptCodec(dataModelsById)
         val fingerprints = codec.transactionFingerprints(request)
         val receiptKey = TransactionReceiptPrefix + request.transactionId.encodeToByteArray()
+        val originKey = origin?.let { transactionReceiptOriginKey(request.transactionId) }
         val transaction = Transaction(this).apply { atomicOwner = true }
         val atomic = AtomicMutationContext(this, transaction)
         var committed = false
         try {
+            if (version == null && originKey != null &&
+                transaction.get(transactionMetadataHandle, defaultReadOptions, originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
+            ) return transactionReceiptUnavailable()
             transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)?.let { receipt ->
                 return codec.replayTransaction(openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider,
                     fingerprints.current), fingerprints, request)
             }
+            if (version == null) return transactionReceiptUnavailable()
             val revision = Bytes(transaction.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey)
                 ?: byteArrayOf(0))
             val executionVersion = if (request.commit) version else HLC(request.stagingVersion ?: version.timestamp)
@@ -2453,6 +2481,7 @@ class RocksDBDataStore private constructor(
                     sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
                 )
                 transaction.put(transactionMetadataHandle, receiptKey, receipt)
+                if (originKey != null) transaction.put(transactionMetadataHandle, originKey, requireNotNull(origin).toByteArray())
                 val committedVersion = requireNotNull(result.version)
                 val watermark = HLC.toStorageBytes(HLC(committedVersion))
                 transaction.put(transactionMetadataHandle, TransactionReceiptWatermarkKey, watermark)

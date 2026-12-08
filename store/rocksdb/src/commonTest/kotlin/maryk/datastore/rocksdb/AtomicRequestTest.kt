@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import maryk.core.models.key
@@ -97,10 +98,14 @@ class AtomicRequestTest {
         var store = open()
         try {
             val (request, committed) = createAtomicReceiptForReopen(store)
-            val (journal, journalCommit) = createTransactionReceiptForReopen(store)
+            val receiptOrigin = Uuid.random()
+            val (journal, journalCommit) = createTransactionReceiptForReopen(store, receiptOrigin)
+            val receiptStoreId = requireNotNull(store.transactionReceiptStoreId)
             store.close()
             store = open()
+            assertEquals(receiptStoreId, store.transactionReceiptStoreId)
             assertEquals(committed, store.executeAtomic(request))
+            assertEquals(journalCommit, store.readTransactionReceipt(journal, receiptOrigin))
             assertEquals(journalCommit, store.executeTransaction(journal))
         } finally { store.close(); deleteFolder(folder) }
     }

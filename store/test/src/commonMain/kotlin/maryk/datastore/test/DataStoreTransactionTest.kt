@@ -5,7 +5,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -51,6 +53,7 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.TransactionCancellationException
 import maryk.datastore.shared.TransactionException
+import maryk.datastore.shared.TransactionReceiptDataStore
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeAtomic
@@ -205,6 +208,44 @@ private suspend fun hardDeleteAndReinsertAreVisibleWithinTheTransaction(store: I
     assertEquals("haha-replaced", store.execute(SimpleMarykModel.get(key)).values.single().values[ref])
 }
 
+private suspend fun transactionReceiptLookupDoesNotExecuteTheJournal(store: IsDataStore) {
+    val receipts = store as? TransactionReceiptDataStore ?: return
+    assertTrue(!receipts.transactionReceiptStoreId.isNullOrBlank())
+
+    val original = SimpleMarykModel.create { value with "haha-receipt-original" }
+    val originalKey = SimpleMarykModel.key(original)
+    val alternate = SimpleMarykModel.create { value with "haha-receipt-conflict" }
+    val alternateKey = SimpleMarykModel.key(alternate)
+    val id = "lookup-receipt-$originalKey"
+    val opening = store.executeTransaction(TransactionRequest(id))
+    assertEquals(TransactionStatus.Staged, opening.status)
+    val request = TransactionRequest(id, listOf(SimpleMarykModel.add(originalKey to original)),
+        opening.revision, opening.version, commit = true)
+
+    assertEquals(TransactionStatus.OutcomeUnknown, receipts.readTransactionReceipt(request).status)
+    assertTrue(store.execute(SimpleMarykModel.get(originalKey)).values.isEmpty())
+    val origin = Uuid.random()
+    val committed = receipts.executeTransactionWithReceiptOrigin(request, origin)
+    assertEquals(TransactionStatus.Committed, committed.status)
+    assertEquals(committed, receipts.readTransactionReceipt(request, origin))
+    val otherOrigin = Uuid.random()
+    assertEquals(TransactionStatus.OutcomeUnknown, receipts.readTransactionReceipt(request, otherOrigin).status)
+    assertEquals(committed, receipts.executeTransactionWithReceiptOrigin(request, otherOrigin))
+    assertEquals(TransactionStatus.OutcomeUnknown, receipts.readTransactionReceipt(request, otherOrigin).status)
+    assertEquals(committed, receipts.readTransactionReceipt(request, origin))
+
+    val mismatched = TransactionRequest(id, listOf(SimpleMarykModel.add(alternateKey to alternate)),
+        opening.revision, opening.version, commit = true)
+    assertEquals(TransactionStatus.OutcomeUnknown, receipts.readTransactionReceipt(mismatched).status)
+    assertTrue(store.execute(SimpleMarykModel.get(alternateKey)).values.isEmpty())
+    val saved = store.execute(SimpleMarykModel.get(originalKey)).values.single()
+    assertEquals(committed.version, saved.lastVersion)
+    if (store.keepAllVersions) {
+        val history = store.execute(SimpleMarykModel.getChanges(originalKey)).changes.single().changes
+        assertEquals(listOf(saved.firstVersion), history.map { it.version })
+    }
+}
+
 /** Named cases run against every built-in backend, with fixture cleanup between cases. */
 suspend fun runTransactionDataStoreTests(store: IsDataStore) {
     val cases = mapOf<String, suspend (IsDataStore) -> Unit>(
@@ -226,6 +267,7 @@ suspend fun runTransactionDataStoreTests(store: IsDataStore) {
         "readonlyAndUnsupportedActions" to ::transactionReadOnlyAndUnsupportedActions,
         "ambientRollbackAndFlowRejection" to ::transactionAmbientRollbackAndFlowRejection,
         "lostCommitAndReceiptMismatch" to ::transactionLostCommitAndReceiptMismatch,
+        "receiptLookupDoesNotExecuteJournal" to ::transactionReceiptLookupDoesNotExecuteTheJournal,
         "cancellationBeforeAndAfterCommit" to ::transactionCancellationBeforeAndAfterCommit,
         "operationLimitAndSavepointOwnership" to ::transactionOperationLimitAndSavepointOwnership,
         "callerOwnedChangesAreFrozen" to ::transactionCallerOwnedChangesAreFrozen,
@@ -251,6 +293,27 @@ suspend fun runTransactionDataStoreTests(store: IsDataStore) {
             if (simpleAdded.isNotEmpty()) store.execute(SimpleMarykModel.delete(*simpleAdded.toTypedArray(), hardDelete = true))
             if (personAdded.isNotEmpty()) store.execute(Person.delete(*personAdded.toTypedArray(), hardDelete = true))
         }
+    }
+}
+
+suspend fun assertConcurrentReceiptStoreIdentity(open: suspend () -> IsDataStore): Unit = coroutineScope {
+    val identities = Channel<String>(2)
+    val holdOpen = CompletableDeferred<Unit>()
+    repeat(2) {
+        launch {
+            val store = open()
+            try {
+                identities.send(requireNotNull((store as TransactionReceiptDataStore).transactionReceiptStoreId))
+                holdOpen.await()
+            } finally {
+                store.close()
+            }
+        }
+    }
+    try {
+        assertEquals(identities.receive(), identities.receive())
+    } finally {
+        holdOpen.complete(Unit)
     }
 }
 
@@ -612,7 +675,10 @@ private suspend fun transactionCreationThroughChange(store: IsDataStore) {
 }
 
 /** A general ordered journal receipt, including provisional-version rebinding, survives reopen. */
-suspend fun createTransactionReceiptForReopen(store: IsDataStore): Pair<TransactionRequest, TransactionResponse> {
+suspend fun createTransactionReceiptForReopen(
+    store: IsDataStore,
+    receiptOrigin: Uuid? = null,
+): Pair<TransactionRequest, TransactionResponse> {
     val values = SimpleMarykModel.create { value with "haha-durable-journal" }
     val key = SimpleMarykModel.key(values)
     val id = "journal-$key"
@@ -624,7 +690,8 @@ suspend fun createTransactionReceiptForReopen(store: IsDataStore): Pair<Transact
         SimpleMarykModel.change(key.change(Change(SimpleMarykModel.ref { value } with "haha-durable-final"), lastVersion = requireNotNull(opened.version) + 1uL)),
         Person.add(Person.create { firstName with "Journal"; surname with "Durable" }),
     ), opened.revision, opened.version, commit = true)
-    val response = store.executeTransaction(request)
+    val response = if (receiptOrigin == null) store.executeTransaction(request)
+    else (store as TransactionReceiptDataStore).executeTransactionWithReceiptOrigin(request, receiptOrigin)
     assertEquals(TransactionStatus.Committed, response.status)
     assertEquals(3, response.responses.size)
     assertEquals("haha-durable-final", store.execute(SimpleMarykModel.get(key)).values.single().values[SimpleMarykModel.ref { value }])

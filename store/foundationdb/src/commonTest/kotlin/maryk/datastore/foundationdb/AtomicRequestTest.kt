@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -47,6 +48,7 @@ import maryk.datastore.test.LaggedSnapshotRecord
 import maryk.datastore.test.runTransactionDataStoreTests
 import maryk.datastore.test.runAtomicDataStoreTests
 import maryk.datastore.test.createAtomicReceiptForReopen
+import maryk.datastore.test.assertConcurrentReceiptStoreIdentity
 import maryk.datastore.test.createTransactionReceiptForReopen
 import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.TransactionAbort
@@ -240,16 +242,29 @@ class AtomicRequestTest {
         } finally { first.close() }
     }
     @Test
+    fun concurrentOpenKeepsOneReceiptStoreIdentity() = runTest {
+        val directory = listOf("maryk", "receipt-identity-race", Random.nextInt().toString())
+        assertConcurrentReceiptStoreIdentity {
+            FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory,
+                dataModelsById = dataModelsForTests)
+        }
+    }
+
+    @Test
     fun receiptSurvivesReopen() = runTest {
         val directory = listOf("maryk", "atomic-receipt", Random.nextInt().toString())
         suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory, dataModelsById = dataModelsForTests)
         var store = open()
         try {
             val (request, committed) = createAtomicReceiptForReopen(store)
-            val (journal, journalCommit) = createTransactionReceiptForReopen(store)
+            val receiptOrigin = Uuid.random()
+            val (journal, journalCommit) = createTransactionReceiptForReopen(store, receiptOrigin)
+            val receiptStoreId = requireNotNull(store.transactionReceiptStoreId)
             store.close()
             store = open()
+            assertEquals(receiptStoreId, store.transactionReceiptStoreId)
             assertEquals(committed, store.executeAtomic(request))
+            assertEquals(journalCommit, store.readTransactionReceipt(journal, receiptOrigin))
             assertEquals(journalCommit, store.executeTransaction(journal))
         } finally { store.close() }
     }

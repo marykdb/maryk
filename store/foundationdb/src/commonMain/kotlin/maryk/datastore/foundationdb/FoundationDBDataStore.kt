@@ -257,6 +257,9 @@ import maryk.datastore.shared.requireSafeUpdateVersion
 import maryk.datastore.shared.retainedRestoreDeletionKey
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.datastore.shared.updates.FlowSnapshotBoundary
+import maryk.datastore.shared.TRANSACTION_RECEIPT_STORE_ID_KEY
+import maryk.datastore.shared.transactionReceiptOriginKey
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.foundationdb.Database
@@ -357,6 +360,8 @@ class FoundationDBDataStore private constructor(
 
     internal lateinit var rootDirectory: DirectorySubspace
     internal lateinit var storageFormatPrefix: ByteArray
+    override var transactionReceiptStoreId: String? = null
+        private set
     internal lateinit var clockWatermarks: FoundationDBClockWatermarks
         private set
     internal var storageFormatTransactionGuard: ((Transaction) -> Unit)? = null
@@ -869,6 +874,18 @@ class FoundationDBDataStore private constructor(
         }
         storageFormatPrefix = runTransaction { tr ->
             rootDirectory.createOrOpen(tr, StorageFormatDirectoryPath).awaitResult().pack()
+        }
+
+        if (!onlyCheckModelVersion) {
+            val identityKey = packKey(storageFormatPrefix, TRANSACTION_RECEIPT_STORE_ID_KEY.encodeToByteArray())
+            transactionReceiptStoreId = runTransaction { transaction ->
+                val identity = transaction.get(identityKey).awaitResult()
+                    ?: Uuid.random().toByteArray().also {
+                        transaction.set(identityKey, it)
+                        transaction.addWriteConflictKey(identityKey)
+                    }
+                Uuid.fromByteArray(identity).toString()
+            }
         }
 
         val configuredNames = dataModelsById.mapValues { (_, model) -> model.Meta.name }
@@ -3095,13 +3112,24 @@ class FoundationDBDataStore private constructor(
         processTransactionRequest(TransactionRequest(request.changeSetId, request.requests, commit = true,
             initialGuards = request.guards, initialStateChecks = true), version).asAtomicResponse()
 
-    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse = withContext(Dispatchers.IO) {
+    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
+        processTransaction(request, version)
+
+    override suspend fun processTransactionRequestWithReceiptOrigin(
+        request: TransactionRequest, version: HLC, origin: Uuid,
+    ): TransactionResponse = processTransaction(request, version, origin)
+
+    override suspend fun processTransactionReceiptRequest(request: TransactionRequest, origin: Uuid?): TransactionResponse =
+        processTransaction(request, version = null, origin = origin)
+
+    private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse = withContext(Dispatchers.IO) {
         val codec = AtomicReceiptCodec(dataModelsById)
         val fingerprints = codec.transactionFingerprints(request)
+        val originKey = origin?.let { packKey(storageFormatPrefix, transactionReceiptOriginKey(request.transactionId)) }
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
         val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this@FoundationDBDataStore }
         val mutationKeys = request.mutationKeys()
-        val localDeliveryReceipt = if (request.commit && clusterUpdateLog == null && mutationKeys.values.any { it.isNotEmpty() }) {
+        val localDeliveryReceipt = if (version != null && request.commit && clusterUpdateLog == null && mutationKeys.values.any { it.isNotEmpty() }) {
             ordinaryReceiptKey()
         } else null
         var updates: List<Update<*>> = emptyList()
@@ -3112,6 +3140,9 @@ class FoundationDBDataStore private constructor(
                 transaction.options().setTimeout(FOUNDATION_DB_TRANSACTION_TIMEOUT_MS)
                 transaction.options().setRetryLimit(10)
                 transaction.options().setSizeLimit(4_194_304)
+                if (version == null && originKey != null &&
+                    transaction.get(originKey).awaitResult()?.contentEquals(requireNotNull(origin).toByteArray()) != true
+                ) return@runConfigured transactionReceiptUnavailable()
                 readAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId)?.let { receipt ->
                     // A retry can see a competitor's receipt. Keep local notifications only when
                     // our own attempt committed the receipt and its updates together.
@@ -3122,6 +3153,7 @@ class FoundationDBDataStore private constructor(
                     }
                     return@runConfigured codec.replayTransaction(opened, fingerprints, request)
                 }
+                if (version == null) return@runConfigured transactionReceiptUnavailable()
                 updates = emptyList()
                 localDeliveryPrepared = false
                 migrationRequest?.transactionGuard?.invoke(transaction)
@@ -3210,6 +3242,7 @@ class FoundationDBDataStore private constructor(
                     )
                 }
                 writeAtomicReceipt(transaction, atomicReceiptsPrefix, request.transactionId, receipt)
+                if (originKey != null) transaction.set(originKey, requireNotNull(origin).toByteArray())
                 result.version?.let { version ->
                     clockWatermarks.recordReceipt(transaction, request.transactionId, version)
                     val versionBytes = HLC.toStorageBytes(HLC(version))
@@ -3226,6 +3259,7 @@ class FoundationDBDataStore private constructor(
                 afterTransactionPrepared.value?.invoke(transaction)
                 result
             }
+            if (version == null) return@withContext result
             committed = true
             if (localDeliveryPrepared) completedOrdinaryReceipts.offer(requireNotNull(localDeliveryReceipt))
             result.version?.let { receiptVersion ->

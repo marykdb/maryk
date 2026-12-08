@@ -1,5 +1,6 @@
 package maryk.datastore.shared
 
+import kotlin.uuid.Uuid
 import kotlinx.atomicfu.AtomicBoolean
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -97,7 +98,8 @@ abstract class AbstractDataStore(
     coroutineContext: CoroutineContext,
     protected val maxConcurrentReads: Int = 1,
     readWorkerCoroutineContext: CoroutineContext = coroutineContext,
-): IsDataStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore {
+): IsDataStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, TransactionReceiptDataStore,
+    VersionedRestoreDataStore, StateBackupDataStore {
     init {
         require(maxConcurrentReads > 0) { "maxConcurrentReads must be greater than zero" }
     }
@@ -306,7 +308,27 @@ abstract class AbstractDataStore(
 
     override val transactionCapabilities: TransactionCapabilities? get() = null
 
-    override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+    override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse =
+        submitTransaction(request, receiptOnly = false)
+
+    override val transactionReceiptStoreId: String? get() = null
+
+    override suspend fun executeTransactionWithReceiptOrigin(request: TransactionRequest, origin: Uuid): TransactionResponse {
+        require(request.commit) { "A receipt origin requires a commit request" }
+        return submitTransaction(request, receiptOnly = false, origin = origin)
+    }
+
+    override suspend fun readTransactionReceipt(request: TransactionRequest, origin: Uuid?): TransactionResponse {
+        require(request.commit) { "A receipt lookup requires a commit request" }
+        val response = submitTransaction(request, receiptOnly = true, origin = origin)
+        return if (response.status == TransactionStatus.Committed) response else transactionReceiptUnavailable()
+    }
+
+    private suspend fun submitTransaction(
+        request: TransactionRequest,
+        receiptOnly: Boolean,
+        origin: Uuid? = null,
+    ): TransactionResponse {
         if (transactionCapabilities == null) return TransactionResponse(TransactionStatus.Unsupported)
         val modelIds = (request.requests + request.initialGuards).mapTo(linkedSetOf()) { getDataModelId(it.dataModel) }
         val submitted = try {
@@ -318,11 +340,19 @@ abstract class AbstractDataStore(
         for (member in submitted.requests) {
             if (member is IsFetchRequest<*, *>) assertReferencedModelsReady(member)
         }
-        return execute(TransactionStoreRequest(submitted, dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor))
+        val anchor = dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor
+        return execute(TransactionStoreRequest(submitted, anchor, receiptOnly, origin))
     }
 
     protected open suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
         TransactionResponse(TransactionStatus.Unsupported)
+
+    protected open suspend fun processTransactionRequestWithReceiptOrigin(
+        request: TransactionRequest, version: HLC, origin: Uuid,
+    ): TransactionResponse = processTransactionRequest(request, version)
+
+    protected open suspend fun processTransactionReceiptRequest(request: TransactionRequest, origin: Uuid?): TransactionResponse =
+        transactionReceiptUnavailable()
 
     override val supportsStateBackup: Boolean get() = false
 
@@ -942,7 +972,13 @@ abstract class AbstractDataStore(
                         val response = action.response as CompletableDeferred<TransactionResponse>
                         try {
                             response.complete(action.withCapturedRequestContext {
-                                processTransactionRequest(transaction.transaction, nextTransactionClock(HLC()))
+                                val request = transaction.transaction
+                                val origin = transaction.receiptOrigin
+                                when {
+                                    transaction.receiptOnly -> processTransactionReceiptRequest(request, origin)
+                                    origin != null -> processTransactionRequestWithReceiptOrigin(request, nextTransactionClock(HLC()), origin)
+                                    else -> processTransactionRequest(request, nextTransactionClock(HLC()))
+                                }
                             })
                         }
                         catch (abort: TransactionAbort) { response.complete(abort.response) }

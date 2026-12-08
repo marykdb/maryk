@@ -1,5 +1,6 @@
 package maryk.datastore.indexeddb
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.test.runTest
 import maryk.core.properties.types.Key
 import maryk.core.query.pairs.with
@@ -10,6 +11,7 @@ import maryk.datastore.test.dataModelsForTests
 import maryk.datastore.test.runTransactionDataStoreTests
 import maryk.datastore.test.runAtomicDataStoreTests
 import maryk.datastore.test.createAtomicReceiptForReopen
+import maryk.datastore.test.assertConcurrentReceiptStoreIdentity
 import maryk.datastore.test.createTransactionReceiptForReopen
 import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.executeAtomic
@@ -60,16 +62,29 @@ class AtomicRequestTest {
         } finally { first.close() }
     }
     @Test
+    fun concurrentOpenKeepsOneReceiptStoreIdentity() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-receipt-identity-race-${Random.nextInt()}"
+        assertConcurrentReceiptStoreIdentity {
+            IndexedDbDataStore.open(database, dataModelsForTests)
+        }
+    }
+
+    @Test
     fun receiptSurvivesReopen() = runTest {
         installIndexedDbForTests()
         val database = "maryk-atomic-receipt-${Random.nextInt()}"
         var store = IndexedDbDataStore.open(database, dataModelsForTests)
         try {
             val (request, committed) = createAtomicReceiptForReopen(store)
-            val (journal, journalCommit) = createTransactionReceiptForReopen(store)
+            val receiptOrigin = Uuid.random()
+            val (journal, journalCommit) = createTransactionReceiptForReopen(store, receiptOrigin)
+            val receiptStoreId = requireNotNull(store.transactionReceiptStoreId)
             store.close()
             store = IndexedDbDataStore.open(database, dataModelsForTests)
+            assertEquals(receiptStoreId, store.transactionReceiptStoreId)
             assertEquals(committed, store.executeAtomic(request))
+            assertEquals(journalCommit, store.readTransactionReceipt(journal, receiptOrigin))
             assertEquals(journalCommit, store.executeTransaction(journal))
         } finally { store.close() }
     }

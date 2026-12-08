@@ -1,5 +1,6 @@
 package maryk.datastore.shared
 
+import kotlin.uuid.Uuid
 import maryk.core.clock.HLC
 import maryk.core.exceptions.RequestException
 import maryk.core.models.RootDataModel
@@ -42,8 +43,12 @@ import maryk.core.values.copyWithOwnedValues
 
 internal object EmptyTransactionAnchor : RootDataModel<EmptyTransactionAnchor>()
 
-internal class TransactionStoreRequest(val transaction: TransactionRequest, override val dataModel: IsRootDataModel) :
-    IsStoreRequest<IsRootDataModel, TransactionResponse>
+internal class TransactionStoreRequest(
+    val transaction: TransactionRequest,
+    override val dataModel: IsRootDataModel,
+    val receiptOnly: Boolean,
+    val receiptOrigin: Uuid?,
+) : IsStoreRequest<IsRootDataModel, TransactionResponse>
 
 class TransactionAbort(val response: TransactionResponse) : RuntimeException(response.message)
 

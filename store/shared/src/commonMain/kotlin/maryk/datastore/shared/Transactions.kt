@@ -53,10 +53,37 @@ suspend fun currentTransaction(store: IsDataStore): Transaction? {
     return null
 }
 
+private class TransactionCommitReplay(val request: TransactionRequest) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<TransactionCommitReplay>
+}
+
+/** Identifies the exact retained request being retried by a transaction with an uncertain commit. */
+suspend fun isTransactionCommitReplay(request: TransactionRequest): Boolean =
+    currentCoroutineContext()[TransactionCommitReplay]?.request === request
+
 interface TransactionalDataStore {
     val transactionCapabilities: TransactionCapabilities?
     suspend fun executeTransaction(request: TransactionRequest): TransactionResponse
 }
+
+/** Confirms an existing commit receipt without executing the transaction journal. */
+interface TransactionReceiptDataStore {
+    /** Stable for the datastore and its physical backups. Portable restore starts a separate lineage. */
+    val transactionReceiptStoreId: String?
+
+    /** Records the accepting server generation atomically with a new receipt. */
+    suspend fun executeTransactionWithReceiptOrigin(request: TransactionRequest, origin: Uuid): TransactionResponse
+
+    suspend fun readTransactionReceipt(request: TransactionRequest, origin: Uuid? = null): TransactionResponse
+}
+
+const val TRANSACTION_RECEIPT_STORE_ID_KEY = "maryk.storage/receipt-store-id"
+
+fun transactionReceiptOriginKey(transactionId: String) =
+    "maryk.storage/receipt-origin/".encodeToByteArray() + transactionId.encodeToByteArray()
+
+fun transactionReceiptUnavailable() =
+    TransactionResponse(TransactionStatus.OutcomeUnknown, message = "No matching committed transaction receipt is available")
 
 val IsDataStore.transactionCapabilities: TransactionCapabilities?
     get() = (this as? TransactionalDataStore)?.transactionCapabilities
@@ -328,15 +355,19 @@ class Transaction internal constructor(
 
     suspend fun commit(): TransactionResponse = lock.withLock {
         if (state == TransactionState.Committed) return@withLock requireNotNull(lastCommit)
-        if (state == TransactionState.OutcomeUnknown) return@withLock resolveLocked()
+        if (state == TransactionState.OutcomeUnknown) return@withLock resolveLocked(replay = true)
         active()
         committedRequest = request(true)
         state = TransactionState.OutcomeUnknown
-        resolveLocked()
+        resolveLocked(replay = false)
     }
 
-    private suspend fun resolveLocked(): TransactionResponse {
-        val response = try { store.executeTransaction(requireNotNull(committedRequest)) }
+    private suspend fun resolveLocked(replay: Boolean): TransactionResponse {
+        val request = requireNotNull(committedRequest)
+        val response = try {
+            if (replay) withContext(TransactionCommitReplay(request)) { store.executeTransaction(request) }
+            else store.executeTransaction(request)
+        }
         catch (error: CancellationException) { throw error }
         catch (error: Throwable) {
             error.rethrowIfFatal()
@@ -353,7 +384,10 @@ class Transaction internal constructor(
 
     suspend fun resolveCommit(): TransactionResponse = lock.withLock {
         if (state == TransactionState.Committed) requireNotNull(lastCommit)
-        else { check(state == TransactionState.OutcomeUnknown) { "Commit is not uncertain" }; resolveLocked() }
+        else {
+            check(state == TransactionState.OutcomeUnknown) { "Commit is not uncertain" }
+            resolveLocked(replay = true)
+        }
     }
 
     suspend fun rollback() = lock.withLock {

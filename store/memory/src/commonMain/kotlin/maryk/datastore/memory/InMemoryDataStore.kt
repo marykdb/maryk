@@ -118,6 +118,7 @@ import maryk.datastore.shared.SnapshotVersionProvider
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.requireSafeUpdateVersion
 
 /**
@@ -147,7 +148,8 @@ class InMemoryDataStore private constructor(
     override val supportsAtomicRequests: Boolean = true
     override val hasAuthoritativeLiveNotices: Boolean get() = true
     private val atomicDataStores = mutableMapOf<UInt, DataStore<*>>()
-    private val atomicReceipts = mutableMapOf<String, ByteArray>()
+    private data class StoredReceipt(val bytes: ByteArray, val origin: Uuid?)
+    private val atomicReceipts = mutableMapOf<String, StoredReceipt>()
 
     override suspend fun close() = withContext(NonCancellable) {
         if (!startClosingDataStore()) return@withContext
@@ -157,6 +159,7 @@ class InMemoryDataStore private constructor(
     }
 
     override val transactionCapabilities = TransactionCapabilities(atomicCapabilities)
+    override val transactionReceiptStoreId: String = Uuid.random().toString()
     private var transactionRevision = freshTransactionRevision()
 
     override val supportsStateBackup = true
@@ -307,10 +310,24 @@ class InMemoryDataStore private constructor(
         processTransactionRequest(TransactionRequest(request.changeSetId, request.requests, commit = true,
             initialGuards = request.guards, initialStateChecks = true), version).asAtomicResponse()
 
-    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse {
+    override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
+        processTransaction(request, version)
+
+    override suspend fun processTransactionRequestWithReceiptOrigin(
+        request: TransactionRequest, version: HLC, origin: Uuid,
+    ): TransactionResponse = processTransaction(request, version, origin)
+
+    override suspend fun processTransactionReceiptRequest(request: TransactionRequest, origin: Uuid?): TransactionResponse =
+        processTransaction(request, version = null, origin = origin)
+
+    private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse {
         val codec = AtomicReceiptCodec(dataModelsById)
         val fingerprint = codec.transactionFingerprint(request)
-        atomicReceipts[request.transactionId]?.let { return codec.replayTransaction(it, fingerprint, request) }
+        atomicReceipts[request.transactionId]?.let { receipt ->
+            if (version == null && origin != null && receipt.origin != origin) return transactionReceiptUnavailable()
+            return codec.replayTransaction(receipt.bytes, fingerprint, request)
+        }
+        if (version == null) return transactionReceiptUnavailable()
         val revision = transactionRevision
         val staged = mutableMapOf<UInt, DataStore<IsRootDataModel>>()
         val targetKeys = request.mutationKeys().mapKeys { getDataModelId(it.key) }
@@ -352,7 +369,7 @@ class InMemoryDataStore private constructor(
                 // No suspension between publishing models and recording the receipt.
                 staged.values.forEach { it.finishAtomicCopy() }
                 atomicDataStores.putAll(staged)
-                atomicReceipts[request.transactionId] = receipt
+                atomicReceipts[request.transactionId] = StoredReceipt(receipt, origin)
                 if (request.hasMutations) transactionRevision = freshTransactionRevision()
                 committed = true
                 observeCommittedVersion(requireNotNull(result.version))

@@ -191,6 +191,9 @@ import maryk.datastore.shared.encryption.FieldEncryptionProvider
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.requestExecutionKind
 import maryk.datastore.shared.requireSafeUpdateVersion
+import maryk.datastore.shared.TRANSACTION_RECEIPT_STORE_ID_KEY
+import maryk.datastore.shared.transactionReceiptOriginKey
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.updates.Update
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
@@ -230,6 +233,9 @@ class IndexedDbDataStore private constructor(
         }
         super.assertRequestModelReady(dataModelId)
     }
+
+    override var transactionReceiptStoreId: String? = null
+        private set
 
     private suspend fun isSchemaCurrent(): Boolean = schemaSnapshot?.matches(nativeByteStore) != false
 
@@ -778,16 +784,33 @@ class IndexedDbDataStore private constructor(
             initialGuards = request.guards, initialStateChecks = true), version).asAtomicResponse()
 
     override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
-        nativeByteStore.transaction(setOf("meta", CommitJournalStoreName), IndexedDbTransactionMode.READWRITE) {
+        processTransaction(request, version)
+
+    override suspend fun processTransactionRequestWithReceiptOrigin(
+        request: TransactionRequest, version: HLC, origin: Uuid,
+    ): TransactionResponse = processTransaction(request, version, origin)
+
+    override suspend fun processTransactionReceiptRequest(request: TransactionRequest, origin: Uuid?): TransactionResponse =
+        processTransaction(request, version = null, origin = origin)
+
+    private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse = nativeByteStore.transaction(
+        if (version == null) setOf("meta") else setOf("meta", CommitJournalStoreName),
+        if (version == null) IndexedDbTransactionMode.READONLY else IndexedDbTransactionMode.READWRITE,
+    ) {
             journalCursorMutex.withLock {
                 val codec = AtomicReceiptCodec(dataModelsById)
                 val fingerprints = codec.transactionFingerprints(request)
                 val fingerprint = fingerprints.current
                 val receiptKey = "maryk.transaction/".encodeToByteArray() + request.transactionId.encodeToByteArray()
+                val originKey = origin?.let { transactionReceiptOriginKey(request.transactionId) }
+                if (version == null && originKey != null &&
+                    nativeByteStore.get("meta", originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
+                ) return@withLock transactionReceiptUnavailable()
                 nativeByteStore.get("meta", receiptKey)?.let {
                     return@withLock codec.replayTransaction(
                         sensitiveFields.openReceipt(it, request.transactionId, fingerprint), fingerprints, request)
                 }
+                if (version == null) return@withLock transactionReceiptUnavailable()
                 if (!isSchemaCurrent()) {
                     return@withLock TransactionResponse(
                         TransactionStatus.Aborted,
@@ -829,6 +852,7 @@ class IndexedDbDataStore private constructor(
                     )
                     val clockFloor = maxOf(persistedClock, mutationClock.timestamp, committedVersion)
                     staged.put("meta", receiptKey, receipt)
+                    if (originKey != null) staged.put("meta", originKey, requireNotNull(origin).toByteArray())
                     staged.put("meta", CommitClockMetadataKey, clockFloor.toBigEndianBytes())
                     if (request.hasMutations) staged.put("meta", TransactionRevisionKey, Uuid.random().toByteArray())
                     nativeByteStore.writeBatch(staged.operations)
@@ -2398,6 +2422,12 @@ class IndexedDbDataStore private constructor(
                             resumeLegacyPublication = prepareLegacyPublication,
                         )
                         dataStore.schemaSnapshot = byteStore.captureSchemaSnapshot(dataModelsById.keys)
+                        val identityKey = TRANSACTION_RECEIPT_STORE_ID_KEY.encodeToByteArray()
+                        val identity = byteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
+                            store.get("meta", identityKey)
+                                ?: Uuid.random().toByteArray().also { store.put("meta", identityKey, it) }
+                        }
+                        dataStore.transactionReceiptStoreId = Uuid.fromByteArray(identity).toString()
                     } catch (error: Throwable) {
                         withContext(NonCancellable) {
                             dataStore.stopFailedStartupWork()

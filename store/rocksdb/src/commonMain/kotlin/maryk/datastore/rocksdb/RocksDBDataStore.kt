@@ -271,6 +271,8 @@ import maryk.rocksdb.WriteOptions
 import maryk.rocksdb.defaultColumnFamily
 import maryk.rocksdb.listColumnFamilies
 import maryk.rocksdb.openOptimisticTransactionDB
+import maryk.rocksdb.readConfiguration
+import maryk.rocksdb.rocksDBVersion
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
@@ -2689,6 +2691,11 @@ class RocksDBDataStore private constructor(
             memtableBudgetManaged = managesMemtableBudget,
             counters = counters,
         )
+    }
+
+    /** Returns the engine version and live settings for each open column family. */
+    fun configurationDiagnostics(): RocksDBConfigurationDiagnostics = withSynchronousNativeResources {
+        RocksDBConfigurationDiagnostics(rocksDBVersion(), ROCKSDB_SST_FORMAT, columnFamilyHandles.map { it.readConfiguration() })
     }
 
     /** Samples disk inventories on the IO dispatcher without scanning application records. */

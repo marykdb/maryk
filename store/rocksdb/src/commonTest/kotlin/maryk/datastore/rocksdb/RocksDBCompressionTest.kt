@@ -1,5 +1,10 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDateTime
+import maryk.core.models.key
+import maryk.core.query.requests.add
+import maryk.core.query.requests.get
 import maryk.createTestDBFolder
 import maryk.deleteFolder
 import maryk.rocksdb.BottommostLevelCompaction
@@ -11,13 +16,16 @@ import maryk.rocksdb.ColumnFamilyOptions
 import maryk.rocksdb.CompressionType
 import maryk.rocksdb.DBOptions
 import maryk.rocksdb.FlushOptions
+import maryk.rocksdb.Options
 import maryk.rocksdb.RocksDB
 import maryk.rocksdb.defaultColumnFamily
 import maryk.rocksdb.loadRocksDBLibrary
 import maryk.rocksdb.openRocksDB
 import maryk.rocksdb.tableProperties
+import maryk.test.models.Log
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class RocksDBCompressionTest {
@@ -77,6 +85,38 @@ class RocksDBCompressionTest {
                     }
                 } finally {
                     optionsOwner.close()
+                }
+            } finally {
+                deleteFolder(folder)
+            }
+        }
+    }
+
+    @Test
+    fun newAndExistingStoresWriteFormatSevenAfterReopen() = runTest {
+        loadRocksDBLibrary()
+        for (existing in listOf(false, true)) {
+            val folder = createTestDBFolder("store-sst-format-$existing")
+            try {
+                if (existing) Options().setCreateIfMissing(true).use { openRocksDB(it, folder).close() }
+                val values = List(2) { Log("value-$it", timestamp = LocalDateTime(2026, 12, 8, 0, it)) }
+                for ((index, value) in values.withIndex()) {
+                    val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+                    store.use {
+                        assertEquals(7, store.configurationDiagnostics().sstFormatVersion)
+                        store.execute(Log.add(value))
+                        val families = store.getColumnFamilies(1u) as HistoricTableColumnFamilies
+                        FlushOptions().setWaitForFlush(true).use { options ->
+                            store.db.flush(options, listOf(families.table, families.index, families.historic.table))
+                        }
+                        assertEquals(setOf(7L), store.db.tableProperties(families.table).values.map { it.formatVersion() }.toSet())
+                        assertEquals(setOf(7L), store.db.tableProperties(families.index).values.map { it.formatVersion() }.toSet())
+                        assertEquals(setOf(7L), store.db.tableProperties(families.historic.table).values.map { it.formatVersion() }.toSet())
+                        for (expected in values.take(index + 1)) {
+                            val actual = store.execute(Log.get(Log.key(expected))).values.single().values
+                            assertEquals(expected, actual)
+                        }
+                    }
                 }
             } finally {
                 deleteFolder(folder)

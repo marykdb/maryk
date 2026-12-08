@@ -1,5 +1,8 @@
 package maryk.datastore.rocksdb
 
+import maryk.rocksdb.ColumnFamilyConfiguration
+import maryk.rocksdb.RocksDBVersion
+
 /** Resource limits are shared by all column families in one store. */
 data class RocksDBTuning(
     val blockCacheBytes: Long = 64L * 1024 * 1024,
@@ -34,4 +37,11 @@ data class RocksDBStorageDiagnostics(
     val liveSstBytesByLevel: Map<Int, Long>,
     val walFiles: Int,
     val walBytes: Long,
+)
+
+/** Live engine configuration captured while the datastore is open. */
+data class RocksDBConfigurationDiagnostics(
+    val engineVersion: RocksDBVersion,
+    val sstFormatVersion: Int,
+    val columnFamilies: List<ColumnFamilyConfiguration>,
 )

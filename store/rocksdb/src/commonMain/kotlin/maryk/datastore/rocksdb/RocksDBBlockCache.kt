@@ -12,6 +12,9 @@ import maryk.rocksdb.LRUCache
 import maryk.rocksdb.WriteBufferManager
 import maryk.rocksdb.loadRocksDBLibrary
 
+// Maryk 0.14.0 used RocksDB 11.8.1, which cannot read format 8.
+internal const val ROCKSDB_SST_FORMAT = 7
+
 internal class RocksDBBlockCache(
     private val tuning: RocksDBTuning = RocksDBTuning(),
     private val tableConfiguration: RocksDBTableConfiguration = RocksDBTableConfiguration(),
@@ -50,6 +53,7 @@ internal class RocksDBBlockCache(
                 .setCompressionPerLevel(tableConfiguration.compressionPerLevel)
             val table = BlockBasedTableConfig().setBlockCache(cache).setCacheIndexAndFilterBlocks(true)
                 .setFilterPolicy(filterPolicy)
+                .setFormatVersion(ROCKSDB_SST_FORMAT)
                 // Interpolation/auto are not supported by Maryk's historic comparator.
                 .setIndexSearchType(if (bytewiseComparator) tableConfiguration.indexSearchType else IndexSearchType.kBinary)
             tableConfiguration.persistentCache?.let { table.setPersistentCache(it) }

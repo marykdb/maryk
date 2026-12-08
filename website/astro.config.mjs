@@ -145,7 +145,7 @@ export default defineConfig({
                     collapsed: false,
                     items: [
                         {label: 'Overview', slug: 'stores'},
-                        {label: 'Performance (0.14)', slug: 'stores/performance'},
+                        {label: 'Performance', slug: 'stores/performance'},
                         {
                             label: 'Shared store',
                             collapsed: true,

@@ -48,7 +48,6 @@ import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.update
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -1932,32 +1931,42 @@ class FoundationDBDataStore private constructor(
 
     fun maintenanceProgress(dataModelId: UInt): FoundationDBMaintenanceProgress? = maintenanceProgressByModel.value[dataModelId]
 
-    private fun indexRebuildPartitions(directories: IsTableDirectories): Pair<Long, List<Range>> = tc.run { transaction ->
-        val keyRange = Range.startsWith(directories.keysPrefix)
+    private suspend fun indexRebuildPartitions(directories: IsTableDirectories): Pair<Long, List<Range>> {
         val sourcePrefixes = listOf(directories.tablePrefix) +
             if (directories is HistoricTableDirectories) listOf(directories.historicTablePrefix) else emptyList()
-        val estimated = sourcePrefixes.sumOf { prefix ->
-            transaction.getEstimatedRangeSizeBytes(Range.startsWith(prefix)).awaitResult()
-        }
-        if (executionConfiguration.maintenanceConcurrency == 1) return@run estimated to listOf(keyRange)
-        val target = maxOf(executionConfiguration.maintenancePartitionBytes, (estimated + 127) / 128)
-        val keySize = dataModelsById.getValue(directories.modelId).Meta.keyByteSize
-        // Sample actual value/history bytes, then move boundaries to whole record
-        // keys. A wide record is never split between independently replaying workers.
-        val points = sourcePrefixes.flatMap { prefix ->
-            transaction.getRangeSplitPoints(Range.startsWith(prefix), target).awaitResult().mapNotNull { point ->
-                if (point.size < prefix.size + keySize || !prefix.indices.all { point[it] == prefix[it] }) null
-                else directories.keysPrefix + point.copyOfRange(prefix.size, prefix.size + keySize)
+        val sourceRanges = sourcePrefixes.map { Range.startsWith(it) }
+        val context = FoundationDBTransactionContext(FoundationDBTransactionKind.Maintenance)
+        val estimated = tc.runSuspending(context) { transaction ->
+            val estimates = sourceRanges.map { transaction.getEstimatedRangeSizeBytes(it) }
+            try {
+                estimates.sumOf { it.await() }
+            } finally {
+                estimates.forEach { if (!it.isDone) it.cancel() }
             }
-        }.filter { it.compareTo(keyRange.begin) > 0 && it.compareTo(keyRange.end) < 0 }
-            .sortedWith { first, second -> first.compareTo(second) }
-        val boundaries = mutableListOf(keyRange.begin)
-        val stride = ((points.size + 126) / 127).coerceAtLeast(1)
-        points.filterIndexed { index, _ -> index % stride == 0 }.forEach { point ->
-            if (!boundaries.last().contentEquals(point)) boundaries += point
         }
-        boundaries += keyRange.end
-        estimated to boundaries.zipWithNext { begin, end -> Range(begin, end) }
+        if (executionConfiguration.maintenanceConcurrency == 1) {
+            return estimated to listOf(Range.startsWith(directories.keysPrefix))
+        }
+        val target = maxOf(executionConfiguration.maintenancePartitionBytes,
+            (estimated - 1) / MAX_INDEX_REBUILD_PARTITIONS + 1)
+        val firstPages = tc.runSuspending(context) { transaction ->
+            val reads = sourceRanges.map { transaction.getRangeSplitPoints(it, target, INDEX_REBUILD_SPLIT_POINT_LIMIT) }
+            try {
+                reads.map { it.await() }
+            } finally {
+                reads.forEach { if (!it.isDone) it.cancel() }
+            }
+        }
+        val partitions = partitionIndexRebuild(
+            directories.keysPrefix, dataModelsById.getValue(directories.modelId).Meta.keyByteSize,
+            sourcePrefixes, firstPages,
+        ) { range ->
+            // These are estimates. Each page can retry independently and has its own transaction lifetime.
+            tc.runSuspending(context) { transaction ->
+                transaction.getRangeSplitPoints(range, target, INDEX_REBUILD_SPLIT_POINT_LIMIT).await()
+            }
+        }
+        return estimated to partitions
     }
 
     private suspend fun initializeModelDefinition(
@@ -2276,27 +2285,32 @@ class FoundationDBDataStore private constructor(
         val (estimatedBytes, partitions) = indexRebuildPartitions(tableDirectories)
         maintenanceProgressByModel.update { it + (dataModelId to FoundationDBMaintenanceProgress(estimatedBytes, partitions.size, 0)) }
         coroutineScope {
-            for (batch in partitions.chunked(executionConfiguration.maintenanceConcurrency)) {
-                batch.map { partition -> async(Dispatchers.IO) {
+            val nextPartition = atomic(0)
+            repeat(minOf(executionConfiguration.maintenanceConcurrency, partitions.size)) {
+                launch(Dispatchers.IO) {
                     val context = currentCoroutineContext()
-                    walkDataRecordsAndFillIndex(
-                        tc = tc,
-                        tableDirectories = tableDirectories,
-                        indexesToIndex = indexesToIndex,
-                        dataModel = dataModel,
-                        decryptValue = { modelId, value, offset, length, key, reference ->
-                            decryptValueIfNeeded(modelId, key, reference, value, offset, length)
-                        },
-                        historicScratchPrefix = scratchPrefix,
-                        keyRange = partition,
-                        verifyRebuildOwner = guard,
-                        checkActive = context::ensureActive,
-                    )
-                    maintenanceProgressByModel.update { progress ->
-                        val current = progress.getValue(dataModelId)
-                        progress + (dataModelId to current.copy(completedPartitions = current.completedPartitions + 1))
+                    while (true) {
+                        context.ensureActive()
+                        val partition = partitions.getOrNull(nextPartition.getAndIncrement()) ?: break
+                        walkDataRecordsAndFillIndex(
+                            tc = tc,
+                            tableDirectories = tableDirectories,
+                            indexesToIndex = indexesToIndex,
+                            dataModel = dataModel,
+                            decryptValue = { modelId, value, offset, length, key, reference ->
+                                decryptValueIfNeeded(modelId, key, reference, value, offset, length)
+                            },
+                            historicScratchPrefix = scratchPrefix,
+                            keyRange = partition,
+                            verifyRebuildOwner = guard,
+                            checkActive = context::ensureActive,
+                        )
+                        maintenanceProgressByModel.update { progress ->
+                            val current = progress.getValue(dataModelId)
+                            progress + (dataModelId to current.copy(completedPartitions = current.completedPartitions + 1))
+                        }
                     }
-                } }.awaitAll()
+                }
             }
         }
         return scratchPrefix

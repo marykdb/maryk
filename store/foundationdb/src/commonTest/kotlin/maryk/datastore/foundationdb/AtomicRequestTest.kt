@@ -58,6 +58,7 @@ import maryk.datastore.shared.executeAtomic
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import maryk.datastore.test.testTransactionCompetingStores
+import maryk.datastore.test.assertParallelTransactionPublication
 import maryk.datastore.test.assertTransactionHistories
 import maryk.datastore.test.testAtomicCompetingStores
 import maryk.datastore.shared.supportsAtomicRequests
@@ -241,6 +242,28 @@ class AtomicRequestTest {
             }
         } finally { first.close() }
     }
+    @Test
+    fun parallelCommitPublishesWholeCrossModelState() = runTest {
+        val directory = listOf("maryk", "parallel-commit-publication", Random.nextInt().toString())
+        suspend fun open() = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = directory, dataModelsById = dataModelsForTests)
+        val first = open()
+        try {
+            val second = open()
+            try {
+                val observer = open()
+                try {
+                    assertParallelTransactionPublication(first, second, observer)
+                } finally {
+                    observer.close()
+                }
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
     @Test
     fun concurrentOpenKeepsOneReceiptStoreIdentity() = runTest {
         val directory = listOf("maryk", "receipt-identity-race", Random.nextInt().toString())

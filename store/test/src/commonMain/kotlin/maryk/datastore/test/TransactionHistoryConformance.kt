@@ -1,5 +1,8 @@
 package maryk.datastore.test
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import maryk.core.models.key
 import maryk.core.query.filters.Equals
 import maryk.core.query.orders.Orders
@@ -15,6 +18,7 @@ import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.Transaction
+import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.executeTransaction
@@ -155,6 +159,109 @@ private suspend fun checkTransactionHistory(
         assertTrue(acceptsHistory(committed, rows), "$context has no legal serial order: $committed, rows=$rows")
     } finally {
         first.execute(Person.delete(*keys.values.toTypedArray(), hardDelete = true))
+        first.execute(SimpleMarykModel.delete(*markerKeys.values.toTypedArray(), hardDelete = true))
+    }
+}
+
+private data class Publication(val people: List<Int>, val markers: List<Int>)
+
+/** Readers of a cross-model commit can see either complete state or a conflict. */
+suspend fun assertParallelTransactionPublication(first: IsDataStore, second: IsDataStore, observer: IsDataStore) {
+    val group = "parallel-publication-${Random.nextLong()}"
+    val people = (1..2).associateWith { actor ->
+        Person.create {
+            firstName with actor.toString()
+            surname with group
+        }
+    }
+    val markers = (1..2).associateWith { actor -> SimpleMarykModel.create { value with "haha-$group-$actor" } }
+    val personKeys = people.mapValues { (_, values) -> Person.key(values) }
+    val markerKeys = markers.mapValues { (_, values) -> SimpleMarykModel.key(values) }
+    val getPeople = Person.get(*personKeys.values.toTypedArray())
+    val getMarkers = SimpleMarykModel.get(*markerKeys.values.toTypedArray())
+    val releaseCommits = CompletableDeferred<Unit>()
+
+    suspend fun stage(store: IsDataStore, actor: Int, ready: CompletableDeferred<Unit>): Transaction {
+        val gated = object : IsDataStore by store, TransactionalDataStore {
+            override val transactionCapabilities get() = store.transactionCapabilities
+
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                if (request.commit) {
+                    ready.complete(Unit)
+                    releaseCommits.await()
+                }
+                return store.executeTransaction(request)
+            }
+        }
+        val tx = gated.beginTransaction()
+        assertTrue(tx.execute(getPeople).response.values.isEmpty())
+        assertTrue(tx.execute(getMarkers).response.values.isEmpty())
+        tx.execute(Person.add(personKeys.getValue(actor) to people.getValue(actor)))
+        tx.execute(SimpleMarykModel.add(markerKeys.getValue(actor) to markers.getValue(actor)))
+        return tx
+    }
+
+    suspend fun readPeople(tx: Transaction) = tx.execute(getPeople).response.values.map { row ->
+        personKeys.entries.single { it.value == row.key }.key
+    }
+
+    suspend fun finishRead(tx: Transaction, peopleSeen: suspend () -> List<Int>): Publication? {
+        return try {
+            val people = peopleSeen()
+            val markers = tx.execute(getMarkers).response.values.map { row ->
+                markerKeys.entries.single { it.value == row.key }.key
+            }
+            val commit = tx.commit()
+            if (commit.status == TransactionStatus.Committed) Publication(people, markers) else {
+                assertEquals(TransactionStatus.Aborted, commit.status)
+                assertEquals(AtomicFailureCode.Conflict, commit.failure?.code)
+                null
+            }
+        } catch (failure: TransactionException) {
+            assertEquals(AtomicFailureCode.Conflict, failure.response.failure?.code)
+            null
+        }
+    }
+
+    val before = Publication(emptyList(), emptyList())
+    try {
+        val spanningRead = observer.beginTransaction(readOnly = true)
+        val peopleBefore = readPeople(spanningRead)
+        assertEquals(before.people, peopleBefore)
+
+        val leftReady = CompletableDeferred<Unit>()
+        val rightReady = CompletableDeferred<Unit>()
+        val left = stage(first, 1, leftReady)
+        val right = stage(second, 2, rightReady)
+        val outcomes = coroutineScope {
+            val leftCommit = async { left.commit() }
+            val rightCommit = async { right.commit() }
+            val concurrentRead = async {
+                releaseCommits.await()
+                val tx = observer.beginTransaction(readOnly = true)
+                finishRead(tx) { readPeople(tx) }
+            }
+            leftReady.await()
+            rightReady.await()
+            releaseCommits.complete(Unit)
+
+            val commits = listOf(leftCommit.await(), rightCommit.await())
+            assertEquals(1, commits.count { it.status == TransactionStatus.Committed })
+            val rejected = commits.single { it.status != TransactionStatus.Committed }
+            assertEquals(TransactionStatus.Aborted, rejected.status)
+            assertEquals(AtomicFailureCode.Conflict, rejected.failure?.code)
+            val winner = commits.indexOfFirst { it.status == TransactionStatus.Committed } + 1
+            Publication(listOf(winner), listOf(winner)) to concurrentRead.await()
+        }
+        val (after, during) = outcomes
+        assertTrue(during == null || during == before || during == after, "Concurrent reader saw $during")
+
+        val spanning = finishRead(spanningRead) { peopleBefore }
+        assertTrue(spanning == null || spanning == before, "Reader spanning publication saw $spanning")
+        val fresh = observer.beginTransaction(readOnly = true)
+        assertEquals(after, finishRead(fresh) { readPeople(fresh) })
+    } finally {
+        first.execute(Person.delete(*personKeys.values.toTypedArray(), hardDelete = true))
         first.execute(SimpleMarykModel.delete(*markerKeys.values.toTypedArray(), hardDelete = true))
     }
 }

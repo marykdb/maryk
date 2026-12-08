@@ -1,5 +1,6 @@
 package maryk.conventions
 
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
 /** conventions for a Kotlin/Native subproject */
@@ -35,7 +36,7 @@ tasks.withType<KotlinNativeTest>().configureEach {
     environment("TZ", "UTC")
     testLogging {
         events("FAILED", "STANDARD_OUT", "STANDARD_ERROR")
-        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        exceptionFormat = TestExceptionFormat.FULL
         showCauses = true
         showExceptions = true
         showStackTraces = true

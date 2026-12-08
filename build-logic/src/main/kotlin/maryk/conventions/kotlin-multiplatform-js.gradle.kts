@@ -1,6 +1,6 @@
 package maryk.conventions
 
-import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 
 /** conventions for a Kotlin/JS subproject */
 
@@ -8,8 +8,7 @@ plugins {
     id("maryk.conventions.kotlin-multiplatform-base")
 }
 
-@OptIn(ExperimentalWasmDsl::class)
-kotlin {
+extensions.configure<KotlinMultiplatformExtension> {
     js {
         browser {
             testTask {

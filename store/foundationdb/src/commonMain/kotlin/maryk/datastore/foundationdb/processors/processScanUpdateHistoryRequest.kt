@@ -150,25 +150,33 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
     val erasureRevisionKey = packKey(tableDirs.modelPrefix, UpdateHistoryErasureRevisionKey.bytes)
     val replayRevisionKey = packKey(tableDirs.modelPrefix, UpdateHistoryReplayRevisionKey.bytes)
     val followsReferences = scanRequest.usesReferencedHistoryFilter()
-    fun readPagingRevisions(tr: Transaction): Triple<Bytes?, Bytes?, Bytes?> {
+    fun readPagingRevisions(tr: Transaction): HistoryPagingRevisions {
         val erasure = tr.get(erasureRevisionKey)
         val replay = tr.get(replayRevisionKey)
         val filter = if (followsReferences) tr.readTransactionRevision(transactionRevisionKey, false) else null
-        return Triple(erasure.awaitResult()?.let(::Bytes), filter, replay.awaitResult()?.let(::Bytes))
+        return HistoryPagingRevisions(
+            erasure = erasure.awaitResult()?.let(::Bytes),
+            filter = filter,
+            replay = replay.awaitResult()?.let(::Bytes),
+        )
     }
 
     val needsVerification = paging.requiresIndexVerification && paging.continuation?.verificationId == null
-    val (erasureRevision, filterRevision, replayRevision) = when {
+    val capturedRevisions = when {
         needsVerification -> runTransaction(dbIndex) { tr ->
             requireCaptureRevision(tr)
             readPagingRevisions(tr)
         }
         paging.requiresIndexVerification -> runScanTransaction(::readPagingRevisions)
-        else -> Triple(null, null, null)
+        else -> HistoryPagingRevisions(erasure = null, filter = null, replay = null)
     }
     val verified = if (paging.requiresIndexVerification) {
         updateHistoryScanIntegrity.prepare(
-            dbIndex, scanRequest, paging, erasureRevision, filterRevision, replayRevision, readIndex(capture = true),
+            dbIndex, scanRequest, paging,
+            erasureRevision = capturedRevisions.erasure,
+            filterRevision = capturedRevisions.filter,
+            replayRevision = capturedRevisions.replay,
+            readIndex = readIndex(capture = true),
         ) {
             val complete = checkUpdateHistoryIndex(dbIndex, repair = false, scope = it)
             runTransaction(dbIndex, ::requireCaptureRevision)
@@ -176,10 +184,10 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
         }
     } else null
     var readFence: Bytes? = null
-    val (pageErasures, pageFilterRevision, pageReplayRevision) = if (needsVerification) {
+    val pageRevisions = if (needsVerification) {
         readContext.startDeferredSnapshotDeadline()
         runScanTransaction(::readPagingRevisions)
-    } else Triple(erasureRevision, filterRevision, replayRevision)
+    } else capturedRevisions
     val historyStart = paging.continuation?.let {
         packKey(historyPrefix, it.version.toReversedVersionBytes(), it.key.bytes) + nextKeySuffix
     } ?: paging.toVersion?.let { packKey(historyPrefix, it.toReversedVersionBytes()) } ?: historyPrefix
@@ -192,8 +200,8 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
     while (updates.size.toUInt() < paging.scanLimit) {
         val result = runScanTransaction { tr ->
             if (verified == null && readFence == null) {
-                val (erasure, filter, replay) = readPagingRevisions(tr)
-                readFence = paging.readFence(erasure, filter, replay)
+                (val erasure, val filter, val replay) = readPagingRevisions(tr)
+                readFence = paging.readFence(erasureRevision = erasure, filterRevision = filter, replayRevision = replay)
             }
             tr.forEachInRangeBatch(FDBRange(nextStart, historyEnd), false) { historyEntry ->
                 if (updates.size.toUInt() >= paging.scanLimit) return@forEachInRangeBatch false
@@ -306,9 +314,17 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
 
     storeAction.response.complete(
         if (verified == null) paging.fencedResponse(updates, checkNotNull(readFence))
-        else updateHistoryScanIntegrity.completePage(scanRequest, paging, verified, updates, pageErasures, pageFilterRevision, pageReplayRevision, readIndex(capture = false))
+        else updateHistoryScanIntegrity.completePage(
+            scanRequest, paging, verified, updates,
+            erasureRevision = pageRevisions.erasure,
+            filterRevision = pageRevisions.filter,
+            replayRevision = pageRevisions.replay,
+            readIndex = readIndex(capture = false),
+        )
     )
 }
+
+private class HistoryPagingRevisions(val erasure: Bytes?, val filter: Bytes?, val replay: Bytes?)
 
 private fun updateHistoryNotAvailable() =
     RequestException("Update history queries require keepAllVersions and a ready update history index")

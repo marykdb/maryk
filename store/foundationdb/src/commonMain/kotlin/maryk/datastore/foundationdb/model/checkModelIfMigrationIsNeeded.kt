@@ -46,7 +46,7 @@ internal fun <T> checkModelIfMigrationIsNeeded(
     val modelIdMetadataKey = packKey(metadataPrefix, modelId.toMetadataBytes())
 
     // Read model identity and any caller-supplied metadata from the same snapshot.
-    val (name, version, snapshot) = tc.run { tr ->
+    (val name, val version, val extra, val definition, val rebuilding) = tc.run { tr ->
         val metadataFuture = tr.get(modelIdMetadataKey)
         val nameFuture = tr.get(nameKey)
         val versionFuture = tr.get(versionKey)
@@ -87,10 +87,15 @@ internal fun <T> checkModelIfMigrationIsNeeded(
         }
 
         val definition = reused ?: readVersion?.let { tr.prepareStoredModelDefinition(model, includeGeneration = true).read() }
-        Triple(resolvedName, readVersion, Triple(extra, definition, rebuilding))
+        ModelMigrationSnapshot(
+            name = resolvedName,
+            version = readVersion,
+            extra = extra,
+            definition = definition,
+            rebuilding = rebuilding,
+        )
     }
 
-    val (extra, definition, rebuilding) = snapshot
     fun requireMatchingTarget() {
         if (rebuilding != null) {
             val target = modelSchemaTarget(dataModel)
@@ -122,3 +127,11 @@ internal fun <T> checkModelIfMigrationIsNeeded(
     if (status != UpToDate && status != MigrationStatus.AlreadyProcessed) requireMatchingTarget()
     return Triple(status, extra, definition)
 }
+
+private class ModelMigrationSnapshot<T>(
+    val name: String?,
+    val version: Version?,
+    val extra: T,
+    val definition: StoredModelDefinitionRecord?,
+    val rebuilding: FoundationDBSchemaState.Rebuilding?,
+)

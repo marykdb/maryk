@@ -39,7 +39,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanChangesRequ
     } else null
 
     fun materialize(tr: Transaction, record: PendingScanRecord<DM>): Boolean {
-        val (key, creationVersion, sortingKey, preparedRead) = record
+        (val key, val creationVersion, val sortingKey = orderKey, val preparedRead = read) = record
         val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
             cache.readValue(dbIndex, key, reference, version, valueReader)
         }

@@ -24,16 +24,7 @@ kotlin {
                 implementation(projects.sql.conformance)
                 implementation(projects.testmodels)
                 implementation(projects.store.test)
-            }
-        }
-        jsTest {
-            dependencies {
-                implementation(npm("fake-indexeddb", "6.2.7"))
-            }
-        }
-        wasmJsTest {
-            dependencies {
-                implementation(npm("fake-indexeddb", "6.2.7"))
+                npm("fake-indexeddb", "6.2.7")
             }
         }
     }

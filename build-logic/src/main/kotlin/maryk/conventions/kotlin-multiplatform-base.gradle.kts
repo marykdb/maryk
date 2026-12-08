@@ -1,6 +1,6 @@
 package maryk.conventions
 
-import org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_4
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_5
 
 /**
  * Base configuration for all Kotlin/Multiplatform conventions.
@@ -24,16 +24,12 @@ kotlin {
     jvmToolchain(21)
 
     compilerOptions {
-        apiVersion = KOTLIN_2_4
-        languageVersion = KOTLIN_2_4
+        apiVersion = KOTLIN_2_5
+        languageVersion = KOTLIN_2_5
         allWarningsAsErrors = true
-        // Implementation-only experiments; public signatures use stable Kotlin types.
         freeCompilerArgs.addAll(
             "-progressive",
             "-Xconsistent-data-class-copy-visibility",
-            "-Xreturn-value-checker=check",
-            "-Xname-based-destructuring=only-syntax",
-            "-Xintrinsic-const-evaluation",
         )
     }
 }

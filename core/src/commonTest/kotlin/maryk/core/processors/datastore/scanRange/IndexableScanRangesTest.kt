@@ -533,7 +533,7 @@ class IndexableScanRangesTest {
         val scanRange = indexable.createScanRange(filter, keyScanRange)
 
         assertEquals(4, scanRange.ranges.size)
-        assertTrue(scanRange.ranges.zipWithNext().all { (first, second) -> first.start <= second.start },
+        assertTrue(scanRange.ranges.isSortedWith { first, second -> first.start compareTo second.start },
             "Membership ranges must be ordered for forward and backward traversal")
 
         for (numberValue in numbers) {

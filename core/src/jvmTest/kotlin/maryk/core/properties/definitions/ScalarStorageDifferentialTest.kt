@@ -161,7 +161,7 @@ class ScalarStorageDifferentialTest {
         assertContentEquals(bytes, FixedBytesDefinition(byteSize = bytes.size).toStorageBytes(Bytes(bytes)))
         assertContentEquals(bytes, FlexBytesDefinition().toStorageBytes(Bytes(bytes)))
         assertContentEquals(bytes, ReferenceDefinition(dataModel = { SimpleMarykModel }).toStorageBytes(Key(bytes)))
-        assertContentEquals(integerBytes(BigInteger.valueOf(Option.V3.index.toLong()), 2, false), EnumDefinition(enum = Option).toStorageBytes(Option.V3))
+        assertContentEquals(integerBytes(Option.V3.index.toBigInteger(), 2, false), EnumDefinition(enum = Option).toStorageBytes(Option.V3))
         assertContentEquals(byteArrayOf(0), BooleanDefinition().toStorageBytes(false))
         assertContentEquals(byteArrayOf(1), BooleanDefinition().toStorageBytes(true))
     }

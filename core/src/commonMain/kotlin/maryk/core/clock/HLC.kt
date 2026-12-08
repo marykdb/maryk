@@ -9,7 +9,7 @@ import kotlin.time.Clock
 
 private const val LOGICAL_BYTE_SIZE = 20
 
-private const val LOGICAL_MASK = 0xFFFFFuL
+private const val LOGICAL_MASK = (1uL shl LOGICAL_BYTE_SIZE) - 1uL
 private const val maxPhysicalTime = ULong.MAX_VALUE.shr(LOGICAL_BYTE_SIZE)
 
 private fun createTimestamp(physical: ULong, logical: UInt): ULong {

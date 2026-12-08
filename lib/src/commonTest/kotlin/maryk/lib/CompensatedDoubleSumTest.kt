@@ -7,13 +7,14 @@ import kotlin.test.assertTrue
 class CompensatedDoubleSumTest {
     @Test
     fun roundsTheExactResultDirectlyToFloat32() {
+        val minSubnormal = Float.fromBits(1).toDouble()
         val sum = CompensatedDoubleSum(1.0)
         sum.add(1.0 / (1 shl 24))
-        sum.add(Float.MIN_VALUE.toDouble())
+        sum.add(minSubnormal)
         assertEquals(0x3f800001, sum.sumFloat().toRawBits())
         assertEquals(0x3f000001, sum.averageFloat(2).toRawBits())
-        assertEquals(0, CompensatedDoubleSum(Float.MIN_VALUE.toDouble()).averageFloat(2).toRawBits())
-        assertEquals(2, CompensatedDoubleSum(3.0 * Float.MIN_VALUE).averageFloat(2).toRawBits())
+        assertEquals(0, CompensatedDoubleSum(minSubnormal).averageFloat(2).toRawBits())
+        assertEquals(2, CompensatedDoubleSum(3.0 * minSubnormal).averageFloat(2).toRawBits())
         assertEquals(Int.MIN_VALUE, CompensatedDoubleSum(-Double.MIN_VALUE).sumFloat().toRawBits())
     }
 

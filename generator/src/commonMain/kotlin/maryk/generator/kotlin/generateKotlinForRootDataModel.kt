@@ -36,7 +36,7 @@ fun IsRootDataModel.generateKotlin(
 
     // Add key definitions if they are not the default UUIDv4 key
     val versionAsKotlin = if (Meta.version != Version(1)) {
-        val (major, minor, patch) = Meta.version
+        (val major, val minor, val patch) = Meta.version
         val patchValue = if (patch == UShort.MIN_VALUE) "" else ", $patch"
 
         addImport("maryk.core.properties.types.Version")

@@ -37,6 +37,7 @@ import maryk.core.properties.types.Key
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
+import maryk.lib.extensions.compare.matchesRangePart
 
 /**
  * Opaque, versioned continuation token for a [ScanRequest].
@@ -423,7 +424,7 @@ private fun encodeCursor(
 private fun decodeCursor(bytes: ByteArray): CursorPayload {
     fun invalid(message: String): Nothing = throw RequestException("Invalid scan cursor: $message")
     if (bytes.size < CURSOR_HEADER_SIZE) invalid("token is truncated")
-    if (!bytes.copyOfRange(0, CURSOR_MAGIC.size).contentEquals(CURSOR_MAGIC)) {
+    if (!bytes.matchesRangePart(0, CURSOR_MAGIC)) {
         invalid("unknown token")
     }
     var offset = CURSOR_MAGIC.size

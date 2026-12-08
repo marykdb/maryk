@@ -10,6 +10,7 @@ import maryk.core.properties.types.Key
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
+import maryk.lib.extensions.compare.matchesRangePart
 
 /** Opaque continuation for an update-history query. Forward [token] unchanged. */
 class UpdateHistoryCursor private constructor(val token: Bytes) {
@@ -72,7 +73,7 @@ class UpdateHistoryContinuation internal constructor(
 fun IsUpdateHistoryRequest<*>.resolveHistoryCursor(): UpdateHistoryContinuation? {
     val bytes = cursor?.token?.bytes ?: return null
     fun invalid(reason: String): Nothing = throw RequestException("Invalid update history cursor: $reason")
-    if (bytes.size < HEADER_SIZE || !bytes.copyOfRange(0, 4).contentEquals(MAGIC)) {
+    if (bytes.size < HEADER_SIZE || !bytes.matchesRangePart(0, MAGIC)) {
         invalid("unknown or truncated format")
     }
     val nameSize = readSize(bytes, 5)

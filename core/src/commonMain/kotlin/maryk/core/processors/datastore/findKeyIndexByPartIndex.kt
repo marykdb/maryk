@@ -1,7 +1,9 @@
 package maryk.core.processors.datastore
 
-import maryk.core.extensions.bytes.SIGN_BYTE
 import maryk.lib.exceptions.ParseException
+
+// The requested part is filled in while unwinding a successful layout.
+private val validLengthSuffix = 0 to 0
 
 fun findByteIndexAndSizeByPartIndex(
     partIndex: Int,
@@ -13,44 +15,80 @@ fun findByteIndexAndSizeByPartIndex(
 ): Pair<Int, Int> {
     val sourceLength = sourceEnd - keySize - sourceStart
 
-    fun resolvePartSizes(partCount: Int): IntArray? {
-        val partSizes = IntArray(partCount)
+    if (partIndex in 0 until indexPartCount && sourceLength >= indexPartCount) {
+        // The backtracking decoder tries the one-byte lengths first. When every length
+        // fits and the lengths cover the value exactly, that first layout is complete.
+        findPartWithSingleByteLengths(indexable, sourceStart + sourceLength, sourceLength, partIndex, indexPartCount)
+            ?.let { return it }
+    }
+    return findPartWithVariableLengths(indexable, sourceStart, sourceLength, partIndex, indexPartCount)
+}
 
-        fun decodeLengths(endExclusive: Int, decodedCount: Int, valueBytesTotal: Int): Boolean {
-            if (decodedCount == partCount) {
-                return endExclusive == valueBytesTotal
-            }
+private fun findPartWithVariableLengths(
+    indexable: ByteArray,
+    sourceStart: Int,
+    sourceLength: Int,
+    partIndex: Int,
+    partCount: Int,
+): Pair<Int, Int> {
+    fun decodeLengths(endExclusive: Int, decodedCount: Int, valueBytesTotal: Int): Pair<Int, Int>? {
+        if (decodedCount == partCount) return validLengthSuffix.takeIf { endExclusive == valueBytesTotal }
+        if (endExclusive <= valueBytesTotal) return null
 
-            val maxEncodedLength = minOf(5, endExclusive)
-            for (encodedLength in 1..maxEncodedLength) {
-                val start = endExclusive - encodedLength
-                val absoluteStart = sourceStart + start
-                val absoluteEnd = sourceStart + endExclusive
-                if (!isValidVarIntWindow(indexable, absoluteStart, absoluteEnd)) continue
+        var start = endExclusive - 1
+        val lastByte = indexable[sourceStart + start].toInt()
+        if (lastByte < 0) return null
+        var decodedValue = lastByte
 
-                val decodedValue = decodeVarIntWindow(indexable, absoluteStart, absoluteEnd)
-                val nextValueBytesTotal = valueBytesTotal + decodedValue
-                if (nextValueBytesTotal > start) continue
-
-                partSizes[decodedCount] = decodedValue
-                if (decodeLengths(start, decodedCount + 1, nextValueBytesTotal)) {
-                    return true
+        val maxEncodedLength = minOf(5, endExclusive)
+        for (encodedLength in 1..maxEncodedLength) {
+            if (decodedValue >= 0 && decodedValue <= start - valueBytesTotal) {
+                val resolved = decodeLengths(start, decodedCount + 1, valueBytesTotal + decodedValue)
+                if (resolved != null) {
+                    return if (decodedCount == partIndex) valueBytesTotal to decodedValue else resolved
                 }
             }
 
-            return false
+            // A longer candidate must immediately prepend a continuation byte.
+            if (encodedLength == maxEncodedLength) break
+            val preceding = indexable[sourceStart + start - 1].toInt()
+            if (preceding >= 0) break
+            if (encodedLength == 4 && lastByte > 0x0F) throw ParseException("Malformed varInt")
+            decodedValue = (decodedValue shl 7) or (preceding and 0x7F)
+            start--
         }
-
-        return partSizes.takeIf { decodeLengths(sourceLength, 0, 0) }
+        return null
     }
 
-    val partSizes = resolvePartSizes(indexPartCount)
+    val part = decodeLengths(sourceLength, 0, 0)
         ?: throw ParseException("Could not resolve index part lengths from trailing var ints")
+    if (partIndex !in 0 until partCount) {
+        throw IndexOutOfBoundsException("Index part $partIndex is outside the decoded layout")
+    }
+    return part
+}
 
-    var indexForPart = 0
-    repeat(partIndex) { indexForPart += partSizes[it] }
-
-    return indexForPart to partSizes[partIndex]
+private fun findPartWithSingleByteLengths(
+    indexable: ByteArray,
+    lengthsEnd: Int,
+    sourceLength: Int,
+    partIndex: Int,
+    partCount: Int,
+): Pair<Int, Int>? {
+    val valueLength = sourceLength - partCount
+    var partOffset = 0
+    var partSize = 0
+    var total = 0
+    for (index in 0 until partCount) {
+        val size = indexable[lengthsEnd - index - 1].toInt()
+        if (size < 0 || size > valueLength - total) return null
+        if (index == partIndex) {
+            partOffset = total
+            partSize = size
+        }
+        total += size
+    }
+    return if (total == valueLength) partOffset to partSize else null
 }
 
 fun findByteIndexByPartIndex(
@@ -62,31 +100,4 @@ fun findByteIndexByPartIndex(
     indexPartCount: Int = partIndex + 1
 ): Int {
     return findByteIndexAndSizeByPartIndex(partIndex, indexable, keySize, sourceStart, sourceEnd, indexPartCount).first
-}
-
-private fun isValidVarIntWindow(bytes: ByteArray, start: Int, endExclusive: Int): Boolean {
-    if (start >= endExclusive) return false
-    if (bytes[endExclusive - 1].toInt() and SIGN_BYTE.toInt() != 0) return false
-
-    for (index in start until endExclusive - 1) {
-        if (bytes[index].toInt() and SIGN_BYTE.toInt() == 0) return false
-    }
-
-    return true
-}
-
-private fun decodeVarIntWindow(bytes: ByteArray, start: Int, endExclusive: Int): Int {
-    var shift = 0
-    var result = 0
-
-    for (index in start until endExclusive) {
-        val byte = bytes[index].toInt() and 0xFF
-        if (shift == 28 && (byte and 0xF0) != 0) {
-            throw ParseException("Malformed varInt")
-        }
-        result = result or ((byte and 0x7F) shl shift)
-        shift += 7
-    }
-
-    return result
 }

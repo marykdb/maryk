@@ -662,7 +662,7 @@ private class RebuildValuesGetter private constructor(
                 } else {
                     row.key.copyOfRange(valuePrefix.size, row.key.size)
                 }
-                if (qualifier.size >= qualifierPrefix.size && qualifier.copyOfRange(0, qualifierPrefix.size).contentEquals(qualifierPrefix)) {
+                if (qualifier.matchesRangePart(0, qualifierPrefix)) {
                     process(qualifier, row.value)
                 }
             }

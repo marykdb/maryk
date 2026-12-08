@@ -9,6 +9,7 @@ import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.tuple.Tuple
 import maryk.lib.bytes.combineToByteArray
+import maryk.lib.extensions.compare.matchesRangePart
 
 private const val maxAuditChunkValueSize = 90_000
 private const val maxAuditChunkedValueSize = 9_000_000
@@ -137,7 +138,7 @@ private fun decodeAuditManifest(value: ByteArray): AuditChunkManifest? {
 
 private fun ByteArray.isAuditManifest(): Boolean =
     size == auditManifestMagic.size + Int.SIZE_BYTES * 2 &&
-        copyOfRange(0, auditManifestMagic.size).contentEquals(auditManifestMagic)
+        matchesRangePart(0, auditManifestMagic)
 
 private fun ByteArray.readIntBigEndian(offset: Int): Int =
     ((this[offset].toInt() and 0xFF) shl 24) or

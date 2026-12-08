@@ -28,6 +28,7 @@ import maryk.foundationdb.tuple.Tuple
 import maryk.foundationdb.tuple.Versionstamp
 import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.compareTo
+import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.exceptions.ParseException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -943,7 +944,7 @@ private fun decodeChunkManifest(value: ByteArray): ClusterLogChunkManifest? {
 
 private fun ByteArray.isChunkManifest(): Boolean =
     size == chunkManifestMagic.size + Int.SIZE_BYTES * 2 &&
-        copyOfRange(0, chunkManifestMagic.size).contentEquals(chunkManifestMagic)
+        matchesRangePart(0, chunkManifestMagic)
 
 internal fun packWithAdjustedVersionstampOffset(prefix: ByteArray, packedWithVersionstamp: ByteArray): ByteArray {
     require(packedWithVersionstamp.size >= 4) { "Versionstamped tuple must include 4-byte offset trailer" }

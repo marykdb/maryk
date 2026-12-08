@@ -42,6 +42,20 @@ class FindKeyIndexByPartIndexKtTest {
     }
 
     @Test
+    fun singleByteLengthsUseTheWindowAndAllowAnEmptyPart() {
+        val prefix = byteArrayOf(21, 22)
+        val value = byteArrayOf(6, 8, 10, 11, 12, 4, 0, 1)
+        val key = byteArrayOf(19, 20)
+        val suffix = byteArrayOf(3, 5)
+        val packed = prefix + value + key + suffix
+        val end = packed.size - suffix.size
+
+        expect(0 to 1) { findByteIndexAndSizeByPartIndex(0, packed, key.size, prefix.size, end, 3) }
+        expect(1 to 0) { findByteIndexAndSizeByPartIndex(1, packed, key.size, prefix.size, end, 3) }
+        expect(1 to 4) { findByteIndexAndSizeByPartIndex(2, packed, key.size, prefix.size, end, 3) }
+    }
+
+    @Test
     fun findKeyIndicesWithMultiByteLengthsAndSuffix() {
         val part0 = byteArrayOf(1)
         val part1 = ByteArray(128) { 2 }
@@ -105,6 +119,16 @@ class FindKeyIndexByPartIndexKtTest {
 
         assertFailsWith<ParseException> {
             findByteIndexByPartIndex(0, bytes, 1, indexPartCount = 2)
+        }
+    }
+
+    @Test
+    fun overflowingPartLengthsCannotWrapToTheValueSize() {
+        val overflowingLength = byteArrayOf(-128, -128, -128, -128, 8)
+        val packed = overflowingLength + overflowingLength + byteArrayOf(9)
+
+        assertFailsWith<ParseException> {
+            findByteIndexAndSizeByPartIndex(0, packed, keySize = 1, indexPartCount = 2)
         }
     }
 

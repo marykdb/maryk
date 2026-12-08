@@ -8,8 +8,8 @@ cd "$root"
 target=${1:-all}
 if [[ $# -gt 0 ]]; then shift; fi
 case "$target" in
-  all) targets=(macos-aarch64 macos-x86_64 linux-x86_64 linux-aarch64 linux-x86_64-musl linux-aarch64-musl windows-x86_64) ;;
-  macos-aarch64|macos-x86_64|linux-x86_64|linux-aarch64|linux-x86_64-musl|linux-aarch64-musl|windows-x86_64) targets=("$target") ;;
+  all) targets=(macos-aarch64 linux-x86_64 linux-aarch64 linux-x86_64-musl linux-aarch64-musl windows-x86_64) ;;
+  macos-aarch64|linux-x86_64|linux-aarch64|linux-x86_64-musl|linux-aarch64-musl|windows-x86_64) targets=("$target") ;;
   *) echo "Unknown comparator target: $target" >&2; exit 1 ;;
 esac
 

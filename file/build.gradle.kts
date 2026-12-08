@@ -10,7 +10,6 @@ kotlin {
     iosX64()
     iosSimulatorArm64()
     macosArm64()
-    macosX64()
     tvosArm64()
     tvosSimulatorArm64()
     watchosArm64()
@@ -53,7 +52,6 @@ kotlin {
         getByName("iosX64Main") { dependsOn(appleMain) }
         getByName("iosSimulatorArm64Main") { dependsOn(appleMain) }
         getByName("macosArm64Main") { dependsOn(appleMain) }
-        getByName("macosX64Main") { dependsOn(appleMain) }
         getByName("tvosArm64Main") { dependsOn(appleMain) }
         getByName("tvosSimulatorArm64Main") { dependsOn(appleMain) }
         getByName("watchosArm64Main") { dependsOn(appleMain) }

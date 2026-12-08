@@ -75,17 +75,17 @@ internal object RocksDBNativeComparatorLibrary {
 }
 
 internal fun nativeComparatorPlatform(os: String, arch: String, musl: Boolean = false): String? {
-    val system = when (os) {
-        "Mac OS X" -> "macos"
-        "Linux" -> "linux"
-        else -> if (os.startsWith("Windows") && arch in setOf("amd64", "x86_64")) "windows" else return null
-    }
     val architecture = when (arch) {
         "aarch64", "arm64" -> "aarch64"
         "x86_64", "amd64" -> "x86_64"
         else -> return null
     }
-    return "$system-$architecture" + if (system == "linux" && musl) "-musl" else ""
+    return when {
+        os == "Mac OS X" && architecture == "aarch64" -> "macos-aarch64"
+        os == "Linux" -> "linux-$architecture" + if (musl) "-musl" else ""
+        os.startsWith("Windows") && architecture == "x86_64" -> "windows-x86_64"
+        else -> null
+    }
 }
 
 internal fun nativeComparatorManifestMatches(manifest: Properties, platform: String, version: String): Boolean {
@@ -100,7 +100,6 @@ internal fun nativeComparatorManifestMatches(manifest: Properties, platform: Str
     ) return false
     val jniName = when (platform) {
         "macos-aarch64" -> "librocksdbjni-osx-arm64.jnilib"
-        "macos-x86_64" -> "librocksdbjni-osx-x86_64.jnilib"
         "linux-aarch64" -> "librocksdbjni-linux-aarch64.so"
         "linux-x86_64" -> "librocksdbjni-linux64.so"
         "linux-aarch64-musl" -> "librocksdbjni-linux-aarch64-musl.so"

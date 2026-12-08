@@ -120,7 +120,7 @@ jobs:
         include:
           - os: macos-latest
             timeout_minutes: 75
-            gradle_task: ":app:checkRuntime :store:rocksdb:allMetadataJar macosArm64Test compileKotlinIosArm64 compileKotlinIosX64 compileKotlinTvosArm64 compileKotlinWatchosArm32 compileKotlinWatchosArm64 compileKotlinWatchosDeviceArm64"
+            gradle_task: ":app:checkRuntime :store:rocksdb:allMetadataJar macosArm64Test compileKotlinIosArm64 compileKotlinIosX64 compileKotlinTvosArm64 compileKotlinWatchosArm64 compileKotlinWatchosDeviceArm64"
             job_name: macOS Apple Arm tests
           - os: macos-latest
             timeout_minutes: 60
@@ -134,11 +134,6 @@ jobs:
             timeout_minutes: 60
             gradle_task: iosSimulatorArm64Test
             job_name: iOS simulator tests
-          - os: macos-26-intel
-            timeout_minutes: 75
-            gradle_task: "macosX64Test"
-            gradle_args: "--max-workers=1"
-            job_name: macOS Apple Intel tests
           - os: ubuntu-latest
             gradle_task: :app:checkRuntime linuxX64Test compileKotlinLinuxArm64 jvmTest :generator:jvmTest:test :generator:gradle-plugin:validatePlugins :generator:gradle-plugin:test
             job_name: Linux JVM/JS tests
@@ -205,22 +200,7 @@ jobs:
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
         shell: bash
-        run: |
-          if [[ "${{ matrix.os }}" == "macos-26-intel" ]]; then
-            # Keep host diagnostics in the live log even if the runner disconnects.
-            (
-              while true; do
-                date -u
-                memory_pressure -Q || true
-                sysctl vm.swapusage || true
-                df -h .
-                sleep 60
-              done
-            ) &
-            diagnostics_pid=$!
-            trap 'kill "$diagnostics_pid" 2>/dev/null || true' EXIT
-          fi
-          ./gradlew ${{ matrix.gradle_task }} ${{ matrix.gradle_args }} --dependency-verification=strict --stacktrace --build-cache --no-parallel
+        run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel
 
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'
@@ -252,8 +232,6 @@ jobs:
         include:
           - os: macos-latest
             platform: macos-aarch64
-          - os: macos-26-intel
-            platform: macos-x86_64
           - os: ubuntu-latest
             platform: linux-x86_64
     runs-on: ${{ matrix.os }}

@@ -132,6 +132,7 @@ class NativeVersionedComparatorTest {
             assertFalse(nativeComparatorManifestMatches(manifest, platform, "11.8.1"))
         }
         assertEquals("macos-aarch64", nativeComparatorPlatform("Mac OS X", "arm64", musl = true))
+        assertEquals(null, nativeComparatorPlatform("Mac OS X", "x86_64"))
         assertEquals("linux-aarch64", nativeComparatorPlatform("Linux", "arm64"))
     }
 

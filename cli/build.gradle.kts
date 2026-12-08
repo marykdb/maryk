@@ -40,7 +40,6 @@ kotlin {
     listOf(
         linuxX64(),
         macosArm64(),
-        macosX64(),
     ).forEach { nativeTarget ->
         nativeTarget.apply {
             val family = nativeTarget.konanTarget.family
@@ -52,20 +51,14 @@ kotlin {
             val libFile = libExt?.let { foundationDbLibDirFile.resolve("libfdb_c.$it") }
 
             fun isMacLibArchitectureCompatible(file: File): Boolean {
-                if (!os.isMacOsX || !nativeTarget.name.startsWith("macos", ignoreCase = true)) return true
-
-                val expectedArch = when {
-                    nativeTarget.name.contains("x64", ignoreCase = true) -> "x86_64"
-                    nativeTarget.name.contains("arm64", ignoreCase = true) -> "arm64"
-                    else -> return true
-                }
+                if (!os.isMacOsX || family != Family.OSX) return true
 
                 return try {
                     val process = ProcessBuilder("lipo", "-archs", file.absolutePath)
                         .redirectErrorStream(true)
                         .start()
                     val output = process.inputStream.bufferedReader().use { it.readText() }
-                    process.waitFor() == 0 && output.trim().split(Regex("\\s+")).contains(expectedArch)
+                    process.waitFor() == 0 && output.trim().split(Regex("\\s+")).contains("arm64")
                 } catch (_: RuntimeException) {
                     false
                 }

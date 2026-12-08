@@ -14,7 +14,6 @@ kotlin {
     linuxArm64()
 
     macosArm64()
-    macosX64()
 }
 
 tasks.withType<KotlinNativeTest>().configureEach {

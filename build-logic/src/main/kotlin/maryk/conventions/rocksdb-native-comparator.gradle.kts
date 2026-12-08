@@ -28,7 +28,7 @@ fun compilerVersion(compiler: String) = if (compiler.isEmpty()) providers.provid
     else providers.exec { commandLine(compiler, "--version") }.standardOutput.asText
 val compilerVersions = resolvedCCompiler.flatMap(::compilerVersion)
     .zip(resolvedCppCompiler.flatMap(::compilerVersion)) { c, cpp -> "$c\n$cpp" }
-val sdkVersion = if (nativeHost.startsWith("macos-")) providers.exec {
+val sdkVersion = if (nativeHost == "macos-aarch64") providers.exec {
     commandLine("xcrun", "--show-sdk-version")
 }.standardOutput.asText else providers.provider { "" }
 val sdkEnvironment = providers.environmentVariable("SDKROOT").orElse("")

@@ -329,11 +329,10 @@ abstract class PrepareJvmNativeComparator @Inject constructor(
     private companion object {
         const val resourcePath = "maryk/rocksdb/native"
         val licenseNames = listOf("LICENSE.Apache", "LICENSE.leveldb", "COPYING", "AUTHORS")
-        val requiredPlatforms = setOf("macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64",
+        val requiredPlatforms = setOf("macos-aarch64", "linux-x86_64", "linux-aarch64",
             "linux-x86_64-musl", "linux-aarch64-musl", "windows-x86_64")
         val platforms = mapOf(
             "macos-aarch64" to Platform("librocksdbjni-osx-arm64.jnilib", "darwin", "arm64"),
-            "macos-x86_64" to Platform("librocksdbjni-osx-x86_64.jnilib", "darwin", "x86_64"),
             "linux-aarch64" to Platform("librocksdbjni-linux-aarch64.so", "linux", "aarch64"),
             "linux-aarch64-musl" to Platform("librocksdbjni-linux-aarch64-musl.so", "linux", "aarch64"),
             "linux-x86_64-musl" to Platform("librocksdbjni-linux64-musl.so", "linux", "x86_64"),

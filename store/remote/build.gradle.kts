@@ -10,7 +10,6 @@ kotlin {
     linuxX64()
     linuxArm64()
     macosArm64()
-    macosX64()
 
     targets.withType<KotlinNativeTarget>().configureEach {
         compilations.getByName("main").cinterops.create("sshspawn") {
@@ -37,7 +36,7 @@ kotlin {
                 implementation(libs.ktor.client.okhttp)
             }
         }
-        getByName("macosMain") {
+        getByName("macosArm64Main") {
             dependencies {
                 implementation(libs.ktor.client.darwin)
             }

@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 
 private const val maxFileSize = Int.MAX_VALUE.toLong()
@@ -114,7 +115,7 @@ actual object File {
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
     val target = Path.of(path)
     target.parent?.let(Files::createDirectories)
-    val attributes = if (Files.getFileStore(target.parent ?: Path.of(".")).supportsFileAttributeView("posix"))
+    val attributes = if (supportsPosixPermissions(target.parent ?: Path.of(".")))
         arrayOf(PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))) else emptyArray()
     Files.newByteChannel(target, setOf(CREATE_NEW, WRITE), *attributes).use { channel ->
         onClaimed()
@@ -125,9 +126,18 @@ internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onC
 internal actual fun createPrivateExportDirectory(path: String) {
     val target = Path.of(path)
     target.parent?.let(Files::createDirectories)
-    if (Files.getFileStore(target.parent ?: Path.of(".")).supportsFileAttributeView("posix")) {
+    if (supportsPosixPermissions(target.parent ?: Path.of("."))) {
         Files.createDirectory(target, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
     } else Files.createDirectory(target)
+}
+
+private fun supportsPosixPermissions(directory: Path): Boolean {
+    // Android forbids FileStore lookup, but supports POSIX attributes on app-owned paths.
+    return if (System.getProperty("java.runtime.name") == "Android Runtime") {
+        Files.getFileAttributeView(directory, PosixFileAttributeView::class.java) != null
+    } else {
+        Files.getFileStore(directory).supportsFileAttributeView(PosixFileAttributeView::class.java)
+    }
 }
 
 internal actual fun managedExportDirectorySyncRequired(): Boolean = File.separatorChar != '\\'

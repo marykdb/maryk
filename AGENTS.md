@@ -6,6 +6,12 @@ The project contains multiple modules with each a README and a docs/documentatio
 
 Do not commit agent-generated plans, specifications, or execution artifacts. Keep them outside the repository; `docs/superpowers/` is ignored.
 
+Choose languages by responsibility:
+- Use Kotlin for application code, tests, and substantial tooling. Prefer common code for cross-platform behavior and Kotlin/JVM for tools that use JVM APIs.
+- Use Gradle Kotlin DSL (`*.gradle.kts`) for build configuration and task wiring. Put substantial processing in Kotlin source files.
+- Use POSIX `sh` for small portable shell tasks and Bash when the script needs Bash features.
+- Keep existing domain-specific languages where they fit, such as Lean for proofs and JavaScript for browser tooling. Do not introduce Python scripts or a Python dependency in the project build, tests, or CI.
+
 When implementing fixes, you don't need to run the full test suite but only the one related to the 
 module you are working on. If you only did changes in common code it is sufficient to only run the `jvmTest` task
 through gradle. You don't need to do a full build as the tests already builds the relevant code.

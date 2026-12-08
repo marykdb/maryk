@@ -5,6 +5,7 @@ import io.ktor.server.engine.embeddedServer
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -20,15 +21,25 @@ import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.Float64
+import maryk.core.query.changes.IncMapChange
+import maryk.core.query.changes.change
 import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.getUpdates
+import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.responses.ChangeResponse
+import maryk.core.query.responses.TransactionResponse
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
@@ -38,7 +49,14 @@ import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBMigrationLeaseConfiguration
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.shared.DataStoreStateBackupOptions
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.StateBackupArchiveWriter
+import maryk.datastore.shared.TransactionalDataStore
+import maryk.datastore.shared.backupState
+import maryk.datastore.shared.beginTransaction
+import maryk.datastore.shared.openStateBackupArchive
+import maryk.datastore.shared.restoreState
 import maryk.releasecompat.Original
 import maryk.releasecompat.PhasedMigration
 import maryk.releasecompat.PhasedUpgrade
@@ -50,10 +68,12 @@ import maryk.releasecompat.firstKey
 import maryk.releasecompat.secondKey
 import maryk.releasecompat.seed
 import maryk.releasecompat.verify
+import maryk.releasecompat.verifyCurrentState
 import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 fun main(args: Array<String>) = runBlocking {
@@ -61,6 +81,11 @@ fun main(args: Array<String>) = runBlocking {
         when (args[0]) {
             "server" -> server(File(args[1]))
             "client" -> client(args[1], File(args[2]))
+            "receipt-server" -> receiptServer(File(args[1]), args[2].toInt())
+            "receipt-client" -> receiptClient(args[1], File(args[2]))
+            "archive-write" -> writePortableArchive(File(args[1]))
+            "archive-restore" -> restorePortableArchive(File(args[1]), reopen = false)
+            "archive-reopen" -> restorePortableArchive(File(args[1]), reopen = true)
             else -> storage(args[0], args[1], File(args[2]))
         }
     }
@@ -139,6 +164,112 @@ private suspend fun client(port: String, control: File) {
         }
     } finally {
         remote.close()
+    }
+}
+
+private suspend fun receiptServer(control: File, port: Int) {
+    val store = RocksDBDataStore.open(
+        relativePath = File(control, "receipt-store").absolutePath,
+        dataModelsById = mapOf(1u to Original),
+        keepAllVersions = true,
+    )
+    try {
+        if (port == 0) {
+            val result = store.execute(Original.add(firstKey to Original.create {
+                rank with "a"
+                label with "receipt"
+                entries with emptyMap()
+            }))
+            assertIs<AddSuccess<Original>>(result.statuses.single())
+        }
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = port) {
+            remoteStoreModule(store)
+        }.start(wait = false)
+        try {
+            val ready = if (port == 0) "ready" else "upgraded"
+            File(control, ready).writeText(server.engine.resolvedConnectors().single().port.toString())
+            awaitCancellation()
+        } finally {
+            server.stop(500, 500)
+        }
+    } finally {
+        store.close()
+    }
+}
+
+private suspend fun receiptClient(port: String, control: File) {
+    val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
+    try {
+        var original: TransactionResponse? = null
+        val unreliable = object : IsDataStore by remote, TransactionalDataStore by remote {
+            override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                val response = remote.executeTransaction(request)
+                if (request.commit && original == null) {
+                    assertEquals(TransactionStatus.Committed, response.status)
+                    original = response
+                    error("Lost acknowledgement after commit")
+                }
+                return response
+            }
+        }
+        val before = remote.execute(Original.get(firstKey)).values.single()
+        val tx = unreliable.beginTransaction()
+        tx.execute(Original.change(firstKey.change(IncMapChange(Original.entries.ref().change(addValues = listOf("once"))))))
+        assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+        val receipt = assertNotNull(original, "Released server must commit before it is stopped")
+        File(control, "commit-confirmed").writeText("committed")
+        while (!File(control, "upgraded").isFile) delay(25)
+        assertEquals(receipt, tx.resolveCommit())
+        assertEquals(receipt, tx.resolveCommit())
+        val result = assertIs<ChangeSuccess<*>>(assertIs<ChangeResponse<*>>(receipt.responses.single()).statuses.single())
+        val rows = remote.execute(Original.scan(allowTableScan = true)).values
+        assertEquals(firstKey, rows.single().key)
+        assertEquals(mapOf(1u to "once"), rows.single().values { entries })
+        assertEquals(result.version, rows.single().lastVersion)
+        val changes = remote.execute(Original.getChanges(firstKey, maxVersions = 10u)).changes.single().changes
+        assertEquals(listOf(before.firstVersion, result.version), changes.map { it.version })
+    } finally {
+        remote.close()
+    }
+}
+
+private suspend fun writePortableArchive(control: File) {
+    val models = mapOf(1u to Original)
+    val source = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
+    try {
+        val revisions = seed(source)
+        File(control, "state.archive").outputStream().buffered().use { output ->
+            val writer = StateBackupArchiveWriter(models, writeBytes = { output.write(it) }, publish = { output.flush() })
+            source.backupState(writer, DataStoreStateBackupOptions(batchSize = 1u))
+        }
+        File(control, "revisions").writeText(revisions.encode())
+    } finally {
+        source.close()
+    }
+}
+
+private suspend fun restorePortableArchive(control: File, reopen: Boolean) {
+    val models = mapOf(9u to Original)
+    val target = RocksDBDataStore.open(
+        relativePath = File(control, "archive-store").absolutePath,
+        dataModelsById = models,
+        keepAllVersions = false,
+    )
+    try {
+        if (!reopen) {
+            File(control, "state.archive").inputStream().buffered().use { input ->
+                assertEquals(3uL, target.restoreState(openStateBackupArchive(models) { input.readNBytes(it) }).records)
+            }
+        }
+        val revisions = Revisions.decode(File(control, "revisions").readText())
+        verifyCurrentState(target, Original, revisions)
+        if (reopen) {
+            val allocated = allocateAfterUpgrade(target, Original)
+            assertTrue(allocated > revisions.deleted, "First destination write must follow the restored revisions")
+            verifyCurrentState(target, Original, revisions, allocated)
+        }
+    } finally {
+        target.close()
     }
 }
 

@@ -119,11 +119,10 @@ internal suspend fun seed(store: IsDataStore): Revisions {
     return Revisions(added, allocated, updated, deleted)
 }
 
-internal suspend fun <DM : ReleaseRecord<DM>> verify(
+internal suspend fun <DM : ReleaseRecord<DM>> verifyCurrentState(
     store: IsDataStore,
     model: DM,
     revisions: Revisions,
-    newIndex: Boolean,
     nextAllocation: ULong? = null,
 ) {
     val first = model.key(firstKey.bytes)
@@ -147,15 +146,29 @@ internal suspend fun <DM : ReleaseRecord<DM>> verify(
     assertTrue(tombstone.isDeleted)
     assertEquals(revisions.deleted, tombstone.lastVersion)
     assertEquals("z", tombstone.values { label })
+    val rankOrder = model.rank.ref().ascending()
+    val present = store.execute(model.scan(order = rankOrder))
+    assertIs<FetchByIndexScan>(present.dataFetchType)
+    assertEquals(listOf(second, first), present.values.map { it.key })
+}
+
+internal suspend fun <DM : ReleaseRecord<DM>> verify(
+    store: IsDataStore,
+    model: DM,
+    revisions: Revisions,
+    newIndex: Boolean,
+    nextAllocation: ULong? = null,
+) {
+    verifyCurrentState(store, model, revisions, nextAllocation)
+    val first = model.key(firstKey.bytes)
+    val second = model.key(secondKey.bytes)
+    val deleted = model.key(deletedKey.bytes)
+    val rankOrder = model.rank.ref().ascending()
     val history = store.execute(model.getChanges(first, maxVersions = 10u)).changes.single().changes
     assertEquals(listOfNotNull(revisions.added, revisions.allocated, revisions.updated, nextAllocation), history.map { it.version })
     val past = store.execute(model.get(first, toVersion = revisions.allocated)).values.single()
     assertEquals("a", past.values { rank })
     assertEquals(mapOf(1u to "retained", 2u to "removed"), past.values { entries })
-    val rankOrder = model.rank.ref().ascending()
-    val present = store.execute(model.scan(order = rankOrder))
-    assertIs<FetchByIndexScan>(present.dataFetchType)
-    assertEquals(listOf(second, first), present.values.map { it.key })
     val historical = store.execute(model.scan(order = rankOrder, toVersion = revisions.allocated))
     assertIs<FetchByIndexScan>(historical.dataFetchType)
     assertEquals(listOf(first, second, deleted), historical.values.map { it.key })

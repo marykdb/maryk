@@ -66,6 +66,35 @@ def run_matrix(work, cases, extended=False):
             finally:
                 stop(process)
 
+    def remote_receipt():
+        control = run / "remote-receipt"
+        control.mkdir()
+        with subprocess.Popen(command("released", "receipt-server", control, 0)) as old_server:
+            try:
+                port = wait_for(control / "ready", old_server).strip()
+                with subprocess.Popen(command("released", "receipt-client", port, control)) as client:
+                    try:
+                        wait_for(control / "commit-confirmed", client)
+                        stop(old_server)
+                        with subprocess.Popen(command("candidate", "receipt-server", control, port)) as candidate:
+                            try:
+                                wait_for(control / "upgraded", candidate)
+                                if client.wait(timeout=45) != 0:
+                                    raise RuntimeError("Released client could not resolve its commit after the upgrade")
+                            finally:
+                                stop(candidate)
+                    finally:
+                        stop(client)
+            finally:
+                stop(old_server)
+
+    def portable_archive():
+        control = run / "portable-archive"
+        control.mkdir()
+        checked(command("released", "archive-write", control), "Released Memory archive writer")
+        for phase in ("archive-restore", "archive-reopen"):
+            checked(command("candidate", phase, control), f"Candidate RocksDB {phase}")
+
     def interrupt(engine, data, phase, barrier):
         with subprocess.Popen(command("candidate", engine, phase, data)) as process:
             try:
@@ -146,6 +175,10 @@ def run_matrix(work, cases, extended=False):
                 remote("released", "candidate")
             elif name == "old-server":
                 remote("candidate", "released")
+            elif name == "remote-receipt":
+                remote_receipt()
+            elif name == "portable-archive":
+                portable_archive()
             elif name == "rocksdb":
                 data = run / "rocksdb"
                 data.mkdir()
@@ -164,7 +197,7 @@ def run_matrix(work, cases, extended=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path)
-    choices = ("old-client", "old-server", "rocksdb", "foundationdb")
+    choices = ("old-client", "old-server", "remote-receipt", "portable-archive", "rocksdb", "foundationdb")
     parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(choices))
     parser.add_argument("--extended", action="store_true", help="interrupt and resume each persisted migration phase")
     args = parser.parse_args()

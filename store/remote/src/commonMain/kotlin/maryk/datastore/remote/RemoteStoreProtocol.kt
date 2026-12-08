@@ -22,6 +22,9 @@ internal object RemoteStoreProtocol {
 
     const val infoPath = "/v1/info"
     const val executePath = "/v1/execute"
+    const val transactionReceiptPath = "/v1/transaction-receipt"
+    const val transactionReceiptStoreHeader = "X-Maryk-Receipt-Store"
+    const val transactionReceiptOriginHeader = "X-Maryk-Receipt-Origin"
     const val flowPath = "/v1/flow"
     const val stateBackupPath = "/v1/state-backup"
     const val stateBackupCancelPath = "/v1/state-backup-cancel"

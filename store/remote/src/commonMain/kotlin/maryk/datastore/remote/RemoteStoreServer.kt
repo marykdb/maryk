@@ -41,6 +41,7 @@ import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
 import io.ktor.server.request.path
+import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -103,7 +104,9 @@ import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
+import maryk.datastore.shared.TransactionReceiptDataStore
 import maryk.datastore.shared.executeTransaction
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.transactionCapabilities
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.responses.AtomicResponse
@@ -278,7 +281,10 @@ internal fun Application.remoteStoreModule(
     val flowAdmission = RequestAdmission(limits.maxConcurrentFlows)
     val info = buildRemoteStoreInfo(dataStore)
     // Definitions are fixed for the lifetime of this route registration.
-    val stateSchema = Uuid.random().toString()
+    val receiptOrigin = Uuid.random()
+    val stateSchema = receiptOrigin.toString()
+    val receiptStore = dataStore as? TransactionReceiptDataStore
+    val receiptStoreId = receiptStore?.transactionReceiptStoreId
 
     fun requireSchemaBinding(call: ApplicationCall) {
         if (call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != stateSchema) {
@@ -286,8 +292,8 @@ internal fun Application.remoteStoreModule(
         }
     }
 
-    fun requireTypedRequest(call: ApplicationCall) {
-        if (requestMediaType(call) == RemoteStoreProtocol.schemaBoundRequestContentType ||
+    fun requireTypedRequest(call: ApplicationCall, requireBinding: Boolean = false) {
+        if (requireBinding || requestMediaType(call) == RemoteStoreProtocol.schemaBoundRequestContentType ||
             call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
         ) {
             requireRequestContentType(call, RemoteStoreProtocol.schemaBoundRequestContentType)
@@ -339,6 +345,7 @@ internal fun Application.remoteStoreModule(
                     MAX_FRAME_SIZE_BYTES,
                 )
                 call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
+                receiptStoreId?.let { call.response.headers.append(RemoteStoreProtocol.transactionReceiptStoreHeader, it) }
                 call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
             }
         }
@@ -448,10 +455,10 @@ internal fun Application.remoteStoreModule(
             install(HttpRequestLifecycle) { cancelCallOnClose = true }
         }
 
-        post(RemoteStoreProtocol.executePath) {
+        fun Route.postExecute(path: String, receiptOnly: Boolean) = post(path) {
             val principal = call.authenticate(config) ?: return@post
             call.respondValidationErrors {
-                requireTypedRequest(call)
+                requireTypedRequest(call, requireBinding = receiptOnly)
                 val requestBytes = readRequestBytes(call, "execute", limits)
                 val requestContext = createRequestContext(dataStore).also {
                     it.rejectUnknownProtoBufFields = call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
@@ -465,6 +472,9 @@ internal fun Application.remoteStoreModule(
                 val rawTypedRequests = (
                     requests.original(Requests.requests.index) as? List<TypedValue<RequestType, Any>>
                 ).orEmpty()
+                if (receiptOnly && rawTypedRequests.singleOrNull()?.type != RequestType.Transaction) {
+                    throw RequestValidationException(HttpStatusCode.BadRequest, "A receipt lookup requires a single commit request")
+                }
                 val rawRequests = rawTypedRequests.map { it.value }
                 if (rawRequests.isEmpty()) {
                     throw RequestValidationException(HttpStatusCode.BadRequest, "Remote execute request list cannot be empty")
@@ -526,11 +536,26 @@ internal fun Application.remoteStoreModule(
                     }
                     val request = preparedRequest.request
                     val executableRequest = preparedRequest.executableRequest
+                    val receiptRequest = if (receiptOnly) {
+                        (request as? TransactionRequest)?.takeIf { it.commit }
+                            ?: throw RequestValidationException(HttpStatusCode.BadRequest, "A receipt lookup requires a commit request")
+                    } else null
                     val storeRequest = preparedRequest.storeRequest
                     val rawResponse = if (preparedRequest.authorized) {
                         try {
-                            if (executableRequest is TransactionRequest) dataStore.executeTransaction(executableRequest)
-                            else if (executableRequest is AtomicRequest) dataStore.executeAtomic(executableRequest)
+                            if (receiptRequest != null) {
+                                val origin = call.request.headers[RemoteStoreProtocol.transactionReceiptOriginHeader]
+                                    ?.let(Uuid::parseOrNull)
+                                if (origin != null && receiptStoreId != null &&
+                                    call.request.headers[RemoteStoreProtocol.transactionReceiptStoreHeader] == receiptStoreId
+                                ) requireNotNull(receiptStore).readTransactionReceipt(receiptRequest, origin)
+                                else transactionReceiptUnavailable()
+                            } else if (executableRequest is TransactionRequest) {
+                                if (executableRequest.commit && receiptStoreId != null &&
+                                    call.request.headers[RemoteStoreProtocol.stateSchemaHeader] != null
+                                ) requireNotNull(receiptStore).executeTransactionWithReceiptOrigin(executableRequest, receiptOrigin)
+                                else dataStore.executeTransaction(executableRequest)
+                            } else if (executableRequest is AtomicRequest) dataStore.executeAtomic(executableRequest)
                             else dataStore.execute(requireNotNull(storeRequest))
                         } catch (error: RequestException) {
                             if (index == 0) throw error
@@ -651,6 +676,9 @@ internal fun Application.remoteStoreModule(
                 }
             }
         }
+
+        postExecute(RemoteStoreProtocol.executePath, receiptOnly = false)
+        postExecute(RemoteStoreProtocol.transactionReceiptPath, receiptOnly = true)
 
         post(RemoteStoreProtocol.flowPath) {
             val flowPermit = flowAdmission.tryAcquire()

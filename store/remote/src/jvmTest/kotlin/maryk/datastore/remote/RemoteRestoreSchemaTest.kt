@@ -11,10 +11,15 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.embeddedServer
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
 import maryk.datastore.shared.DataStoreStateBackupChunk
@@ -39,16 +44,24 @@ import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.requests.getChanges
+import maryk.core.query.requests.RequestType
 import maryk.core.query.requests.Requests
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.scan
+import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.datastore.memory.InMemoryDataStore
+import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.RestoreVersionRequest
+import maryk.datastore.shared.TransactionalDataStore
+import maryk.datastore.shared.beginTransaction
 import maryk.core.models.migration.StorageFormat
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -105,6 +118,222 @@ class RemoteRestoreSchemaTest {
     }
 
     @Test
+    fun independentDatastoreCannotTakeOverAnExistingReaderOrSubscription() = runBoundedIntegrationTest<Unit> {
+        val model = SignedHistoryRecord
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val originalValues = model.create { value with -9 }
+        val key = model.key(originalValues)
+        source.execute(model.add(key to originalValues))
+        target.execute(model.add(key to model.create { value with -7 }))
+        val original = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
+            remoteStoreModule(source)
+        }.start(wait = false)
+        val http = HttpClient(CIO) { defaultRequest { header(HttpHeaders.Connection, "close") } }
+        try {
+            val port = original.engine.resolvedConnectors().single().port
+            val config = RemoteStoreConfig("http://127.0.0.1:$port", httpClient = http,
+                flowRetryPolicy = RemoteFlowRetryPolicy(maxReconnectAttempts = 20u))
+            val remote = RemoteDataStore.connect(config)
+            try {
+                val events = Channel<Int>(Channel.UNLIMITED)
+                val flow = async {
+                    runCatching {
+                        remote.executeFlow(model.get(key)).take(2).collect { update ->
+                            val rows = assertIs<InitialValuesUpdate<SignedHistoryRecord>>(update).values
+                            events.send(rows.single().values { value }!!)
+                        }
+                    }.exceptionOrNull()
+                }
+                try {
+                    assertEquals(-9, withTimeout(12_000) { events.receive() })
+                    original.stop(0, 1000)
+                    val replacement = embeddedServer(ServerCIO, host = "127.0.0.1", port = port) {
+                        remoteStoreModule(target)
+                    }.start(wait = false)
+                    try {
+                        replacement.engine.resolvedConnectors()
+                        val subscription = withTimeout(12_000) { flow.await() }
+                        val unary = runCatching { remote.execute(model.get(key)) }
+                        val foreign = events.tryReceive().getOrNull()
+                        val row = unary.getOrNull()?.values?.singleOrNull()?.values?.invoke { value }
+                        assertTrue(subscription is RemoteHttpStatusException && unary.exceptionOrNull() is RemoteHttpStatusException,
+                            "Foreign subscription row=$foreign unary row=$row")
+                        assertEquals(HttpStatusCode.Conflict, assertIs<RemoteHttpStatusException>(subscription).status)
+                        assertEquals(HttpStatusCode.Conflict, assertIs<RemoteHttpStatusException>(unary.exceptionOrNull()).status)
+                        assertEquals(null, foreign)
+                        assertTrue(events.tryReceive().isFailure)
+                        val fresh = RemoteDataStore.connect(config)
+                        try {
+                            assertEquals(-7, fresh.execute(model.get(key)).values.single().values { value })
+                        } finally {
+                            fresh.close()
+                        }
+                    } finally {
+                        replacement.stop(0, 1000)
+                    }
+                } finally {
+                    flow.cancelAndJoin()
+                    events.cancel()
+                }
+            } finally {
+                remote.close()
+            }
+        } finally {
+            original.stop(0, 1000)
+            http.close()
+            source.close()
+            target.close()
+        }
+    }
+
+    @Test
+    fun sameBindingCanRetryACommitThatNeverReachedTheServer() = runBoundedIntegrationTest<Unit> {
+        val model = SignedHistoryRecord
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) { remoteStoreModule(store) }.start(wait = false)
+        try {
+            val port = server.engine.resolvedConnectors().single().port
+            LoopbackRemoteFaultProxy(port).use { proxy ->
+                val client = RemoteDataStore.connect(RemoteStoreConfig(proxy.baseUrl))
+                try {
+                    val values = model.create { value with -9 }
+                    val key = model.key(values)
+                    val tx = client.beginTransaction()
+                    tx.execute(model.add(key to values))
+                    val lost = proxy.dropNextExecuteBeforeForwarding()
+                    assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+                    assertTrue(withTimeout(12_000) { lost.await() }.isNotEmpty())
+                    assertTrue(store.execute(model.get(key)).values.isEmpty())
+
+                    val retry = proxy.observeNextSuccessfulExecute()
+                    val confirmed = tx.resolveCommit()
+                    assertEquals(TransactionStatus.Committed, confirmed.status)
+                    assertTrue(withTimeout(12_000) { retry.await() }.isNotEmpty())
+                    assertEquals(confirmed, tx.resolveCommit())
+                    assertEquals(listOf(confirmed.version), store.execute(model.getChanges(key)).changes.single().changes.map { it.version })
+                } finally {
+                    client.close()
+                }
+            }
+        } finally {
+            server.stop(0, 1000)
+            store.close()
+        }
+    }
+
+    @Test
+    fun concurrentResolutionSeparatesDurableAndMissingReceiptsAfterRestart() = runBoundedIntegrationTest<Unit> {
+        val model = SignedHistoryRecord
+        val origin = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val original = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) { remoteStoreModule(origin) }.start(wait = false)
+        try {
+            val port = original.engine.resolvedConnectors().single().port
+            LoopbackRemoteFaultProxy(port).use { proxy ->
+                val client = RemoteDataStore.connect(RemoteStoreConfig(proxy.baseUrl))
+                try {
+                    val keys = (1..3).map { id ->
+                        model.key(ByteArray(16).apply {
+                            this[6] = 0x40
+                            this[8] = 0x80.toByte()
+                            this[15] = id.toByte()
+                        })
+                    }
+                    val transactions = keys.mapIndexed { index, key ->
+                        val tx = client.beginTransaction()
+                        tx.execute(model.add(key to model.create { value with index + 10 }))
+                        val dropped = if (index == 2) proxy.dropNextExecuteBeforeForwarding()
+                        else proxy.observeNextExecute(dropResponse = true)
+                        assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+                        assertTrue(withTimeout(12_000) { dropped.await() }.isNotEmpty())
+                        tx
+                    }
+                    val before = origin.execute(model.get(*keys.toTypedArray())).values
+                    assertEquals(keys.take(2), before.map { it.key })
+                    original.stop(0, 1000)
+                    val replacement = embeddedServer(ServerCIO, host = "127.0.0.1", port = port) {
+                        remoteStoreModule(origin)
+                    }.start(wait = false)
+                    try {
+                        replacement.engine.resolvedConnectors()
+                        val receipts = transactions.map { tx -> async { tx.resolveCommit() } }.awaitAll()
+                        assertEquals(
+                            listOf(TransactionStatus.Committed, TransactionStatus.Committed, TransactionStatus.OutcomeUnknown),
+                            receipts.map { it.status },
+                        )
+                        assertEquals(before.map { it.lastVersion }, receipts.take(2).map { it.version })
+                        assertEquals(before, origin.execute(model.get(*keys.toTypedArray())).values)
+                        for (row in before) {
+                            val revisions = origin.execute(model.getChanges(row.key)).changes.single().changes
+                            assertEquals(listOf(row.lastVersion), revisions.map { it.version })
+                        }
+                    } finally {
+                        replacement.stop(0, 1000)
+                    }
+                } finally {
+                    client.close()
+                }
+            }
+        } finally {
+            original.stop(0, 1000)
+            origin.close()
+        }
+    }
+
+    @Test
+    fun receiptLookupRechecksTransactionAuthorizationAfterRestart() = runBoundedIntegrationTest<Unit> {
+        val model = SignedHistoryRecord
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
+        val allowAdd = AtomicBoolean(true)
+        val config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer {
+            it.requestType != RequestType.Add || allowAdd.get()
+        })
+        val original = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
+            remoteStoreModule(store, config)
+        }.start(wait = false)
+        try {
+            val port = original.engine.resolvedConnectors().single().port
+            LoopbackRemoteFaultProxy(port).use { proxy ->
+                val client = RemoteDataStore.connect(RemoteStoreConfig(proxy.baseUrl))
+                try {
+                    val values = model.create { value with -9 }
+                    val key = model.key(values)
+                    val tx = client.beginTransaction()
+                    tx.execute(model.add(key to values))
+                    val lost = proxy.observeNextExecute(dropResponse = true)
+                    assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+                    val originalReceipt = withTimeout(12_000) { lost.await() }
+                    original.stop(0, 1000)
+                    allowAdd.set(false)
+
+                    val replacement = embeddedServer(ServerCIO, host = "127.0.0.1", port = port) {
+                        remoteStoreModule(store, config)
+                    }.start(wait = false)
+                    try {
+                        replacement.engine.resolvedConnectors()
+                        val denied = tx.resolveCommit()
+                        assertEquals(TransactionStatus.OutcomeUnknown, denied.status)
+                        assertTrue(denied.responses.isEmpty())
+
+                        allowAdd.set(true)
+                        val reply = proxy.observeNextSuccessfulExecute(RemoteStoreProtocol.transactionReceiptPath)
+                        assertEquals(TransactionStatus.Committed, tx.resolveCommit().status)
+                        assertContentEquals(originalReceipt, withTimeout(12_000) { reply.await() })
+                        assertEquals(1, store.execute(model.getChanges(key)).changes.single().changes.size)
+                    } finally {
+                        replacement.stop(0, 1000)
+                    }
+                } finally {
+                    client.close()
+                }
+            }
+        } finally {
+            original.stop(0, 1000)
+            store.close()
+        }
+    }
+
+    @Test
     fun restartRejectsStaleSchemaAcrossRemoteDataRoutes() = runBoundedIntegrationTest<Unit> {
         val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedHistoryRecord), keepAllVersions = true)
         val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to UnsignedHistoryRecord), keepAllVersions = true)
@@ -114,12 +343,31 @@ class RemoteRestoreSchemaTest {
             val port = original.engine.resolvedConnectors().single().port
             val remote = RemoteDataStore.connect(RemoteStoreConfig("http://127.0.0.1:$port", httpClient = client))
             try {
+                var dropAcknowledgement = true
+                val connection = object : IsDataStore by remote, TransactionalDataStore by remote {
+                    override suspend fun executeTransaction(request: TransactionRequest) =
+                        remote.executeTransaction(request).also { response ->
+                            if (request.commit && dropAcknowledgement) {
+                                assertEquals(TransactionStatus.Committed, response.status)
+                                dropAcknowledgement = false
+                                error("Lost acknowledgement")
+                            }
+                        }
+                }
+                val transaction = connection.beginTransaction()
+                transaction.execute(SignedHistoryRecord.add(SignedHistoryRecord.create { value with -9 }))
+                assertEquals(TransactionStatus.OutcomeUnknown, transaction.commit().status)
+
                 original.stop(0, 1000)
                 val replacement = embeddedServer(ServerCIO, host = "127.0.0.1", port = port) {
                     remoteStoreModule(target)
                 }.start(wait = false)
                 try {
                     replacement.engine.resolvedConnectors()
+                    val recovery = transaction.resolveCommit()
+                    assertEquals(TransactionStatus.OutcomeUnknown, recovery.status)
+                    assertTrue(recovery.message.orEmpty().contains("HTTP 409 Conflict"))
+
                     val values = SignedHistoryRecord.create { value with -4 }
                     val key = SignedHistoryRecord.key(values)
                     val record = DataObjectVersionedChange<IsRootDataModel>(key, changes = listOf(

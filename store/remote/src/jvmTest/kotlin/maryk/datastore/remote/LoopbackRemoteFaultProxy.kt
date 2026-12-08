@@ -34,6 +34,8 @@ internal class LoopbackRemoteFaultProxy(private val originPort: Int) : AutoClose
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val errors = ConcurrentLinkedQueue<Throwable>()
     private val nextExecute = AtomicReference<ExecuteProbe?>()
+    private val dropBeforeExecute = AtomicReference<CompletableDeferred<ByteArray>?>()
+    private val nextSuccessfulExecute = AtomicReference<SuccessfulExecuteProbe?>()
     private val flowCuts = ConcurrentHashMap<Int, FlowCut>()
     private val flowBarriers = ConcurrentHashMap<Int, FlowBarrier>()
     private val flowRequests = AtomicInteger()
@@ -70,9 +72,21 @@ internal class LoopbackRemoteFaultProxy(private val originPort: Int) : AutoClose
         }
     }
 
-    fun observeNextExecute(dropResponse: Boolean): Deferred<ByteArray> {
-        val probe = ExecuteProbe(dropResponse)
+    fun observeNextExecute(dropResponse: Boolean, path: String = RemoteStoreProtocol.executePath): Deferred<ByteArray> {
+        val probe = ExecuteProbe(path, dropResponse)
         check(nextExecute.compareAndSet(null, probe))
+        return probe.response
+    }
+
+    fun dropNextExecuteBeforeForwarding(): Deferred<ByteArray> {
+        val request = CompletableDeferred<ByteArray>()
+        check(dropBeforeExecute.compareAndSet(null, request))
+        return request
+    }
+
+    fun observeNextSuccessfulExecute(path: String = RemoteStoreProtocol.executePath): Deferred<ByteArray> {
+        val probe = SuccessfulExecuteProbe(path)
+        check(nextSuccessfulExecute.compareAndSet(null, probe))
         return probe.response
     }
 
@@ -116,7 +130,14 @@ internal class LoopbackRemoteFaultProxy(private val originPort: Int) : AutoClose
                 "Timed out at the flow reconnect barrier"
             }
         }
-        val probe = if (path == RemoteStoreProtocol.executePath) nextExecute.getAndSet(null) else null
+        if (path == RemoteStoreProtocol.executePath) {
+            dropBeforeExecute.getAndSet(null)?.let {
+                it.complete(body)
+                socket.setSoLinger(true, 0)
+                return
+            }
+        }
+        val probe = nextExecute.get()?.takeIf { it.path == path && nextExecute.compareAndSet(it, null) }
         val upstream = URI("http://127.0.0.1:$originPort$target").toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
         try {
             upstream.requestMethod = method
@@ -148,6 +169,12 @@ internal class LoopbackRemoteFaultProxy(private val originPort: Int) : AutoClose
                     val bytes = source.readNBytes(maxBodyBytes + 1)
                     check(bytes.size <= maxBodyBytes)
                     probe?.response?.complete(bytes)
+                    if (status in 200..299) {
+                        val success = nextSuccessfulExecute.get()
+                        if (success?.path == path && nextSuccessfulExecute.compareAndSet(success, null)) {
+                            success.response.complete(bytes)
+                        }
+                    }
                     if (probe?.dropResponse == true) {
                         socket.setSoLinger(true, 0)
                     } else {
@@ -248,7 +275,11 @@ internal class LoopbackRemoteFaultProxy(private val originPort: Int) : AutoClose
         workers.shutdownNow()
     }
 
-    private class ExecuteProbe(val dropResponse: Boolean) {
+    private class SuccessfulExecuteProbe(val path: String) {
+        val response = CompletableDeferred<ByteArray>()
+    }
+
+    private class ExecuteProbe(val path: String, val dropResponse: Boolean) {
         val response = CompletableDeferred<ByteArray>()
     }
 

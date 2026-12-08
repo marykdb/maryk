@@ -107,6 +107,8 @@ import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.currentTransaction
+import maryk.datastore.shared.isTransactionCommitReplay
+import maryk.datastore.shared.transactionReceiptUnavailable
 import maryk.datastore.shared.restoreTransactionGeneratedValues
 import maryk.datastore.shared.restoreAtomicGeneratedValues
 import maryk.datastore.shared.TransactionalDataStore
@@ -190,6 +192,7 @@ class RemoteDataStore private constructor(
     private val flowRetryPolicy: RemoteFlowRetryPolicy,
     private val stateSchema: String?,
     private val initialInfoBytes: ByteArray,
+    private val transactionReceiptStoreId: String?,
     override val dataModelsById: Map<UInt, IsRootDataModel>,
     override val keepAllVersions: Boolean,
     override val keepUpdateHistoryIndex: Boolean,
@@ -310,6 +313,7 @@ class RemoteDataStore private constructor(
                     flowRetryPolicy = config.flowRetryPolicy,
                     stateSchema = infoResult.stateSchema,
                     initialInfoBytes = infoResult.bytes,
+                    transactionReceiptStoreId = infoResult.transactionReceiptStoreId,
                     dataModelsById = modelMap,
                     keepAllVersions = infoResult.info.keepAllVersions,
                     keepUpdateHistoryIndex = infoResult.info.keepUpdateHistoryIndex,
@@ -403,7 +407,8 @@ class RemoteDataStore private constructor(
                     check(bytes.isNotEmpty()) { "Remote store info returned an empty payload" }
                     val definitionsContext = DefinitionsConversionContext()
                     val info = RemoteStoreCodec.decode(RemoteStoreInfo.Serializer, bytes, definitionsContext)
-                    InfoResult(info, definitionsContext, response.headers[RemoteStoreProtocol.stateSchemaHeader], bytes)
+                    InfoResult(info, definitionsContext, response.headers[RemoteStoreProtocol.stateSchemaHeader], bytes,
+                        response.headers[RemoteStoreProtocol.transactionReceiptStoreHeader])
                 }
             }
 
@@ -486,8 +491,9 @@ class RemoteDataStore private constructor(
 
     override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
         if (transactionCapabilities == null) return TransactionResponse(TransactionStatus.Unsupported)
-        return try { executeBatchDirect(Requests(request)).single() as TransactionResponse }
-        catch (error: Throwable) {
+        return try {
+            executeBatchDirect(Requests(request), commitReplay = isTransactionCommitReplay(request)).single() as TransactionResponse
+        } catch (error: Throwable) {
             error.rethrowIfFatal()
             TransactionResponse(if (request.commit) TransactionStatus.OutcomeUnknown else TransactionStatus.Aborted, message = error.message)
         }
@@ -528,7 +534,7 @@ class RemoteDataStore private constructor(
         return executeBatchDirect(requests)
     }
 
-    private suspend fun executeBatchDirect(requests: Requests): List<IsResponse> {
+    private suspend fun executeBatchDirect(requests: Requests, commitReplay: Boolean = false): List<IsResponse> {
         requireOpen()
         val submitted = Requests(requests.requests.toList())
         require(submitted.requests.isNotEmpty()) { "Remote execute request list cannot be empty" }
@@ -539,13 +545,14 @@ class RemoteDataStore private constructor(
         val readOnly = submitted.requests.all {
             it is IsFetchRequest<*, *> || it is CollectRequest<*, *> && it.request is IsFetchRequest<*, *>
         }
-        return executeEncodedBatch(payload, descriptors, readOnly)
+        return executeEncodedBatch(payload, descriptors, readOnly, commitReplay)
     }
 
     private suspend fun executeEncodedBatch(
         payload: ByteArray,
         descriptors: List<BatchRequestDescriptor>,
         readOnly: Boolean = false,
+        commitReplay: Boolean = false,
     ): List<IsResponse> {
         val models = descriptors.flatMap { it.models }
         // Composite responses recover generated operands from the exact bytes sent on the wire.
@@ -559,11 +566,15 @@ class RemoteDataStore private constructor(
             }
         } else descriptors
         registerLocalDataModels(models)
-        return withReadSchemaRetry(readOnly) { schema ->
+        suspend fun executeRequest(path: String, schema: String?): List<IsResponse> =
             executeNonFlowRequest(request = {
-                httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.executePath)) {
+                httpClient.preparePost(buildUrl(baseUrl, path)) {
                     headers {
                         appendTypedRequestHeaders(schema)
+                        if (path == RemoteStoreProtocol.transactionReceiptPath) {
+                            append(RemoteStoreProtocol.transactionReceiptStoreHeader, requireNotNull(transactionReceiptStoreId))
+                            append(RemoteStoreProtocol.transactionReceiptOriginHeader, requireNotNull(stateSchema))
+                        }
                         append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
                         append(RemoteStoreProtocol.orderedViewHeader, RemoteStoreProtocol.sharedOrderedViewVersion)
                         append(
@@ -595,7 +606,24 @@ class RemoteDataStore private constructor(
                     }
                 }
             }
+
+        if (!commitReplay) {
+            return withReadSchemaRetry(readOnly) { executeRequest(RemoteStoreProtocol.executePath, it) }
         }
+        // Only the original binding can execute a journal. A compatible new
+        // binding might point to another store or an older recovery point.
+        if (stateSchema != null && stateSchema == readSchema.value) {
+            try {
+                return executeRequest(RemoteStoreProtocol.executePath, stateSchema)
+            } catch (error: RemoteHttpStatusException) {
+                if (!refreshReadSchema(error, stateSchema)) throw error
+            } catch (_: IOException) {
+                // A stale connection can fail before the replacement rejects the old binding.
+                // Only a receipt lookup is safe after this ambiguous response.
+            }
+        }
+        if (stateSchema == null || transactionReceiptStoreId == null) return listOf(transactionReceiptUnavailable())
+        return withReadSchemaRetry(readOnly = true) { executeRequest(RemoteStoreProtocol.transactionReceiptPath, it) }
     }
 
     private fun decodeSingleExecuteResponse(
@@ -1411,15 +1439,17 @@ class RemoteDataStore private constructor(
         }
     }
 
-    // Only reads can refresh the route binding automatically. The originally
-    // advertised definitions and capabilities must still match byte for byte.
+    // Read operations, including receipt lookups, can refresh the route binding.
+    // The advertised definitions and capabilities must still match byte for byte.
     private suspend fun refreshReadSchema(error: Throwable, attemptedSchema: String?): Boolean {
         if (attemptedSchema == null || error !is RemoteHttpStatusException || error.status != HttpStatusCode.Conflict) return false
         return readSchemaMutex.withLock {
             if (readSchema.value != attemptedSchema) return@withLock true
             val info = fetchInfo(httpClient, baseUrl, bearerToken)
             val replacement = info.stateSchema
-            if (replacement == null || replacement == attemptedSchema || !info.bytes.contentEquals(initialInfoBytes)) {
+            if (replacement == null || replacement == attemptedSchema || !info.bytes.contentEquals(initialInfoBytes) ||
+                transactionReceiptStoreId != null && transactionReceiptStoreId != info.transactionReceiptStoreId
+            ) {
                 return@withLock false
             }
             readSchema.value = replacement
@@ -1598,6 +1628,7 @@ private data class InfoResult(
     val definitionsContext: ContainsDefinitionsContext,
     val stateSchema: String?,
     val bytes: ByteArray,
+    val transactionReceiptStoreId: String?,
 )
 
 internal suspend fun requireSuccess(response: HttpResponse, operation: String) {

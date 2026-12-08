@@ -753,6 +753,9 @@ internal class ClusterUpdateLog(
         return if (logTuple?.let { it.size >= 3 && it[2] is Versionstamp } == true) {
             ClusterLogCursor(v2Key = cursorKey, v2Active = true)
         } else {
+            require(logTuple != null && logTuple.size >= 3 && logTuple[2] is ByteArray) {
+                "Invalid unwrapped legacy cursor key"
+            }
             ClusterLogCursor(legacyKey = cursorKey)
         }.also { validateCursor(it, shard, modelId) }
     }
@@ -764,17 +767,21 @@ internal class ClusterUpdateLog(
     }
 
     private fun validateRegionCursor(key: ByteArray, shard: Int, modelId: UInt, expectsV2: Boolean) {
+        if (!expectsV2) {
+            // Legacy tailing and pruning can advance past a malformed row key.
+            // The stored key is an exclusive seek position in this legacy range.
+            require(key.matchesRangePart(0, shardModelPrefix(shard, modelId)) && key < v2RangeStart(shard, modelId)) {
+                "Legacy cluster-log cursor lies outside its shard and model range"
+            }
+            return
+        }
         val tuple = unpackLogTuple(key)
         require(tuple != null && tuple.size >= 3) { "Cluster-log cursor key is outside the log prefix" }
         require(tuple[0] == shard.toLong() && tuple[1] == modelId.toLong()) {
             "Cluster-log cursor key belongs to another shard or model"
         }
-        require((tuple[2] is Versionstamp) == expectsV2) { "Cluster-log cursor key belongs to the wrong format region" }
-        if (expectsV2) {
-            require(decodeEntryIdentity(key) != null) { "Incomplete commit-ordered cursor identity" }
-        } else {
-            require(tuple[2] is ByteArray) { "Invalid legacy cursor ordering field" }
-        }
+        require(tuple[2] is Versionstamp) { "Cluster-log cursor key belongs to the wrong format region" }
+        require(decodeEntryIdentity(key) != null) { "Incomplete commit-ordered cursor identity" }
     }
 
     private fun encodeCursor(cursor: ClusterLogCursor): ByteArray = Tuple.from(

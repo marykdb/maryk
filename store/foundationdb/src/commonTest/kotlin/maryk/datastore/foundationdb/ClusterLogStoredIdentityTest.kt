@@ -25,6 +25,33 @@ import kotlin.uuid.Uuid
 
 class ClusterLogStoredIdentityTest {
     @Test
+    fun malformedLegacyRowCanBePassedByAPersistedCursor() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "cluster-log-malformed-legacy-row", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to SimpleMarykModel),
+        )
+        try {
+            val log = testLog(store.getTableDirs(1u).modelPrefix + "legacy-test".encodeToByteArray(), "reader")
+            val start = log.initialCursorAtOrAfter(0, 1u, 0uL)
+            val malformed = log.minimalKeyAtOrAfter(0, 1u, 0uL) + byteArrayOf(1)
+            store.runTransaction { it.set(malformed, byteArrayOf(1)) }
+
+            val first = store.runTransaction { log.tailOnce(it, 0, 1u, start, 1) }
+            assertEquals(emptyList(), first.decoded)
+            val saved = assertNotNull(first.lastKey)
+            store.runTransaction { log.writeCursorKey(it, 0, 1u, saved) }
+            val reopened = store.runTransaction { log.readCursorKey(it, 0, 1u) }
+            assertContentEquals(saved, reopened)
+            val activation = store.runTransaction { log.tailOnce(it, 0, 1u, reopened, 1) }
+            assertEquals(emptyList(), activation.decoded)
+            val activated = assertNotNull(activation.lastKey)
+            assertNull(store.runTransaction { log.tailOnce(it, 0, 1u, activated, 1) }.lastKey)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun malformedPersistedCursorFailsTheActiveStreamAndRemainsUnchanged() = runBoundedIntegrationTest {
         val store = FoundationDBDataStore.open(
             directoryPath = listOf("maryk", "test", "cluster-log-invalid-cursor", Uuid.random().toString()),

@@ -111,6 +111,11 @@ attempt; it must be thread-safe and must not perform external side effects.
 no-retry rule for pinned reads are applied after the hook. Nested members of an
 atomic request share its transaction and do not invoke a separate hook.
 
+Use `setMaxGrvQueueDelay(milliseconds)` in the hook to let FoundationDB reject a
+read-version request when it estimates that throttling will queue it beyond the
+threshold. The transaction timeout still governs the full transaction. See the
+[FoundationDB transaction option](https://apple.github.io/foundationdb/release-notes/release-notes-800.html#client-apis-and-bindings).
+
 ## Bounded reads, bulk import and maintenance
 
 | `FoundationDBExecutionConfiguration` option | Default | Constraint |
@@ -131,10 +136,11 @@ budgets. Record budgets include keys and stored payloads; they are not an exact
 measurement of decoded heap usage. Aggregate/filter helper work and custom
 codec/provider allocations are not covered by this accounting.
 
-For an unprojected historical snapshot, FoundationDB first attempts a bounded
-bulk read. When the retained history cannot fit, the reader releases that batch
-and reads the visible qualifiers at the requested revision in the same native
-transaction. Only a completed bulk attempt or the fallback charges the request.
+Historical snapshots and unprojected multi-version changes can use a bounded
+range read. If the range exceeds the budget, Maryk discards it and reads the
+needed qualifiers in the same transaction. The request is charged for the
+completed batch or the fallback. Metadata-only scans omit values from the page
+charge, and collection reconstruction can batch selected subtrees.
 
 For example, raise the read budgets for an intentionally larger bounded request:
 
@@ -194,10 +200,10 @@ bound is not a streaming-input or total-heap guarantee.
 
 ### Maintenance and cluster watches
 
-Index rebuilding uses FoundationDB range-size estimates and split points from
-current and historic value ranges. Boundaries are moved to complete record keys
-before scheduling disjoint workers. Configure `maintenancePartitionBytes`
-(default 8 MiB) and `maintenanceConcurrency` (default 1, maximum 16) to tune this.
+Index rebuilding samples the full current and historical ranges and groups
+the split points into partitions aligned to record keys. Workers take the next
+available partition as they finish. Tune partition size and parallelism with
+`maintenancePartitionBytes` and `maintenanceConcurrency`.
 `store.maintenanceProgress(modelId)` exposes the last rebuild's estimated source
 bytes and partition completion. Estimates are approximate; progress is local to
 the process and resets on reopening.

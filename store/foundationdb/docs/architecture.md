@@ -143,7 +143,7 @@ when filtering deleted records.
 1. Actor receives `AddRequest` with N objects.
 2. For each object:
    - Validate object; compute `(key, version)`.
-   - Read unique keys to ensure no conflicts; throw validation if found.
+   - Check unique claims in bounded batches. Report the first conflict in property order.
    - Write `(version || value)` per property and mark creation/latest.
    - Write index/unique entries.
 3. Emit updates on the shared flow (for listeners).
@@ -246,9 +246,10 @@ reads on completion, failure or cancellation. Eligible scalar projections reuse
 one selection layout and overlap value reads with creation and schema checks.
 Unused speculative reads are canceled; decoded rows still pass the normal
 existence, deletion and filter checks and the record/request byte budgets.
-Current reads can reuse the prepared soft-delete marker. Full single-record
-current Gets without aggregations use `WANT_ALL`; finite scans retain the
-binding's default streaming mode. Streaming hints do not replace byte limits.
+Current reads can reuse the prepared soft-delete marker. A full single-record
+`Get` without aggregations uses `WANT_ALL`. With no user filter, it starts the
+record range alongside the creation and schema reads and consumes rows after
+the metadata checks pass. The same byte limits apply.
 Current table scans also batch deletion and filter lookups before applying the
 normal predicates. Version-history scans retain bounded, request-local creation
 and deletion metadata caches under the pinned read version. Exact-version

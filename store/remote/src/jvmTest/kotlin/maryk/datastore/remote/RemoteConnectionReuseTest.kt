@@ -28,7 +28,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -36,6 +40,37 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class RemoteConnectionReuseTest {
+    @Test
+    fun defaultClientCanSendEightRequestsToOneStoreConcurrently() = runBoundedIntegrationTest {
+        val requestCount = 8
+        val arrivals = AtomicInteger()
+        val allArrived = CompletableDeferred<Unit>()
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/concurrent") {
+                    call.receiveText()
+                    if (arrivals.incrementAndGet() == requestCount) allArrived.complete(Unit)
+                    allArrived.await()
+                    call.respondText("ok")
+                }
+            }
+        }.start(wait = false)
+        val client = createDefaultHttpClient()
+        try {
+            val url = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}/concurrent"
+            val responses = withTimeout(10_000) {
+                coroutineScope {
+                    List(requestCount) { async { client.post(url) { setBody("request") }.bodyAsText() } }.awaitAll()
+                }
+            }
+            assertEquals(List(requestCount) { "ok" }, responses)
+        } finally {
+            allArrived.complete(Unit)
+            client.close()
+            server.stop(0, 1_000)
+        }
+    }
+
     @Test
     fun retryAfterResponseDoesNotReplayAMutation() = runBoundedIntegrationTest {
         val requests = AtomicInteger()

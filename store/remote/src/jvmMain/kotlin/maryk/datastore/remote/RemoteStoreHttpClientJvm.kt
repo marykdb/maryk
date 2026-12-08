@@ -3,6 +3,7 @@ package maryk.datastore.remote
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import java.util.concurrent.TimeUnit.MILLISECONDS
+import okhttp3.Dispatcher
 import okhttp3.Protocol.HTTP_1_1
 import okhttp3.RequestBody
 import okio.BufferedSink
@@ -11,6 +12,8 @@ internal actual fun createPlatformHttpClient(): HttpClient = HttpClient(OkHttp) 
     engine {
         config {
             protocols(listOf(HTTP_1_1))
+            // A Maryk client connects to one store. Use its total request limit for that host.
+            dispatcher(Dispatcher().apply { maxRequestsPerHost = maxRequests })
             // Streams may be idle longer than OkHttp's default ten-second socket timeout.
             // Finite requests and flow heartbeats have their own coroutine timeouts.
             readTimeout(0, MILLISECONDS)

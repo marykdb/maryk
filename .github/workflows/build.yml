@@ -99,7 +99,8 @@ jobs:
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          # The released checkout adds dependencies that the main build cannot reuse.
+          cache-read-only: true
       - name: Install pinned FoundationDB recovery tools
         env:
           FDB_INSTALL_RECOVERY_TOOLS: '1'
@@ -122,26 +123,37 @@ jobs:
         include:
           - os: macos-latest
             timeout_minutes: 75
-            gradle_task: ":app:checkRuntime :store:rocksdb:allMetadataJar macosArm64Test compileKotlinIosArm64 compileKotlinIosX64 compileKotlinTvosArm64 compileKotlinWatchosArm64 compileKotlinWatchosDeviceArm64"
+            gradle_task: ":app:checkRuntime :store:rocksdb:allMetadataJar macosArm64Test -x :store:foundationdb:macosArm64Test"
             job_name: macOS Apple Arm tests
+            save_konan_cache: true
+            foundationdb_packages: true
           - os: macos-latest
             timeout_minutes: 60
-            gradle_task: tvosSimulatorArm64Test
+            gradle_task: tvosSimulatorArm64Test compileKotlinTvosArm64
             job_name: tvOS simulator tests
           - os: macos-latest
             timeout_minutes: 60
-            gradle_task: watchosSimulatorArm64Test
+            gradle_task: watchosSimulatorArm64Test compileKotlinWatchosArm64 compileKotlinWatchosDeviceArm64
             job_name: watchOS simulator tests
           - os: macos-latest
             timeout_minutes: 60
-            gradle_task: iosSimulatorArm64Test
+            gradle_task: iosSimulatorArm64Test compileKotlinIosArm64 compileKotlinIosX64
             job_name: iOS simulator tests
           - os: ubuntu-latest
             gradle_task: :app:checkRuntime linuxX64Test compileKotlinLinuxArm64 jvmTest :generator:jvmTest:test :generator:gradle-plugin:validatePlugins :generator:gradle-plugin:test
             job_name: Linux JVM/JS tests
+            save_konan_cache: true
+            foundationdb_packages: true
           - os: windows-latest
             gradle_task: :app:checkRuntime mingwX64Test :core:jvmTest
             job_name: Windows MinGW tests
+            save_konan_cache: true
+            foundationdb_packages: true
+          - os: macos-latest
+            timeout_minutes: 60
+            gradle_task: ":store:foundationdb:macosArm64Test"
+            job_name: macOS Apple Arm FoundationDB tests
+            foundationdb_packages: true
       fail-fast: false
     name: ${{ matrix.job_name }}
     runs-on: ${{ matrix.os }}
@@ -174,17 +186,20 @@ jobs:
           fi
           echo "KOTLIN_VERSION=${V:-unknown}" >> "$GITHUB_ENV"
 
-      - name: Cache Kotlin/Native dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Kotlin/Native dependencies
+        id: konan-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
+          # Kotlin/Native deletes the downloaded archives after extraction.
           path: |
-            ~/.konan/dependencies/cache/**
-            ~/.konan/kotlin-native-prebuilt-*
-          key: konan-deps-${{ runner.os }}-${{ runner.arch }}-${{ env.KOTLIN_VERSION }}
-          restore-keys: |
-            konan-deps-${{ runner.os }}-${{ runner.arch }}
+            ~/.konan/dependencies/.extracted
+            ~/.konan/dependencies/llvm-*
+            ~/.konan/dependencies/libffi-*
+            ~/.konan/kotlin-native-prebuilt-*-${{ env.KOTLIN_VERSION }}
+          key: konan-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.KOTLIN_VERSION }}
 
       - name: Cache FoundationDB release packages
+        if: matrix.foundationdb_packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -194,7 +209,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:
           cache-cleanup: on-success
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Install the Native SSH test listener
         if: matrix.os == 'ubuntu-latest'
@@ -204,7 +219,19 @@ jobs:
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
         shell: bash
-        run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel
+        run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel --profile
+
+      - name: Save Kotlin/Native dependencies
+        # A simulator job can finish with only a subset of the host toolchains.
+        if: matrix.save_konan_cache && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.konan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.konan/dependencies/.extracted
+            ~/.konan/dependencies/llvm-*
+            ~/.konan/dependencies/libffi-*
+            ~/.konan/kotlin-native-prebuilt-*-${{ env.KOTLIN_VERSION }}
+          key: ${{ steps.konan-cache.outputs.cache-primary-key }}
 
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'
@@ -252,6 +279,8 @@ jobs:
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
       - name: Verify native ordering and datastore behavior
         run: ./gradlew :store:rocksdb:jvmTest --dependency-verification=strict --no-configuration-cache
       - name: Upload tested native resources
@@ -286,7 +315,19 @@ jobs:
       musl: ${{ matrix.musl }}
 
   browser-smoke:
-    name: Linux WebKit Maryk IndexedDB smoke
+    name: Linux WebKit Maryk IndexedDB smoke (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: js
+            gradle_task: jsTest
+            fetch_depth: 1
+          - target: wasmJs
+            gradle_task: wasmJsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution
+            fetch_depth: 1
+          - target: release-compatibility
+            fetch_depth: 0
     runs-on: ubuntu-latest
     timeout-minutes: 75
     # Keep this version synchronized with browser-smoke/package-lock.json.
@@ -296,7 +337,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.fetch_depth }}
 
       - name: Setup JDK 21
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
@@ -310,7 +351,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:
           cache-cleanup: on-success
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' || matrix.target == 'release-compatibility' }}
 
       - name: Install browser smoke dependencies
         working-directory: store/indexeddb/browser-smoke
@@ -322,7 +363,7 @@ jobs:
         shell: bash
         run: test "$(node -p 'require("./node_modules/playwright/package.json").version')" = '1.64.1'
 
-      - name: Configure Playwright browsers for Karma
+      - name: Configure Playwright browsers for CI
         working-directory: store/indexeddb/browser-smoke
         shell: bash
         run: |
@@ -338,6 +379,7 @@ jobs:
           echo "FIREFOX_BIN=$FIREFOX_BIN" >> "$GITHUB_ENV"
 
       - name: Run Gradle browser tasks
+        if: matrix.gradle_task
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
           MARYK_INDEXEDDB_WEBKIT: '1'
@@ -345,26 +387,29 @@ jobs:
           MOZ_CRASHREPORTER: '1'
           MOZ_CRASHREPORTER_DATA_DIRECTORY: ${{ runner.temp }}/firefox-crash-reports
         shell: bash
-        run: ./gradlew wasmJsTest jsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution --dependency-verification=strict --stacktrace --build-cache --no-parallel
+        run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel --profile
 
       - name: Require Lean-linked browser test results
-        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jsBrowserTest --reports wasmJsBrowserTest --require-webkit'
+        if: matrix.gradle_task
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports ${{ matrix.target }}BrowserTest --require-webkit'
 
       - name: Run native WebKit Maryk IndexedDB smoke
+        if: matrix.target == 'wasmJs'
         working-directory: store/indexeddb/browser-smoke
         shell: bash
         run: npm test
 
       - name: Verify IndexedDB process recovery
+        if: matrix.target == 'wasmJs'
         timeout-minutes: 5
         working-directory: store/indexeddb/browser-smoke
         shell: bash
         run: node indexeddb-process-recovery.mjs
 
       - name: Exercise the 0.14.0 IndexedDB storage boundary
+        if: matrix.target == 'release-compatibility'
         shell: bash
         run: |
-          ./gradlew --stop
           work="$(mktemp -d "$RUNNER_TEMP/maryk-indexeddb-compatibility.XXXXXX")"
           verification/release-compatibility/prepare.sh "$work" browser-both
           args=()
@@ -390,7 +435,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: browser-test-report-Linux-X64
+          name: browser-test-report-Linux-X64-${{ matrix.target }}
           path: |
             **/build/reports/**
             **/build/test-results/**
@@ -421,7 +466,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:
           cache-cleanup: on-success
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Enable KVM
         run: |

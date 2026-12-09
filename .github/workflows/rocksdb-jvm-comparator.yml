@@ -28,6 +28,9 @@ jobs:
           distribution: zulu
           java-version: 21
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
+        with:
+          # Keep shared cache capacity for the platform builds and target tests.
+          cache-read-only: true
       - name: Prepare glibc cross-toolchain
         if: inputs.platform == 'linux-aarch64'
         run: |
@@ -81,6 +84,8 @@ jobs:
           java-version: 21
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         if: ${{ !inputs.musl }}
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
       - name: Test exact cross-built binaries on the target JVM
         if: ${{ !inputs.musl }}
         shell: bash

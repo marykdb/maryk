@@ -37,6 +37,11 @@ check_required "$publish_workflow" \
   'actions: read' \
   'GH_TOKEN: ${{ github.token }}' \
   'id: provenance' \
+  'needs: prepare' \
+  'if: needs.prepare.outputs.should_publish == '\''true'\''' \
+  'ref: ${{ env.MARYK_BUILD_SHA }}' \
+  'MARYK_BUILD_SHA: ${{ needs.prepare.outputs.sha }}' \
+  'MARYK_BUILD_RUN_ID: ${{ needs.prepare.outputs.build_run_id }}' \
   'name: Record publish provenance' \
   'MARYK_PUBLISH_SHA=$MARYK_BUILD_SHA' \
   'env.MARYK_PUBLISH_SHA !=' \
@@ -44,6 +49,7 @@ check_required "$publish_workflow" \
 
 check_required "$publish_workflow" \
   'name: Download tested native comparators' \
+  'pattern: publish-gradle-task-cache-v1-${{ runner.arch }}-*' \
   'run-id: ${{ env.MARYK_BUILD_RUN_ID }}' \
   'repository: ${{ github.repository }}' \
   'pattern: rocksdb-jvm-native-*' \
@@ -52,6 +58,7 @@ check_required "$publish_workflow" \
 check_required .github/workflows/build.yml \
   'native-jvm-comparator:' \
   'MARYK_REQUIRE_NATIVE_COMPARATOR:' \
+  'name: publish-gradle-task-cache-v1-${{ runner.arch }}-${{ strategy.job-index }}' \
   'name: rocksdb-jvm-native-${{ matrix.platform }}'
 
 check_required "$release_workflow" \

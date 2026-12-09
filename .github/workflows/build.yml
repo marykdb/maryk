@@ -31,6 +31,8 @@ jobs:
           bash .github/scripts/verify-build-provenance.test.sh
           bash .github/scripts/verify-publish-provenance.test.sh
           bash .github/scripts/verify-installer-publication.test.sh
+          bash .github/scripts/check-maven-publication.test.sh
+          bash .github/scripts/exchange-gradle-task-cache.test.sh
       - name: Check FoundationDB installer
         run: bash store/foundationdb/scripts/install-foundationdb.test.sh
 
@@ -210,6 +212,28 @@ jobs:
         with:
           path: ${{ steps.konan-cache.outputs.paths }}
           key: ${{ steps.konan-cache.outputs.key }}
+
+      - name: Collect Gradle task outputs for Publish
+        id: publish-cache
+        if: matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          GITHUB_STEP_SUMMARY='' bash .github/scripts/check-maven-publication.sh
+          if grep -Fxq 'should_publish=true' "$GITHUB_OUTPUT"; then
+            bash .github/scripts/exchange-gradle-task-cache.sh export "$RUNNER_TEMP/publish-gradle-task-cache"
+          fi
+
+      - name: Upload Gradle task cache for Publish
+        if: steps.publish-cache.outcome == 'success' && steps.publish-cache.outputs.should_publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-gradle-task-cache-v1-${{ runner.arch }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/publish-gradle-task-cache
+          if-no-files-found: ignore
+          compression-level: 0 # Gradle task cache entries are already compressed.
+          retention-days: 2
+          overwrite: true # A rerun can replace a cache from the same commit.
 
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'

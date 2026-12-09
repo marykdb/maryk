@@ -18,8 +18,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  maven-publish:
-    runs-on: macos-latest # macOS supports building all Kotlin targets
+  prepare:
+    name: Check publication eligibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: >-
       ${{
         github.event_name == 'workflow_dispatch' ||
@@ -35,7 +37,10 @@ jobs:
     permissions:
       actions: read
       contents: read
-      packages: write
+    outputs:
+      sha: ${{ steps.publication.outputs.sha }}
+      build_run_id: ${{ steps.publication.outputs.build_run_id }}
+      should_publish: ${{ steps.publication.outputs.should_publish }}
     env:
       EXPECTED_REF: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.ref }}
       BUILD_RUN_ID: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.id || '' }}
@@ -57,6 +62,30 @@ jobs:
           fi
           EXPECTED_SHA="$EXPECTED_REF" bash .github/scripts/verify-build-provenance.sh
 
+      - name: Check Maven Central version
+        id: publication
+        shell: bash
+        run: |
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/check-maven-publication.sh" | bash
+          printf 'sha=%s\nbuild_run_id=%s\n' "$MARYK_BUILD_SHA" "$MARYK_BUILD_RUN_ID" >> "$GITHUB_OUTPUT"
+
+  maven-publish:
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: macos-latest # macOS supports building all Kotlin targets
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    env:
+      MARYK_BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+      MARYK_BUILD_RUN_ID: ${{ needs.prepare.outputs.build_run_id }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.MARYK_BUILD_SHA }}
+
       - name: Record publish provenance
         shell: bash
         run: |
@@ -76,27 +105,30 @@ jobs:
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
 
-      - name: Detect Kotlin version
-        shell: bash
-        run: |
-          KOTLIN_VERSION=$(awk -F '"' '/^[[:space:]]*kotlin[[:space:]]*=/ { print $2; exit }' gradle/libs.versions.toml)
-          test -n "$KOTLIN_VERSION"
-          echo "KOTLIN_VERSION=$KOTLIN_VERSION" >> "$GITHUB_ENV"
-
-      - name: Cache Kotlin/Native dependencies
-        id: cache-kotlin-konan
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.konan/dependencies/cache/**
-            ~/.konan/kotlin-native-prebuilt-*
-          key: konan-deps-${{ runner.os }}-${{ runner.arch }}-${{ env.KOTLIN_VERSION }}
-          restore-keys: |
-            konan-deps-${{ runner.os }}-${{ runner.arch }}
+      - name: Restore Kotlin/Native dependencies from Build
+        if: hashFiles('.github/actions/restore-konan-cache/action.yml') != ''
+        uses: ./.github/actions/restore-konan-cache
 
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:
-          gradle-home-cache-cleanup: true
+          cache-cleanup: on-success
+
+      - name: Download Gradle task caches from Build
+        if: hashFiles('.github/scripts/exchange-gradle-task-cache.sh') != ''
+        id: download-gradle-cache
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.MARYK_BUILD_RUN_ID }}
+          pattern: publish-gradle-task-cache-v1-${{ runner.arch }}-*
+          path: ${{ runner.temp }}/publish-gradle-task-cache
+
+      - name: Restore Gradle task caches from Build
+        if: steps.download-gradle-cache.outcome == 'success'
+        continue-on-error: true
+        run: bash .github/scripts/exchange-gradle-task-cache.sh import "$RUNNER_TEMP/publish-gradle-task-cache"
 
       - name: Download tested native comparators
         if: hashFiles('store/rocksdb/src/jvmNative/rocksdb.properties') != ''

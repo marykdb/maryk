@@ -40,7 +40,8 @@ prepare() {
         (
             cd "$checkout"
             echo "Building the $1 IndexedDB compatibility probe"
-            ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict --no-daemon \
+            ./gradlew --quiet --console=plain --max-workers=2 --dependency-verification=strict --no-daemon --no-parallel \
+                -Dorg.gradle.jvmargs="-Dfile.encoding=UTF-8 -Xms256m -Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC" \
                 -Pkotlin.compiler.execution.strategy=in-process \
                 :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
         )

@@ -1,0 +1,37 @@
+name: Restore Kotlin/Native dependencies
+description: Restore the compiler and extracted host toolchains for the pinned Kotlin version.
+outputs:
+  hit:
+    description: Whether the exact cache key was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  key:
+    description: The resolved key to use when saving the cache.
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+  paths:
+    description: The paths to use when saving the cache.
+    value: ${{ steps.inputs.outputs.paths }}
+runs:
+  using: composite
+  steps:
+    - name: Read Kotlin version and cache paths
+      id: inputs
+      shell: bash
+      run: |
+        version=$(awk -F '"' '/^[[:space:]]*kotlin[[:space:]]*=/ { print $2; exit }' gradle/libs.versions.toml)
+        test -n "$version"
+        {
+          echo "version=$version"
+          echo 'paths<<EOF'
+          # Kotlin/Native deletes the downloaded archives after extraction.
+          echo '~/.konan/dependencies/.extracted'
+          echo '~/.konan/dependencies/llvm-*'
+          echo '~/.konan/dependencies/libffi-*'
+          echo "~/.konan/kotlin-native-prebuilt-*-$version"
+          echo 'EOF'
+        } >> "$GITHUB_OUTPUT"
+    - name: Restore compiler and toolchains
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.inputs.outputs.paths }}
+        key: konan-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.version }}

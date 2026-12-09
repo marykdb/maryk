@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -15,6 +15,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("../../store/indexeddb/browser-smoke/node_modules/playwright");
 const chrome = process.env.CHROME_BIN || chromium.executablePath();
 const extended = process.argv.includes("--extended");
+const releasedBundle = process.env.MARYK_INDEXEDDB_RELEASED_BUNDLE;
 
 async function waitFor(read, description, milliseconds = 30000) {
   const until = Date.now() + milliseconds;
@@ -64,14 +65,22 @@ async function bundle(build) {
   });
 }
 
-for (const build of ["released", "candidate"]) {
-  console.log(`Bundling the ${build} IndexedDB compatibility probe`);
-  await bundle(build);
+const cachedRelease = releasedBundle ? statSync(releasedBundle, { throwIfNoEntry: false }) : undefined;
+if (cachedRelease?.isFile() && cachedRelease.size > 0) {
+  console.log("Using the cached released IndexedDB compatibility probe");
+} else {
+  console.log("Bundling the released IndexedDB compatibility probe");
+  await bundle("released");
+  if (releasedBundle) await copyFile(join(browserWork, "released.js"), releasedBundle);
 }
+console.log("Bundling the candidate IndexedDB compatibility probe");
+await bundle("candidate");
 const server = createServer((request, response) => {
   if (request.url === "/released.js" || request.url === "/candidate.js") {
     response.writeHead(200, { "content-type": "application/javascript" });
-    createReadStream(join(browserWork, request.url.slice(1))).pipe(response);
+    const bundlePath = request.url === "/released.js" && releasedBundle
+      ? releasedBundle : join(browserWork, request.url.slice(1));
+    createReadStream(bundlePath).pipe(response);
   } else {
     const build = request.url === "/?released" ? "released" : "candidate";
     response.writeHead(200, { "content-type": "text/html" });

@@ -21,6 +21,10 @@ jobs:
     name: Compile (${{ inputs.platform }})
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      XWIN_VERSION: '0.6.5'
+      XWIN_SDK_VERSION: '10.0.22621'
+      XWIN_CRT_VERSION: '14.44.17.14'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
@@ -35,29 +39,51 @@ jobs:
         if: inputs.platform == 'linux-aarch64'
         run: |
           brew install llvm lld
-          ./gradlew :store:rocksdb:compileKotlinLinuxArm64 --dependency-verification=strict --no-configuration-cache
+          konan_data="$RUNNER_TEMP/maryk-konan"
+          bash store/rocksdb/scripts/install-linux-arm64-sysroot.sh "$konan_data/dependencies"
+          echo "KONAN_DATA_DIR=$konan_data" >> "$GITHUB_ENV"
           echo "LLVM_LINKER=$(brew --prefix lld)/bin/ld.lld" >> "$GITHUB_ENV"
       - name: Prepare musl cross-toolchains
         if: contains(inputs.platform, 'musl')
         run: brew install FiloSottile/musl-cross/musl-cross
+      - name: Restore xwin downloads
+        if: inputs.platform == 'windows-x86_64'
+        id: xwin-download-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # xwin checks these payloads against Microsoft's freshly fetched manifest.
+          path: |
+            ${{ runner.temp }}/xwin-cache/dl/**/*.cab
+            ${{ runner.temp }}/xwin-cache/dl/**/*.msi
+            ${{ runner.temp }}/xwin-cache/dl/**/*.vsix
+          key: xwin-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.XWIN_VERSION }}-x86_64-${{ env.XWIN_SDK_VERSION }}-${{ env.XWIN_CRT_VERSION }}
       - name: Prepare MSVC cross-toolchain
         if: inputs.platform == 'windows-x86_64'
         run: |
           brew install llvm lld
           mkdir -p "$RUNNER_TEMP/xwin"
           curl --fail --location --retry 3 \
-            https://github.com/Jake-Shadle/xwin/releases/download/0.6.5/xwin-0.6.5-aarch64-apple-darwin.tar.gz \
+            "https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/xwin-$XWIN_VERSION-aarch64-apple-darwin.tar.gz" \
             -o "$RUNNER_TEMP/xwin.tar.gz"
           echo "21acd1e35d23b72efc8c47cbeda5028989f98089174b8c87074f892b65adbc01  $RUNNER_TEMP/xwin.tar.gz" | shasum -a 256 -c -
           tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin"
-          "$RUNNER_TEMP/xwin/xwin-0.6.5-aarch64-apple-darwin/xwin" \
+          "$RUNNER_TEMP/xwin/xwin-$XWIN_VERSION-aarch64-apple-darwin/xwin" \
             --accept-license --cache-dir "$RUNNER_TEMP/xwin-cache" --arch x86_64 \
-            --sdk-version 10.0.22621 --crt-version 14.44.17.14 \
+            --sdk-version "$XWIN_SDK_VERSION" --crt-version "$XWIN_CRT_VERSION" \
             splat --output "$RUNNER_TEMP/msvc-sdk"
           echo "WINDOWS_SDK_ROOT=$RUNNER_TEMP/msvc-sdk" >> "$GITHUB_ENV"
           echo "WINDOWS_LINKER=$(brew --prefix lld)/bin/lld-link" >> "$GITHUB_ENV"
       - name: Compile without running target code
         run: bash store/rocksdb/scripts/compile-jvm-comparator.sh '${{ inputs.platform }}' --dependency-verification=strict
+      - name: Save xwin downloads
+        if: inputs.platform == 'windows-x86_64' && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.xwin-download-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/xwin-cache/dl/**/*.cab
+            ${{ runner.temp }}/xwin-cache/dl/**/*.msi
+            ${{ runner.temp }}/xwin-cache/dl/**/*.vsix
+          key: ${{ steps.xwin-download-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rocksdb-jvm-cross-${{ inputs.platform }}
@@ -83,9 +109,9 @@ jobs:
           distribution: zulu
           java-version: 21
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
-        if: ${{ !inputs.musl }}
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
+          # Alpine reuses the architecture's Linux cache without adding another copy.
+          cache-read-only: ${{ inputs.musl || github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
       - name: Test exact cross-built binaries on the target JVM
         if: ${{ !inputs.musl }}
         shell: bash
@@ -96,16 +122,22 @@ jobs:
             "-Pmaryk.rocksdbNativeTestArtifactsDir=$artifact_dir"
       - name: Test exact cross-built binaries on Alpine
         if: inputs.musl
+        env:
+          ALPINE_PLATFORM: linux/${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
         run: |
-          docker run --rm -v "$PWD:/workspace" -w /workspace \
-            -v maryk-alpine-gradle:/root/.gradle -e MARYK_REQUIRE_NATIVE_COMPARATOR=1 \
+          gradle_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_home/wrapper" "$gradle_home/caches"
+          docker run --rm --platform "$ALPINE_PLATFORM" -v "$PWD:/workspace" -w /workspace \
+            -v "$gradle_home/wrapper:/root/.gradle/wrapper" \
+            -v "$gradle_home/caches:/root/.gradle/caches" \
+            -e MARYK_REQUIRE_NATIVE_COMPARATOR=1 \
             alpine:3.23 sh -ec '
               apk add --no-cache bash openjdk21-jdk libstdc++ gcc musl-dev
               # Default musl native stacks (128 KiB) cannot attach RocksDB workers to HotSpot.
               # Only startup-loaded ELF headers change this default; -Xss does not.
               cc -shared -Wl,-z,noexecstack,-z,stack-size=1048576 -x c /dev/null -o /tmp/jvm-native-stack.so
               export LD_PRELOAD=/tmp/jvm-native-stack.so${LD_PRELOAD:+:$LD_PRELOAD}
-              ./gradlew :store:rocksdb:jvmTest --dependency-verification=strict --no-configuration-cache \
+              ./gradlew :store:rocksdb:jvmTest --rerun --dependency-verification=strict --no-configuration-cache \
                 -Pmaryk.rocksdbNativeTestArtifactsDir=/workspace/cross-native-resources
             '
       - name: Upload tested cross-built resources

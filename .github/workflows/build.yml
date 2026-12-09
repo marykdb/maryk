@@ -58,8 +58,9 @@ jobs:
         with:
           distribution: zulu
           java-version: 21
-      - name: Check Lean-to-Kotlin conformance evidence
-        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain
+      - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
+        with:
+          cache-read-only: true
       - name: Verify checked-in Kotlin vectors against Lean
         working-directory: verification/lean
         shell: bash
@@ -77,8 +78,8 @@ jobs:
           lake env lean --run HistoricMarkerVectors.lean |
             diff -u ../../store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/LeanHistoricMarkerVectors.kt -
 
-      - name: Check generated replay traces against Lean
-        run: ./gradlew :store:shared:verifyOrderedReplayOracle --dependency-verification=strict
+      - name: Check Kotlin conformance evidence and replay traces against Lean
+        run: ./gradlew :verification:tools:checkLeanConformance :store:shared:verifyOrderedReplayOracle --dependency-verification=strict --console=plain
 
   storage-release-compatibility:
     name: Released storage, Remote and FoundationDB recovery
@@ -175,28 +176,9 @@ jobs:
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
 
-      - name: Detect Kotlin version
-        id: detect-kotlin
-        shell: bash
-        run: |
-          if [[ -f gradle/libs.versions.toml ]]; then
-            V=$(awk -F '"' '/^[[:space:]]*kotlin[[:space:]]*=/ { print $2; exit }' gradle/libs.versions.toml)
-          else
-            V=$(grep -R -E '^[[:space:]]*kotlin\.version[[:space:]]*=' -m1 **/gradle.properties | head -n1 | sed -E 's/.*=[[:space:]]*([0-9]+(\.[0-9]+)*).*/\1/')
-          fi
-          echo "KOTLIN_VERSION=${V:-unknown}" >> "$GITHUB_ENV"
-
       - name: Restore Kotlin/Native dependencies
         id: konan-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          # Kotlin/Native deletes the downloaded archives after extraction.
-          path: |
-            ~/.konan/dependencies/.extracted
-            ~/.konan/dependencies/llvm-*
-            ~/.konan/dependencies/libffi-*
-            ~/.konan/kotlin-native-prebuilt-*-${{ env.KOTLIN_VERSION }}
-          key: konan-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.KOTLIN_VERSION }}
+        uses: ./.github/actions/restore-konan-cache
 
       - name: Cache FoundationDB release packages
         if: matrix.foundationdb_packages
@@ -223,15 +205,11 @@ jobs:
 
       - name: Save Kotlin/Native dependencies
         # A simulator job can finish with only a subset of the host toolchains.
-        if: matrix.save_konan_cache && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.konan-cache.outputs.cache-hit != 'true'
+        if: matrix.save_konan_cache && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.konan-cache.outputs.hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.konan/dependencies/.extracted
-            ~/.konan/dependencies/llvm-*
-            ~/.konan/dependencies/libffi-*
-            ~/.konan/kotlin-native-prebuilt-*-${{ env.KOTLIN_VERSION }}
-          key: ${{ steps.konan-cache.outputs.cache-primary-key }}
+          path: ${{ steps.konan-cache.outputs.paths }}
+          key: ${{ steps.konan-cache.outputs.key }}
 
       - name: Require Lean-linked JVM test results
         if: matrix.os == 'ubuntu-latest'
@@ -406,15 +384,36 @@ jobs:
         shell: bash
         run: node indexeddb-process-recovery.mjs
 
+      - name: Restore released IndexedDB probe bundle
+        id: released-indexeddb-cache
+        if: matrix.target == 'release-compatibility'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maryk-indexeddb-released.js
+          key: released-indexeddb-probe-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('verification/release-compatibility/prepare.sh', 'verification/release-compatibility/BrowserProbe.*', 'verification/release-compatibility/ReleaseRecords.kt', 'store/indexeddb/browser-smoke/package-lock.json', '.github/workflows/build.yml') }}
+
       - name: Exercise the 0.14.0 IndexedDB storage boundary
         if: matrix.target == 'release-compatibility'
+        env:
+          MARYK_INDEXEDDB_RELEASED_BUNDLE: ${{ runner.temp }}/maryk-indexeddb-released.js
         shell: bash
         run: |
           work="$(mktemp -d "$RUNNER_TEMP/maryk-indexeddb-compatibility.XXXXXX")"
-          verification/release-compatibility/prepare.sh "$work" browser-both
+          if [[ -f "$MARYK_INDEXEDDB_RELEASED_BUNDLE" && -s "$MARYK_INDEXEDDB_RELEASED_BUNDLE" ]]; then
+            verification/release-compatibility/prepare.sh "$work" browser-candidate
+          else
+            verification/release-compatibility/prepare.sh "$work" browser-both
+          fi
           args=()
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--extended); fi
           node verification/release-compatibility/BrowserProbe.mjs "$work" "${args[@]}"
+
+      - name: Save released IndexedDB probe bundle
+        if: matrix.target == 'release-compatibility' && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && steps.released-indexeddb-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/maryk-indexeddb-released.js
+          key: ${{ steps.released-indexeddb-cache.outputs.cache-primary-key }}
 
       - name: Capture browser diagnostics
         if: failure()
@@ -462,6 +461,9 @@ jobs:
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
+
+      - name: Restore Kotlin/Native dependencies
+        uses: ./.github/actions/restore-konan-cache
 
       - uses: gradle/actions/setup-gradle@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
         with:

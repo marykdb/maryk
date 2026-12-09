@@ -372,13 +372,13 @@ jobs:
         run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports ${{ matrix.target }}BrowserTest --require-webkit'
 
       - name: Run native WebKit Maryk IndexedDB smoke
-        if: matrix.target == 'wasmJs'
+        if: matrix.gradle_task
         working-directory: store/indexeddb/browser-smoke
         shell: bash
-        run: npm test
+        run: npm test -- ${{ matrix.target }}
 
       - name: Verify IndexedDB process recovery
-        if: matrix.target == 'wasmJs'
+        if: matrix.target == 'js'
         timeout-minutes: 5
         working-directory: store/indexeddb/browser-smoke
         shell: bash

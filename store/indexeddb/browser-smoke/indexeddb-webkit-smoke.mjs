@@ -4,15 +4,25 @@ import { resolve, sep } from "node:path";
 import { webkit } from "playwright";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
+const target = process.argv[2] ?? "all";
+if (process.argv.length > 3 || !["all", "js", "wasmJs"].includes(target)) {
+  throw new Error("Usage: node indexeddb-webkit-smoke.mjs [js|wasmJs|all]");
+}
+const runJs = target !== "wasmJs";
+const runWasm = target !== "js";
 const artifacts = {
-  "/js/": resolve(repositoryRoot, "store/indexeddb/build/compileSync/js/test/testDevelopmentExecutable"),
-  "/wasm/": resolve(repositoryRoot, "store/indexeddb/build/compileSync/wasmJs/main/developmentLibrary/kotlin"),
-  "/wasm-node-modules/": resolve(repositoryRoot, "build/wasm/node_modules"),
+  "/node-modules/": resolve(repositoryRoot, runWasm ? "build/wasm/node_modules" : "build/js/node_modules"),
 };
+if (runJs) artifacts["/js/"] = resolve(repositoryRoot, "store/indexeddb/build/compileSync/js/test/testDevelopmentExecutable");
+if (runWasm) artifacts["/wasm/"] = resolve(repositoryRoot, "store/indexeddb/build/compileSync/wasmJs/main/developmentLibrary/kotlin");
+
+const buildTasks = [];
+if (runJs) buildTasks.push(":store:indexeddb:jsTest");
+if (runWasm) buildTasks.push(":store:indexeddb:wasmJsTest", ":store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution");
 
 for (const artifact of Object.values(artifacts)) {
   if (!existsSync(artifact)) {
-    throw new Error(`Missing compiled Maryk browser artifact: ${artifact}. Run :store:indexeddb:jsTest :store:indexeddb:wasmJsTest :store:indexeddb:wasmJsBrowserDevelopmentLibraryDistribution first.`);
+    throw new Error(`Missing compiled Maryk browser artifact: ${artifact}. Run ${buildTasks.join(" ")} first.`);
   }
 }
 
@@ -24,7 +34,7 @@ const server = createServer((request, response) => {
     response.end(`<!doctype html>
       <script type="importmap">{
         "imports": {
-          "@js-joda/core": "/wasm-node-modules/@js-joda/core/dist/js-joda.esm.js"
+          "@js-joda/core": "/node-modules/@js-joda/core/dist/js-joda.esm.js"
         }
       }</script>
       <title>Maryk native IndexedDB smoke</title>`);
@@ -58,10 +68,10 @@ try {
     globalThis.exports = undefined;
   });
   await page.evaluate(async () => {
-    globalThis["@js-joda/core"] = await import("/wasm-node-modules/@js-joda/core/dist/js-joda.esm.js");
+    globalThis["@js-joda/core"] = await import("/node-modules/@js-joda/core/dist/js-joda.esm.js");
   });
 
-  for (const script of [
+  const jsScripts = [
     "kotlin/kotlin-kotlin-stdlib.js",
     "kotlin/kotlinx-atomicfu.js",
     "kotlin/kotlinx-coroutines-core.js",
@@ -79,35 +89,40 @@ try {
     "kotlin/maryk-core.js",
     "kotlin/maryk-store-shared.js",
     "kotlin/maryk-store-indexeddb.js",
-  ]) {
+  ];
+  for (const script of runJs ? jsScripts : []) {
     await page.addScriptTag({ url: `http://127.0.0.1:${port}/js/${script}` });
     if (pageErrors.length) {
       throw new Error(`Failed to initialize ${script}: ${pageErrors[0].message}`, { cause: pageErrors[0] });
     }
   }
 
-  await page.evaluate(async () => {
+  await page.evaluate(async ({ runJs, runWasm }) => {
     const run = (entrypoint, databaseName) => new Promise((resolve, reject) => {
       entrypoint(databaseName, resolve, (message) => reject(new Error(message)));
     });
-    const jsModule = globalThis["maryk-store-indexeddb"];
-    const jsEntrypoint = jsModule?.maryk?.datastore?.indexeddb?.runMarykIndexedDbBrowserSmoke;
-    if (typeof jsEntrypoint !== "function") {
-      throw new Error(`Compiled Maryk JS smoke entrypoint is missing; globals: ${Object.keys(globalThis).filter((key) => key.includes("maryk")).join(",")}`);
+    if (runWasm) {
+      const { runMarykIndexedDbWasmBrowserSmoke } = await import("/wasm/maryk-store-indexeddb.mjs");
+      if (typeof runMarykIndexedDbWasmBrowserSmoke !== "function") throw new Error("Compiled Maryk Wasm smoke entrypoint is missing");
+      try {
+        await run(runMarykIndexedDbWasmBrowserSmoke, `maryk-wasm-smoke-${Date.now()}`);
+      } catch (error) {
+        throw new Error(`Compiled Maryk Wasm smoke failed: ${error.message}`);
+      }
     }
-    const { runMarykIndexedDbWasmBrowserSmoke } = await import("/wasm/maryk-store-indexeddb.mjs");
-    if (typeof runMarykIndexedDbWasmBrowserSmoke !== "function") throw new Error("Compiled Maryk Wasm smoke entrypoint is missing");
-    try {
-      await run(runMarykIndexedDbWasmBrowserSmoke, `maryk-wasm-smoke-${Date.now()}`);
-    } catch (error) {
-      throw new Error(`Compiled Maryk Wasm smoke failed: ${error.message}`);
+    if (runJs) {
+      const jsModule = globalThis["maryk-store-indexeddb"];
+      const jsEntrypoint = jsModule?.maryk?.datastore?.indexeddb?.runMarykIndexedDbBrowserSmoke;
+      if (typeof jsEntrypoint !== "function") {
+        throw new Error(`Compiled Maryk JS smoke entrypoint is missing; globals: ${Object.keys(globalThis).filter((key) => key.includes("maryk")).join(",")}`);
+      }
+      try {
+        await run(jsEntrypoint, `maryk-js-smoke-${Date.now()}`);
+      } catch (error) {
+        throw new Error(`Compiled Maryk JS smoke failed: ${error.message}`);
+      }
     }
-    try {
-      await run(jsEntrypoint, `maryk-js-smoke-${Date.now()}`);
-    } catch (error) {
-      throw new Error(`Compiled Maryk JS smoke failed: ${error.message}`);
-    }
-  });
+  }, { runJs, runWasm });
 } finally {
   await browser.close();
   await new Promise((resolveServer, reject) => server.close((error) => error ? reject(error) : resolveServer()));

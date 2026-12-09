@@ -364,6 +364,7 @@ jobs:
       - name: Exercise the 0.14.0 IndexedDB storage boundary
         shell: bash
         run: |
+          ./gradlew --stop
           work="$(mktemp -d "$RUNNER_TEMP/maryk-indexeddb-compatibility.XXXXXX")"
           verification/release-compatibility/prepare.sh "$work" browser-both
           args=()

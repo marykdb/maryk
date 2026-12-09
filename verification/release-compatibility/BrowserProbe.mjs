@@ -64,7 +64,10 @@ async function bundle(build) {
   });
 }
 
-await Promise.all(["released", "candidate"].map(bundle));
+for (const build of ["released", "candidate"]) {
+  console.log(`Bundling the ${build} IndexedDB compatibility probe`);
+  await bundle(build);
+}
 const server = createServer((request, response) => {
   if (request.url === "/released.js" || request.url === "/candidate.js") {
     response.writeHead(200, { "content-type": "application/javascript" });

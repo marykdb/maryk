@@ -39,7 +39,10 @@ prepare() {
         cp "$probe/ReleaseRecords.kt" "$probe/BrowserProbe.kt" "$browser_sources/"
         (
             cd "$checkout"
-            ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
+            echo "Building the $1 IndexedDB compatibility probe"
+            ./gradlew --quiet --console=plain --max-workers=4 --dependency-verification=strict --no-daemon \
+                -Pkotlin.compiler.execution.strategy=in-process \
+                :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
         )
         return
     fi

@@ -5,4 +5,4 @@ plugins {
 }
 
 group = "io.maryk"
-version = "0.15.0-SNAPSHOT"
+version = "0.15.0"

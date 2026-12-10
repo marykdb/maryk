@@ -1,0 +1,41 @@
+name: Prepare Maven publications
+description: Stage the finished platform publications for Publish.
+inputs:
+  shard:
+    description: Unique producer within the Build workflow.
+    required: true
+  targets:
+    description: Comma-separated Gradle Maven publication names.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check publication eligibility
+      id: eligibility
+      shell: bash
+      run: GITHUB_STEP_SUMMARY='' bash .github/scripts/check-maven-publication.sh
+    - name: Prepare platform Maven files
+      if: steps.eligibility.outputs.should_publish == 'true'
+      id: stage
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        stage="$RUNNER_TEMP/prepared-maven"
+        if [[ "$RUNNER_OS" == Windows ]]; then stage=$(cygpath -m "$stage"); fi
+        mkdir -p "$stage/repo"
+        ./gradlew stageMarykMaven --dependency-verification=strict --no-configuration-cache --console=plain \
+          --parallel --max-workers=2 "-Pmaryk.stageMavenTargets=$TARGETS" "-Dmaven.repo.local=$stage/repo"
+        if [[ -n $(find "$stage/repo" -type f -name '*.pom' -print -quit) ]]; then
+          printf '%s\n' "$GITHUB_SHA" > "$stage/source-sha"
+          echo 'has_publications=true' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Upload prepared Maven publications
+      if: steps.stage.outputs.has_publications == 'true'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: prepared-maven-v1-${{ inputs.shard }}
+        path: ${{ runner.temp }}/prepared-maven
+        compression-level: 0
+        retention-days: 2
+        overwrite: true

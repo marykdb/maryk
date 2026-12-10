@@ -128,28 +128,48 @@ jobs:
             timeout_minutes: 75
             gradle_task: ":app:checkRuntime :store:rocksdb:allMetadataJar macosArm64Test -x :store:foundationdb:macosArm64Test"
             job_name: macOS Apple Arm tests
+            gradle_parallel: true
+            maven_targets: macosArm64
             save_konan_cache: true
             foundationdb_packages: true
           - os: macos-latest
             timeout_minutes: 60
             gradle_task: tvosSimulatorArm64Test compileKotlinTvosArm64
             job_name: tvOS simulator tests
+            maven_targets: tvosSimulatorArm64,tvosArm64
           - os: macos-latest
             timeout_minutes: 60
             gradle_task: watchosSimulatorArm64Test compileKotlinWatchosArm64 compileKotlinWatchosDeviceArm64
             job_name: watchOS simulator tests
+            maven_targets: watchosSimulatorArm64,watchosArm64,watchosDeviceArm64
           - os: macos-latest
             timeout_minutes: 60
             gradle_task: iosSimulatorArm64Test compileKotlinIosArm64 compileKotlinIosX64
             job_name: iOS simulator tests
+            maven_targets: iosSimulatorArm64,iosArm64,iosX64
           - os: ubuntu-latest
-            gradle_task: :app:checkRuntime linuxX64Test compileKotlinLinuxArm64 jvmTest :generator:jvmTest:test :generator:gradle-plugin:validatePlugins :generator:gradle-plugin:test
+            gradle_task: :app:checkRuntime linuxX64Test compileKotlinLinuxArm64 jvmTest :generator:jvmTest:test :generator:gradle-plugin:validatePlugins :generator:gradle-plugin:test -x :store:foundationdb:linuxX64Test -x :store:foundationdb:jvmTest
             job_name: Linux JVM/JS tests
+            gradle_parallel: true
+            maven_targets: linuxX64,linuxArm64,jvm
             save_konan_cache: true
+            foundationdb_packages: true
+            linux_jvm_checks: true
+          - os: ubuntu-latest
+            timeout_minutes: 60
+            gradle_task: ":store:foundationdb:jvmTest"
+            job_name: Linux JVM FoundationDB tests
+            foundationdb_packages: true
+            foundationdb_jvm_checks: true
+          - os: ubuntu-latest
+            timeout_minutes: 60
+            gradle_task: ":store:foundationdb:linuxX64Test"
+            job_name: Linux Native FoundationDB tests
             foundationdb_packages: true
           - os: windows-latest
             gradle_task: :app:checkRuntime mingwX64Test :core:jvmTest
             job_name: Windows MinGW tests
+            maven_targets: mingwX64
             save_konan_cache: true
             foundationdb_packages: true
           - os: macos-latest
@@ -179,6 +199,7 @@ jobs:
         uses: gradle/actions/wrapper-validation@67621b124fd2e251c5e8a0e6e3b91318f2287669 # v6.3.0
 
       - name: Restore Kotlin/Native dependencies
+        if: ${{ !matrix.foundationdb_jvm_checks }}
         id: konan-cache
         uses: ./.github/actions/restore-konan-cache
 
@@ -196,14 +217,16 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' || github.event_name == 'schedule' }}
 
       - name: Install the Native SSH test listener
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.linux_jvm_checks
         run: sudo apt-get install -y netcat-openbsd
 
       - name: Run Gradle tasks
         env:
           GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g
         shell: bash
-        run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel --profile
+        run: >-
+          ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache
+          ${{ matrix.gradle_parallel && '--parallel --max-workers=2 --console=plain' || '--no-parallel' }} --profile
 
       - name: Save Kotlin/Native dependencies
         # A simulator job can finish with only a subset of the host toolchains.
@@ -213,34 +236,31 @@ jobs:
           path: ${{ steps.konan-cache.outputs.paths }}
           key: ${{ steps.konan-cache.outputs.key }}
 
-      - name: Collect Gradle task outputs for Publish
-        id: publish-cache
-        if: matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        continue-on-error: true
-        run: |
-          GITHUB_STEP_SUMMARY='' bash .github/scripts/check-maven-publication.sh
-          if grep -Fxq 'should_publish=true' "$GITHUB_OUTPUT"; then
-            bash .github/scripts/exchange-gradle-task-cache.sh export "$RUNNER_TEMP/publish-gradle-task-cache"
-          fi
-
       - name: Upload Gradle task cache for Publish
-        if: steps.publish-cache.outcome == 'success' && steps.publish-cache.outputs.should_publish == 'true'
+        if: (matrix.os == 'macos-latest' || matrix.linux_jvm_checks) && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: ./.github/actions/upload-publish-gradle-cache
         with:
-          name: publish-gradle-task-cache-v1-${{ runner.arch }}-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/publish-gradle-task-cache
-          if-no-files-found: ignore
-          compression-level: 0 # Gradle task cache entries are already compressed.
-          retention-days: 2
-          overwrite: true # A rerun can replace a cache from the same commit.
+          shard: ${{ strategy.job-index }}
+
+      - name: Prepare Maven publications
+        if: matrix.maven_targets && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: ./.github/actions/stage-maven-publications
+        with:
+          shard: platform-${{ matrix.os }}-${{ strategy.job-index }}
+          targets: ${{ matrix.maven_targets }}
 
       - name: Require Lean-linked JVM test results
-        if: matrix.os == 'ubuntu-latest'
-        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jvmTest'
+        if: matrix.linux_jvm_checks
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jvmTest --exclude-report-project store/foundationdb'
+
+      - name: Require Lean-linked FoundationDB JVM test results
+        if: matrix.foundationdb_jvm_checks
+        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jvmTest --report-project store/foundationdb'
 
       - name: Explore generated FoundationDB transaction histories
-        if: github.event_name == 'schedule' && matrix.os == 'ubuntu-latest'
+        if: github.event_name == 'schedule' && matrix.foundationdb_jvm_checks
         env:
           MARYK_TRANSACTION_HISTORY_SEEDS: '32'
         run: ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun --dependency-verification=strict --console=plain
@@ -408,6 +428,21 @@ jobs:
         shell: bash
         run: node indexeddb-process-recovery.mjs
 
+      - name: Upload Gradle task cache for Publish
+        if: matrix.gradle_task && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: ./.github/actions/upload-publish-gradle-cache
+        with:
+          shard: browser-${{ matrix.target }}
+
+      - name: Prepare Maven publications
+        if: matrix.gradle_task && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: ./.github/actions/stage-maven-publications
+        with:
+          shard: browser-${{ matrix.target }}
+          targets: ${{ matrix.target }}
+
       - name: Restore released IndexedDB probe bundle
         id: released-indexeddb-cache
         if: matrix.target == 'release-compatibility'
@@ -511,6 +546,14 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: ./gradlew testAndroidHostTest connectedAndroidDeviceTest compileKotlinAndroidNativeArm32 compileKotlinAndroidNativeArm64 compileKotlinAndroidNativeX86 compileKotlinAndroidNativeX64 --dependency-verification=strict --stacktrace --build-cache --no-parallel
+
+      - name: Prepare Maven publications
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: ./.github/actions/stage-maven-publications
+        with:
+          shard: android-native
+          targets: android,androidNativeArm32,androidNativeArm64,androidNativeX86,androidNativeX64
 
       - name: Upload Android test reports
         if: always()

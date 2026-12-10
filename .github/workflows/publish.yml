@@ -122,7 +122,7 @@ jobs:
           github-token: ${{ github.token }}
           repository: ${{ github.repository }}
           run-id: ${{ env.MARYK_BUILD_RUN_ID }}
-          pattern: publish-gradle-task-cache-v1-${{ runner.arch }}-*
+          pattern: publish-gradle-task-cache-v1-*
           path: ${{ runner.temp }}/publish-gradle-task-cache
 
       - name: Restore Gradle task caches from Build
@@ -141,19 +141,45 @@ jobs:
           path: rocksdb-native-resources
           merge-multiple: true
 
+      - name: Download prepared Maven publications
+        if: hashFiles('build-logic/src/main/kotlin/maryk/conventions/PreparedMavenPublication.kt') != ''
+        id: download-prepared-maven
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.MARYK_BUILD_RUN_ID }}
+          pattern: prepared-maven-v1-*
+          path: ${{ runner.temp }}/prepared-maven
+
       - name: Publish Maven artifacts
         # Snapshot uploads are capped at three; releases stage for one aggregate upload.
-        run: |
-          native_args=()
-          if [[ -f store/rocksdb/src/jvmNative/rocksdb.properties ]]; then
-            native_args+=("-Pmaryk.rocksdbNativeArtifactsDir=$PWD/rocksdb-native-resources")
-          fi
-          ./gradlew publish --dependency-verification=strict --no-configuration-cache --parallel "${native_args[@]}"
         env:
+          PREPARED_MAVEN_DOWNLOADED: ${{ steps.download-prepared-maven.outcome == 'success' }}
           ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVENCENTRAL_USERNAME }}
           ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVENCENTRAL_PASSWORD }}
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{secrets.MARYK_SIGNING_KEY}}
           ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{secrets.MARYK_SIGNING_PASSWORD}}
+        shell: bash
+        run: |
+          publication=(publish)
+          prepared="$RUNNER_TEMP/prepared-maven"
+          if [[ "$PREPARED_MAVEN_DOWNLOADED" == true ]]; then
+            for shard in "$prepared"/prepared-maven-v1-*; do
+              [[ -d "$shard" ]] || continue
+              if [[ ! -f "$shard/source-sha" || $(cat "$shard/source-sha") != "$MARYK_BUILD_SHA" ]]; then
+                echo "Prepared Maven shard does not match $MARYK_BUILD_SHA: ${shard##*/}" >&2
+                exit 1
+              fi
+              publication=(publishPreparedMarykMaven "-Pmaryk.preparedMavenDirectory=$prepared")
+            done
+          fi
+          native_args=()
+          if [[ -f store/rocksdb/src/jvmNative/rocksdb.properties ]]; then
+            native_args+=("-Pmaryk.rocksdbNativeArtifactsDir=$PWD/rocksdb-native-resources")
+          fi
+          ./gradlew "${publication[@]}" --dependency-verification=strict --no-configuration-cache --parallel "${native_args[@]}"
 
       - name: Upload publish provenance
         if: ${{ always() && env.MARYK_PUBLISH_SHA != '' }}

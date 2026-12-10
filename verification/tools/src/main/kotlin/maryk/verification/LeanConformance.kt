@@ -17,6 +17,8 @@ fun main(args: Array<String>) {
     val reports = mutableSetOf<String>()
     var gradleArgs = false
     var requireWebKit = false
+    var reportProject: String? = null
+    var excludedReportProject: String? = null
     val options = args.iterator()
     while (options.hasNext()) {
         when (val option = options.next()) {
@@ -28,13 +30,22 @@ fun main(args: Array<String>) {
             }
             "--gradle-args" -> gradleArgs = true
             "--require-webkit" -> requireWebKit = true
+            "--report-project" -> {
+                require(options.hasNext() && reportProject == null) { "--report-project needs one project" }
+                reportProject = options.next()
+            }
+            "--exclude-report-project" -> {
+                require(options.hasNext() && excludedReportProject == null) { "--exclude-report-project needs one project" }
+                excludedReportProject = options.next()
+            }
             else -> error("Unknown option: $option")
         }
     }
     require(!requireWebKit || reports.any { it in browserTargets }) {
         "--require-webkit needs a JS or Wasm browser report"
     }
-    LeanConformance(Path.of("").toAbsolutePath().normalize()).check(reports, requireWebKit, gradleArgs)
+    require(reportProject == null || excludedReportProject == null) { "Choose one report project filter" }
+    LeanConformance(Path.of("").toAbsolutePath().normalize()).check(reports, requireWebKit, gradleArgs, reportProject, excludedReportProject)
 }
 
 private val browserTargets = mapOf("jsBrowserTest" to "js", "wasmJsBrowserTest" to "wasmJs")
@@ -51,7 +62,13 @@ private class LeanConformance(private val repo: Path) {
     private val proofRoot = repo.resolve("verification/lean")
     private val testCases = mutableMapOf<Pair<String, String>, List<TestCase>>()
 
-    fun check(reports: Set<String>, requireWebKit: Boolean, gradleArgs: Boolean) {
+    fun check(
+        reports: Set<String>,
+        requireWebKit: Boolean,
+        gradleArgs: Boolean,
+        reportProject: String?,
+        excludedReportProject: String?,
+    ) {
         val contracts = proofRoot.resolve("conformance.json").readObject()
         val runtime = proofRoot.resolve("runtime-evidence.json").readObject()
         val sources = Files.walk(proofRoot.resolve("Maryk")).use { paths ->
@@ -104,7 +121,14 @@ private class LeanConformance(private val repo: Path) {
                 }
             }
         }
-        val checked = selections.filter { it.task in reports }
+        val selectedReports = selections.filter { it.task in reports }
+        val filteredProject = reportProject ?: excludedReportProject
+        require(filteredProject == null || selectedReports.any { it.project == filteredProject }) {
+            "No required test selections for $filteredProject in $reports"
+        }
+        val checked = selectedReports.filter {
+            (reportProject == null || it.project == reportProject) && it.project != excludedReportProject
+        }
         for (selection in checked) verifyExecution(selection, requireWebKit)
         if (gradleArgs) {
             val output = buildString {

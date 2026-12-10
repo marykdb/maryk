@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Compile only on macOS. Matching CI hosts must test these exact artifacts.
+# Matching CI hosts must test these exact artifacts.
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root"
-[[ $(uname -s) == Darwin ]] || { echo "This cross-build helper requires macOS" >&2; exit 1; }
+host=$(uname -s)
 target=${1:-all}
 if [[ $# -gt 0 ]]; then shift; fi
 case "$target" in
@@ -12,6 +12,11 @@ case "$target" in
   macos-aarch64|linux-x86_64|linux-aarch64|linux-x86_64-musl|linux-aarch64-musl|windows-x86_64) targets=("$target") ;;
   *) echo "Unknown comparator target: $target" >&2; exit 1 ;;
 esac
+
+if [[ "$host" != Darwin && ( "$host" != Linux || "$target" != linux-aarch64-musl || $(uname -m) != aarch64 || ! -f /etc/alpine-release ) ]]; then
+  echo "Use macOS to cross-build or ARM64 Alpine to build linux-aarch64-musl" >&2
+  exit 1
+fi
 
 for target in "${targets[@]}"; do
   # Bash 3.2 treats an empty array as unset under nounset. Keep the command
@@ -29,10 +34,14 @@ for target in "${targets[@]}"; do
         "-Pmaryk.rocksdbNativeCompilerArguments=-fuse-ld=lld;-B$(dirname "$linker")")
       ;;
     linux-*-musl)
-      musl_bin=${MUSL_CROSS_BIN:-$(brew --prefix musl-cross)/bin}
-      arch=${target#linux-}; arch=${arch%-musl}
-      cc="$musl_bin/$arch-linux-musl-gcc"
-      cpp="$musl_bin/$arch-linux-musl-g++"
+      if [[ "$host" == Darwin ]]; then
+        musl_bin=${MUSL_CROSS_BIN:-$(brew --prefix musl-cross)/bin}
+        arch=${target#linux-}; arch=${arch%-musl}
+        cc="$musl_bin/$arch-linux-musl-gcc"
+        cpp="$musl_bin/$arch-linux-musl-g++"
+      else
+        cc=${CC:-gcc}; cpp=${CXX:-g++}
+      fi
       ;;
     linux-*)
       llvm_bin=${LLVM_BIN:-$(brew --prefix llvm)/bin}

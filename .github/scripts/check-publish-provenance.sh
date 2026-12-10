@@ -49,7 +49,10 @@ check_required "$publish_workflow" \
 
 check_required "$publish_workflow" \
   'name: Download tested native comparators' \
-  'pattern: publish-gradle-task-cache-v1-${{ runner.arch }}-*' \
+  'pattern: publish-gradle-task-cache-v1-*' \
+  'pattern: prepared-maven-v1-*' \
+  '$(cat "$shard/source-sha") != "$MARYK_BUILD_SHA"' \
+  'publication=(publishPreparedMarykMaven "-Pmaryk.preparedMavenDirectory=$prepared")' \
   'run-id: ${{ env.MARYK_BUILD_RUN_ID }}' \
   'repository: ${{ github.repository }}' \
   'pattern: rocksdb-jvm-native-*' \
@@ -58,8 +61,16 @@ check_required "$publish_workflow" \
 check_required .github/workflows/build.yml \
   'native-jvm-comparator:' \
   'MARYK_REQUIRE_NATIVE_COMPARATOR:' \
-  'name: publish-gradle-task-cache-v1-${{ runner.arch }}-${{ strategy.job-index }}' \
+  'uses: ./.github/actions/upload-publish-gradle-cache' \
+  'uses: ./.github/actions/stage-maven-publications' \
   'name: rocksdb-jvm-native-${{ matrix.platform }}'
+
+check_required .github/actions/upload-publish-gradle-cache/action.yml \
+  'name: publish-gradle-task-cache-v1-${{ runner.arch }}-${{ inputs.shard }}'
+
+check_required .github/actions/stage-maven-publications/action.yml \
+  'name: prepared-maven-v1-${{ inputs.shard }}' \
+  'printf '\''%s\n'\'' "$GITHUB_SHA" > "$stage/source-sha"'
 
 check_required "$release_workflow" \
   'types: [published]' \

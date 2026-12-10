@@ -1,11 +1,22 @@
 package maryk.conventions
 
 import com.vanniktech.maven.publish.Checksum
+import org.gradle.api.publish.PublishingExtension
+import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
+import org.gradle.api.publish.maven.tasks.PublishToMavenLocal
 import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 
 plugins {
     id("com.vanniktech.maven.publish")
 }
+
+val stageMavenTargets = providers.gradleProperty("maryk.stageMavenTargets").orNull?.split(',')?.toSet()
+val preparedMavenDirectory = providers.gradleProperty("maryk.preparedMavenDirectory").orNull?.let(::file)
+// Build the RocksDB JVM jar in Publish after retrieving every tested comparator.
+val stageableMavenTargets = if (project.path == ":store:rocksdb") {
+    PreparedMavenPublication.targetNames - "jvm"
+} else PreparedMavenPublication.targetNames
 
 mavenPublishing {
     publishToMavenCentral()
@@ -15,8 +26,17 @@ mavenPublishing {
     excludeSignatureChecksums()
 
     // Central only requires signatures for releases; snapshots avoid extra uploads.
-    if (!project.version.toString().endsWith("-SNAPSHOT")) {
+    if (stageMavenTargets == null && !project.version.toString().endsWith("-SNAPSHOT")) {
         signAllPublications()
+    }
+}
+
+if (stageMavenTargets != null) {
+    check(PreparedMavenPublication.targetNames.containsAll(stageMavenTargets)) { "Invalid staged Maven targets: $stageMavenTargets" }
+    tasks.register("stageMarykMaven") {
+        dependsOn(tasks.withType<PublishToMavenLocal>().matching {
+            it.publication.name in stageMavenTargets && it.publication.name in stageableMavenTargets
+        })
     }
 }
 
@@ -66,5 +86,31 @@ mavenPublishing {
             connection.set("scm:git:git://github.com/marykdb/maryk.git")
             developerConnection.set("scm:git:ssh://git@github.com/marykdb/maryk.git")
         }
+    }
+}
+
+if (preparedMavenDirectory != null) {
+    val repositories = preparedMavenDirectory.listFiles().orEmpty().filter(File::isDirectory).map { it.resolve("repo") }
+    val publications = extensions.getByType<PublishingExtension>().publications
+    val replacedTasks = stageableMavenTargets.mapNotNullTo(mutableSetOf()) { target ->
+        val artifactId = "${project.name}-${PreparedMavenPublication.artifactSuffix(target)}"
+        val prepared = PreparedMavenPublication.find(repositories, project.group.toString(), "maryk-$artifactId", project.version.toString())
+            ?: return@mapNotNullTo null
+        val targetName = target.replaceFirstChar(Char::uppercaseChar)
+        val staged = publications.create("prepared$targetName", MavenPublication::class.java)
+        // Vanniktech prefixes target artifact IDs just as it does for the original publications.
+        staged.artifactId = artifactId
+        gradle.projectsEvaluated {
+            prepared.applyTo(staged)
+            tasks.named<GenerateMavenPom>("generatePomFileForPrepared${targetName}Publication").configure {
+                prepared.reusePom(this)
+            }
+        }
+        "publish${targetName}PublicationToMavenCentralRepository"
+    }
+    tasks.register("publishPreparedMarykMaven") {
+        dependsOn(tasks.withType<PublishToMavenRepository>().matching {
+            it.name.endsWith("ToMavenCentralRepository") && it.name !in replacedTasks
+        })
     }
 }

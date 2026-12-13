@@ -1,6 +1,6 @@
 package maryk.datastore.shared
 
-/** Supplies a datastore- or cluster-authoritative upper version boundary for point-in-time reads. */
+/** Supplies an exclusive, datastore- or cluster-authoritative upper boundary for point-in-time reads. */
 interface SnapshotVersionProvider {
     suspend fun captureSnapshotVersion(): ULong
 }

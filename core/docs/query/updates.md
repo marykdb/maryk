@@ -1,6 +1,38 @@
 # Synchronization and live views
 
-Use the [query overview](../query.md) to choose a request and a write boundary.
+Use a finite update request to catch up once. Use a live flow to keep following
+a query. For a newest-first list of revisions, see [history paging](history.md#getscan-update-history).
+
+A client needs two kinds of version information. Save the **query checkpoint**
+to resume the view and keep each **record version** to guard edits to that record.
+A newly visible record can be older than the checkpoint.
+
+## Observe current rows
+
+Use an ordinary Get or Scan when a screen needs the current result after
+each update. For example, collect one of these flows in the screen's scope.
+
+```kotlin
+import maryk.core.query.requests.scan
+import maryk.datastore.shared.observeOne
+import maryk.datastore.shared.observeRows
+
+val person = dataStore.observeOne(Person, personKey)
+val people = dataStore.observeRows(Person.scan(limit = 25u, allowTableScan = true))
+people.collect { rows -> println(rows.size) }
+```
+
+Each collector opens its own live query. `observeOne` emits `null` while
+the key is missing or filtered out. `observeRows` emits the initial ordered
+list, including an empty result, then applies each event and emits the
+updated list. An edit outside the projection can advance a row's version
+or move it. One write can produce several events, including removal and
+refill of a bounded window.
+
+Cancelling collection closes the subscription. The same restrictions as
+`executeFlow` apply, including those on historical cutoffs and
+`eachValueGraph`. Use `executeFlow` directly for individual events or to
+avoid copying a large result on each update.
 
 ## Get/Scan Updates
 

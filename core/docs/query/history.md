@@ -119,12 +119,65 @@ also retains the first page's version ceiling, excluding later higher-version
 writes. `nextCursor == null` means no more matching entries were found; lookahead
 checks one additional matching entry before returning a cursor.
 
+### Stream revisions
+
+```kotlin
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import maryk.datastore.shared.historyEntries
+import maryk.datastore.shared.historyPages
+import maryk.datastore.shared.revisionVersions
+
+val recent = store.historyEntries(query).take(10).toList()
+val versions = store.revisionVersions(Person, personKey, filterSoftDeleted = false)
+    .take(10).toList()
+store.historyPages(scanQuery).collect { page -> println(page.updates.size) }
+```
+
+Each collection starts at the supplied cursor. Stopping collection prevents
+the next page request. Use `historyPages` for resumable page boundaries and
+`historyEntries` to consume individual events. Event positions remain relative
+to the source page. Both helpers accept either history request and support
+`verified = true` on stores with local index verification.
+Verification runs on every page and can be expensive.
+
+`revisionVersions` reads one key's event versions newest first, with the
+same bounds and deletion rules as `getUpdateHistory`. It reads complete
+events because a field projection could omit revisions. Use a Get with
+`toVersion` when you need the record's state at a particular revision.
+
 A cursor does not retain erased history or isolate later imports of older
 versions. Hard deletion can remove earlier values permanently. Where a retained
 hard-delete marker exists, an unfiltered query can return its `RemovalUpdate`;
 filters requiring erased values cannot be evaluated in persistent stores.
 Memory can evaluate hard-delete filters against its archived pre-delete values.
 
-Creation entries contain selected values, and subsequent change entries contain
-deltas. History paging does not return a complete snapshot for every entry; use
-`get(key, toVersion = entry.version, ...)` for a retained point-in-time state.
+### Read the selected state after each event
+
+Use `historyStates` for a revision list that needs all selected fields,
+including those unchanged by the edit. The original event, key and event
+version stay available alongside the state.
+
+```kotlin
+import maryk.datastore.shared.historyStates
+
+val revisions = store.historyStates(query, batchSize = 50u).take(10).toList()
+for (revision in revisions) {
+    val row = revision.state
+    println(revision.version to row?.isDeleted)
+}
+```
+
+The history request determines which events appear. A creation already
+contains the selected values. A retained hard deletion gives a `null`
+state. Use `filterSoftDeleted = false` on the history request to include
+soft-deleted rows with `isDeleted = true`.
+
+Adjacent changes at the same version on one page share a projected Get
+for up to `batchSize` keys (default 100). Distinct change versions still
+need separate Gets. Stopping collection prevents later batches and pages.
+These reads use retained history. If a changed record disappears before
+its Get or the returned revision differs from the event's revision, the
+helper throws `RequestException`. With `verified = true`,
+verification applies to history pages. The follow-up Gets are ordinary
+historical reads.

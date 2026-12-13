@@ -86,6 +86,10 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
     fun withFrozenIndexStart(window: IndexScanWindow?): ScanRequest<DM> =
         copy().also { it.frozenIndexStart = FrozenIndexStart(window) }
 
+    /** Keep the query and cutoff, using the original start only when no cursor is supplied. */
+    fun withPage(cursor: ScanCursor? = this.cursor, limit: UInt = this.limit): ScanRequest<DM> =
+        copy(startKey = if (cursor == null) startKey else null, cursor = cursor, limit = limit)
+
     override val requestType = Scan
     override val responseModel = ValuesResponse
 

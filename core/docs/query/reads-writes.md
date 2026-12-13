@@ -25,32 +25,49 @@ separate boundary between the initial result and subsequent updates.
 
 ## Add
 
-With [`AddRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/AddRequest.kt), objects can be
-added to a store. When applied, it will deliver an [`AddResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/AddResponse.kt)
-with a status on each object added.
+Create an [`AddRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/AddRequest.kt)
+with one or more objects. The [`AddResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/AddResponse.kt)
+contains one status per input. An ordinary request can partially succeed.
+Keep the key and version for each successful add so you can read or change it later.
 
-**Example:**
-
-Kotlin:
+The examples below assume a `Person` model with two string fields and an open
+`dataStore`. Put the imports at the top of the file and run the calls in a coroutine.
 
 ```kotlin
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.responses.requireAllSuccessful
+
 val addRequest = Person.add(
     Person.create {
-        firstName with "Jurriaan"
-        lastName with "Mous"
+        firstName with "Jane"
+        lastName with "Doe"
     },
     Person.create {
         firstName with "John"
-        lastName with "Smith"
+        lastName with "Jones"
     }
 )
+val (jane, john) = dataStore.execute(addRequest).requireAllSuccessful()
 ```
+
+Add, Change and Delete responses have the same helpers in
+`maryk.core.query.responses`. Use `requireSingleSuccess()` for exactly one
+status or `requireAllSuccessful()` for a batch. Both return typed successes
+and throw `WriteFailedException` on rejection. A wrong status count for
+`requireSingleSuccess()` is an `IllegalStateException`.
+
+When partial success matters, inspect `response.successes` and
+`response.failures` directly. Each failure holds the original status and
+its zero-based input index. The exception exposes the same failures.
+Successful operations remain committed, so avoid retrying a whole batch
+because one input failed.
 
 ## Change
 
-With [`ChangeRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ChangeRequest.kt), objects can be
-modified in a store. When applied, it will deliver an [`ChangeResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ChangeResponse.kt)
-with a status on each change.
+Use a [`ChangeRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ChangeRequest.kt)
+to modify stored values. The [`ChangeResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ChangeResponse.kt)
+reports the status of each record mutation.
 
 Refer to [property operations](../properties/operations.md) to see how to apply
 changes to properties.
@@ -62,41 +79,35 @@ order, without inserting defaults or allocating incrementing-map keys. Ordinary
 `Values.change` and local mutation requests still require their parent values
 to exist before a child can be changed.
 
-**Example:**
+Use the keys returned by the add. `Check` tests a field value, while
+`lastVersion` guards against any intervening revision of that record.
 
 ```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.Check
+import maryk.core.query.changes.change
+import maryk.core.query.requests.change
+import maryk.core.query.responses.statuses.ChangeSuccess
 
 val changeRequest = Person.change(
-    person1Key.change(
+    jane.key.change(
         Check(Person.ref { firstName } with "Jane"),
-        Change(Person.ref { lastName } with "Doe")
+        Change(Person.ref { lastName } with "Lee"),
+        lastVersion = jane.version,
     ),
-    person2Key.change(
-        Change(Person.ref { lastName } with "Smith")
+    john.key.change(
+        Change(Person.ref { lastName } with "Smith"),
+        lastVersion = john.version,
     )
 )
+val results = dataStore.execute(changeRequest).statuses
+check(results.all { it is ChangeSuccess }) { "Change results: $results" }
 ```
 
-Simplify references with Kotlin `run{}`:
-
-```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
-
-val changeRequest = Person.run {
-    change(
-        person1Key.change(
-            Check(ref { firstName } with "Jane"),
-            Change(ref { lastName } with "Doe")
-        ),
-        person2Key.change(
-            Change(ref { lastName } with "Smith")
-        )
-    )
-}
-```
+These checks stop the example on failure. In an application, handle each
+status separately. A failure on John's record leaves a successful change to
+Jane's record in place. Use an [atomic request](atomic.md) if both names must
+change together.
 
 A whole list, set or map can be replaced with `Change(ref with replacement)`.
 An empty replacement keeps the property present; a nullable `ref with null` removes
@@ -106,28 +117,71 @@ in the same ordered change request; a failing check rolls back that record's cha
 These values also survive atomic request receipts, transaction journals and Remote
 transport. Use collection operations when changing individual members.
 
-## Delete
+### Guard a change from a projected read
 
-With [`DeleteRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/DeleteRequest.kt),
-objects can be deleted from a store. The objects can be deleted by passing
-a list of object [`keys`](../key.md). Objects can either be hard or soft deleted.
-With a hard delete, the data is permanently removed; with a soft delete (the default), it remains in the store but is
-not viewable unless specifically requested.
-When applied, it will deliver an [`DeleteResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/DeleteResponse.kt)
-with a status on each deletion.
-
-**Example:**
+Use the row's key and whole-record version to build a single-record request.
+Only the operations you pass are written. A projection may omit fields that
+would be lost if you replaced their entire parent.
 
 ```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
+import maryk.core.models.graph
+import maryk.core.query.requests.changeIfCurrent
+import maryk.core.query.responses.statuses.ValidationFail
+import maryk.datastore.shared.getOrNull
 
-val deleteRequest = Person.delete(
-    person1Key,
-    person2Key,
-    hardDelete = true
-)
+val names = Person.graph { listOf(lastName) }
+val row = requireNotNull(dataStore.getOrNull(Person, personKey, select = names))
+val edit = row.changeIfCurrent(Change(Person.ref { lastName } with "Lee"))
+val status = dataStore.execute(edit).statuses.single()
+if (status is ValidationFail) {
+    val mismatch = status.versionMismatch
+    if (mismatch != null) {
+        println("Read ${mismatch.expectedVersion}, found ${mismatch.actualVersion}")
+    }
+}
 ```
+
+Change and Delete report a stale guard as a `ValidationFail` with optional
+`versionMismatch` details. Older peers and unrelated validation failures may
+omit them. A missing record has its own `DoesNotExist` status. Review the
+latest record before deciding whether to reapply an edit. Transaction
+conflicts have separate [retry semantics](transactions.md#retries-and-commit-recovery).
+
+### Read generated incrementing-map keys
+
+On a successful change, `success.addedKeys(mapRef)` returns the typed keys for
+that exact map path in append order, including repeated appends. It returns an
+empty list when the change did not append to that map. Use
+`success.singleAddedKey(mapRef)` when exactly one key is expected. Inside a
+transaction, use the [committed response](transactions.md#tracked-writes) for
+durable keys and versions.
+
+## Delete
+
+Pass one or more [keys](../key.md) to
+[`delete`](../../src/commonMain/kotlin/maryk/core/query/requests/DeleteRequest.kt).
+Check each status in the [`DeleteResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/DeleteResponse.kt).
+Soft deletion is the default. A subsequent `get` with `filterSoftDeleted = false`
+can still retrieve the record.
+
+To delete only the revision you read, pass a single key and its `lastVersion`.
+If another writer changed the record, review the new revision before retrying.
+
+```kotlin
+import maryk.core.query.requests.deleteIfCurrent
+import maryk.datastore.shared.getOrNull
+
+val person = dataStore.getOrNull(Person, personKey)
+if (person != null) {
+    val status = dataStore.execute(person.deleteIfCurrent()).statuses.single()
+    // Handle the status before updating the local view.
+}
+```
+
+Use `hardDelete = true` only when you can discard the record's history.
+Persistent stores erase earlier values even with `keepAllVersions` enabled.
+Memory retains an archive for historical queries during its lifetime. Test
+recovery against the persistent store you deploy.
 
 ## Get
 
@@ -144,9 +198,48 @@ if it later matches again, its entries return to their original requested positi
 You can also view the objects at a certain version with `toVersion`
 if the store supports viewing past versions.
 
-When applied, it will deliver an [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
-with a list of [`ValuesWithMetaData`](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
-containing the `key`, `object`, `firstVersion`, `lastVersion`, and `isDeleted`.
+The [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
+contains a list of [records](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
+with `key`, `values`, `firstVersion`, `lastVersion`, and `isDeleted`.
+
+Use `getOrNull` for one record, `getByKeys` for a lookup map, and `getAligned`
+to preserve a position for every key, including missing and filtered records.
+All three helpers propagate
+request errors and accept `select`, `where`, `toVersion` and `filterSoftDeleted`.
+
+```kotlin
+import maryk.datastore.shared.getAligned
+import maryk.datastore.shared.getByKeys
+import maryk.datastore.shared.getMetadataByKeys
+import maryk.datastore.shared.getOrNull
+
+val janeRow = dataStore.getOrNull(Person, jane.key)
+val requested = listOf(jane.key, missingKey, jane.key)
+val people = dataStore.getByKeys(Person, requested, batchSize = 500u)
+val janeByKey = people[jane.key]
+val versions = dataStore.getMetadataByKeys(Person, requested, batchSize = 500u)
+val janeVersion = versions[jane.key]?.lastVersion
+val rows = dataStore.getAligned(Person, requested, batchSize = 500u)
+// [Jane's row, null, Jane's row] when only missingKey is absent.
+```
+
+`getByKeys` returns one entry per visible key in first-requested order.
+Missing and filtered keys are absent from the map. Use `getMetadataByKeys`
+for the same key order and visibility when you only need versions and deletion
+flags. It selects no properties and retains only metadata between batches.
+All three batch helpers read each distinct key once. Repeated positions in
+`getAligned` have independent copies of built-in collections and embedded
+values. Each batch is an ordinary
+Get with its own read view. The default batch size is the Get request limit.
+Choose a smaller `batchSize` for large records or transport limits.
+
+Use `getOrThrow(Person, key)` when the caller requires a visible record.
+It throws `RecordNotFoundException` for a missing or filtered row and lets
+store errors propagate. `exists(Person, key)` and `getMetadata(Person, key)`
+select no properties. The latter returns the key, first and last versions
+and deletion flag, or `null`. These helpers respect `where`, `toVersion`
+and `filterSoftDeleted`. An existence check and a later write can race.
+Use a guard or transaction when the write depends on the check.
 
 On current Get and Scan requests, `lastVersion` identifies the whole record
 revision even when `select` limits the returned fields. Use it for a guarded
@@ -154,24 +247,10 @@ write after reading a projection. In a live Get or Scan, an edit that changes
 only unselected fields can send a `ChangeUpdate` with an empty `changes` list.
 Apply it to advance the cached row's `lastVersion`.
 
-**Example:**
+For example, to read two keys at a retained revision and include soft-deleted
+records that match the filter, pass the revision as `toVersion`.
 
 ```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
-
-val getRequest = Person.get(
-    person1Key,
-    person2Key
-)
-```
-
-With all parameters:
-
-```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
-
 val getRequest = Person.run {
     get(
         person1Key,
@@ -180,7 +259,7 @@ val getRequest = Person.run {
             Equals(ref { firstName } with "Clark"),
             Exists(ref { lastName })
         ),
-        toVersion = 2uL,
+        toVersion = savedVersion,
         filterSoftDeleted = false
     )
 }
@@ -248,45 +327,166 @@ cursor. Later pages select the record's first eligible entry within that origina
 window before applying the last emitted entry as the page boundary. Restart
 in-progress multi-entry scans that began with `startKey` on an older version,
 since their cursor does not carry the original window.
-With a stable snapshot, paging reconstructs the same ordered result as a single
-scan. Use a fixed `toVersion` on historical stores when writes may occur between
-pages.
-Live scans retain this rule as records change: a row whose first eligible entry
+In a live scan, a row whose first eligible entry
 falls before the cursor stays excluded even if it has another entry after it.
 The cursor record itself remains excluded if its index values later move.
-Aggregations apply to the current page; combine page results in the application
-when a total across every page is needed.
+
+Aggregations cover the current page. For an overall average, add each page's
+sum and count of present values, then divide the combined sum by the combined
+count if it is nonzero. Averaging page averages gives unequal-sized pages the
+same weight.
+
+### Stream a finite scan
 
 ```kotlin
-val firstPage = dataStore.execute(Logs.scan(order = Logs.ref { timeStamp }, limit = 50u))
-val secondPage = firstPage.nextCursor?.let { cursor ->
-    dataStore.execute(Logs.scan(order = Logs.ref { timeStamp }, limit = 50u, cursor = cursor))
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import maryk.core.query.requests.scan
+import maryk.datastore.shared.scanPages
+import maryk.datastore.shared.scanRows
+
+val request = Person.scan(limit = 50u, allowTableScan = true)
+val firstHundred = dataStore.scanRows(request).take(100).toList()
+dataStore.scanPages(request).collect { response ->
+    println(response.values.size)
 }
 ```
 
-```kotlin
-val timedKey // Key starting at a certain time
+Each collection starts a new traversal at the supplied start or cursor.
+`request.limit` is the page size. Collection stops at the end or when the
+consumer stops, without opening a subscription or fetching ahead. Page flows
+include the final response even if it is empty. The query keeps its original
+filter, projection, order and cutoff. A cursor does not pin a read view.
 
-val scanRequest = Logs.scan(
-    startKey = timedKey
-)
+### Find the first match or stream keys
+
+```kotlin
+import maryk.datastore.shared.hasAny
+import maryk.datastore.shared.scanFirstOrNull
+import maryk.datastore.shared.scanKeys
+
+val match = dataStore.scanFirstOrNull(request)
+val found = dataStore.hasAny(request)
+val keys = dataStore.scanKeys(request).take(100).toList()
 ```
 
-With all parameters:
+The first two calls issue one scan with a limit of one. `scanFirstOrNull`
+keeps the selection. `scanKeys` follows cursors in scan order, using the
+request limit as its page size. Both `scanKeys` and `hasAny` skip projected
+values and aggregations on fresh scans. A supplied cursor binds the original
+projection and aggregations, so both are preserved when resuming.
+The store may still read fields for ordering and filters.
+
+When a lookup should match at most one row, use
+`dataStore.scanUniqueOrNull(request)`. It returns `null` for no match and
+throws `NonUniqueResultException` on a second match, even if the request
+limit is one. The check starts at the supplied key or cursor. It cannot
+enforce uniqueness across concurrent writes. Use a unique constraint for that.
+
+### Read several results at one version
 
 ```kotlin
-val timedKey // Key starting at a certain time
+import maryk.datastore.shared.readAtSnapshot
 
-val scanRequest = Logs.run {
-    scan(
-        startKey = timedKey,
-        where = GreaterThanEquals(
-            ref { severity } with Severity.ERROR
-        ),
-        order = ref { timeStamp }.descending(),
-        filterSoftDeleted = false,
-        limit = 50,
-        toVersion = 2uL
-    )
+val (cutoff, person, first) = dataStore.readAtSnapshot {
+    Triple(version, getOrNull(Person, jane.key), scanFirstOrNull(request))
 }
 ```
+
+With `keepAllVersions = true`, the store supplies an exclusive boundary.
+For example, a boundary of 101 gives every Get, Scan and history read an
+inclusive `toVersion` of 100. A change replayed at 101 stays outside this read.
+Pass `readAtSnapshot(toVersion = cutoff)` to resume at the same inclusive
+version or to supply one on a store without a watermark provider. A conflicting
+request cutoff is rejected. Flows returned from the block retain the cutoff.
+
+Each call reads the retained history available when it runs. The block
+holds no engine snapshot or transaction open. Hard deletion, restoration
+or replay at earlier versions can change the available history.
+
+### Fill a page with a local predicate
+
+```kotlin
+import maryk.datastore.shared.scanMatching
+
+val matches = dataStore.scanMatching(request, limit = 50u, maxExamined = 1_000u) { row ->
+    isEligible(row)
+}
+val resume = matches.nextCursor?.let { request.withPage(it) }
+```
+
+The predicate runs on the caller, including with Remote. Maryk counts all
+returned candidates examined, including rejections. The first request asks
+for up to the larger of 100 rows and the match limit. Later page sizes double
+when the predicate is sparse. The query's page size and the remaining budget
+always cap these requests. Both limits must be positive. The budget
+counts candidates after datastore filtering, so it does not cap index work.
+`budgetExhausted` means the match limit was not reached and the candidate
+budget stopped the search with a continuation. A cursor can lead to an empty
+page. Use it even when the last search returned no matches. This helper has
+the same boundaries and transport requirements as `scanPage` below.
+
+If the predicate needs a converted value, `scanMapNotNull` lets you convert
+each candidate once and keep the result. Return `null` to skip a candidate.
+The same budgets and continuation rules apply to both helpers.
+
+```kotlin
+import maryk.datastore.shared.scanMapNotNull
+
+val page = dataStore.scanMapNotNull(request, limit = 50u, maxExamined = 1_000u) { row ->
+    val summary = toSummary(row)
+    summary.takeIf { it.isVisible }
+}
+val summaries = page.values
+val nextRequest = page.nextCursor?.let { request.withPage(it) }
+```
+
+### Continuing after part of a page
+
+Use `scanPage` when an application filter may fill a result halfway through a
+candidate page. Count every candidate examined, including any that the filter
+rejects. Reuse the finite scan request above.
+
+```kotlin
+import maryk.datastore.shared.ScanPosition
+import maryk.datastore.shared.scanPage
+
+val candidates = dataStore.scanPage(request)
+val examined = candidates.values.take(3)
+val position = candidates.cursorAfter(examined.size)
+val next = when (position) {
+    ScanPosition.Unchanged -> null // Keep the input position. An empty page has no next cursor.
+    ScanPosition.End -> null
+    is ScanPosition.Continue -> request.withPage(position.cursor)
+}
+```
+
+Zero consumption always returns `Unchanged`. Check `nextCursor` on an empty
+page. A complete nonempty page uses its normal continuation, including the
+possible final empty probe. A partial page builds the cursor locally with the
+original ordering window. An out-of-range count fails. Use the same retained
+`toVersion` for repeatable results across pages.
+
+The opt-in path retains ordering tuples under `maxBoundaryBytes` (up to 1 MiB)
+and fails if the budget is exceeded. It excludes aggregations and transaction
+scopes. Plain `execute` retains no extra boundaries. Remote requires peer
+support.
+
+`candidates.response.dataFetchType` identifies the access path and index.
+`candidates.readStats` counts returned rows, main index entries visited before
+deduplication and rows prepared for result hydration. RocksDB also counts
+qualifiers presented to the result reader and payload bytes decoded for values
+and collection sizes. A projection can skip payload decoding while still
+walking every qualifier. Counters exclude auxiliary probes, predicate-only
+reads and physical IO. Unavailable counters are null, including server-side
+work on Remote. The counters contain no keys, predicates or values.
+
+Use `dataStore.scanPageWithinBudget(request, maxRangeEntries = 10_000L)`
+to cap the main table and index entries examined per local page attempt,
+including candidates rejected by filters. The same call is available inside
+`readAtSnapshot`. On successful pages, `readStats.rangeEntriesVisited`
+reports that count even when no rows matched. Exceeding the limit throws
+`ScanRangeLimitExceeded` and returns no partial page. Retry the original
+cursor with a higher limit or start a narrower query. This counts logical
+range visits, excluding point lookups, prefetch, auxiliary reads and physical
+bytes. Remote rejects this operation before submitting a request.

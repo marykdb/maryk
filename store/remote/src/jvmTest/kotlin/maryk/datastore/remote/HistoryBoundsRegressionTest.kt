@@ -17,12 +17,15 @@ import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.AtomicDataStore
 import maryk.datastore.shared.ReplicationTombstoneCompactor
+import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.test.FloatingFilterPlanRecord
+import maryk.datastore.test.assertMapValueProjection
 import maryk.datastore.test.assertOrderedFloatingIndexBoundaries
 import maryk.datastore.test.HistoryBoundsRegressionCases
 import maryk.datastore.test.HistoryBoundsModel
+import maryk.datastore.test.assertScanPageContract
 import maryk.datastore.test.liveReferenceModels
 import maryk.datastore.test.LaggedSnapshotQuery
 import maryk.datastore.test.LaggedSnapshotRecord
@@ -53,6 +56,8 @@ import maryk.datastore.test.assertIncludedSoftDeletionIsMembershipOnly
 import maryk.datastore.test.assertReferencedOwnerBatchDeletions
 import maryk.datastore.test.assertReferencedTargetChangesLiveView
 import maryk.datastore.test.assertReferencedTargetRefillsLiveWindow
+import maryk.datastore.test.assertReadViews
+import maryk.datastore.test.scanPageModels
 import maryk.test.models.Log
 import maryk.datastore.test.historyBoundsModels
 import maryk.datastore.test.runDataStoreTests
@@ -61,7 +66,6 @@ import maryk.test.models.AnyValueMapIndexModel
 import maryk.test.models.AnyValueSetIndexModel
 import maryk.test.models.Person
 import maryk.test.models.CaseInsensitivePerson
-import maryk.test.models.SelectionIntegrityModel
 import maryk.datastore.test.GeoLocation
 import maryk.datastore.test.OrderedSingletonRecord
 import maryk.datastore.test.ReversedSearchDocument
@@ -77,6 +81,16 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class HistoryBoundsRegressionTest {
+    @Test
+    fun finiteAndObservedReadViews() = runBoundedIntegrationTest {
+        val store = openRemote(true, scanPageModels)
+        try {
+            assertReadViews(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun anchoredMultiEntryPagesMatchOneShotScan() = runBoundedIntegrationTest {
         for (historic in listOf(false, true)) {
@@ -446,9 +460,11 @@ class HistoryBoundsRegressionTest {
 
     @Test
     fun projectedCollectionsReplayUsesStoredQualifierIdentity() = runBoundedIntegrationTest {
-        val store = openRemote(true, mapOf(1u to SelectionIntegrityModel))
+        val store = openRemote(true, scanPageModels)
         try {
             assertSelectionIntegrity(store)
+            assertMapValueProjection(store)
+            assertScanPageContract(store)
         } finally {
             store.close()
         }
@@ -465,7 +481,7 @@ class HistoryBoundsRegressionTest {
         val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) { remoteStoreModule(store) }.start(wait = false)
         val port = server.engine.resolvedConnectors().single().port
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
-        return object : IsDataStore by remote, TransactionalDataStore by remote, AtomicDataStore by remote,
+        return object : IsDataStore by remote, ScanPageStore by remote, TransactionalDataStore by remote, AtomicDataStore by remote,
             StateBackupDataStore by remote, ReplicationTombstoneCompactor by store {
             override suspend fun close() {
                 try { remote.close() } finally {

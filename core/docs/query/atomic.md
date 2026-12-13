@@ -65,6 +65,15 @@ must provide capability metadata. Backend-specific fields are optional; absence
 means that a corresponding ceiling is not advertised. A limit report is not a
 reservation or a promise that every request below those limits can commit.
 
+Import `maryk.datastore.shared.encodedRequestSize` and call
+`store.encodedRequestSize(request)` before submission. For a direct atomic
+request, `requestBytes` measures its ProtoBuf envelope and `transactionBytes`
+measures the guarded transaction the store builds from it. Both must fit
+`maxRequestBytes` for `fits` to be true. In an active transaction this measures
+the prospective journal commit including the expanded checks. Measurement
+performs no writes or reservations and excludes transport framing, response
+bytes and staging work.
+
 Budget rejections populate `AtomicResponse.failure` with `LimitExceeded`, the
 stable budget name, `maximum`, and `actual`. Budget names are `mutations`,
 `guards`, `requestBytes`, `responseBytes`, `workBytes`, `stagedNodes`, and

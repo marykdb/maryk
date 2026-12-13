@@ -7,12 +7,17 @@ import maryk.core.query.changes.IncMapAddition
 import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.requests.DeleteRequest
+import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.RequestType
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.query.responses.IsDataModelResponse
+import maryk.core.query.responses.TransactionResponse
+import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
@@ -75,23 +80,56 @@ class CommittedResponseShape(requests: List<IsStoreRequest<*, *>>) {
     fun validate(responses: List<IsDataModelResponse<*>>) {
         if (responses.size != members.size) throw RequestException("Committed transaction response has an incorrect member count")
         for ((index, reply) in responses.withIndex()) {
-            val member = members[index]
-            val valid = when (reply) {
-                is AddResponse<*> -> member.kind == RequestType.Add &&
-                    reply.matchesAddSubmission(member.count, member.addKeys, requireAllSuccessful = true)
-                is DeleteResponse<*> -> member.kind == RequestType.Delete && reply.statuses.size == member.count &&
-                    reply.statuses.all { it is DeleteSuccess<*> }
-                is ChangeResponse<*> -> member.kind == RequestType.Change && reply.statuses.size == member.count &&
-                    reply.statuses.withIndex().all { (i, status) ->
-                        status is ChangeSuccess<*> && status.hasCompleteGeneratedAllocations(member.allocations[i].orEmpty())
-                    }
-                else -> false
-            }
-            if (!valid || reply.dataModel.Meta.name != member.model) {
+            if (!matches(members[index], reply)) {
                 throw RequestException("Committed transaction response does not match the mutation at position $index")
             }
         }
     }
+
+    /** Preview responses also contain reads in journal order, interleaved with mutation results. */
+    internal fun validatePreview(request: TransactionRequest, response: TransactionResponse) {
+        check(response.responses.size == request.requests.size) { "Transaction preview response count differs from journal size" }
+        if (response.revision != null && request.expectedRevision != null && response.revision != request.expectedRevision) {
+            throw RequestException("Transaction preview returned a different revision")
+        }
+        var mutation = 0
+        for ((index, operation) in request.requests.withIndex()) {
+            val reply = response.responses[index]
+            val valid = when (operation) {
+                is GetRequest<*> -> reply is ValuesResponse<*> && reply.dataModel.Meta.name == operation.dataModel.Meta.name &&
+                    reply.nextCursor == null && reply.values.size <= operation.keys.size && reply.matchesRequestedKeys(operation.keys)
+                is ScanRequest<*> -> reply is ValuesResponse<*> && reply.dataModel.Meta.name == operation.dataModel.Meta.name &&
+                    reply.values.size.toUInt() <= operation.limit
+                else -> matches(members[mutation++], reply)
+            }
+            if (!valid) throw RequestException("Transaction preview does not match the operation at position $index")
+        }
+    }
+
+    private fun ValuesResponse<*>.matchesRequestedKeys(keys: List<Key<*>>): Boolean {
+        if (values.isEmpty()) return true
+        if (values.size == 1) return values.single().key in keys
+        // Get permits repeated keys. Every returned occurrence must have been requested.
+        val remaining = keys.groupingBy { it }.eachCountTo(mutableMapOf())
+        for (row in values) {
+            val count = remaining[row.key] ?: return false
+            if (count == 1) remaining.remove(row.key) else remaining[row.key] = count - 1
+        }
+        return true
+    }
+
+    private fun matches(member: Member, reply: IsDataModelResponse<*>): Boolean =
+        reply.dataModel.Meta.name == member.model && when (reply) {
+            is AddResponse<*> -> member.kind == RequestType.Add &&
+                reply.matchesAddSubmission(member.count, member.addKeys, requireAllSuccessful = true)
+            is DeleteResponse<*> -> member.kind == RequestType.Delete && reply.statuses.size == member.count &&
+                reply.statuses.all { it is DeleteSuccess<*> }
+            is ChangeResponse<*> -> member.kind == RequestType.Change && reply.statuses.size == member.count &&
+                reply.statuses.withIndex().all { (i, status) ->
+                    status is ChangeSuccess<*> && status.hasCompleteGeneratedAllocations(member.allocations[i].orEmpty())
+                }
+            else -> false
+        }
 
     private fun ChangeSuccess<*>.hasCompleteGeneratedAllocations(expected: List<Allocation>): Boolean {
         if (expected.isEmpty()) return changes.orEmpty().none { it is IncMapAddition && it.additions.isNotEmpty() }

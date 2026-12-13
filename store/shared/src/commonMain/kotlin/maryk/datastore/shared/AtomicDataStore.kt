@@ -241,6 +241,21 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
     internal fun transactionResponseBytes(response: TransactionResponse): Int =
         TransactionResponse.Serializer.calculateObjectProtoBufLength(response, WriteCache(), context())
 
+    internal fun atomicRequestBytes(request: AtomicRequest): Int =
+        AtomicRequest.Serializer.calculateObjectProtoBufLength(request, WriteCache(), context())
+
+    internal fun transactionRequestBytes(request: TransactionRequest): Int =
+        TransactionRequest.Serializer.calculateObjectProtoBufLength(request, WriteCache(), context())
+
+    /** Encoded contribution of nonempty repeated members, without a second envelope or an empty-list marker. */
+    internal fun transactionMemberBytes(request: TransactionRequest): Int {
+        val members = TransactionRequest.requests
+        val context = context()
+        return members.calculateTransportByteLengthWithKey(
+            members.index.toInt(), requireNotNull(members.getPropertyAndSerialize(request, context)), WriteCache(), context,
+        )
+    }
+
     private fun <T : Any> snapshotRequest(
         model: IsTypedObjectDataModel<T, *, RequestContext, RequestContext>,
         request: T,

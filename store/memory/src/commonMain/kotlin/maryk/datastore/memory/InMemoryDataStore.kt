@@ -5,6 +5,7 @@ import maryk.datastore.shared.HistoryAllocationsRequest
 import maryk.datastore.shared.HistoryAllocationsResponse
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupAllocations
+import maryk.datastore.shared.asTransactionRequest
 import maryk.datastore.shared.mergeStateAllocation
 import maryk.datastore.shared.StateBackupAllocationCollector
 import maryk.datastore.shared.incrementingMapKeysForQualifier
@@ -307,8 +308,7 @@ class InMemoryDataStore private constructor(
     }
 
     override suspend fun processAtomicRequest(request: AtomicRequest, version: HLC): AtomicResponse =
-        processTransactionRequest(TransactionRequest(request.changeSetId, request.requests, commit = true,
-            initialGuards = request.guards, initialStateChecks = true), version).asAtomicResponse()
+        processTransactionRequest(request.asTransactionRequest(), version).asAtomicResponse()
 
     override suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =
         processTransaction(request, version)

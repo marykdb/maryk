@@ -42,20 +42,24 @@ import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.StagedMutation
 import maryk.datastore.shared.TransactionCancellationException
 import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.TransactionReceiptDataStore
 import maryk.datastore.shared.TransactionalDataStore
 import maryk.datastore.shared.beginTransaction
+import maryk.datastore.shared.committed
 import maryk.datastore.shared.executeAtomic
 import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.transaction
@@ -246,11 +250,65 @@ private suspend fun transactionReceiptLookupDoesNotExecuteTheJournal(store: IsDa
     }
 }
 
+private suspend fun deferredJournalIsValidatedAndPublishedInOrder(store: IsDataStore) {
+    val model = SimpleMarykModel
+    val ref = model.ref { value }
+    val values = model.create { value with "haha-deferred" }
+    val key = model.key(values)
+    val add = model.add(key to values)
+    val tx = store.beginTransaction()
+    tx.stage(add)
+    val mark = tx.savepoint()
+    tx.stage(add)
+    assertTrue(store.execute(model.get(key)).values.isEmpty())
+    val duplicate = assertFailsWith<TransactionException> { tx.execute(model.get(key)) }
+    assertEquals(1u, duplicate.response.failedRequestIndex)
+    tx.rollbackTo(mark)
+    tx.stage(model.change(key.change(Change(ref with "haha-second"))))
+    val row = tx.execute(model.get(key)).response.values.single()
+    assertEquals("haha-second", row.values[ref])
+    tx.stage(model.change(key.change(Change(ref with "haha-third"), lastVersion = row.lastVersion)))
+    assertTrue(store.execute(model.get(key)).values.isEmpty())
+    val result = tx.commit()
+    assertEquals(TransactionStatus.Committed, result.status)
+    assertEquals(3, result.responses.size)
+    assertEquals("haha-third", store.execute(model.get(key)).values.single().values[ref])
+
+    val rejected = store.beginTransaction()
+    rejected.stage(model.delete(key, hardDelete = true))
+    rejected.stage(model.add(key to values))
+    rejected.stage(add)
+    val failure = rejected.commit()
+    assertEquals(TransactionStatus.Aborted, failure.status)
+    assertEquals(2u, failure.failedRequestIndex)
+    assertEquals("haha-third", store.execute(model.get(key)).values.single().values[ref])
+}
+
+private suspend fun oversizedPreviewIsRejectedBeforeReturningRows(store: IsDataStore) {
+    val model = SimpleMarykModel
+    // One small request can observe a much larger result. Keep each stored value
+    // below the native value limit and read it repeatedly in one ordered preview.
+    val record = model.create { value with "ha" + "z".repeat(64 * 1024) }
+    val key = model.key(record)
+    assertIs<AddSuccess<*>>(store.execute(model.add(key to record)).statuses.single())
+    val maximum = requireNotNull(store.transactionCapabilities).storage.maxResponseBytes
+    val reads = List(maximum.toInt() / (64 * 1024) + 1) { model.get(key) }
+    val response = store.executeTransaction(TransactionRequest(Uuid.random().toString(), reads, readOnly = true))
+    assertEquals(TransactionStatus.Aborted, response.status)
+    assertEquals(AtomicFailureCode.LimitExceeded, response.failure?.code)
+    assertEquals("responseBytes", response.failure?.limit)
+    assertEquals(maximum.toULong(), response.failure?.maximum)
+    assertTrue(response.responses.isEmpty())
+}
+
 /** Named cases run against every built-in backend, with fixture cleanup between cases. */
 suspend fun runTransactionDataStoreTests(store: IsDataStore) {
     val cases = mapOf<String, suspend (IsDataStore) -> Unit>(
         "readOwnWritesAndRepeatedVersions" to ::readsOwnWritesAndRepeatedChangesCommitOnce,
         "savepointReuse" to ::savepointRestoresWritesAndCanBeUsedAgain,
+        "deferredJournal" to ::deferredJournalIsValidatedAndPublishedInOrder,
+        "trackedMutations" to ::trackedMutationsFollowCommittedWrites,
+        "oversizedPreview" to ::oversizedPreviewIsRejectedBeforeReturningRows,
         "rollbackAndCallbackFailure" to ::rollbackAndBlockFailurePublishNothing,
         "phantomConflict" to ::concurrentInsertionConflictsWithAnEmptyScan,
         "serializableHistories" to { assertTransactionHistories(it, it) },
@@ -453,6 +511,36 @@ private suspend fun transactionAmbientRollbackAndFlowRejection(store: IsDataStor
     assertTrue(store.execute(SimpleMarykModel.get(key)).values.isEmpty())
 }
 
+private suspend fun trackedMutationsFollowCommittedWrites(store: IsDataStore) {
+    val model = SimpleMarykModel
+    val ref = model.ref { value }
+    val values = model.create { value with "haha-tracked" }
+    val key = model.key(values)
+    val tx = store.beginTransaction()
+    assertFailsWith<RequestException> { tx.stageTracked(model.get(key)) }
+    val add = tx.stageTracked(model.add(key to values, model.key(values) to values))
+    assertFailsWith<IllegalStateException> { tx.committed(add) }
+    tx.executeBatch(listOf(model.get(key), model.change(key.change(Check(ref with "haha-tracked")))))
+    val point = tx.savepoint()
+    val discarded = tx.stageTracked(model.delete(key))
+    tx.rollbackTo(point)
+    val change = tx.stageTracked(model.change(key.change(Change(ref with "haha-edited"))))
+    tx.execute(model.get(key))
+    val delete = tx.stageTracked(model.delete(key))
+    val receipt = tx.commit()
+    assertEquals(TransactionStatus.Committed, receipt.status)
+    assertFailsWith<IllegalArgumentException> { tx.committed(discarded) }
+    val added: AddResponse<SimpleMarykModel> = tx.committed(add)
+    assertEquals(2, added.statuses.size)
+    assertEquals(receipt.responses[0], added)
+    assertEquals(receipt.responses[2], tx.committed(change))
+    assertEquals(receipt.responses[3], tx.committed(delete))
+    assertIs<DeleteSuccess<*>>(tx.committed(delete).statuses.single())
+    val other = store.transaction { it.stageTracked(model.add(values)) }
+    assertFailsWith<IllegalArgumentException> { other.transaction.committed(add) }
+    assertEquals(other.commit.responses.single(), other.committed())
+}
+
 private suspend fun transactionLostCommitAndReceiptMismatch(store: IsDataStore) {
     val values = SimpleMarykModel.create { value with "haha-receipt" }
     val key = SimpleMarykModel.key(values)
@@ -585,9 +673,11 @@ private suspend fun transactionExplicitConflictRetry(store: IsDataStore) {
     val values = SimpleMarykModel.create { value with "haha-retry" }
     val key = SimpleMarykModel.key(values)
     var attempts = 0
+    val handles = mutableListOf<StagedMutation<AddResponse<SimpleMarykModel>>>()
     val result = store.transactionWithRetry { tx ->
         attempts++
         tx.execute(SimpleMarykModel.scan(allowTableScan = true))
+        handles += tx.stageTracked(SimpleMarykModel.add(values))
         if (attempts == 1) {
             // A separate low-level request simulates an independent caller.
             assertEquals(TransactionStatus.Committed, store.executeTransaction(TransactionRequest("retry-$key", listOf(SimpleMarykModel.add(key to values)), commit = true)).status)
@@ -597,6 +687,8 @@ private suspend fun transactionExplicitConflictRetry(store: IsDataStore) {
     assertEquals(2, attempts)
     assertEquals(2, result.value)
     assertEquals(TransactionStatus.Committed, result.commit.status)
+    assertFailsWith<IllegalArgumentException> { result.transaction.committed(handles.first()) }
+    assertEquals(result.commit.responses.single(), result.transaction.committed(handles.last()))
 }
 
 private suspend fun transactionDeadlineDiscardsStagedWrites(store: IsDataStore) {
@@ -723,10 +815,12 @@ private suspend fun transactionGeneratedValuesSurviveCommitRecovery(store: IsDat
             IncMapChange(map.change(addValues = listOf("second", "third"))),
             IncMapChange(map.change(addValues = listOf("fourth"))),
         )))
-        tx.execute(TestMarykModel.change(key.change(IncMapChange(map.change(addValues = listOf("fifth"))))))
+        val last = tx.stageTracked(TestMarykModel.change(key.change(IncMapChange(map.change(addValues = listOf("fifth"))))))
         assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+        assertFailsWith<IllegalStateException> { tx.committed(last) }
         val recovered = tx.resolveCommit()
         assertEquals(TransactionStatus.Committed, recovered.status)
+        assertEquals(5u, assertIs<ChangeSuccess<*>>(tx.committed(last).statuses.single()).singleAddedKey(map))
         val generated = recovered.responses.drop(1).flatMap { response ->
             val change = assertIs<ChangeResponse<*>>(response)
             assertIs<ChangeSuccess<*>>(change.statuses.single()).changes.orEmpty()

@@ -38,6 +38,8 @@ import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.TransactionCapabilities
+import maryk.core.query.responses.AtomicFailure
+import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
@@ -327,10 +329,11 @@ abstract class AbstractDataStore(
         receiptOnly: Boolean,
         origin: Uuid? = null,
     ): TransactionResponse {
-        if (transactionCapabilities == null) return TransactionResponse(TransactionStatus.Unsupported)
+        val capabilities = transactionCapabilities ?: return TransactionResponse(TransactionStatus.Unsupported)
         val modelIds = (request.requests + request.initialGuards).mapTo(linkedSetOf()) { getDataModelId(it.dataModel) }
+        val codec = AtomicReceiptCodec(dataModelsById)
         val submitted = try {
-            AtomicReceiptCodec(dataModelsById).snapshotTransactionRequest(request)
+            codec.snapshotTransactionRequest(request, minOf(MAX_ATOMIC_BYTES.toUInt(), capabilities.storage.maxRequestBytes).toInt())
         } catch (abort: AtomicAbort) {
             return abort.response.asTransactionResponse()
         }
@@ -339,7 +342,16 @@ abstract class AbstractDataStore(
             if (member is IsFetchRequest<*, *>) assertReferencedModelsReady(member)
         }
         val anchor = dataModelsById.values.firstOrNull() ?: EmptyTransactionAnchor
-        return execute(TransactionStoreRequest(submitted, anchor, receiptOnly, origin))
+        val response = execute(TransactionStoreRequest(submitted, anchor, receiptOnly, origin))
+        // A preview has no receipt. Measure its actual response, including read rows
+        // and generated values that the durable receipt can omit.
+        if (response.status == TransactionStatus.Staged) {
+            val maximum = minOf(MAX_ATOMIC_BYTES.toUInt(), capabilities.storage.maxResponseBytes)
+            val size = codec.transactionResponseBytes(response)
+            if (size.toUInt() > maximum) return TransactionResponse(TransactionStatus.Aborted,
+                failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "responseBytes", maximum.toULong(), size.toULong()))
+        }
+        return response
     }
 
     protected open suspend fun processTransactionRequest(request: TransactionRequest, version: HLC): TransactionResponse =

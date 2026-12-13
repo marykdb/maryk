@@ -2,12 +2,19 @@ package maryk.datastore.memory
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.DefNotFoundException
+import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
+import maryk.core.properties.types.Bytes
+import maryk.core.protobuf.WriteCache
+import maryk.core.query.createRequestContext
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
@@ -17,8 +24,10 @@ import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.exceptions.RequestException
+import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.ValuesResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import maryk.datastore.shared.TransactionCancellationException
@@ -31,6 +40,7 @@ import maryk.datastore.shared.TransactionException
 import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.transactionWithRetry
 import maryk.datastore.shared.transaction
+import maryk.test.models.ReferencesModel
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -42,6 +52,207 @@ class TransactionTest {
     private suspend fun withStore(block: suspend (InMemoryDataStore) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel), keepAllVersions = false)
         try { block(store) } finally { store.close() }
+    }
+
+    @Test
+    fun deferredWritesAreFrozenWithoutSubmittingPrefixes() = runTest {
+        withStore { store ->
+            val sent = mutableListOf<Int>()
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    sent += request.requests.size
+                    return store.executeTransaction(request)
+                }
+            }
+            val tx = backend.beginTransaction()
+            val model = SimpleMarykModel
+            val values = model.create { value with "haha-first" }
+            val key = model.key(values)
+            tx.stage(model.add(key to values))
+            val changes = Change(ref with "haha-updated")
+            tx.stage(model.change(key.change(changes)))
+            (changes.referenceValuePairs as MutableList).clear()
+            repeat(98) { index -> tx.stage(model.add(model.create { value with "haha-$index" })) }
+            assertFailsWith<RequestException> { tx.stage(model.get(key)) }
+            assertEquals(100, tx.operationCount)
+            assertEquals(listOf(0), sent)
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(listOf(0, 100), sent)
+            assertEquals("haha-updated", store.execute(model.get(key)).values.single().values[ref])
+            assertEquals(99, store.execute(model.scan(limit = 100u, allowTableScan = true)).values.size)
+            assertFailsWith<TransactionException> { tx.stage(model.add(values)) }
+            val read = backend.beginTransaction(readOnly = true)
+            assertFailsWith<RequestException> { read.stage(model.add(values)) }
+            read.rollback()
+        }
+    }
+
+    @Test
+    fun stagingResolvesOnlyJournalModelsAndPreservesCrossModelReferences() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(3u to SimpleMarykModel, 91u to ReferencesModel))
+        try {
+            var enumerations = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override val dataModelsById = object : Map<UInt, IsRootDataModel> by store.dataModelsById {
+                    override val entries get() = store.dataModelsById.entries.also { enumerations++ }
+                    override val values get() = store.dataModelsById.values.also { enumerations++ }
+                }
+            }
+            val row = SimpleMarykModel.create { value with "haha-referenced" }
+            val key = SimpleMarykModel.key(row)
+            val link = ReferencesModel.create { references with listOf(key) }
+            val linkKey = ReferencesModel.key(link)
+            val tx = backend.beginTransaction()
+            tx.stage(ReferencesModel.add(linkKey to link))
+            tx.stage(SimpleMarykModel.add(key to row))
+            assertEquals(0, enumerations)
+            assertEquals(link, tx.execute(ReferencesModel.get(linkKey)).response.values.single().values)
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(row, store.execute(SimpleMarykModel.get(key)).values.single().values)
+        } finally { store.close() }
+    }
+
+    @Test
+    fun anUnregisteredMemberCannotAddItsOwnDefinitionToTheJournal() = runTest {
+        withStore { store ->
+            val tx = store.beginTransaction()
+            val row = ReferencesModel.create { references with emptyList() }
+            assertFailsWith<DefNotFoundException> { tx.stage(ReferencesModel.add(row)) }
+            assertEquals(0, tx.operationCount)
+            tx.rollback()
+        }
+    }
+
+    @Test
+    fun deferredWritesMeasureTheExactCommitAndRestoreLimitsOnRollback() = runTest {
+        withStore { store ->
+            val model = SimpleMarykModel
+            val members = List(3) { i -> model.add(model.create { value with "ha$i-" + "é".repeat(90) }) }
+            var opening: TransactionResponse? = null
+            val limits = store.transactionCapabilities
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override val transactionCapabilities = limits.copy(storage = limits.storage.copy(maxRequestBytes = 600u))
+                override suspend fun executeTransaction(request: TransactionRequest) =
+                    store.executeTransaction(request).also { if (request.requests.isEmpty()) opening = it }
+            }
+            val tx = backend.beginTransaction()
+            tx.execute(members.first())
+            val mark = tx.savepoint()
+            tx.stage(members[1])
+            val tooLarge = assertFailsWith<TransactionException> { tx.stage(members.last()) }
+            assertEquals("requestBytes", tooLarge.response.failure?.limit)
+            val submitted = TransactionRequest(tx.id, members, requireNotNull(opening).revision, tx.stagingVersion, commit = true)
+            val actual = TransactionRequest.Serializer.calculateObjectProtoBufLength(submitted, WriteCache(), model.createRequestContext())
+            assertEquals(actual.toULong(), tooLarge.response.failure?.actual)
+            assertEquals(2, tx.operationCount)
+            tx.rollbackTo(mark)
+            tx.stage(members.last())
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(2, store.execute(model.scan(allowTableScan = true)).values.size)
+        }
+    }
+
+    @Test
+    fun cancellationAndLimitsCannotEnqueueAnUnacknowledgedWrite() = runTest {
+        withStore { store ->
+            val limits = store.transactionCapabilities
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override val transactionCapabilities = limits.copy(storage = limits.storage.copy(maxMutations = 1u))
+            }
+            val tx = backend.beginTransaction()
+            val model = SimpleMarykModel
+            val add = model.add(model.create { value with "haha-only" })
+            launch {
+                currentCoroutineContext().cancel()
+                tx.stage(add)
+            }.join()
+            assertEquals(0, tx.operationCount)
+            val mark = tx.savepoint()
+            tx.stage(add)
+            val failure = assertFailsWith<TransactionException> { tx.stage(add) }
+            assertEquals("mutations", failure.response.failure?.limit)
+            tx.rollbackTo(mark)
+            tx.stage(add)
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(1, store.execute(model.scan(allowTableScan = true)).values.size)
+        }
+    }
+
+    @Test
+    fun incompleteStatusesReorderedKeysAndRevisionDriftPreventCommit() = runTest {
+        withStore { store ->
+            val model = SimpleMarykModel
+            val first = model.create { value with "haha-first" }
+            val second = model.create { value with "haha-second" }
+            for (fault in listOf("missing", "reordered", "revision")) {
+                val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                    override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                        val response = store.executeTransaction(request)
+                        if (request.requests.isEmpty() || request.commit) return response
+                        @Suppress("UNCHECKED_CAST")
+                        val add = response.responses.single() as AddResponse<SimpleMarykModel>
+                        return when (fault) {
+                            "missing" -> response.copy(responses = listOf(add.copy(statuses = emptyList())))
+                            "reordered" -> response.copy(responses = listOf(add.copy(statuses = add.statuses.reversed())))
+                            else -> response.copy(revision = Bytes(byteArrayOf(91)))
+                        }
+                    }
+                }
+                val tx = backend.beginTransaction()
+                val failure = assertFailsWith<TransactionException>(fault) { tx.execute(model.add(first, second)) }
+                assertEquals(AtomicFailureCode.InvalidState, failure.response.failure?.code)
+                assertFailsWith<TransactionException> { tx.commit() }
+            }
+            assertTrue(store.execute(model.scan(allowTableScan = true)).values.isEmpty())
+        }
+    }
+
+    @Test
+    fun readRepliesCannotSubstituteUnrequestedOrRepeatedKeys() = runTest {
+        withStore { store ->
+            val model = SimpleMarykModel
+            store.execute(model.add(model.create { value with "haha-first" }, model.create { value with "haha-second" }))
+            val rows = store.execute(model.scan(allowTableScan = true)).values
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    if (request.requests.isEmpty()) return response
+                    val repeated = List((response.responses.single() as ValuesResponse<*>).values.size) { rows.last() }
+                    return response.copy(responses = listOf(ValuesResponse(model, repeated)))
+                }
+            }
+            val first = rows.first().key
+            val last = rows.last().key
+            for (query in listOf(model.get(first), model.get(first, last))) {
+                val tx = backend.beginTransaction(readOnly = true)
+                assertFailsWith<TransactionException> { tx.executeCommittedRead(query) }
+                tx.rollback()
+            }
+            val tx = backend.beginTransaction(readOnly = true)
+            assertEquals(2, tx.executeCommittedRead(model.get(last, last)).values.size)
+            tx.rollback()
+        }
+    }
+
+    @Test
+    fun malformedCommitAcknowledgementKeepsTheOriginalReceiptResolvable() = runTest {
+        withStore { store ->
+            var submissions = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    return if (request.commit && ++submissions == 1) response.copy(responses = emptyList()) else response
+                }
+            }
+            val tx = backend.beginTransaction()
+            tx.stage(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-once" }))
+            assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
+            assertFailsWith<IllegalStateException> { tx.rollback() }
+            val resolved = tx.resolveCommit()
+            assertEquals(TransactionStatus.Committed, resolved.status)
+            assertEquals(1, resolved.responses.size)
+            assertEquals(1, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+        }
     }
 
     @Test

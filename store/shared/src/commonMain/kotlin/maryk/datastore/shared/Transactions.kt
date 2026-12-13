@@ -17,12 +17,14 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.changes.Check
 import maryk.core.query.changes.change
+import maryk.core.query.requests.AddRequest
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.AtomicRequestLimitException
 import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.requests.DeleteRequest
 import maryk.core.query.requests.IsFetchRequest
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.MAX_ATOMIC_OPERATIONS
 import maryk.core.query.requests.TransactionCapabilities
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.change
@@ -102,11 +104,27 @@ enum class TransactionState { Active, Committed, RolledBack, Aborted, OutcomeUnk
 /** The response describes the private staged view, including transaction-local versions. */
 data class TransactionStep<RP : IsResponse>(val response: RP, val transactionId: String, val provisional: Boolean = true)
 data class TransactionResult<T>(val value: T?, val commit: TransactionResponse, val transaction: Transaction)
-class TransactionSavepoint internal constructor(internal val owner: Any, internal val ordinal: Long, internal val position: Int) {
-    internal var readUsage = TransactionReadUsage()
+
+/** Identifies one mutation response in one attempt. Only the originating transaction can resolve it. */
+class StagedMutation<RP : IsResponse> internal constructor(internal val position: Int)
+
+/** Retrieve the confirmed response when the callback returned a single tracked mutation. */
+suspend fun <RP : IsResponse> TransactionResult<StagedMutation<RP>>.committed(): RP {
+    if (commit.status != TransactionStatus.Committed) throw TransactionException(commit)
+    return transaction.committed(checkNotNull(value) { "Transaction callback did not return a mutation" })
 }
 
-internal data class TransactionReadUsage(
+class TransactionSavepoint internal constructor(internal val owner: Any, internal val ordinal: Long, internal val position: Int) {
+    internal var usage = TransactionUsage()
+}
+
+internal data class TransactionUsage(
+    // One response per write request, even for check-only changes and multi-record writes.
+    val writeRequests: Int = 0,
+    val stagedMutations: Long = 0,
+    val commitBytes: Long? = null,
+    // A homogeneous staged journal cannot contain conflicting definitions for one model name.
+    val singleStageModel: IsRootDataModel? = null,
     val stagedKeys: Long = 0,
     val stagedRows: Long = 0,
     val committedOperations: Int = 0,
@@ -125,7 +143,8 @@ class Transaction internal constructor(
     private val lock = Mutex()
     private val started = TimeSource.Monotonic.markNow()
     private val journal = mutableListOf<IsStoreRequest<*, *>>()
-    private var readUsage = TransactionReadUsage()
+    private var tracked: MutableMap<Int, StagedMutation<*>>? = null
+    private var usage = TransactionUsage()
     private val savepoints = mutableListOf<TransactionSavepoint>()
     private var savepointOrdinal = 0L
     private var committedRequest: TransactionRequest? = null
@@ -133,25 +152,30 @@ class Transaction internal constructor(
         private set
     private val openingRevision = requireNotNull(opened.revision)
     val stagingVersion: ULong = requireNotNull(opened.version)
-    val operationCount: Int get() = journal.size + readUsage.committedOperations
+    val operationCount: Int get() = journal.size + usage.committedOperations
     private var lastCommit: TransactionResponse? = null
     private var lastAbort: TransactionResponse? = null
 
-    private fun snapshot(request: TransactionRequest, maximumBytes: Int = MAX_ATOMIC_BYTES): TransactionRequest {
-        val bindings = mutableMapOf<String, IsRootDataModel>()
+    private fun codecFor(request: TransactionRequest): AtomicReceiptCodec {
+        // Resolve just the member roots, preserving the caller's typed definitions
+        // for remote stores. An unregistered name stays unbound and fails on decode.
+        val models = mutableMapOf<UInt, IsRootDataModel>()
         for (member in request.requests) {
             val model = member.dataModel
             val name = model.Meta.name
-            if (bindings.getOrPut(name) { model } !== model) {
+            val id = store.dataModelIdsByString[name] ?: continue
+            if (models.getOrPut(id) { model } !== model) {
                 throw RequestException("Transaction model '$name' uses different definitions")
             }
         }
-        val models = store.dataModelsById.mapValues { (_, model) -> bindings[model.Meta.name] ?: model }
-        return AtomicReceiptCodec(models).snapshotTransactionRequest(request, maximumBytes)
+        return AtomicReceiptCodec(models)
     }
 
-    private fun normalize(requests: List<IsStoreRequest<*, *>>): List<IsStoreRequest<*, *>> = try {
-        snapshot(TransactionRequest(id, requests, readOnly = readOnly)).requests
+    private fun snapshot(request: TransactionRequest, maximumBytes: Int = MAX_ATOMIC_BYTES): TransactionRequest =
+        codecFor(request).snapshotTransactionRequest(request, maximumBytes)
+
+    private fun normalize(requests: List<IsStoreRequest<*, *>>): TransactionRequest = try {
+        snapshot(TransactionRequest(id, requests, readOnly = readOnly))
     } catch (limit: AtomicRequestLimitException) {
         throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
             failure = AtomicFailure(AtomicFailureCode.LimitExceeded, limit.limit, limit.maximum.toULong(), limit.actual.toULong())))
@@ -177,7 +201,7 @@ class Transaction internal constructor(
     private fun request(commit: Boolean): TransactionRequest = try {
         val request = TransactionRequest(id, journal.toList(), openingRevision, stagingVersion, commit, readOnly = readOnly)
         requireBudget("mutations", capabilities.storage.maxMutations.toLong(), request.mutationCount.toLong())
-        requireBudget("readKeys", capabilities.maxReadKeys.toLong(), request.readKeyCount.toLong() + readUsage.committedKeys)
+        requireBudget("readKeys", capabilities.maxReadKeys.toLong(), request.readKeyCount.toLong() + usage.committedKeys)
         snapshot(request, requestByteLimit)
     } catch (limit: AtomicRequestLimitException) {
         throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
@@ -186,8 +210,14 @@ class Transaction internal constructor(
         throw TransactionException(abort.response.asTransactionResponse())
     }
 
-    private fun validatePreview(response: TransactionResponse, otherRows: Long): Long {
+    private fun validatePreview(request: TransactionRequest, response: TransactionResponse, otherRows: Long): Long {
         if (response.status != TransactionStatus.Staged) throw TransactionException(response)
+        try {
+            CommittedResponseShape(request.requests).validatePreview(request, response)
+        } catch (error: RequestException) {
+            throw TransactionException(TransactionResponse(TransactionStatus.Aborted, message = error.message,
+                failure = AtomicFailure(AtomicFailureCode.InvalidState)))
+        }
         val rows = response.responses.sumOf { (it as? ValuesResponse<*>)?.values?.size?.toLong() ?: 0 }
         requireBudget("readRows", capabilities.maxReadRows.toLong(), rows + otherRows)
         val maximum = capabilities.storage.maxResponseBytes
@@ -204,12 +234,13 @@ class Transaction internal constructor(
     }
 
     /**
-     * Preview one historical fetch under the opening revision without applying staged mutations.
+     * Preview one committed fetch under the opening revision without applying staged mutations.
+     * A read-only scope can also fetch current rows because it has no private writes.
      * The read shares the scope's limits and savepoints. Commit validates the same opening
      * revision, so it does not need to replay this committed observation.
      */
     suspend fun <DM : IsRootDataModel, RP : ValuesResponse<DM>> executeCommittedRead(request: IsFetchRequest<DM, RP>): RP {
-        require(request.toVersion != null) { "Committed reads require a version boundary" }
+        require(readOnly || request.toVersion != null) { "Committed reads in a writable transaction require a version boundary" }
         val preview = try {
             snapshot(TransactionRequest(id, listOf(request), openingRevision, stagingVersion, readOnly = true), requestByteLimit)
         } catch (limit: AtomicRequestLimitException) {
@@ -222,17 +253,17 @@ class Transaction internal constructor(
             active()
             requireBudget("operations", capabilities.maxOperations.toLong(), operationCount.toLong() + 1)
             try {
-                val keys = preview.readKeyCount.toLong() + readUsage.committedKeys
-                requireBudget("readKeys", capabilities.maxReadKeys.toLong(), keys + readUsage.stagedKeys)
+                val keys = preview.readKeyCount.toLong() + usage.committedKeys
+                requireBudget("readKeys", capabilities.maxReadKeys.toLong(), keys + usage.stagedKeys)
                 val response = store.executeTransaction(preview)
-                val rows = validatePreview(response, readUsage.stagedRows + readUsage.committedRows)
+                val rows = validatePreview(preview, response, usage.stagedRows + usage.committedRows)
                 @Suppress("UNCHECKED_CAST")
                 val values = response.responses.single() as RP
                 currentCoroutineContext().ensureActive()
-                readUsage = readUsage.copy(
-                    committedOperations = readUsage.committedOperations + 1,
+                usage = usage.copy(
+                    committedOperations = usage.committedOperations + 1,
                     committedKeys = keys,
-                    committedRows = readUsage.committedRows + rows,
+                    committedRows = usage.committedRows + rows,
                 )
                 values
             } catch (error: CancellationException) {
@@ -252,23 +283,126 @@ class Transaction internal constructor(
         return TransactionStep(response.responses.single() as RP, id)
     }
 
+    /**
+     * Measure the current journal plus a proposed batch without previewing it or changing
+     * savepoints, receipts, budgets or state. Set [commit] to false for preview bytes.
+     * An Add without an explicit key is normalized as it would be on submission.
+     */
+    suspend fun encodedRequestSize(
+        additionalRequests: List<IsStoreRequest<*, *>> = emptyList(),
+        commit: Boolean = true,
+    ): EncodedRequestSize {
+        val additions = if (additionalRequests.isEmpty()) emptyList() else {
+            // Own operands before waiting behind a preview. An oversized batch cannot be
+            // snapshotted by the bounded codec, but its length can still be measured.
+            val batch = TransactionRequest(id, additionalRequests.map { it.snapshotMutationInput().snapshotQueryInput() },
+                readOnly = readOnly)
+            val codec = codecFor(batch)
+            if (codec.transactionRequestBytes(batch) in 0..MAX_ATOMIC_BYTES) codec.snapshotTransactionRequest(batch).requests
+            else batch.requests
+        }
+        return lock.withLock {
+            check(state == TransactionState.Active) { "Transaction is $state" }
+            // Staging already measured this exact commit envelope. Keep the full journal checks
+            // for proposed additions, previews, mixed definitions and version overflow.
+            val cached = usage.commitBytes
+            if (commit && additions.isEmpty() && cached != null && usage.singleStageModel != null &&
+                stagingVersion <= ULong.MAX_VALUE - journal.size.toULong()
+            ) {
+                return@withLock EncodedRequestSize(cached.toInt(), requestByteLimit)
+            }
+            val request = TransactionRequest(id, journal + additions, openingRevision, stagingVersion, commit, readOnly = readOnly)
+            EncodedRequestSize(codecFor(request).transactionRequestBytes(request), requestByteLimit)
+        }
+    }
+
+    /** Measure the same check-only and mutation members that [executeAtomic] would append. */
+    suspend fun encodedRequestSize(request: AtomicRequest, commit: Boolean = true): EncodedRequestSize =
+        encodedRequestSize(atomicMembers(request), commit)
+
+    private fun commitBytes(members: List<IsStoreRequest<*, *>>): Long {
+        val commit = TransactionRequest(id, members, openingRevision, stagingVersion, commit = true, readOnly = readOnly)
+        return codecFor(commit).transactionRequestBytes(commit).toLong()
+    }
+
+    /**
+     * Append a write or check without a round trip or provisional response. The next
+     * [execute], [executeBatch] or [commit] validates the whole journal in order.
+     * Use [execute] when the next operation depends on the result of this write.
+     */
+    suspend fun stage(request: IsStoreRequest<*, *>) = appendStage(request) { }
+
+    /** Like [stage], but keep a typed handle for the final Add, Change or Delete response. */
+    suspend fun <RP : IsResponse> stageTracked(request: IsStoreRequest<*, RP>): StagedMutation<RP> =
+        appendStage(request) { position ->
+            val handles = tracked ?: mutableMapOf<Int, StagedMutation<*>>().also { tracked = it }
+            StagedMutation<RP>(position).also { handles[position] = it }
+        }
+
+    /** Read a confirmed acknowledgement, including after [resolveCommit]. Never returns provisional data. */
+    suspend fun <RP : IsResponse> committed(mutation: StagedMutation<RP>): RP = lock.withLock {
+        require(tracked?.get(mutation.position) === mutation) { "Mutation is not active in this transaction" }
+        check(state == TransactionState.Committed) { "Transaction is $state" }
+        // resolveLocked verified every response against the normalized mutation journal.
+        @Suppress("UNCHECKED_CAST")
+        (checkNotNull(lastCommit).responses[mutation.position] as RP)
+    }
+
+    private suspend inline fun <T> appendStage(request: IsStoreRequest<*, *>, added: (Int) -> T): T {
+        if (request !is AddRequest<*> && request !is ChangeRequest<*> && request !is DeleteRequest<*>) {
+            throw RequestException("stage supports Add, Change and Delete. Use execute to read results.")
+        }
+        // Freeze the caller's operands before waiting behind an in-flight preview.
+        val member = normalize(listOf(request))
+        return lock.withLock {
+            active()
+            requireBudget("operations", capabilities.maxOperations.toLong(), operationCount.toLong() + 1)
+            val mutations = usage.stagedMutations + member.mutationCount.toLong()
+            requireBudget("mutations", minOf(MAX_ATOMIC_OPERATIONS, capabilities.storage.maxMutations).toLong(), mutations)
+            val keys = usage.stagedKeys + member.readKeyCount.toLong()
+            requireBudget("readKeys", capabilities.maxReadKeys.toLong(), keys + usage.committedKeys)
+            // Each request is an unpacked repeated protobuf field. Count the fixed
+            // envelope once, remeasuring a prefix only when switching from an eager
+            // preview. The actual submit still enforces the full encoded size.
+            val bytes = if (journal.isEmpty()) commitBytes(member.requests)
+                else (usage.commitBytes ?: commitBytes(journal)) + codecFor(member).transactionMemberBytes(member)
+            requireBudget("requestBytes", requestByteLimit.toLong(), bytes)
+            currentCoroutineContext().ensureActive()
+            val normalized = member.requests.single()
+            val singleModel = normalized.dataModel.takeIf { journal.isEmpty() || usage.singleStageModel === it }
+            journal += normalized
+            val position = usage.writeRequests
+            usage = usage.copy(writeRequests = position + 1, stagedMutations = mutations, stagedKeys = keys,
+                commitBytes = bytes, singleStageModel = singleModel)
+            added(position)
+        }
+    }
+
     /** Stage a bounded group without replaying its intermediate prefixes. */
     suspend fun executeBatch(requests: List<IsStoreRequest<*, *>>): TransactionResponse {
         // A previous preview may hold the lock across I/O. Own all operands before waiting.
-        val normalized = normalize(requests)
+        val normalized = normalize(requests).requests
         return lock.withLock {
             active()
+            currentCoroutineContext().ensureActive()
             val count = operationCount + normalized.size
             if (count.toUInt() > capabilities.maxOperations) throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
                 failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "operations", capabilities.maxOperations.toULong(), count.toULong())))
+            val previousSize = journal.size
             journal.addAll(normalized)
             try {
                 val preview = request(false)
                 val response = store.executeTransaction(preview)
-                val rows = validatePreview(response, readUsage.committedRows)
-                check(response.responses.size == journal.size) { "Transaction preview response count differs from journal size" }
-                readUsage = readUsage.copy(stagedKeys = preview.readKeyCount.toLong(), stagedRows = rows)
+                val rows = validatePreview(preview, response, usage.committedRows)
+                currentCoroutineContext().ensureActive()
+                usage = usage.copy(writeRequests = usage.writeRequests + normalized.count { it !is IsFetchRequest<*, *> },
+                    stagedMutations = preview.mutationCount.toLong(), commitBytes = null, singleStageModel = null,
+                    stagedKeys = preview.readKeyCount.toLong(), stagedRows = rows)
                 response.copy(responses = response.responses.takeLast(normalized.size))
+            } catch (error: CancellationException) {
+                // A preview never publishes. Forget only this unacknowledged addition.
+                while (journal.size > previousSize) journal.removeAt(journal.lastIndex)
+                throw error
             } catch (error: Throwable) {
                 state = TransactionState.Aborted
                 if (error is TransactionException) lastAbort = error.response
@@ -277,7 +411,7 @@ class Transaction internal constructor(
         }
     }
 
-    suspend fun executeAtomic(request: AtomicRequest): AtomicResponse {
+    private fun atomicMembers(request: AtomicRequest): List<IsStoreRequest<*, *>> {
         val conditions = request.requests.mapNotNull { member ->
             when (member) {
                 is ChangeRequest<*> -> member.objects.single().let { obj ->
@@ -300,7 +434,11 @@ class Transaction internal constructor(
                 else -> member
             }
         }
-        val response = executeBatch(request.guards + conditions + mutations)
+        return request.guards + conditions + mutations
+    }
+
+    suspend fun executeAtomic(request: AtomicRequest): AtomicResponse {
+        val response = executeBatch(atomicMembers(request))
         return AtomicResponse(AtomicStatus.Staged, response.responses.takeLast(request.requests.size))
     }
 
@@ -309,7 +447,7 @@ class Transaction internal constructor(
         if (savepoints.size.toUInt() >= capabilities.maxSavepoints) throw TransactionException(TransactionResponse(TransactionStatus.Aborted,
             failure = AtomicFailure(AtomicFailureCode.LimitExceeded, "savepoints", capabilities.maxSavepoints.toULong(), savepoints.size.toULong() + 1u)))
         TransactionSavepoint(this, ++savepointOrdinal, journal.size).also {
-            it.readUsage = readUsage
+            it.usage = usage
             savepoints += it
         }
     }
@@ -326,7 +464,8 @@ class Transaction internal constructor(
         }
         active()
         while (journal.size > savepoint.position) journal.removeAt(journal.lastIndex)
-        readUsage = savepoint.readUsage
+        usage = savepoint.usage
+        tracked?.keys?.removeAll { it >= usage.writeRequests }
         savepoints.removeAll { it.ordinal > savepoint.ordinal || (release && it === savepoint) }
     }
 
@@ -357,16 +496,24 @@ class Transaction internal constructor(
         if (state == TransactionState.Committed) return@withLock requireNotNull(lastCommit)
         if (state == TransactionState.OutcomeUnknown) return@withLock resolveLocked(replay = true)
         active()
-        committedRequest = request(true)
+        val prepared = request(true)
+        // Neither an uncontended mutex nor request encoding has to suspend.
+        currentCoroutineContext().ensureActive()
+        committedRequest = prepared
         state = TransactionState.OutcomeUnknown
         resolveLocked(replay = false)
     }
 
     private suspend fun resolveLocked(replay: Boolean): TransactionResponse {
+        if (replay) currentCoroutineContext().ensureActive()
         val request = requireNotNull(committedRequest)
         val response = try {
-            if (replay) withContext(TransactionCommitReplay(request)) { store.executeTransaction(request) }
+            val reply = if (replay) withContext(TransactionCommitReplay(request)) { store.executeTransaction(request) }
             else store.executeTransaction(request)
+            // After submission a malformed acknowledgement cannot prove either commit or rollback.
+            if (reply.status == TransactionStatus.Staged) throw RequestException("Commit returned a preview")
+            if (reply.status == TransactionStatus.Committed) CommittedResponseShape(request.requests).validate(reply.responses)
+            reply
         }
         catch (error: CancellationException) { throw error }
         catch (error: Throwable) {
@@ -393,7 +540,8 @@ class Transaction internal constructor(
     suspend fun rollback() = lock.withLock {
         check(state != TransactionState.Committed && state != TransactionState.OutcomeUnknown) { "A submitted commit cannot be rolled back" }
         journal.clear()
-        readUsage = TransactionReadUsage()
+        tracked?.clear()
+        usage = TransactionUsage()
         savepoints.clear()
         state = TransactionState.RolledBack
     }

@@ -35,10 +35,33 @@ The client rejects an opening response that omits either value.
 
 ## Staging and savepoints
 
-Each operation replays the bounded journal in private staging. `executeBatch`
-stages a group with one replay. This keeps the implementation common across stores
-but means many individual operations cost more than one grouped batch. Savepoints
-retain journal positions: `savepoint`, `rollbackTo` and `release` support nested
+Choose when you need the store to validate your work. For a loop of 100
+writes, these paths submit the same 100 entries once at commit. They differ
+in the work done before commit.
+
+| Call | When to use it | Preview entries submitted |
+| --- | --- | ---: |
+| `tx.stage(write)` for each write | No provisional result needed | 0 |
+| `tx.executeBatch(requests)` once | Need all provisional results together | 100 |
+| `tx.execute(request)` for each write | Each next decision depends on the preceding result | 5,050 |
+
+```kotlin
+val imported = store.transaction { tx ->
+    for (person in people) tx.stage(Person.add(person))
+}
+check(imported.commit.status == TransactionStatus.Committed)
+```
+
+`stage` copies an Add, Change or Delete request into the private journal
+and checks local limits. It sends nothing and returns no provisional result.
+The next `execute`, `executeBatch` or commit validates all entries in order.
+For example, a duplicate key can surface on a later read. Use the zero-based
+`failedRequestIndex` to locate the failing entry in the complete journal.
+Current reads include deferred writes. A batch returns only the responses for
+its own entries. Every preview replays the journal so far, which accounts for
+the 1 + 2 + … + 100 entries in the last row.
+
+Savepoints retain journal positions. `savepoint`, `rollbackTo` and `release` support nested
 work. A statement validation/limit failure can recover to an earlier savepoint;
 a revision conflict requires a new transaction. `rollback` discards staging.
 Cancelling a scoped savepoint discards its staged writes before the scope exits.
@@ -63,6 +86,41 @@ The scoped callback runs on the shared datastore dispatcher. Ordinary store
 `execute` calls inside it join that scope. Replication and subscriptions belong
 outside the transaction.
 
+## Tracked writes
+
+`stageTracked` defers an Add, Change or Delete exactly like `stage` and gives
+you a typed handle for its committed response. It adds no preview request.
+When the callback returns one handle, use `committed()` on the result.
+
+```kotlin
+import maryk.core.query.requests.changeIfCurrent
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.datastore.shared.committed
+import maryk.datastore.shared.transactionWithRetry
+
+val result = store.transactionWithRetry { tx ->
+    val row = tx.execute(Person.get(key)).response.values.single()
+    tx.stageTracked(row.changeIfCurrent(Change(nameRef with "Updated")))
+}
+if (result.commit.status == TransactionStatus.Committed) {
+    val status = result.committed().statuses.single()
+    check(status is ChangeSuccess)
+    println(status.version)
+}
+```
+
+For several writes, keep their handles and call `tx.committed(handle)` on the
+originating transaction. Each response belongs to that specific request, even
+when later writes change the same record. Reads have no committed response.
+A handle cannot cross attempts or survive rollback of its write. Savepoint
+release preserves the writes. No response is available during staging or
+while the outcome is uncertain.
+
+The scoped result exposes the callback value only on confirmed success.
+If you need to resolve a handle after a lost acknowledgement, retain it
+alongside the transaction, call `tx.resolveCommit()` and check for
+`Committed` before calling `tx.committed(handle)`.
+
 ## Atomic requests inside a transaction
 
 An atomic request executed through `tx.executeAtomic(...)`, or through the same
@@ -72,6 +130,12 @@ are checked before that group's writes against the current staged view. It retur
 inner change-set ID does not create an independently committed retry receipt.
 
 ## Retries and commit recovery
+
+Maryk checks that the preview matches the submitted operations, including the
+order of Add keys and the number of per-record results. A malformed preview
+aborts the transaction before submission. A malformed commit acknowledgement
+is different. The store may have published the writes already. Keep the handle
+and call `resolveCommit()` to retrieve the original receipt.
 
 The callback runs once by default. `transactionWithRetry` explicitly retries the
 whole callback after a conflict, up to three attempts with short backoff. Keep
@@ -102,6 +166,26 @@ and 4 MiB, with its 10,000-byte key and 100,000-byte value ceilings. Its native
 transaction exists only for a replay attempt. These limits fail explicitly;
 no transaction is split into multiple commits. Receipts are retained without
 automatic expiry, so they also consume storage (or process memory in Memory).
+
+### Measuring the journal
+
+`transaction.encodedRequestSize()` measures the current commit. For a journal
+of staged writes to one model it reuses the byte count maintained by
+`stage` and `stageTracked`. Measuring a proposed batch can still traverse
+the whole journal. Pass a list of proposed requests to include them in the
+measurement, or an `AtomicRequest` to include its expanded guards and mutations.
+Set `commit = false` for preview bytes. The call leaves the journal, savepoints
+and store untouched.
+
+```kotlin
+val size = transaction.encodedRequestSize(listOf(changeRequest))
+check(size.fits) { "Commit needs ${size.requestBytes} bytes, limit ${size.maxRequestBytes}" }
+```
+
+For a prepared `TransactionRequest`, import
+`maryk.datastore.shared.encodedRequestSize` and use
+`store.encodedRequestSize(request)`. Both forms measure the serialized request.
+Response limits, conflicts and backend work budgets are checked during execution.
 
 ## Supported operations and ownership
 

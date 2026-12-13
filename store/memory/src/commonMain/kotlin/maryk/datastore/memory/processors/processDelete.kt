@@ -7,7 +7,7 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.datastore.memory.processors.changers.setValueAtIndex
 import maryk.datastore.memory.records.DataStore
 import maryk.datastore.shared.updates.FlowUpdateEmitter
@@ -32,7 +32,10 @@ internal suspend fun <DM : IsRootDataModel> processDelete(
         index > -1 -> {
             val objectToDelete = dataStore.records[index]
             if (lastVersion != null && objectToDelete.lastVersion.timestamp != lastVersion) {
-                return ValidationFail<DM>(InvalidValueException(null, "Expected version $lastVersion, found ${objectToDelete.lastVersion}"))
+                return ValidationFail<DM>(
+                    VersionMismatch(lastVersion, objectToDelete.lastVersion.timestamp),
+                    "Expected version $lastVersion, found ${objectToDelete.lastVersion.timestamp}",
+                )
             }
             // Resolve model-defined indexes before releasing any ownership.
             val indexEntries = dataModel.Meta.indexes?.map { indexable ->

@@ -91,6 +91,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
@@ -184,9 +185,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
         return ChangeSuccess(latestVersionFromStore, emptyList())
     }
     if (lastVersion != null && latestVersionFromStore != lastVersion) {
-        return ValidationFail(listOf(InvalidValueException(
-            null, "Version of object was different than given: $lastVersion < $latestVersionFromStore",
-        )))
+        return ValidationFail(
+            VersionMismatch(lastVersion, latestVersionFromStore),
+            "Expected version $lastVersion, found $latestVersionFromStore",
+        )
     }
     return applyChanges(
         dataModel,

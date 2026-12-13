@@ -17,7 +17,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.IsValuesGetter
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.HistoricTableDirectories
@@ -105,11 +105,14 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
         }
         val currentVersion = creationVersion?.let { latest.requireStoredLatestVersion(key, it) }
         val lastAppliedVersion = currentVersion ?: tombstoneVersion
-        if (lastVersion != null && !exists) {
-            return@runRequestTransaction DoesNotExist(key)
-        }
-        if (lastVersion != null && currentVersion != lastVersion) {
-            return@runRequestTransaction ValidationFail(InvalidValueException(null, "Expected version $lastVersion, found $currentVersion"))
+        if (lastVersion != null) {
+            if (currentVersion == null) return@runRequestTransaction DoesNotExist(key)
+            if (currentVersion != lastVersion) {
+                return@runRequestTransaction ValidationFail(
+                    VersionMismatch(lastVersion, currentVersion),
+                    "Expected version $lastVersion, found $currentVersion",
+                )
+            }
         }
         if (ignoreIfVersionNotNewer) {
             if (lastAppliedVersion != null && version.timestamp <= lastAppliedVersion) {

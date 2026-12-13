@@ -11,7 +11,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.IndexedDbTransactionMode
@@ -68,13 +68,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 statuses += ServerFail(it)
                 return@transaction
             }
-            if (request.lastVersion != null && currentMeta == null) {
-                statuses += DoesNotExist(key)
-                return@transaction
-            }
             request.lastVersion?.let { expectedVersion ->
-                if (currentMeta?.lastVersion != expectedVersion) {
-                    statuses += ValidationFail(InvalidValueException(null, "Expected version $expectedVersion, found ${currentMeta?.lastVersion}"))
+                if (currentMeta == null) {
+                    statuses += DoesNotExist(key)
+                    return@transaction
+                }
+                if (currentMeta.lastVersion != expectedVersion) {
+                    statuses += ValidationFail(
+                        VersionMismatch(expectedVersion, currentMeta.lastVersion),
+                        "Expected version $expectedVersion, found ${currentMeta.lastVersion}",
+                    )
                     return@transaction
                 }
             }

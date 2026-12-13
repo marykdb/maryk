@@ -10,7 +10,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsDeleteResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.MutationClockWatermark
@@ -105,7 +105,10 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processDelete(
                 val currentVersion = replayCurrentVersion
                     ?: getLastVersion(transaction, columnFamilies, defaultReadOptions, key, creationVersion)
                 if (lastVersion != null && currentVersion != lastVersion) {
-                    return@withTransaction ValidationFail<DM>(InvalidValueException(null, "Expected version $lastVersion, found $currentVersion"))
+                    return@withTransaction ValidationFail<DM>(
+                        VersionMismatch(lastVersion, currentVersion),
+                        "Expected version $lastVersion, found $currentVersion",
+                    )
                 }
                 // Create version bytes
                 val versionBytes = HLC.toStorageBytes(version)

@@ -83,6 +83,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.Values
 import maryk.datastore.foundationdb.clusterlog.ClusterLogChange
@@ -249,7 +250,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
             }
             if (lastVersion != null && latestVersion != lastVersion) {
                 return@runRequestTransaction ValidationFail(
-                    listOf(InvalidValueException(null, "Version of object was different than given: $lastVersion < $latestVersion"))
+                    VersionMismatch(lastVersion, latestVersion),
+                    "Expected version $lastVersion, found $latestVersion",
                 )
             }
 

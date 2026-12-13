@@ -6,7 +6,6 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.StorageTypeEnum.ObjectDelete
 import maryk.core.processors.datastore.writeToStorage
-import maryk.core.properties.exceptions.InvalidValueException
 import maryk.core.properties.exceptions.ValidationException
 import maryk.core.properties.exceptions.ValidationUmbrellaException
 import maryk.core.properties.types.Bytes
@@ -27,6 +26,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
@@ -108,12 +108,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                 val expectedVersion = objectChange.lastVersion
                 if (expectedVersion != null && currentMeta.lastVersion != expectedVersion) {
                     statuses += ValidationFail(
-                        listOf(
-                            InvalidValueException(
-                                null,
-                                "Version of object was different than given: $expectedVersion < ${currentMeta.lastVersion}"
-                            )
-                        )
+                        VersionMismatch(expectedVersion, currentMeta.lastVersion),
+                        "Expected version $expectedVersion, found ${currentMeta.lastVersion}",
                     )
                     return@transaction
                 }

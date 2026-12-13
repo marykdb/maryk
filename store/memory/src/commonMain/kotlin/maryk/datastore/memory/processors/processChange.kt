@@ -79,6 +79,7 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.memory.processors.changers.createCountUpdater
 import maryk.datastore.memory.processors.changers.deleteByReference
@@ -132,12 +133,8 @@ internal suspend fun <DM : IsRootDataModel> processChange(
         // Check if version is within range
         if (lastVersion != null && objectToChange.lastVersion.compareTo(lastVersion) != 0) {
             ValidationFail(
-                listOf(
-                    InvalidValueException(
-                        null,
-                        "Version of object was different than given: $lastVersion < ${objectToChange.lastVersion}"
-                    )
-                )
+                VersionMismatch(lastVersion, objectToChange.lastVersion.timestamp),
+                "Expected version $lastVersion, found ${objectToChange.lastVersion.timestamp}",
             )
         } else {
             processChangeIntoStore(

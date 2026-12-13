@@ -16,8 +16,11 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.RequestFail
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.test.models.CompleteMarykModel
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.expect
 
 class ChangeResponseTest {
@@ -57,6 +60,29 @@ class ChangeResponseTest {
     private val context = RequestContext(mapOf(
         CompleteMarykModel.Meta.name to DataModelReference(CompleteMarykModel),
     ))
+
+    @Test
+    fun versionGuardRoundTripsWithoutReclassifyingOrdinaryValidation() {
+        val mismatch = VersionMismatch(ULong.MAX_VALUE, 0uL)
+        val legacy = ValidationFail<CompleteMarykModel>(InvalidValueException(null, "unrelated"))
+        assertEquals(null, legacy.copy().versionMismatch)
+        val response = ChangeResponse(CompleteMarykModel, listOf(legacy, ValidationFail(mismatch, "guard failed")))
+        checkProtoBufConversion(response, ChangeResponse, { context })
+        checkJsonConversion(response, ChangeResponse, { context })
+        checkYamlConversion(response, ChangeResponse, { context })
+    }
+
+    @Test
+    fun generatedKeysFollowTheOrderOfOperations() {
+        val map = CompleteMarykModel.ref { incMap }
+        fun added(keys: List<UInt>) = IncMapAddition(IncMapKeyAdditions(map, keys))
+        val result = ChangeSuccess<CompleteMarykModel>(1uL, listOf(added(listOf(1u, 2u)), added(listOf(7u))))
+        val keys: List<UInt> = result.addedKeys(map)
+        assertEquals(listOf(1u, 2u, 7u), keys)
+        assertFailsWith<IllegalArgumentException> { result.singleAddedKey(map) }
+        assertEquals(emptyList(), result.copy(changes = null).addedKeys(map))
+        assertFailsWith<NoSuchElementException> { result.copy(changes = null).singleAddedKey(map) }
+    }
 
     @Test
     fun convertToProtoBufAndBack() {

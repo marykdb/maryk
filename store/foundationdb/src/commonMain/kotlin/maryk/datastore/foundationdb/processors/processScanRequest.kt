@@ -31,7 +31,8 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
     readContext: FoundationDBReadContext,
 ) {
     val scanRequest = storeAction.request
-    val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.toInt().coerceAtLeast(4))
+    storeAction.scanCapture?.measure(indexEntries = true, hydration = true, rangeEntries = true)
+    val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.coerceIn(4u, 256u).toInt())
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val tableDirs = getTableDirs(dbIndex)
 
@@ -61,6 +62,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             valuesWithMeta.add(vwm)
             lastEmittedKey = key
             lastEmittedOrderKey = orderKey
+            storeAction.scanCapture?.emitted(orderKey)
         }
 
         if (aggregator != null) {
@@ -96,7 +98,9 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             readContext = readContext,
             scanComplete = ::drain,
             onIndexWindow = { originalIndexWindow = it },
+            scanCapture = storeAction.scanCapture,
         ) { tr, key, creationVersion, orderKey ->
+            storeAction.scanCapture?.hydrateRecord()
             val read = if (scanRequest.toVersion != null && scanRequest.select?.properties?.isEmpty() == true) null else {
                 scanRequest.dataModel.prepareRecordRead(
                     tr, tableDirs, key.bytes, scanRequest.select, scanRequest.toVersion, readContext.readBudget,

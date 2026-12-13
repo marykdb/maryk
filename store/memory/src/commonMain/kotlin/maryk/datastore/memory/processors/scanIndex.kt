@@ -25,6 +25,7 @@ import maryk.datastore.memory.records.DataStore
 import maryk.datastore.memory.records.PersistentRecordList
 import maryk.datastore.memory.records.index.AbstractIndexValues
 import maryk.datastore.memory.records.index.IsIndexItem
+import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.accepts
 import maryk.datastore.shared.canSeekOrderedSingleton
@@ -44,6 +45,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
     keyScanRange: KeyScanRanges,
     continuation: ScanContinuation?,
     onIndexWindow: ((IndexScanWindow) -> Unit)?,
+    scanCapture: ScanPageCapture? = null,
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -137,6 +139,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                 }
 
                 for (indexRecord in indexValues.iterateFrom(startIndex)) {
+                    scanCapture?.visitIndexEntry()
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
                     val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
@@ -201,6 +204,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
                             when {
                                 valueIndex < 0 -> valueIndex * -1 - 2 // Start before the insertion point.
+                                continuation != null && endRange === startKey -> valueIndex - 1
                                 else -> valueIndex
                             }
                         }
@@ -208,6 +212,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                 } ?: indexValues.lastIndex
 
                 for (indexRecord in indexValues.iterateFrom(startIndex, reverse = true)) {
+                    scanCapture?.visitIndexEntry()
                     val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
                     val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
 

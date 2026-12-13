@@ -29,6 +29,7 @@ interface IsPropRefGraph<in DM : IsDataModel> {
             when (it) {
                 is IsDefinitionWrapper<*, *, *, *> -> append(it.name)
                 is PropRefGraph<*, *> -> append(it)
+                is GraphMapItem<*, *>, is GraphMapValues -> append(it)
                 is TypePropRefGraph<*, *, *> -> append(it)
                 else -> throw TypeException("Unknown Graphable type")
             }

@@ -27,6 +27,7 @@ import maryk.core.values.IsValuesGetter
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.scanTableRanges
 import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.admitsOrderedSingleton
 import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.tableScanFetchType
@@ -52,6 +53,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
     storeAction: ScanStoreAction<DM>,
 ) {
     val request = storeAction.request
+    storeAction.scanCapture?.measure(indexEntries = true, hydration = false, rangeEntries = true)
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, request.aggregations)
     request.checkToVersion(keepAllVersions)
     val continuation = request.resolveCursor()
@@ -226,6 +228,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
                 indexScan = scanType,
                 aggregator = aggregator,
                 orderedLookup = orderedLookup,
+                scanCapture = storeAction.scanCapture,
             )
         )
         return
@@ -239,6 +242,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
     // batch can still fill the page if the opening rows were deleted or absent.
     val firstBatchSize = if (request.where == null) request.limit.coerceAtLeast(1u) else UInt.MAX_VALUE
     byteStore.scanTableRanges(keyStoreName, keyScanRange, scanType.direction, firstBatchSize) { keyBytes, snapshotBytes ->
+        storeAction.scanCapture?.visitRangeEntry()
         val toVersion = request.toVersion
         val record = if (toVersion != null) {
             readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
@@ -290,6 +294,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
     indexScan: IndexScan,
     aggregator: Aggregator?,
     orderedLookup: OrderedIndexLookup<DM>? = null,
+    scanCapture: ScanPageCapture? = null,
 ): ValuesResponse<DM> {
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, request.aggregations, indexScan.index)
     val values = ArrayList<ValuesWithMetaData<DM>>(request.limit.coerceIn(4u, 256u).toInt())
@@ -397,6 +402,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
 
         suspend fun processIndexRow(rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false): Boolean {
             if (!rowKey.matchesRangePart(0, indexPrefix, sourceLength = rowKey.size, length = indexPrefix.size)) return true
+            scanCapture?.visitIndexEntry()
             val valueSize = resolveIndexValueSize(rowKey, keySize, indexScan.index.indexPartCount, valueOffset) ?: return true
             if (startIndexValue != null) {
                 val comparison = startIndexValue.compareToRange(rowKey, valueOffset)
@@ -446,6 +452,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
                 values += if (readSelect == request.select) record else record.copy(values = record.values.filterWithSelect(request.select))
                 lastEmittedKey = record.key
                 lastEmittedOrderKey = valueAndKey
+                scanCapture?.emitted(valueAndKey)
             }
             aggregator?.aggregate { reference -> record.values[reference] }
             return ++processed < request.limit

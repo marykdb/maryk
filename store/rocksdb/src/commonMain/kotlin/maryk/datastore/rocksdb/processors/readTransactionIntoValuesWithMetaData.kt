@@ -30,6 +30,7 @@ import maryk.datastore.rocksdb.processors.helpers.prepareProjectedQualifiers
 import maryk.datastore.rocksdb.processors.helpers.projectedQualifierRetriever
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.requireStoredLatestVersion
+import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.readStoredValue
 import maryk.datastore.shared.readStoredCount
 import maryk.datastore.shared.hasStoredValuePayload
@@ -69,6 +70,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
     filterCurrentSoftDeleted: Boolean = false,
     firstHistoricQualifier: ByteArray? = null,
     predicateValue: IndexPredicateValue? = null,
+    scanCapture: ScanPageCapture? = null,
     cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
 ): ValuesWithMetaData<DM>? {
     if (toVersion == null) {
@@ -99,6 +101,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
             filterSoftDeleted = filterCurrentSoftDeleted && projectionQualifiers != null,
             stagedVersion = stagedVersion,
             predicateValue = predicateValue,
+            scanCapture = scanCapture,
             cachedRead = cachedRead,
         )
     }
@@ -119,7 +122,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
     }
 
     val values = readStorageToValues(
-        getQualifier = getQualifier,
+        getQualifier = measuredQualifiers(getQualifier, scanCapture),
         select = select,
         processValue = { storageType, reference ->
             if (storageType == ObjectDelete) {
@@ -143,6 +146,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                             ) { payload, offset, length ->
                                 val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
                                     ?: reference.propertyDefinition
+                                scanCapture?.decodeValue(length)
                                 readStoredValue(definition, payload, offset, length)
                             }
                         }
@@ -151,6 +155,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
                             if (valueBytes.isHistoricDeleteMarker(allowLegacyMarker = false)) {
                                 return@cachedRead null
                             }
+                            scanCapture?.decodeValue(valueBytes.size)
                             readStoredCount(valueBytes)
                         }
                         Embed -> if (iterator.value().isHistoricDeleteMarker(allowLegacyMarker = true)) null else Unit
@@ -184,13 +189,16 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
     filterSoftDeleted: Boolean,
     stagedVersion: ULong? = null,
     predicateValue: IndexPredicateValue? = null,
+    scanCapture: ScanPageCapture? = null,
     cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?,
 ): ValuesWithMetaData<DM>? {
     var maxVersion = creationVersion
     var isDeleted = false
     var storedLatestVersion: ULong? = null
     val values = readStorageToValues(
-        getQualifier = if (filterSoftDeleted) { result -> !isDeleted && getQualifier(result) } else getQualifier,
+        getQualifier = measuredQualifiers(
+            if (filterSoftDeleted) { result -> !isDeleted && getQualifier(result) } else getQualifier, scanCapture,
+        ),
         select = select,
         processValue = { storageType, reference ->
             val currentVersion: ULong
@@ -230,6 +238,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
                             cachedRead(reference, currentVersion) {
                                 val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
                                     ?: reference.propertyDefinition
+                                scanCapture?.decodeValue(length)
                                 readStoredValue(definition, payload, offset, length)
                             }
                         }
@@ -240,6 +249,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
                     currentVersion = valueBytes.readVersionBytes()
 
                     cachedRead(reference, currentVersion) {
+                        scanCapture?.decodeValue(valueBytes.size - VERSION_BYTE_SIZE)
                         readStoredCount(valueBytes, VERSION_BYTE_SIZE, valueBytes.size - VERSION_BYTE_SIZE)
                     }
                 }
@@ -269,4 +279,11 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
         firstVersion = creationVersion,
         lastVersion = latest,
     )
+}
+
+private fun measuredQualifiers(
+    next: (((Int) -> Byte, Int) -> Unit) -> Boolean,
+    capture: ScanPageCapture?,
+): (((Int) -> Byte, Int) -> Unit) -> Boolean = if (capture == null) next else { result ->
+    next(result).also { if (it) capture.visitQualifier() }
 }

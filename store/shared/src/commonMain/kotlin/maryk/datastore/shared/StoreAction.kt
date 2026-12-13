@@ -30,6 +30,15 @@ class StoreAction<DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResp
         capturedExecutionContext = executionContext
     }
 
+    var scanCapture: ScanPageCapture? = null
+        private set
+
+    /** A retried read attempt must not append to metadata from its predecessor. */
+    fun withScanCapture(capture: ScanPageCapture?) = apply {
+        capture?.reset()
+        scanCapture = capture
+    }
+
     internal var isReferencedViewRead = false
 
     /** Whether this read produces a subscription's opening response. */

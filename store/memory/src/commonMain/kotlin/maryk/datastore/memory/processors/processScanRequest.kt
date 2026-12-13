@@ -23,6 +23,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
     dataStoreFetcher: IsStoreFetcher<DM>
 ) {
     val scanRequest = storeAction.request
+    storeAction.scanCapture?.measure(indexEntries = true, hydration = true, rangeEntries = true)
     val dataStore = dataStoreFetcher.invoke(scanRequest.dataModel)
     // A complete current table scan has a useful bound from the store itself.
     // Bound speculative space even when many current records are soft-deleted.
@@ -53,7 +54,9 @@ internal fun <DM : IsRootDataModel> processScanRequest(
         recordFetcher = recordFetcher,
         allowTableScanOverride = scanRequest.toVersion != null,
         onIndexWindow = { originalIndexWindow = it },
+        scanCapture = storeAction.scanCapture,
     ) { record, orderKey ->
+        storeAction.scanCapture?.hydrateRecord()
         val valuesWithMetaData = scanRequest.dataModel.recordToValueWithMeta(
             scanRequest.select,
             toVersion,
@@ -64,6 +67,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
             valuesWithMeta.add(valuesWithMetaData)
             lastEmittedKey = record.key
             lastEmittedOrderKey = orderKey
+            storeAction.scanCapture?.emitted(orderKey)
         }
 
         // Aggregate all values. First try from valuesWithMetaData and otherwise directly from record

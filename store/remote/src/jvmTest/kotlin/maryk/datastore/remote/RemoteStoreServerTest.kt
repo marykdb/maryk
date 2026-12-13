@@ -28,6 +28,7 @@ import java.net.Socket
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -70,6 +71,7 @@ import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.DateUnit.Millennia
 import maryk.core.properties.types.TimePrecision.MILLIS
 import maryk.core.query.DefinitionsContext
+import maryk.core.query.DefinitionsConversionContext
 import maryk.core.query.RequestContext
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.DataObjectVersionedChange
@@ -749,6 +751,31 @@ class RemoteStoreServerTest {
                     header(HttpHeaders.Authorization, "ApiKey accepted")
                 }.status,
             )
+        }
+    }
+
+    @Test
+    fun infoRequiresOptInBeforeAddingFieldsToTheLegacyBinding() = runBoundedIntegrationTest {
+        withServer { baseUrl, client ->
+            suspend fun info(version: String?): ByteArray {
+                val response = client.get("$baseUrl${RemoteStoreProtocol.infoPath}") {
+                    if (version != null) header(RemoteStoreProtocol.infoVersionHeader, version)
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals(RemoteStoreProtocol.infoVersionHeader, response.headers[HttpHeaders.Vary])
+                return response.bodyAsChannel().readBuffer().readByteArray()
+            }
+
+            val original = info(null)
+            val legacy = RemoteStoreCodec.decode(RemoteStoreInfo.Serializer, original, DefinitionsConversionContext())
+            assertFalse(legacy.supportsMapValueGraphs)
+            assertFalse(legacy.supportsScanPages)
+            val current = RemoteStoreCodec.decode(RemoteStoreInfo.Serializer,
+                info(RemoteStoreProtocol.readCapabilitiesInfoVersion), DefinitionsConversionContext())
+            assertTrue(current.supportsMapValueGraphs)
+            assertTrue(current.supportsScanPages)
+            assertContentEquals(original, info("unknown"))
+            assertContentEquals(original, info(null))
         }
     }
 

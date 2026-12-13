@@ -1,5 +1,6 @@
 package maryk.datastore.memory.processors
 
+import maryk.datastore.shared.ScanPageCapture
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
@@ -20,6 +21,7 @@ internal fun <DM : IsRootDataModel> scanStore(
     recordFetcher: (IsRootDataModel, Key<*>) -> DataRecord<*>?,
     direction: Direction,
     scanRange: KeyScanRanges,
+    scanCapture: ScanPageCapture?,
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val toVersion = scanRequest.toVersion?.let(::HLC)
@@ -27,10 +29,12 @@ internal fun <DM : IsRootDataModel> scanStore(
     val historical = toVersion?.takeIf { dataStore.hasArchivedRecords }
 
     var currentSize = 0u
-    fun include(record: DataRecord<DM>, key: ByteArray): Boolean =
-        scanRange.matchesPartials(key) &&
+    fun include(record: DataRecord<DM>, key: ByteArray): Boolean {
+        scanCapture?.visitRangeEntry()
+        return scanRange.matchesPartials(key) &&
             !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
             processStoreValue(record, null) && ++currentSize == scanRequest.limit
+    }
 
     when (direction) {
         ASC -> {

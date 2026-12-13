@@ -35,7 +35,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
     val scanRequest = storeAction.request
-    val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.toInt().coerceAtLeast(4))
+    storeAction.scanCapture?.measure(indexEntries = true, hydration = true, decoding = true, rangeEntries = true)
+    val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.coerceIn(4u, 256u).toInt())
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
     // Each full row is decoded once from the request snapshot.
@@ -81,8 +82,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     softDeleteCache = softDeleteCache,
                     historicalReader = reader,
                     onIndexWindow = { originalWindow = it },
+                    scanCapture = storeAction.scanCapture,
                     predicateValue = predicateValue,
                 ) { key, creationVersion, orderKey ->
+                    storeAction.scanCapture?.hydrateRecord()
                     val cacheReader = if (cache == null) readWithoutCache else
                         { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                             cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -107,6 +110,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         scanRequest.toVersion,
                         projectionQualifiers,
                         predicateValue = if (orderKey == null) null else predicateValue?.forRow(key.bytes),
+                        scanCapture = storeAction.scanCapture,
                         cachedRead = cacheReader
                     )?.let { values ->
                         if (scanRequest.toVersion == null) {
@@ -119,6 +123,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         valuesWithMeta.add(valuesWithMetaData)
                         lastEmittedKey = key
                         lastEmittedOrderKey = orderKey
+                        storeAction.scanCapture?.emitted(orderKey)
                     }
 
                     aggregator?.aggregate {

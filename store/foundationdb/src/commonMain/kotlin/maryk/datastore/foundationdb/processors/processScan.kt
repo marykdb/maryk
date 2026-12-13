@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.Transaction
 import maryk.core.models.IsRootDataModel
 import maryk.core.exceptions.RequestException
@@ -42,9 +43,10 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
     scanSetup: ((ScanType) -> Unit)? = null,
     scanComplete: ((Transaction) -> Unit)? = null,
     onIndexWindow: ((IndexScanWindow?) -> Unit)? = null,
+    scanCapture: ScanPageCapture? = null,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType = runReadTransaction(readContext, getDataModelId(scanRequest.dataModel)) { transaction ->
-    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, onIndexWindow, processRecord).also {
+    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, onIndexWindow, scanCapture, processRecord).also {
         scanComplete?.invoke(transaction)
     }
 }
@@ -56,6 +58,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     transaction: Transaction,
     scanSetup: ((ScanType) -> Unit)?,
     onIndexWindow: ((IndexScanWindow?) -> Unit)?,
+    scanCapture: ScanPageCapture? = null,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean,
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -182,6 +185,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
             direction = processedScanIndex.direction,
             scanRange = keyScanRange,
             decryptValue = valueDecryptor,
+            scanCapture = scanCapture,
             processStoreValue = processRecord
         )
         is ScanType.IndexScan ->
@@ -195,6 +199,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
                 decryptValue = valueDecryptor,
                 onIndexWindow = onIndexWindow,
                 orderedLookup = orderedLookup,
+                scanCapture = scanCapture,
                 processStoreValue = processRecord
             )
         is ScanType.UpdateHistoryScan -> throw IllegalStateException("UpdateHistoryScan is only supported by scanUpdates")

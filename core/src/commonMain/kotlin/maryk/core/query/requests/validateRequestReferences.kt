@@ -14,6 +14,7 @@ import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsReferenceDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.graph.GraphMapItem
+import maryk.core.properties.graph.GraphMapValues
 import maryk.core.properties.graph.IsPropRefGraph
 import maryk.core.properties.graph.PropRefGraph
 import maryk.core.properties.graph.TypePropRefGraph
@@ -47,7 +48,7 @@ internal fun IsStoreRequest<*, *>.validateRequestReferences() {
                 is Order -> order.propertyReference?.let(dataModel::requireOwnReference)
                 is Orders -> order.orders.forEach { it.propertyReference?.let(dataModel::requireOwnReference) }
             }
-            select?.validateProjection(dataModel)
+            select?.validateProjection(dataModel, this is GetRequest<*> || this is ScanRequest<*>)
             aggregations?.validateReferences(dataModel)
         }
     }
@@ -114,13 +115,17 @@ private fun Aggregations.validateReferences(model: IsRootDataModel, ancestors: M
         }
     }
 
-private fun IsPropRefGraph<*>.validateProjection(model: IsValuesDataModel) {
+private fun IsPropRefGraph<*>.validateProjection(model: IsValuesDataModel, allowMapValues: Boolean) {
     for (node in properties) {
         val field = when (node) {
             is IsDefinitionWrapper<*, *, *, *> -> node
             is PropRefGraph<*, *> -> node.parent
             is TypePropRefGraph<*, *, *> -> node.parent
             is GraphMapItem<*, *> -> node.mapReference.propertyDefinition
+            is GraphMapValues -> {
+                if (!allowMapValues) throw RequestException("eachValueGraph is only supported for finite Get and Scan")
+                node.mapReference.propertyDefinition
+            }
             else -> continue
         }
         if (model[node.index] !== field) {
@@ -130,10 +135,11 @@ private fun IsPropRefGraph<*>.validateProjection(model: IsValuesDataModel) {
             val nested = when (node) {
                 is PropRefGraph<*, *> -> node.parent.definition
                 is TypePropRefGraph<*, *, *> -> node.parent.definition.definition(node.type.index)
+                is GraphMapValues -> node.mapReference.propertyDefinition.definition.valueDefinition
                 is GraphMapItem<*, *> -> node.mapReference.propertyDefinition.definition.valueDefinition
                 else -> null
             } as? IsEmbeddedValuesDefinition<*, *> ?: throw RequestException("Selected property ${field.name} has no embedded model")
-            node.validateProjection(nested.dataModel)
+            node.validateProjection(nested.dataModel, allowMapValues)
         }
     }
 }

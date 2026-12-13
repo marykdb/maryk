@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.KeyValue
@@ -36,6 +37,7 @@ internal fun <DM : IsRootDataModel> scanStore(
     direction: Direction,
     scanRange: KeyScanRanges,
     decryptValue: DecryptValue? = null,
+    scanCapture: ScanPageCapture?,
     processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val batches = AdaptiveRangeBatch(scanRequest.limit)
@@ -104,6 +106,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                         tr.forEachTableBatch(Range(nextBegin, end), false, batches.nextSize(), tableDirs, prefixSize,
                             keySize, filterQualifiers) { kv, filterRead ->
                             if (streamed >= limit) return@forEachTableBatch false
+                            scanCapture?.visitRangeEntry()
                             val packedKey = kv.key
 
                             if (!scanRange.keyWithinRanges(packedKey, prefixSize)) return@forEachTableBatch true
@@ -178,6 +181,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                         tr.forEachTableBatch(Range(begin, nextEnd), true, batches.nextSize(), tableDirs, prefixSize,
                             keySize, filterQualifiers) { kv, filterRead ->
                             if (emitted >= limit) return@forEachTableBatch false
+                            scanCapture?.visitRangeEntry()
                             val packedKey = kv.key
 
                             if (startKeyFilter != null) {

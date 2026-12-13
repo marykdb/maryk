@@ -57,6 +57,7 @@ data class RootPropRefGraph<DM : IsRootDataModel> internal constructor(
                             context?.dataModel as? IsValuesDataModel? ?: throw ContextNotFoundException()
                         }
                     ),
+                    PropRefGraphType.MapValues to EmbeddedObjectDefinition(dataModel = { GraphMapValues }),
                     MapKey to EmbeddedObjectDefinition(
                         dataModel = { GraphMapItem }
                     ),
@@ -72,6 +73,7 @@ data class RootPropRefGraph<DM : IsRootDataModel> internal constructor(
                     is IsDefinitionWrapper<*, *, *, *> -> TypedValue(value.graphType, value.ref() as IsTransportablePropRefGraphNode)
                     is PropRefGraph<*, *> -> TypedValue(value.graphType, value)
                     is GraphMapItem<*, *> -> TypedValue(value.graphType, value)
+                    is GraphMapValues -> TypedValue(value.graphType, value)
                     is TypePropRefGraph<*, *, *> -> TypedValue(value.graphType, value)
                     else -> throw ParseException("Unknown PropRefGraphType ${value.graphType}")
                 }
@@ -81,6 +83,7 @@ data class RootPropRefGraph<DM : IsRootDataModel> internal constructor(
                     PropRef -> graphPropertyDefinition(value.value)
                     Graph -> value.value as IsPropRefGraphNode<*>
                     MapKey -> value.value as IsPropRefGraphNode<*>
+                    PropRefGraphType.MapValues -> value.value as GraphMapValues
                     TypeGraph -> value.value as TypePropRefGraph<*, *, *>
                 }
             }

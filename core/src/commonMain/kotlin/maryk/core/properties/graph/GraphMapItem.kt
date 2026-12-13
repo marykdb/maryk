@@ -113,30 +113,34 @@ data class GraphMapItem<K : Any, DM : IsDataModel> internal constructor(
             )
         )
 
+        internal val mapChildDefinition = InternalMultiTypeDefinition(
+            definitionMap = mapOf(
+                PropRefGraphType.Graph to EmbeddedObjectDefinition(dataModel = { PropRefGraph }),
+                PropRefGraphType.MapValues to EmbeddedObjectDefinition(dataModel = { GraphMapValues }),
+                PropRefGraphType.MapKey to EmbeddedObjectDefinition(dataModel = { GraphMapItem }),
+                PropRefGraphType.PropRef to ContextualPropertyReferenceDefinition(
+                    contextualResolver = { context: GraphContext? ->
+                        context?.subDataModel as? IsValuesDataModel? ?: throw ContextNotFoundException()
+                    }
+                ),
+                PropRefGraphType.TypeGraph to EmbeddedObjectDefinition(dataModel = { TypePropRefGraph })
+            ),
+            typeEnum = PropRefGraphType
+        )
+
         @Suppress("UNCHECKED_CAST")
         val properties: ListDefinitionWrapper<TypedValue<PropRefGraphType, IsTransportablePropRefGraphNode>, IsPropRefGraphNode<Nothing>, GraphContext, GraphMapItem<*, *>> by list(
             index = 3u,
             required = false,
             default = emptyList(),
-            valueDefinition = InternalMultiTypeDefinition(
-                definitionMap = mapOf(
-                    PropRefGraphType.Graph to EmbeddedObjectDefinition(dataModel = { PropRefGraph }),
-                    PropRefGraphType.MapKey to EmbeddedObjectDefinition(dataModel = { GraphMapItem }),
-                    PropRefGraphType.PropRef to ContextualPropertyReferenceDefinition(
-                        contextualResolver = { context: GraphContext? ->
-                            context?.subDataModel as? IsValuesDataModel? ?: throw ContextNotFoundException()
-                        }
-                    ),
-                    PropRefGraphType.TypeGraph to EmbeddedObjectDefinition(dataModel = { TypePropRefGraph })
-                ),
-                typeEnum = PropRefGraphType
-            ),
+            valueDefinition = mapChildDefinition,
             getter = GraphMapItem<*, *>::properties as (GraphMapItem<*, *>) -> List<IsPropRefGraphNode<Nothing>>,
             toSerializable = { value: IsPropRefGraphNode<*> ->
                 when (value) {
                     is IsDefinitionWrapper<*, *, *, *> -> TypedValue(value.graphType, value.ref() as IsTransportablePropRefGraphNode)
                     is PropRefGraph<*, *> -> TypedValue(value.graphType, value)
                     is GraphMapItem<*, *> -> TypedValue(value.graphType, value)
+                    is GraphMapValues -> TypedValue(value.graphType, value)
                     is TypePropRefGraph<*, *, *> -> TypedValue(value.graphType, value)
                     else -> throw ParseException("Unknown PropRefGraphType ${value.graphType}")
                 }
@@ -146,6 +150,7 @@ data class GraphMapItem<K : Any, DM : IsDataModel> internal constructor(
                     PropRefGraphType.PropRef -> graphPropertyDefinition(value.value)
                     PropRefGraphType.Graph -> value.value as IsPropRefGraphNode<*>
                     PropRefGraphType.MapKey -> value.value as GraphMapItem<*, *>
+                    PropRefGraphType.MapValues -> value.value as GraphMapValues
                     PropRefGraphType.TypeGraph -> value.value as TypePropRefGraph<*, *, *>
                 }
             }

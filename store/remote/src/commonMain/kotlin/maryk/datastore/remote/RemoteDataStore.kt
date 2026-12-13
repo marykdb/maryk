@@ -2,9 +2,15 @@ package maryk.datastore.remote
 
 import kotlin.uuid.Uuid
 
+import maryk.core.properties.graph.IsPropRefGraph
+import maryk.core.properties.graph.selectsEachMapValue
 import maryk.core.query.ValuesWithMetaData
 
 import maryk.core.properties.types.Key
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.ScanPageCapture
+import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.DataStoreReadBudgetExceeded
 import maryk.datastore.shared.DataStoreStateBackupWriter
@@ -210,7 +216,9 @@ class RemoteDataStore private constructor(
     override val supportsRestoreTargetCreation: Boolean = false,
     override val supportsRestoreTargetEmptiness: Boolean = false,
     private val supportsRetainedDeletedLifetimes: Boolean?,
-) : IsDataStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
+    private val supportsMapValueGraphs: Boolean,
+    private val supportsScanPages: Boolean,
+) : IsDataStore, ScanPageStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
     private val stateBackupRequests = RemoteStateBackupRequests()
     private val readSchema = atomic(stateSchema)
     private val readSchemaMutex = Mutex()
@@ -334,6 +342,8 @@ class RemoteDataStore private constructor(
                     supportsRestoreTargetCreation = infoResult.info.supportsRestoreTargetCreation,
                     supportsRestoreTargetEmptiness = infoResult.info.supportsRestoreTargetEmptiness,
                     supportsRetainedDeletedLifetimes = infoResult.info.supportsRetainedDeletedLifetimes,
+                    supportsMapValueGraphs = infoResult.info.supportsMapValueGraphs,
+                    supportsScanPages = infoResult.info.supportsScanPages,
                 )
             } catch (error: Throwable) {
                 if (ownsClient) {
@@ -391,11 +401,19 @@ class RemoteDataStore private constructor(
             return SshTarget(host = host, port = port)
         }
 
-        private suspend fun fetchInfo(client: HttpClient, baseUrl: Url, bearerToken: String?): InfoResult =
+        private suspend fun fetchInfo(
+            client: HttpClient,
+            baseUrl: Url,
+            bearerToken: String?,
+            requestReadCapabilities: Boolean = true,
+        ): InfoResult =
             executeNonFlowRequest(NON_FLOW_REQUEST_TIMEOUT_MILLIS, request = {
                 client.prepareGet(buildUrl(baseUrl, RemoteStoreProtocol.infoPath)) {
                     headers {
                         append(HttpHeaders.Accept, RemoteStoreProtocol.contentType)
+                        if (requestReadCapabilities) {
+                            append(RemoteStoreProtocol.infoVersionHeader, RemoteStoreProtocol.readCapabilitiesInfoVersion)
+                        }
                         appendStoreHeaders(bearerToken)
                     }
                 }
@@ -522,6 +540,16 @@ class RemoteDataStore private constructor(
         return responses.single() as RP
     }
 
+    override suspend fun <DM : IsRootDataModel> executeScanPage(
+        request: ScanRequest<DM>, capture: ScanPageCapture,
+    ): ValuesResponse<DM> {
+        if (!supportsScanPages) throw RequestException("Remote store does not support scan prefixes")
+        if (currentTransaction(this) != null) throw RequestException("Scan prefixes cannot join a transaction")
+        if (request.aggregations != null) throw RequestException("Scan prefixes cannot include aggregations")
+        @Suppress("UNCHECKED_CAST")
+        return executeBatchDirect(Requests(request), scanCapture = capture).single() as ValuesResponse<DM>
+    }
+
     /** Execute an ordered request batch in one remote round trip. */
     suspend fun execute(requests: Requests): List<IsResponse> {
         currentTransaction(this)?.let { transaction ->
@@ -534,7 +562,9 @@ class RemoteDataStore private constructor(
         return executeBatchDirect(requests)
     }
 
-    private suspend fun executeBatchDirect(requests: Requests, commitReplay: Boolean = false): List<IsResponse> {
+    private suspend fun executeBatchDirect(
+        requests: Requests, commitReplay: Boolean = false, scanCapture: ScanPageCapture? = null,
+    ): List<IsResponse> {
         requireOpen()
         val submitted = Requests(requests.requests.toList())
         require(submitted.requests.isNotEmpty()) { "Remote execute request list cannot be empty" }
@@ -545,7 +575,7 @@ class RemoteDataStore private constructor(
         val readOnly = submitted.requests.all {
             it is IsFetchRequest<*, *> || it is CollectRequest<*, *> && it.request is IsFetchRequest<*, *>
         }
-        return executeEncodedBatch(payload, descriptors, readOnly, commitReplay)
+        return executeEncodedBatch(payload, descriptors, readOnly, commitReplay, scanCapture)
     }
 
     private suspend fun executeEncodedBatch(
@@ -553,6 +583,7 @@ class RemoteDataStore private constructor(
         descriptors: List<BatchRequestDescriptor>,
         readOnly: Boolean = false,
         commitReplay: Boolean = false,
+        scanCapture: ScanPageCapture? = null,
     ): List<IsResponse> {
         val models = descriptors.flatMap { it.models }
         // Composite responses recover generated operands from the exact bytes sent on the wire.
@@ -571,6 +602,7 @@ class RemoteDataStore private constructor(
                 httpClient.preparePost(buildUrl(baseUrl, path)) {
                     headers {
                         appendTypedRequestHeaders(schema)
+                        scanCapture?.let { append(RemoteStoreProtocol.scanPageHeader, it.maxBytes.toString()) }
                         if (path == RemoteStoreProtocol.transactionReceiptPath) {
                             append(RemoteStoreProtocol.transactionReceiptStoreHeader, requireNotNull(transactionReceiptStoreId))
                             append(RemoteStoreProtocol.transactionReceiptOriginHeader, requireNotNull(stateSchema))
@@ -602,7 +634,16 @@ class RemoteDataStore private constructor(
                         }
                     } else {
                         val bytes = readResponseBytes(response, "execute", MAX_BATCH_RESPONSE_BODY_BYTES)
-                        decodeSingleExecuteResponse(bytes, responseDescriptors)
+                        if (scanCapture == null) decodeSingleExecuteResponse(bytes, responseDescriptors)
+                        else {
+                            check(response.headers[RemoteStoreProtocol.scanPageHeader] == "1") { "Missing scan page metadata" }
+                            val prefix = checkNotNull(RemoteStoreCodec.readLengthPrefix(bytes, 0))
+                            check(prefix.length in 1..minOf(MAX_FRAME_SIZE_BYTES, bytes.size - prefix.nextOffset))
+                            val end = prefix.nextOffset + prefix.length
+                            val page = decodeResponse(bytes, responseDescriptors.single(), prefix.nextOffset, prefix.length)
+                            scanCapture.readFrom(bytes, end, page as ValuesResponse<*>)
+                            listOf(page)
+                        }
                     }
                 }
             }
@@ -744,6 +785,12 @@ class RemoteDataStore private constructor(
 
     private fun batchRequestDescriptor(request: IsTransportableRequest<*>): BatchRequestDescriptor {
         val executableRequest = if (request is CollectRequest<*, *>) request.request else request
+        if (!supportsMapValueGraphs) {
+            val members = if (executableRequest is TransactionRequest) executableRequest.requests else listOf(executableRequest)
+            if (members.any { it is IsFetchRequest<*, *> && it.select?.selectsEachMapValue() == true }) {
+                throw RequestException("Remote store does not support eachValueGraph")
+            }
+        }
         if (executableRequest is TransactionRequest) {
             val models = (executableRequest.requests + executableRequest.initialGuards).map { it.dataModel }
                 .ifEmpty { dataModelsById.values.firstOrNull()?.let(::listOf) ?: listOf(EmptyRemoteTransactionAnchor) }
@@ -782,6 +829,15 @@ class RemoteDataStore private constructor(
                 ?: throw IllegalArgumentException("Invalid CollectRequest in remote batch")
             return batchRequestDescriptor(collectRequest)
         }
+        if (!supportsMapValueGraphs && (type == RequestType.Get || type == RequestType.Scan)) {
+            val selection = when (val graph = values.original(3u)) {
+                is ObjectValues<*, *> -> graph.toDataObject()
+                else -> graph
+            }
+            if (selection is IsPropRefGraph<*> && selection.selectsEachMapValue()) {
+                throw RequestException("Remote store does not support eachValueGraph")
+            }
+        }
         val dataModel = when (val captured = values.original(1u)) {
             is IsRootDataModel -> captured
             is IsDataModelReference<*> -> captured.get() as? IsRootDataModel
@@ -793,7 +849,7 @@ class RemoteDataStore private constructor(
             RequestType.Add -> AddResponse
             RequestType.Change -> ChangeResponse
             RequestType.Delete -> DeleteResponse
-            RequestType.Get, RequestType.Scan -> maryk.core.query.responses.ValuesResponse
+            RequestType.Get, RequestType.Scan -> ValuesResponse
             RequestType.GetChanges, RequestType.ScanChanges -> ChangesResponse
             RequestType.GetUpdates, RequestType.ScanUpdates, RequestType.ScanUpdateHistory, RequestType.GetUpdateHistory -> UpdatesResponse
             RequestType.Collect, RequestType.Atomic -> error("Composite request handled above")
@@ -815,6 +871,9 @@ class RemoteDataStore private constructor(
         request: RQ,
     ): Flow<IsUpdateResponse<DM>> {
         check(currentTransaction(this) == null) { "Subscriptions are not transaction operations" }
+        if (request.select?.selectsEachMapValue() == true) {
+            throw RequestException("eachValueGraph is only supported for finite Get and Scan")
+        }
         val retryEnabled = flowRetryPolicy.maxReconnectAttempts > 0u
         val reconnectableScan = if (retryEnabled) (request as? ScanUpdatesRequest<*>)?.copyWithOwnedQuery() else null
         val transportable = (reconnectableScan ?: request) as? IsTransportableRequest<*>
@@ -1445,7 +1504,10 @@ class RemoteDataStore private constructor(
         if (attemptedSchema == null || error !is RemoteHttpStatusException || error.status != HttpStatusCode.Conflict) return false
         return readSchemaMutex.withLock {
             if (readSchema.value != attemptedSchema) return@withLock true
-            val info = fetchInfo(httpClient, baseUrl, bearerToken)
+            // An older server may have ignored the original opt-in. Keep that view
+            // on refresh so an upgrade cannot change the active client's capabilities.
+            val info = fetchInfo(httpClient, baseUrl, bearerToken,
+                requestReadCapabilities = supportsMapValueGraphs || supportsScanPages)
             val replacement = info.stateSchema
             if (replacement == null || replacement == attemptedSchema || !info.bytes.contentEquals(initialInfoBytes) ||
                 transactionReceiptStoreId != null && transactionReceiptStoreId != info.transactionReceiptStoreId

@@ -176,6 +176,28 @@ applicable `ProcessUpdate` permissions for each imported batch. Denial before
 streaming returns 403. Revocation or a backend failure after streaming starts
 terminates the response without a successfully validated complete archive.
 
+## Finite map projections and scan prefixes
+
+Send `X-Maryk-Info-Version: 2` with `GET /v1/info` to request
+`supportsMapValueGraphs` and `supportsScanPages`. Without that opt-in the
+server omits both fields. This preserves the exact bytes that a 0.15.0 client
+compares before recovering a transaction receipt after a server upgrade.
+Clients that received neither capability keep that original view when
+refreshing a binding. Open a new connection to discover added capabilities.
+
+Absent flags mean unsupported. A client requesting either feature checks
+the flag before submitting. The map projection uses graph variant 5 in Get and Scan.
+
+For a single finite Scan without aggregations, `X-Maryk-Scan-Page-V1` carries a
+decimal boundary budget from 1 to 1,048,576 bytes. The server applies the normal
+authorization and response limits. A successful response echoes the header
+with value `1`. Its single ordinary length-prefixed response is followed by a
+window flag byte. Zero means no window, one means inclusive and two means
+exclusive. A nonzero flag is followed by the length-prefixed opening tuple.
+Index scans then carry one length-prefixed ordering tuple per returned row.
+Other scans carry none. Clients reject missing or extra metadata. Ordinary
+requests and responses retain their existing framing.
+
 ## Streaming format
 
 - Each message is `length (4 bytes, big-endian)` + `ProtoBuf payload`.

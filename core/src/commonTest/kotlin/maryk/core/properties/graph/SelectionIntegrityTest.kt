@@ -34,6 +34,28 @@ import kotlin.test.assertTrue
 
 class SelectionIntegrityTest {
     @Test
+    fun eachValueGraphRoundTripsNestedBranchesWithoutTakingOverLiteralKeys() {
+        val graph = SelectionIntegrityModel.graph {
+            listOf(
+                records.eachValueGraph { listOf(first, children.eachValueGraph { listOf(second) }) },
+                records.graph("*") { listOf(second) },
+                records[""],
+                allocated.eachValueGraph { listOf(first) },
+                graph(details) { listOf(children.eachValueGraph { listOf(first) }) },
+                typed.withTypeGraph(SelectionIntegrityCase.A) { listOf(children.eachValueGraph { listOf(second) }) },
+            )
+        }
+        assertEquals(graph, roundTrip(graph))
+        checkProtoBufConversion(graph, RootPropRefGraph, { GraphContext(SelectionIntegrityModel) }, resetContextBeforeRead = true)
+        checkYamlConversion(graph, RootPropRefGraph, { GraphContext(SelectionIntegrityModel) }, resetContextBeforeRead = true)
+        assertTrue(graph.contains(SelectionIntegrityModel.ref { records.at("x") { first } }))
+        assertFalse(graph.contains(SelectionIntegrityModel.ref { records.at("x") { second } }))
+        assertTrue(graph.contains(SelectionIntegrityModel.ref { records.at("*") { second } }))
+        assertTrue(graph.contains(SelectionIntegrityModel.ref { records.at("") { second } }))
+        assertFails { SelectionIntegrityModel.records.eachValueGraph { emptyList() } }
+    }
+
+    @Test
     fun bracketedMapKeysSurviveThePublicGraphJsonRoundTrip() {
         for (key in listOf("", "a]b", "a[b", "[nested]", "dot.key", "\\key", "a]")) {
             val graph = SelectionIntegrityModel.graph { listOf(records[key]) }

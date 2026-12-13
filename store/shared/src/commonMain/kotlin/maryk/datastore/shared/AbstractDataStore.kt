@@ -34,6 +34,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
+import maryk.core.properties.graph.selectsEachMapValue
 import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.TransactionRequest
@@ -99,7 +100,7 @@ abstract class AbstractDataStore(
     coroutineContext: CoroutineContext,
     protected val maxConcurrentReads: Int = 1,
     readWorkerCoroutineContext: CoroutineContext = coroutineContext,
-): IsDataStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, TransactionReceiptDataStore,
+): IsDataStore, ScanPageStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, TransactionReceiptDataStore,
     VersionedRestoreDataStore, StateBackupDataStore {
     init {
         require(maxConcurrentReads > 0) { "maxConcurrentReads must be greater than zero" }
@@ -425,7 +426,20 @@ abstract class AbstractDataStore(
             check(request !is RestoreVersionRequest) { "Restore is not a transaction operation" }
             return it.execute(request).response
         }
-        val owned = request.snapshotMutationInput().snapshotQueryInput()
+        return submit(request.snapshotMutationInput().snapshotQueryInput(), null)
+    }
+
+    final override suspend fun <DM : IsRootDataModel> executeScanPage(
+        request: ScanRequest<DM>, capture: ScanPageCapture,
+    ): ValuesResponse<DM> {
+        if (currentTransaction(this) != null) throw RequestException("Scan prefixes cannot join a transaction")
+        if (request.aggregations != null) throw RequestException("Scan prefixes cannot include aggregations")
+        return submit(request.snapshotQueryInput(), capture)
+    }
+
+    private suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> submit(
+        owned: RQ, capture: ScanPageCapture?,
+    ): RP {
         waitForInit()
         val submitted = if (owned is RestoreVersionRequest) {
             val capabilities = restoreCapabilities ?: throw RequestException("Atomic version-group restore is unsupported")
@@ -448,6 +462,7 @@ abstract class AbstractDataStore(
 
         val response = CompletableDeferred<RP>()
         val action = StoreAction(submitted, response, null, null, requestExecutionContext())
+        if (capture != null) action.withScanCapture(capture)
         if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action)) {
             currentCoroutineContext().ensureActive()
             ensureOpen()
@@ -498,6 +513,9 @@ abstract class AbstractDataStore(
     ): Flow<IsUpdateResponse<DM>> {
         check(currentTransaction(this) == null) { "Subscriptions are not transaction operations" }
         val submitted = request.copyWithOwnedQuery()
+        if (submitted.select?.selectsEachMapValue() == true) {
+            throw RequestException("eachValueGraph is only supported for finite Get and Scan")
+        }
         if (submitted.toVersion != null) {
             throw RequestException("Cannot use toVersion on an executeFlow request")
         }

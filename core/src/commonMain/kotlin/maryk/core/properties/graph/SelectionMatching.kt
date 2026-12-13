@@ -38,6 +38,12 @@ internal fun matchesSelection(
         else if (position == references.lastIndex) !wholeValue
         else when (node) {
             is PropRefGraph<*, *> -> matchesSelection(node.properties, references, position + 1, wholeValue)
+            is GraphMapValues -> {
+                reference is IsMapReference<*, *, *, *> &&
+                    references.getOrNull(position + 1) is MapValueReference<*, *, *> &&
+                    (if (position + 1 == references.lastIndex) !wholeValue
+                    else matchesSelection(node.properties, references, position + 2, wholeValue))
+            }
             is GraphMapItem<*, *> -> {
                 val item = references.getOrNull(position + 1) as? MapValueReference<*, *, *>
                 reference is IsMapReference<*, *, *, *> && item != null && node.matchesKey(item.key) &&
@@ -61,6 +67,7 @@ internal fun IsPropRefGraphNode<*>.selectionReference(): IsPropertyReference<*, 
     is IsDefinitionWrapper<*, *, *, *> -> ref()
     is PropRefGraph<*, *> -> parent.ref()
     is GraphMapItem<*, *> -> mapReference
+    is GraphMapValues -> mapReference
     is TypePropRefGraph<*, *, *> -> parent.ref()
     else -> error("Unsupported graph node $graphType")
 }

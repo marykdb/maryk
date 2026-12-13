@@ -95,6 +95,35 @@ val graph = User.graph {
 }
 ```
 
+## Every embedded map value
+
+Use `eachValueGraph` in a finite Get or Scan to select the same fields under
+every key of a map or incrementing map of embedded values.
+
+```kotlin
+import maryk.core.properties.graph.eachValueGraph
+
+val graph = User.graph {
+    listOf(preferences.eachValueGraph { listOf(value) }, preferences["notifications"])
+}
+```
+
+All original keys remain present, including entries whose selected fields are
+all absent. A missing map stays absent and an existing empty map stays empty.
+Selections are combined by union. Repeated fields are harmless, and a whole
+entry wins over a narrower selection. The example returns every preference's
+value and the complete notifications entry. The graph adds no ordering or
+pagination within a map. Keep the same graph when continuing with a cursor.
+
+The response carries the root record's version. Use targeted changes with a
+version guard when editing. Replacing the map with a projection would lose
+unselected fields. Live subscriptions, changes, updates and history requests
+reject this node. JSON and YAML use `preferences{*}`, distinct from the literal
+key `preferences[*]`. ProtoBuf uses graph variant 5. Remote requires a peer that
+advertises support. If your code exhaustively matches `PropRefGraphType`, handle
+the new `MapValues` case when upgrading. Use `graph.selectsEachMapValue()` to
+detect the selection even when it appears inside a nested graph.
+
 ## Multi-type values
 
 For multi-type properties, `withTypeGraph` lets you build a graph for a specific type:

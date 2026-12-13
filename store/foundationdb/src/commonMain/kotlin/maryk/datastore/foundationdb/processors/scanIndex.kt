@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.FdbFuture
 import maryk.foundationdb.KeyValue
 import maryk.foundationdb.Range
@@ -90,6 +91,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
     decryptValue: DecryptValue? = null,
     onIndexWindow: ((IndexScanWindow?) -> Unit)? = null,
     orderedLookup: OrderedIndexLookup<DM>? = null,
+    scanCapture: ScanPageCapture? = null,
     processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val batches = AdaptiveRangeBatch(scanRequest.limit)
@@ -191,6 +193,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                 if (sortKey != null && continuation.admitsOrderedSingleton(key, sortKey, indexScan.direction) &&
                     tr.get(packKey(tableDirs.indexPrefix, indexReference, sortKey)).awaitResult() != null
                 ) {
+                    scanCapture?.visitIndexEntry()
                     val created = tr.readCreationVersion(tableDirs, bytes, null)
                     if (created != null && !scanRequest.shouldBeFiltered(
                             tr, tableDirs, bytes, 0, bytes.size, created, null, decryptValue, indexScan.index,
@@ -216,6 +219,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
         val continuationKey = continuation?.key?.bytes
         val filterQualifiers = filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
         fun matchesIndexRow(indexKey: ByteArray, valueSize: Int): Boolean {
+            scanCapture?.visitIndexEntry()
             if (startIndexKey != null) {
                 val comparison = compareDefinedRange(indexKey, valueOffset, indexKey.size - valueOffset, startIndexKey)
                 if (comparison == 0 && !keyScanRange.includeStart) return false
@@ -475,6 +479,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
             while (true) {
                 val result = transactionRunner.run { tr ->
                     tr.forEachInRangeBatch(Range(nextBegin, end), false, batchSize = batches.nextSize()) { kv ->
+                        scanCapture?.visitIndexEntry()
                         val k = kv.key
                         val versionOffset = k.size - toVersionBytes.size
                         val sepIndex = versionOffset - 1

@@ -36,6 +36,7 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
 import maryk.datastore.rocksdb.processors.helpers.createIndexRangeEnd
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyWithPrefix
 import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.admitsOrderedSingleton
 import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
@@ -72,6 +73,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     orderedLookup: OrderedIndexLookup<DM>? = null,
     predicateValue: IndexPredicateValue? = null,
+    scanCapture: ScanPageCapture? = null,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -186,6 +188,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             if (sortKey != null && continuation.admitsOrderedSingleton(key, sortKey, indexScan.direction) &&
                 dbAccessor.get(indexColumnHandle, defaultReadOptions, createIndexKeyWithPrefix(indexKeyPrefix, sortKey)) != null
             ) {
+                scanCapture?.visitIndexEntry()
                 val created = readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, bytes, null)
                 if (created != null && !scanRequest.shouldBeFiltered(
                         dbAccessor, columnFamilies, defaultReadOptions, bytes, 0, bytes.size,
@@ -241,6 +244,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             while (currentSize < scanRequest.limit && iterator.isValid()) {
                 val indexRecord = iterator.key()
                 if (!isKeyInIndexRange(indexRecord, historicPrefix, historicEnd)) break
+                scanCapture?.visitIndexEntry()
 
                 val qualifierSize = indexRecord.size - VERSION_BYTE_SIZE
                 val valueSize = findIndexValueSize(indexRecord, valueOffset, qualifierSize, keySize, indexPartCount)
@@ -334,6 +338,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                     iterator.seek(indexKeyPrefix + indexStartKey)
 
                     currentSize = checkAndProcess(
+                        scanCapture,
                         dbAccessor,
                         columnFamilies,
                         defaultReadOptions,
@@ -395,6 +400,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                     }
 
                     currentSize = checkAndProcess(
+                        scanCapture,
                         dbAccessor,
                         columnFamilies,
                         defaultReadOptions,
@@ -749,6 +755,7 @@ private fun <DM : IsRootDataModel> createGotoNext(
 
 /** Walk through index and processes any valid keys and versions */
 private fun <DM : IsRootDataModel> checkAndProcess(
+    scanCapture: ScanPageCapture?,
     dbAccessor: DBAccessor,
     columnFamilies: TableColumnFamilies,
     readOptions: ReadOptions,
@@ -788,6 +795,7 @@ private fun <DM : IsRootDataModel> checkAndProcess(
         // Check the index namespace before decoding its layout. Adjacent indexes
         // can have different part counts and cannot be parsed with this index.
         if (!indexRecord.matchesRangePart(0, indexKeyPrefix, length = indexKeyPrefix.size)) break
+        scanCapture?.visitIndexEntry()
         if (versionSize == 0) {
             val valueSize = findIndexValueSize(indexRecord, valueOffset, indexRecord.size, keySize, indexPartCount)
             if (valueSize < 0) {

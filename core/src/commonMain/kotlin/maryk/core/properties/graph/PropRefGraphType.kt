@@ -13,7 +13,8 @@ enum class PropRefGraphType(
     PropRef(1u),
     Graph(2u),
     MapKey(3u),
-    TypeGraph(4u);
+    TypeGraph(4u),
+    MapValues(5u);
 
     companion object : IndexedEnumDefinition<PropRefGraphType>(
         PropRefGraphType::class, { entries }

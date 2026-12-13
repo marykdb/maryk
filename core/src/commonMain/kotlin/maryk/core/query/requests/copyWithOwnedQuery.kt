@@ -10,6 +10,7 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.properties.graph.FlatProjectionNodes
 import maryk.core.properties.graph.GraphMapItem
+import maryk.core.properties.graph.GraphMapValues
 import maryk.core.properties.graph.IsPropRefGraphNode
 import maryk.core.properties.graph.PropRefGraph
 import maryk.core.properties.graph.RootPropRefGraph
@@ -95,6 +96,7 @@ private fun <DM : IsDataModel> List<IsPropRefGraphNode<DM>>.copyNodes(): List<Is
         when (node) {
             is PropRefGraph<*, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
             is TypePropRefGraph<*, *, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
+            is GraphMapValues -> node.copy(properties = node.properties.copyNodes())
             is GraphMapItem<*, *> -> node.copyChildren() as IsPropRefGraphNode<DM>
             else -> node
         }

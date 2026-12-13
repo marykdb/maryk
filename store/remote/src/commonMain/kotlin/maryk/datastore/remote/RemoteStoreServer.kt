@@ -4,6 +4,11 @@ package maryk.datastore.remote
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.MAX_SCAN_BOUNDARY_BYTES
+import maryk.datastore.shared.ScanPageCapture
+import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.DataStoreStateBackupOptions
 import maryk.datastore.shared.supportsStateBackup
@@ -280,6 +285,9 @@ internal fun Application.remoteStoreModule(
     val stateCaptures = RemoteStateCaptureRegistry(limits.maxConcurrentCalls)
     val flowAdmission = RequestAdmission(limits.maxConcurrentFlows)
     val info = buildRemoteStoreInfo(dataStore)
+    // 0.15 clients compare the whole info payload byte for byte before recovering
+    // a receipt. Even unknown, optional protobuf fields change that comparison.
+    val legacyInfo = info.copy(supportsMapValueGraphs = false, supportsScanPages = false)
     // Definitions are fixed for the lifetime of this route registration.
     val receiptOrigin = Uuid.random()
     val stateSchema = receiptOrigin.toString()
@@ -338,12 +346,14 @@ internal fun Application.remoteStoreModule(
             val principal = call.authenticate(config) ?: return@get
             if (!call.authorize(config, principal, RemoteStoreOperation.Info)) return@get
             call.respondValidationErrors {
+                val version = call.request.headers[RemoteStoreProtocol.infoVersionHeader]
                 val bytes = RemoteStoreCodec.encode(
                     RemoteStoreInfo.Serializer,
-                    info,
+                    if (version == RemoteStoreProtocol.readCapabilitiesInfoVersion) info else legacyInfo,
                     DefinitionsConversionContext(),
                     MAX_FRAME_SIZE_BYTES,
                 )
+                call.response.headers.append(HttpHeaders.Vary, RemoteStoreProtocol.infoVersionHeader)
                 call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
                 receiptStoreId?.let { call.response.headers.append(RemoteStoreProtocol.transactionReceiptStoreHeader, it) }
                 call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
@@ -491,6 +501,13 @@ internal fun Application.remoteStoreModule(
                         rawRequests.size > 1
                 val singleResponse = rawRequests.size == 1
                 val framedSingleResponse = useBatchProtocol && singleResponse
+                val scanCapture = call.request.headers[RemoteStoreProtocol.scanPageHeader]?.let { header ->
+                    val limit = header.toIntOrNull()
+                    if (!framedSingleResponse || rawTypedRequests.single().type != RequestType.Scan ||
+                        limit == null || limit !in 1..MAX_SCAN_BOUNDARY_BYTES || dataStore !is ScanPageStore
+                    ) throw RequestValidationException(HttpStatusCode.BadRequest, "Expected a supported bounded scan page")
+                    ScanPageCapture(limit)
+                }
                 val contentType = ContentType.parse(RemoteStoreProtocol.contentType)
                 val allowSharedOrderedView = call.request.headers[RemoteStoreProtocol.orderedViewHeader] ==
                     RemoteStoreProtocol.sharedOrderedViewVersion
@@ -543,7 +560,11 @@ internal fun Application.remoteStoreModule(
                     val storeRequest = preparedRequest.storeRequest
                     val rawResponse = if (preparedRequest.authorized) {
                         try {
-                            if (receiptRequest != null) {
+                            if (scanCapture != null) {
+                                val scan = storeRequest as? ScanRequest<*>
+                                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Expected a value scan")
+                                (dataStore as ScanPageStore).executeScanPage(scan, scanCapture)
+                            } else if (receiptRequest != null) {
                                 val origin = call.request.headers[RemoteStoreProtocol.transactionReceiptOriginHeader]
                                     ?.let(Uuid::parseOrNull)
                                 if (origin != null && receiptStoreId != null &&
@@ -614,6 +635,12 @@ internal fun Application.remoteStoreModule(
                         throw IllegalStateException(
                             "Remote execute response frame exceeds max size: $payloadSize > $MAX_FRAME_SIZE_BYTES"
                         )
+                    }
+                    if (scanCapture != null) {
+                        val page = scanCapture.appendTo(responseBytes, response as ValuesResponse<*>)
+                        call.response.header(RemoteStoreProtocol.scanPageHeader, "1")
+                        call.respondBytes(page, contentType)
+                        return@respondValidationErrors
                     }
                     if (singleResponse && (!useBatchProtocol || responseBytes.size <= RemoteStoreProtocol.smallBatchResponseBytes)) {
                         call.respondBytes(responseBytes, contentType)
@@ -1545,6 +1572,8 @@ private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
         supportsRestoreTargetCreation = dataStore.keepAllVersions &&
             (dataStore.restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)?.supportsRestoreTargetCreation == true,
         supportsRestoreTargetEmptiness = dataStore.supportsRestoreTargetEmptiness,
+        supportsMapValueGraphs = true,
+        supportsScanPages = dataStore is ScanPageStore,
         supportsRetainedDeletedLifetimes = dataStore.keepAllVersions && dataStore.retainedDeletedHistorySource != null,
         valueStorageFormat = if (dataStore.dataModelsById.values.any { it.hasLegacyTransportStorage() }) StorageFormat.CURRENT.toUInt() else 1u,
     )

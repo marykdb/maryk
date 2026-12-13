@@ -22,7 +22,11 @@ import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.AbstractDataStore
+import maryk.datastore.shared.ScanRangeLimitExceeded
+import maryk.datastore.shared.scanPageWithinBudget
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 object GeoLocation : RootDataModel<GeoLocation>(
@@ -85,6 +89,13 @@ suspend fun assertGeoPolygonCandidateCoverage(store: IsDataStore) {
         GeoPoint(-8.0, -135.0), GeoPoint(-8.0, -5.0), GeoPoint(-8.0, 135.0),
         GeoPoint(8.0, 135.0), GeoPoint(8.0, -5.0), GeoPoint(8.0, -135.0),
     )
+    if (store is AbstractDataStore) {
+        val noMatches = GeoLocation.scan(where = Equals(GeoLocation.name.ref() with "absent"), limit = 1u, allowTableScan = true)
+        assertFailsWith<ScanRangeLimitExceeded> { store.scanPageWithinBudget(noMatches, 2) }
+        assertEquals(0, store.scanPageWithinBudget(noMatches, 12).values.size)
+        val indexed = GeoLocation.scan(where = GeoWithinPolygon(GeoLocation.location.ref(), wide))
+        assertFailsWith<ScanRangeLimitExceeded> { store.scanPageWithinBudget(indexed, 1) }
+    }
     val meridianEdge = listOf(
         GeoPoint(11.0, 170.0), GeoPoint(11.0, 180.0),
         GeoPoint(19.0, 180.0), GeoPoint(19.0, 170.0),

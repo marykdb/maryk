@@ -21,6 +21,7 @@ import maryk.core.properties.graph.PropRefGraphType.MapKey
 import maryk.core.properties.graph.PropRefGraphType.PropRef
 import maryk.core.properties.graph.PropRefGraphType.TypeGraph
 import maryk.core.properties.references.AnyPropertyReference
+import maryk.core.properties.references.IsMapReference
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.ContainsDataModelContext
 import maryk.core.values.ObjectValues
@@ -97,6 +98,7 @@ data class PropRefGraph<DM : IsValuesDataModel, DMS : IsValuesDataModel> interna
                     Graph to EmbeddedObjectDefinition(
                         dataModel = { this@Companion }
                     ),
+                    PropRefGraphType.MapValues to EmbeddedObjectDefinition(dataModel = { GraphMapValues }),
                     MapKey to EmbeddedObjectDefinition(
                         dataModel = { GraphMapItem }
                     ),
@@ -118,6 +120,7 @@ data class PropRefGraph<DM : IsValuesDataModel, DMS : IsValuesDataModel> interna
                         is IsDefinitionWrapper<*, *, *, *> -> TypedValue(it.graphType, it.ref() as IsTransportablePropRefGraphNode)
                         is PropRefGraph<*, *> -> TypedValue(it.graphType, it)
                         is GraphMapItem<*, *> -> TypedValue(it.graphType, it)
+                        is GraphMapValues -> TypedValue(it.graphType, it)
                         is TypePropRefGraph<*, *, *> -> TypedValue(it.graphType, it)
                         else -> throw ParseException("Unknown PropRefGraphType ${it.graphType}")
                     }
@@ -128,6 +131,7 @@ data class PropRefGraph<DM : IsValuesDataModel, DMS : IsValuesDataModel> interna
                     PropRef -> graphPropertyDefinition(value.value)
                     Graph -> value.value as IsPropRefGraphNode<*>
                     MapKey -> value.value as GraphMapItem<*, *>
+                    PropRefGraphType.MapValues -> value.value as GraphMapValues
                     TypeGraph -> value.value as TypePropRefGraph<*, *, *>
                 }
             }
@@ -248,6 +252,7 @@ internal fun writePropertiesToJson(
             is PropRefGraph<*, *> -> PropRefGraph.Serializer.writeObjectAsJson(
                 value, writer, context
             )
+            is GraphMapValues -> GraphMapValues.Serializer.writeObjectAsJson(value, writer, context)
             is GraphMapItem<*, *> -> GraphMapItem.Serializer.writeObjectAsJson(
                 value, writer, context
             )
@@ -278,10 +283,14 @@ internal fun readGraphNodeFromJson(
     }
     val fieldValue = fieldToken.value ?: throw ParseException("JSON value should not be null")
 
-    // Check if this is a map key with sub graph
-    if (fieldValue.contains('[')) {
-        val (mapReference, key) = readGraphMapKey(fieldValue, context)
-        GraphMapItem.mapReference.capture(context, mapReference)
+    // Bracketed keys (including a literal "*") keep their existing spelling.
+    if (fieldValue.contains('[') || fieldValue.endsWith("{*}")) {
+        val keyed = if (fieldValue.contains('[')) readGraphMapKey(fieldValue, context) else null
+        val mapReference = keyed?.reference
+            ?: context?.dataModel?.getPropertyReferenceByName(fieldValue.dropLast(3), context) as? IsMapReference<*, *, *, *>
+            ?: throw ParseException("Expected a map for eachValueGraph")
+        if (keyed == null) GraphMapValues.mapReference.capture(context, mapReference)
+        else GraphMapItem.mapReference.capture(context, mapReference)
 
         if (reader.nextToken() !is StartArray) {
             throw ParseException("JSON value should be an Array")
@@ -320,7 +329,14 @@ internal fun readGraphNodeFromJson(
             throw ParseException("JSON value should end with an Object")
         }
 
-        val values = graphMapValues(mapReference, key, propertiesValue, context)
+        if (keyed == null) {
+            val values = GraphMapValues.create {
+                this.mapReference -= mapReference
+                properties -= propertiesValue
+            }
+            return TypedValue(PropRefGraphType.MapValues, GraphMapValues.invoke(values))
+        }
+        val values = graphMapValues(mapReference, keyed.key, propertiesValue, context)
 
         return TypedValue(MapKey, GraphMapItem.invoke(values))
     }

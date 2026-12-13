@@ -50,6 +50,8 @@ internal data class RemoteStoreInfo(
     val supportsRestoreTargetEmptiness: Boolean = false,
     val supportsRestoreTargetCreation: Boolean = false,
     val supportsRetainedDeletedLifetimes: Boolean? = null,
+    val supportsMapValueGraphs: Boolean = false,
+    val supportsScanPages: Boolean = false,
 ) {
     init {
         require(!supportsAtomicRequests || atomicCapabilities != null) { "Atomic support requires capability metadata" }
@@ -139,6 +141,15 @@ internal data class RemoteStoreInfo(
             19u, RemoteStoreInfo::supportsRetainedDeletedLifetimes, required = false,
         )
 
+        val supportsMapValueGraphs by boolean(
+            20u, RemoteStoreInfo::supportsMapValueGraphs, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+        val supportsScanPages by boolean(
+            21u, RemoteStoreInfo::supportsScanPages, default = false,
+            toSerializable = { value: Boolean?, _: ContainsDefinitionsContext? -> value?.takeIf { it } },
+        )
+
         override fun invoke(values: ObjectValues<RemoteStoreInfo, IsObjectDataModel<RemoteStoreInfo>>) = RemoteStoreInfo(
             definitions = values(definitions.index),
             modelIds = values(modelIds.index),
@@ -159,6 +170,8 @@ internal data class RemoteStoreInfo(
             supportsRestoreTargetEmptiness = values(supportsRestoreTargetEmptiness.index),
             supportsRestoreTargetCreation = values(supportsRestoreTargetCreation.index),
             supportsRetainedDeletedLifetimes = values(supportsRetainedDeletedLifetimes.index),
+            supportsMapValueGraphs = values(supportsMapValueGraphs.index),
+            supportsScanPages = values(supportsScanPages.index),
         )
     }
 }

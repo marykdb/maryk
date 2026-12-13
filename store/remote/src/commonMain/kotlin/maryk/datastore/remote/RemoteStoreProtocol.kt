@@ -5,6 +5,7 @@ internal object RemoteStoreProtocol {
     const val contentType = "application/x-maryk-protobuf"
     const val streamContentType = "application/x-maryk-protobuf-stream"
     const val executeProtocolHeader = "X-Maryk-Execute-Protocol"
+    const val scanPageHeader = "X-Maryk-Scan-Page-V1"
     const val batchExecuteProtocol = "2"
     const val orderedViewHeader = "X-Maryk-Ordered-View"
     const val sharedOrderedViewVersion = "1"
@@ -21,6 +22,8 @@ internal object RemoteStoreProtocol {
     const val readBudgetExceededVersion = "1"
 
     const val infoPath = "/v1/info"
+    const val infoVersionHeader = "X-Maryk-Info-Version"
+    const val readCapabilitiesInfoVersion = "2"
     const val executePath = "/v1/execute"
     const val transactionReceiptPath = "/v1/transaction-receipt"
     const val transactionReceiptStoreHeader = "X-Maryk-Receipt-Store"

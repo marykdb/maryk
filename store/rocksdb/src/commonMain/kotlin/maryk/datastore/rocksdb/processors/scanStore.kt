@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.ScanPageCapture
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
@@ -28,6 +29,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
     scanRange: KeyScanRanges,
     defaultReadOptions: ReadOptions,
     historicalReader: HistoricalTableReader? = null,
+    scanCapture: ScanPageCapture?,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     var currentSize = 0u
@@ -61,6 +63,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             break
                         }
 
+                        scanCapture?.visitRangeEntry()
                         if (scanRange.keyBeforeStart(keyBytes) || !scanRange.matchesPartials(keyBytes)) {
                             iterator.next()
                             continue
@@ -109,6 +112,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             break
                         }
 
+                        scanCapture?.visitRangeEntry()
                         if (range.keyOutOfRange(keyBytes) || scanRange.keyAfterStart(keyBytes) || !scanRange.matchesPartials(keyBytes)) {
                             iterator.prev()
                             continue

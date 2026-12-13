@@ -110,6 +110,7 @@ data class TypePropRefGraph<
                     PropRefGraphType.Graph to EmbeddedObjectDefinition(
                         dataModel = { PropRefGraph }
                     ),
+                    PropRefGraphType.MapValues to EmbeddedObjectDefinition(dataModel = { GraphMapValues }),
                     PropRefGraphType.MapKey to EmbeddedObjectDefinition(
                         dataModel = { GraphMapItem }
                     ),
@@ -130,6 +131,7 @@ data class TypePropRefGraph<
                     is IsDefinitionWrapper<*, *, *, *> -> TypedValue(value.graphType, value.ref() as IsTransportablePropRefGraphNode)
                     is PropRefGraph<*, *> -> TypedValue(value.graphType, value)
                     is GraphMapItem<*, *> -> TypedValue(value.graphType, value)
+                    is GraphMapValues -> TypedValue(value.graphType, value)
                     is TypePropRefGraph<*, *, *> -> TypedValue(value.graphType, value)
                     else -> throw ParseException("Unknown PropRefGraphType ${value.graphType}")
                 }
@@ -139,6 +141,7 @@ data class TypePropRefGraph<
                     PropRefGraphType.PropRef -> graphPropertyDefinition(value.value)
                     PropRefGraphType.Graph -> value.value as IsPropRefGraphNode<*>
                     PropRefGraphType.MapKey -> value.value as GraphMapItem<*, *>
+                    PropRefGraphType.MapValues -> value.value as GraphMapValues
                     PropRefGraphType.TypeGraph -> value.value as TypePropRefGraph<*, *, *>
                 }
             }

@@ -1577,7 +1577,7 @@ class IndexedDbDataStore private constructor(
                                     storeAction.request as IsStoreRequest<IsRootDataModel, IsResponse>, response,
                                     storeAction.onBeforeReadContext, storeAction.onFlowSnapshotBoundary.takeIf { storeAction.isFlowSnapshotRead },
                                     storeAction.executionContext,
-                                )
+                                ).withScanCapture(storeAction.scanCapture)
                                 process(readAction, prefetched, prepared, historyRevisions, historyPage)
                                 val result = response.await()
                                 // Complete heads and their schema came from one native snapshot.

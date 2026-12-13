@@ -29,6 +29,7 @@ import maryk.datastore.rocksdb.processors.helpers.getKeyByUniqueValue
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
@@ -54,6 +55,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
     scanSetup: ((ScanType) -> Unit)? = null,
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     predicateValue: IndexPredicateValue? = null,
+    scanCapture: ScanPageCapture? = null,
     processRecord: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -184,6 +186,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         keyScanRange,
                         readOptions,
                         historicalReader,
+                        scanCapture,
                         processRecord
                     )
                 }
@@ -201,6 +204,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                             keyScanRange,
                             readOptions,
                             historicalReader,
+                            scanCapture,
                             processRecord,
                         )
                     }
@@ -220,6 +224,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         onIndexWindow,
                         orderedLookup,
                         predicateValue,
+                        scanCapture,
                     ) { key, createdVersion, sortingKey ->
                         processedRecords++
                         processRecord(key, createdVersion, sortingKey)
@@ -245,6 +250,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                             keyScanRange,
                             readOptions,
                             historicalReader,
+                            scanCapture,
                             processRecord
                         )
                     } else {

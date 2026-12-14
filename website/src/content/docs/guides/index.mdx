@@ -1,38 +1,20 @@
 ---
 title: Guides
-description: Task-oriented Maryk guides for modeling, keys, search, schema changes, and remote inspection.
+tableOfContents: false
+description: Work through Maryk examples for modeling, live editing, keys, search, schema changes and remote inspection.
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import ExploreCard from '../../../components/ExploreCard.astro';
 
-Choose a guide for the task in front of you. Start with the [First Store Tutorial](../tutorials/first-store/) if you have not yet stored and queried a record.
+New to Maryk? Start with a record you can read back. If you already have a
+model, choose the guide for the next design decision.
 
-<CardGrid>
-<Card title="Model a local-first app" icon="laptop">
-  Start with shared models and decide what belongs on the device and server.
-
-  [Follow the modeling guide](./model-a-local-first-app/)
-</Card>
-<Card title="Design sync-friendly keys" icon="code-branch">
-  Choose stable identities that work when data is created on different clients.
-
-  [Design your keys](./design-sync-friendly-keys/)
-</Card>
-<Card title="Build a searchable catalog" icon="magnifier">
-  Design indexes and queries around the records your users need to find.
-
-  [Build the catalog](./build-searchable-catalog/)
-</Card>
-<Card title="Change models safely" icon="approve-check-circle">
-  Evolve a data contract while preserving stored data and field identities.
-
-  [Plan a model change](./change-models-safely/)
-</Card>
-<Card title="Expose and inspect a remote store" icon="server">
-  Connect a client to a Maryk store and explore its models and records.
-
-  [Set up remote access](./expose-remote-store-and-inspect-it/)
-</Card>
-</CardGrid>
-
-Each guide links to the relevant API references when you need more detail.
+<div class="explore-grid">
+<ExploreCard icon="database" title="Create your first store" description="Save Jane Doe, change her surname and look up the original value." href="../tutorials/first-store/" />
+<ExploreCard icon="laptop" title="Model a local-first app" description="Share a project model across devices and decide where to store the records." href="./model-a-local-first-app/" />
+<ExploreCard icon="pencil" title="Build an editable live list" description="Try two simultaneous edits and decide which title to keep when the saves conflict." href="./build-an-editable-list/" />
+<ExploreCard icon="code-branch" title="Design sync-friendly keys" description="Give events a stable identity when devices create them offline." href="./design-sync-friendly-keys/" />
+<ExploreCard icon="magnifier" title="Build a searchable catalog" description="Find products by name or prefix and narrow the results by brand." href="./build-searchable-catalog/" />
+<ExploreCard icon="approve-check-circle" title="Change models safely" description="Add, rename and retire fields while keeping existing data readable." href="./change-models-safely/" />
+<ExploreCard icon="server" title="Inspect a remote store" description="Serve a store locally and connect from Kotlin, the data browser or the CLI." href="./expose-remote-store-and-inspect-it/" />
+</div>

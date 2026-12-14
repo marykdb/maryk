@@ -4,6 +4,7 @@ import {unified} from '@astrojs/markdown-remark';
 import starlight from '@astrojs/starlight';
 import remarkGfm from 'remark-gfm';
 import propertyReference from './scripts/rehype-property-reference.mjs';
+import comparisonTables from './scripts/rehype-comparison-tables.mjs';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 
@@ -15,7 +16,7 @@ export default defineConfig({
         service: passthroughImageService(),
     },
     markdown: {
-        processor: unified({remarkPlugins: [remarkGfm], rehypePlugins: [propertyReference]}),
+        processor: unified({remarkPlugins: [remarkGfm], rehypePlugins: [propertyReference, comparisonTables]}),
     },
     vite: {
         resolve: {
@@ -28,11 +29,21 @@ export default defineConfig({
     integrations: [
         starlight({
             title: 'Maryk',
+            disable404Route: true,
             favicon: '/brand/favicon.svg',
-            logo: {src: './src/generated/brand/maryk-logo.svg', alt: 'Maryk'},
+            logo: {src: './src/generated/brand/maryk-logo.svg', alt: ''},
             description: 'Kotlin Multiplatform data modeling, versioned storage, and querying.',
             customCss: ['./src/styles/override.css'],
-            components: {MarkdownContent: './src/components/MarkdownContent.astro'},
+            expressiveCode: {
+                defaultProps: {
+                    overridesByLang: { 'kotlin,bash,sh,sql,text,json,yaml': { wrap: true } },
+                },
+            },
+            components: {
+                Header: './src/components/Header.astro',
+                PageTitle: './src/components/PageTitle.astro',
+                MarkdownContent: './src/components/MarkdownContent.astro',
+            },
             social: [
                 {icon: 'github', label: 'GitHub', href: 'https://github.com/marykdb/maryk'},
             ],
@@ -50,19 +61,20 @@ export default defineConfig({
                 },
                 {
                     label: 'Guides',
-                    collapsed: false,
+                    collapsed: true,
                     items: [
                         {label: 'Overview', slug: 'guides'},
                         {label: 'Model a Local-First App', slug: 'guides/model-a-local-first-app'},
+                        {label: 'Build an Editable Live List', slug: 'guides/build-an-editable-list'},
                         {label: 'Design Sync-Friendly Keys', slug: 'guides/design-sync-friendly-keys'},
                         {label: 'Build a Searchable Catalog', slug: 'guides/build-searchable-catalog'},
                         {label: 'Changing Models Safely', slug: 'guides/change-models-safely'},
-                        {label: 'Expose a Remote Store and Inspect It', slug: 'guides/expose-remote-store-and-inspect-it'},
+                        {label: 'Inspect a Remote Store', slug: 'guides/expose-remote-store-and-inspect-it'},
                     ],
                 },
                 {
                     label: 'Data Modeling',
-                    collapsed: false,
+                    collapsed: true,
                     items: [
                         {label: 'Overview', slug: 'data-modeling'},
                         {label: 'Data Design', slug: 'data-modeling/data-design'},
@@ -74,6 +86,7 @@ export default defineConfig({
                         {label: 'Versioning', slug: 'data-modeling/versioning'},
                         {label: 'Properties', slug: 'data-modeling/properties'},
                         {label: 'Property References', slug: 'data-modeling/properties/references'},
+                        {label: 'Property Operations', slug: 'data-modeling/properties/operations'},
                         {
                             label: 'Property types',
                             collapsed: true,
@@ -105,7 +118,7 @@ export default defineConfig({
                 },
                 {
                     label: 'Querying',
-                    collapsed: false,
+                    collapsed: true,
                     items: [
                         {label: 'Overview', slug: 'querying'},
                         {label: 'Reading and writing', slug: 'querying/reads-writes'},
@@ -142,7 +155,7 @@ export default defineConfig({
                 },
                 {
                     label: 'Stores',
-                    collapsed: false,
+                    collapsed: true,
                     items: [
                         {label: 'Overview', slug: 'stores'},
                         {label: 'Performance', slug: 'stores/performance'},
@@ -167,13 +180,7 @@ export default defineConfig({
                                 {label: 'Storage format upgrades', slug: 'stores/shared/storage-format-upgrades'},
                             ],
                         },
-                        {
-                            label: 'Memory Store',
-                            collapsed: true,
-                            items: [
-                                {label: 'Overview', slug: 'stores/memory'},
-                            ],
-                        },
+                        {label: 'Memory Store', slug: 'stores/memory'},
                         {
                             label: 'IndexedDB',
                             collapsed: true,
@@ -227,30 +234,11 @@ export default defineConfig({
                 },
                 {
                     label: 'Tools',
-                    collapsed: true,
                     items: [
-                        {
-                            label: 'App',
-                            collapsed: true,
-                            items: [
-                                {label: 'Overview', slug: 'app'},
-                            ],
-                        },
-                        {
-                            label: 'CLI',
-                            collapsed: true,
-                            items: [
-                                {label: 'Overview', slug: 'cli'},
-                                {label: 'Commands', slug: 'cli/commands'},
-                            ],
-                        },
-                        {
-                            label: 'Generator',
-                            collapsed: true,
-                            items: [
-                                {label: 'Overview', slug: 'generator'},
-                            ],
-                        },
+                        {label: 'Desktop data browser', slug: 'app'},
+                        {label: 'CLI', slug: 'cli'},
+                        {label: 'CLI commands', slug: 'cli/commands'},
+                        {label: 'Generator', slug: 'generator'},
                     ],
                 },
             ],

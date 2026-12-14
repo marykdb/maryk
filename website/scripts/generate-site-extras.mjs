@@ -26,19 +26,49 @@ const excerpt = (value, length = 210) => value.length <= length ? value : `${val
 const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 export const markdownURL = canonical => new URL('index.md', canonical).href;
 
+// Visual spacing between links and their captions disappears in plain text.
+// Make the destinations a list and keep the description outside the link.
+function linkList(node) {
+    const links = collect(node, child => child.tagName === 'a');
+    if (!links.length) return node;
+    return element('ul', {}, links.map(link => {
+        const title = find(link, child => classes(child).includes('explore-title') || child.tagName === 'strong');
+        const description = find(link, child => classes(child).includes('explore-description') || child.tagName === 'small');
+        const label = compact(plainText(title ?? link));
+        const content = [element('a', link.properties, [text(label)])];
+        if (description) content.push(text(` — ${compact(plainText(description))}`));
+        return element('li', {}, content);
+    }));
+}
+
 /** Export content, not site navigation or client-side controls. Keep every code tab. */
 export function pageMarkdown(page, pageURLs) {
     const body = structuredClone(page.body);
+    if (page.isHome && page.tree) {
+        const actions = find(page.tree, node => classes(node).includes('actions'));
+        if (actions) {
+            const strip = find(body, node => classes(node).includes('platform-strip'));
+            if (strip) strip.children.unshift(...structuredClone(actions.children));
+            else body.children.unshift(structuredClone(actions));
+        }
+    }
     const tabs = new Map(collect(body, node => node.properties?.role === 'tab').map(node => [node.properties.id, compact(plainText(node))]));
     function clean(node) {
         if (node.type !== 'element' && node.type !== 'root') return node;
         const props = node.properties ?? {};
         if (['script', 'style', 'link', 'button', 'svg'].includes(node.tagName) || classes(node).includes('sl-anchor-link') ||
-            classes(node).includes('tablist-wrapper') || props.role === 'tablist' || props.dataPagefindIgnore !== undefined) return null;
+            classes(node).includes('tablist-wrapper') || props.role === 'tablist' || props.dataPagefindIgnore !== undefined ||
+            (page.isHome && classes(node).includes('section-label'))) return null;
         if (props.role === 'img' && props.ariaLabel) return text(` ${props.ariaLabel} `);
+        // Expressive Code includes a screen-reader label for the terminal frame.
+        // Keep authored titles and ordinary captions in the standalone document.
+        if (node.tagName === 'figcaption' && classes(node).includes('header')) {
+            node.children = node.children.filter(child => !classes(child).includes('sr-only'));
+        }
         if (node.tagName === 'pre') {
             const lines = collect(node, child => classes(child).includes('ec-line'));
-            const source = (lines.length ? lines.map(plainText).join('\n') : plainText(node)).replaceAll('\u00a0', ' ');
+            // Expressive Code puts a literal newline in an otherwise empty line.
+            const source = (lines.length ? lines.map(line => plainText(line).replace(/\n$/, '')).join('\n') : plainText(node)).replaceAll('\u00a0', ' ');
             const language = props.dataLanguage;
             return element('pre', {}, [element('code', language ? { className: [`language-${language}`] } : {}, [text(source.endsWith('\n') ? source : `${source}\n`)])]);
         }
@@ -51,6 +81,14 @@ export function pageMarkdown(page, pageURLs) {
             else props[key] = new URL(props[key], page.canonical).href;
         }
         node.children = (node.children ?? []).map(clean).filter(Boolean);
+        if (classes(node).some(name => ['explore-grid', 'store-list', 'platform-strip', 'actions'].includes(name))) {
+            return linkList(node);
+        }
+        if (classes(node).includes('sl-link-card')) {
+            const link = find(node, child => child.tagName === 'a');
+            const description = find(node, child => classes(child).includes('description'));
+            if (link && description) return element('p', {}, [link, text(' '), ...description.children]);
+        }
         if (node.tagName === 'table' && !node.children.some(child => child.tagName === 'thead')) {
             const firstCell = find(node, child => child.tagName === 'th');
             const label = firstCell && plainText(firstCell).includes('Kotlin') ? ['Representation', 'Definition'] : ['Property / option', 'Details'];

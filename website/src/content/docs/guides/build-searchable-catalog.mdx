@@ -1,18 +1,71 @@
 ---
 title: Build a Searchable Catalog
-description: Combine ordered indexes, named search indexes, filters, and reference graphs for catalog-style lookup.
+description: Order products by name and SKU, match a brand or a word prefix, and compare the results of four queries.
 ---
 
-A catalog usually needs two different access paths:
+import StarterProject from '../../../components/StarterProject.astro';
 
-- stable list order, filtering, and pagination
-- search-box matching across several fields
+Find a coffee called García and a cup sold under the García brand. A name
+index finds the coffee. A search index across names, product codes and brands
+finds both.
 
-Use ordered indexes for the first path. Use named search indexes for the second.
+<StarterProject module="catalog">
+
+**Expected output** — Four lines of product codes. Compare the
+[results](#compare-the-results) to see which fields each query searches.
+
+</StarterProject>
+
+## Compare the results
+
+The example uses a fresh Memory store and four products. The two mugs share
+a name, so the list uses the product code (SKU) to break the tie.
+
+| Product | SKU | Brand |
+| --- | --- | --- |
+| García coffee | C10 | Acme |
+| Garden mug | M20 | North |
+| Travel cup | T30 | García |
+| Garden mug | M10 | Acme |
+
+| Query | Product codes | Why |
+| --- | --- | --- |
+| Ordered list | C10, M10, M20, T30 | Sort by name, then by SKU. |
+| Name starts with `gar` | C10, M10, M20 | Both names begin with the prefix. |
+| Word `garcia` | C10, T30 | One name and one brand contain the word. |
+| Word starts with `gar` | C10, M10, M20, T30 | The prefix matches García and Garden. |
+
+The last two examples sort the returned codes in Kotlin so you can compare
+the matches. Their search index doesn't promise a display order.
 
 ## Model the searchable fields
 
-```kotlin
+To build the project yourself, use the [Memory setup](../../tutorials/first-store/#gradle-setup).
+Start `src/main/kotlin/Main.kt` with these imports and the model.
+
+```kotlin title="Product model"
+import kotlinx.coroutines.runBlocking
+import maryk.core.models.RootDataModel
+import maryk.core.models.graph
+import maryk.core.properties.definitions.index.AnyOf
+import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Normalize
+import maryk.core.properties.definitions.index.SplitOn.WordBoundary
+import maryk.core.properties.definitions.index.normalize
+import maryk.core.properties.definitions.index.split
+import maryk.core.properties.definitions.string
+import maryk.core.query.filters.Equals
+import maryk.core.query.filters.Matches
+import maryk.core.query.filters.MatchesPrefix
+import maryk.core.query.filters.Prefix
+import maryk.core.query.orders.Orders
+import maryk.core.query.orders.ascending
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.requests.scan
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.datastore.memory.InMemoryDataStore
+
 object Product : RootDataModel<Product>(
     indexes = {
         listOf(
@@ -33,17 +86,46 @@ object Product : RootDataModel<Product>(
 }
 ```
 
-The first index is ordered. It supports normalized sort, equality, prefix, and range scans by name.
+The first index orders normalized names, then SKUs. The second combines
+three fields into a named index called `catalog`, normalizes the text and
+splits it into words.
 
-The second index is a named search surface. `Matches("catalog" with "...")` searches tokens from name, SKU, and brand.
+### Load the products
 
-This pattern is used by Maryk’s own test models: an ordered `Multiple(Normalize(...), ...)` index and an `AnyOf(...).normalize().split(WordBoundary)` named search index.
+Paste this below `Product`. The store uses ID `1u` for the model. Put the
+four queries that follow at the comment inside `store.use`.
+
+```kotlin title="Load the products"
+fun main() = runBlocking {
+    val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to Product))
+    store.use {
+        fun product(label: String, code: String, maker: String) = Product.create {
+            name with label
+            sku with code
+            brand with maker
+        }
+
+        val added = store.execute(
+            Product.add(
+                product("García coffee", "C10", "Acme"),
+                product("Garden mug", "M20", "North"),
+                product("Travel cup", "T30", "García"),
+                product("Garden mug", "M10", "Acme")
+            )
+        )
+        check(added.statuses.all { it is AddSuccess })
+
+        // Insert the four queries here.
+    }
+}
+```
 
 ## Build the list view
 
-Use the ordered index for stable list order:
+The order follows the two fields in the ordered index. The selection omits
+`description`. Fetch it when the user opens a product.
 
-```kotlin
+```kotlin title="Ordered list"
 val page = store.execute(
     Product.scan(
         order = Orders(
@@ -56,15 +138,16 @@ val page = store.execute(
         limit = 50u,
     )
 )
+println("Ordered: " + page.values.map { it.values { sku } })
 ```
-
-Select only the fields needed for the list. Fetch detail fields when a row opens.
 
 ## Add prefix lookup
 
-For “jump to names starting with …”, use a property filter with the same ordered path:
+Use `Prefix` on the name to jump to a section of the list. The ordered
+index normalizes case and accents. The cup is excluded because its name
+starts with “Travel”.
 
-```kotlin
+```kotlin title="Name prefix"
 val matchesPrefix = store.execute(
     Product.scan(
         where = Prefix(Product.ref { name } with "gar"),
@@ -77,15 +160,15 @@ val matchesPrefix = store.execute(
         },
     )
 )
+println("Name prefix: " + matchesPrefix.values.map { it.values { sku } })
 ```
-
-Because the ordered index normalizes `name`, case and diacritics are normalized for the indexed name part.
 
 ## Add search-box matching
 
-For a search box across fields, target the named search surface:
+Use `Matches` to look for a complete word in any of the indexed fields.
+Searching for `garcia` finds the cup by brand as well as the coffee by name.
 
-```kotlin
+```kotlin title="Whole word"
 val search = store.execute(
     Product.scan(
         where = Matches("catalog" with "garcia"),
@@ -95,11 +178,12 @@ val search = store.execute(
         limit = 25u,
     )
 )
+println("Whole word: " + search.values.map { checkNotNull(it.values { sku }) }.sorted())
 ```
 
-Use `MatchesPrefix` for autocomplete-style token prefixes:
+Use `MatchesPrefix` for suggestions while someone is typing.
 
-```kotlin
+```kotlin title="Word prefix"
 val suggestions = store.execute(
     Product.scan(
         where = MatchesPrefix("catalog" with "gar"),
@@ -109,61 +193,66 @@ val suggestions = store.execute(
         limit = 10u,
     )
 )
+println("Word prefix: " + suggestions.values.map { checkNotNull(it.values { sku }) }.sorted())
 ```
 
-Named search filters are for matching. Do not use them as a replacement for stable sort order.
+The Kotlin getter returns a nullable value because a selection can omit a
+field. Both queries explicitly select the required SKU, so `checkNotNull`
+checks that assumption before sorting the codes.
+
+Sorting a page of matches affects only that page. Use an ordered index for
+[stable pagination](../../querying/reads-writes/#continuing-a-scan).
 
 ## Add exact filters carefully
 
-If users filter by exact brand and then sort by name often, add an ordered compound index for that path:
+If a screen frequently lists one brand's products, add an index that starts
+with the brand. In this example, replace the `indexes` argument in `Product`
+and run the program again with a fresh Memory store.
 
-```kotlin
+```kotlin title="Indexes with brand order"
 indexes = {
     listOf(
-        Multiple(Normalize(name.ref()), sku.ref()),
-        Multiple(Normalize(brand.ref()), Normalize(name.ref()), sku.ref()),
-        AnyOf("catalog", name.ref(), sku.ref(), brand.ref()).normalize().split(WordBoundary),
+        Multiple(Normalize(Product.name.ref()), Product.sku.ref()),
+        Multiple(Normalize(Product.brand.ref()), Normalize(Product.name.ref()), Product.sku.ref()),
+        AnyOf("catalog", Product.name.ref(), Product.sku.ref(), Product.brand.ref()).normalize().split(WordBoundary),
     )
 }
 ```
 
-Then scan with a matching filter and order:
+Add this query after the four earlier ones. It returns **C10** and **M10**,
+the two Acme products. The normalized brand index also matches lowercase
+`acme`.
 
-```kotlin
-Product.scan(
-    where = Equals(Product.ref { brand } with "acme"),
-    order = Orders(
-        Product.ref { brand }.ascending(),
-        Product.ref { name }.ascending(),
-        Product.ref { sku }.ascending(),
-    ),
+```kotlin title="Filter by brand"
+val acme = store.execute(
+    Product.scan(
+        where = Equals(Product.ref { brand } with "acme"),
+        order = Orders(
+            Product.ref { brand }.ascending(),
+            Product.ref { name }.ascending(),
+            Product.ref { sku }.ascending(),
+        ),
+    )
 )
+println("Acme: " + acme.values.map { it.values { sku } })
 ```
 
-Add this only when the path is real. Every persistent index has storage and migration cost.
+An extra index takes space and must be maintained on writes. Review
+[model changes](../change-models-safely/) before adding one to a persistent store.
 
-## Know what this is not
+## When to add a search service
 
-Maryk search indexes are for typed operational lookup and token matching. They are not a full-text ranking engine.
-
-Use a dedicated search system next to Maryk when you need:
-
-- ranking and scoring
-- language analyzers
-- stemming
-- typo tolerance
-- faceted analytics at search-engine scale
-
-Keep Maryk as the typed source of truth and operational store.
+Maryk supports token matches and prefix lookups. For relevance ranking,
+stemming, typo tolerance or large-scale faceting, consider a separate search
+service. Keep the product records in Maryk and plan how to refresh the search
+index as those records change.
 
 ## Checklist
 
-- Ordered list path has a `Multiple(...)` index.
-- Search-box path has a named `AnyOf(...).normalize().split(...)` index.
-- List queries use `order`.
-- Search queries use `Matches` or `MatchesPrefix`.
-- List screens use `select` graphs.
-- Exact filters match real index prefixes.
-- Table scans are not part of the normal catalog path.
+- Check the tie-breaker with two products that share a name.
+- Test a match on the brand alone as well as a match on the name.
+- Select the fields the list needs and fetch details when a product opens.
+- Check the index order before adding pagination.
 
-Next: [Index Design](../../data-modeling/index-design/) and [Filters](../../querying/filters/).
+Learn more about [index design](../../data-modeling/index-design/) and
+[filters](../../querying/filters/).

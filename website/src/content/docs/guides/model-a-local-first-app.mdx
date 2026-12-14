@@ -1,37 +1,75 @@
 ---
 title: Model a Local-First App
-description: Shape Maryk models, stores, queries, and inspection workflows for an app that owns local data first.
+description: Model projects and tasks, read the newest tasks first, and move from an in-memory test to durable local storage.
 ---
 
-This guide is for an app that writes locally, needs fast reads, and may sync or inspect data later.
+import StarterProject from '../../../components/StarterProject.astro';
 
-The short version:
+Build a project list that works offline. Each task belongs to one project,
+and the project screen shows the newest tasks first. Start by testing the
+model in memory, then choose where to save it on the device.
 
-1. Model stable domain objects as `RootDataModel`s.
-2. Embed small data that shares the parent lifecycle.
-3. Split large or independently edited data into separate roots.
-4. Pick keys for the primary local access path.
-5. Use Memory Store in tests, then IndexedDB for browser-local data or RocksDB for durable embedded data.
-6. Use the App or CLI to inspect real records early.
+<StarterProject module="tasks">
+
+**Expected output** — `[Review the example, Draft the guide]`. The example
+adds two tasks an hour apart and reads the later one first.
+
+</StarterProject>
+
+The sample covers local writes and reads. Synchronizing between devices also
+requires a way to exchange [updates](../../querying/updates/) and handle conflicts.
 
 ## Start with roots
 
-Use a root for anything users search, open, sync, or edit independently.
+Make a project a root because people can open, edit and share it independently.
+If you are building along, use the [Memory setup](../../tutorials/first-store/#gradle-setup)
+and put the following Kotlin blocks in `src/main/kotlin/Main.kt`.
 
-```kotlin
+<details>
+<summary>Imports for the complete example</summary>
+
+```kotlin title="Imports"
+import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.LocalDateTime
+import maryk.core.models.DataModel
+import maryk.core.models.RootDataModel
+import maryk.core.models.graph
+import maryk.core.properties.definitions.boolean
+import maryk.core.properties.definitions.dateTime
+import maryk.core.properties.definitions.embed
+import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.UUIDv7Key
+import maryk.core.properties.definitions.reference
+import maryk.core.properties.definitions.string
+import maryk.core.properties.graph.graph
+import maryk.core.query.filters.Equals
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.requests.scan
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.datastore.memory.InMemoryDataStore
+```
+
+</details>
+
+```kotlin title="Project"
 object Project : RootDataModel<Project>() {
     val title by string(index = 1u)
     val archived by boolean(index = 2u, default = false)
 }
 ```
 
-Property indexes are the stored contract. Keep them stable forever once data exists.
+Keep the field numbers stable once you store data. A change to the meaning of
+`1u`, for example, changes how the app interprets existing project titles.
 
 ## Embed bounded details
 
-Embed data when it is always read with the parent and stays bounded in size.
+A small profile that always travels with an account can live in the account
+record. Both update together. This separate example shows when an embedded
+model is a better fit.
 
-```kotlin
+```kotlin title="Profile and account"
 object Profile : DataModel<Profile>() {
     val displayName by string(index = 1u)
     val timezone by string(index = 2u, required = false)
@@ -43,11 +81,11 @@ object Account : RootDataModel<Account>() {
 }
 ```
 
-This keeps common reads cheap and updates atomic at the record level.
+To show an email and display name without the time zone, select just those
+fields. The outer `Account.graph` uses `maryk.core.models.graph`.
+The nested `graph(profile)` needs `maryk.core.properties.graph.graph`.
 
-Use graphs when a screen only needs part of the embedded data:
-
-```kotlin
+```kotlin title="Account selection"
 val listScreen = Account.graph {
     listOf(
         email,
@@ -60,9 +98,10 @@ val listScreen = Account.graph {
 
 ## Split growing data
 
-Split when a child collection can grow, has separate permissions, or changes independently.
+The number of tasks can grow without a fixed limit. Give tasks their own
+keys so editing a task doesn't require rewriting the project.
 
-```kotlin
+```kotlin title="Task by project"
 object Task : RootDataModel<Task>(
     minimumKeyScanByteRange = Project.Meta.keyByteSize.toUInt(),
     keyDefinition = {
@@ -80,18 +119,22 @@ object Task : RootDataModel<Task>(
 }
 ```
 
-The key starts with the project reference, so scans for one project can stay near one key range.
-`minimumKeyScanByteRange` allows that complete project-key prefix while rejecting
-unbounded key scans unless the caller explicitly enables table scans. `Reversed(createdAt.ref())` puts recently created tasks first. The trailing `UUIDv7Key` keeps keys unique when multiple tasks share the same timestamp.
+The project reference comes first in the key. A query with a project key
+can scan one contiguous range. `minimumKeyScanByteRange` requires at least
+that prefix for a key scan, unless the caller explicitly permits a table scan.
 
-Key properties must be required and final. Use an immutable creation time here;
-an editable “last updated” time belongs in a secondary index, not the key.
+`Reversed` puts newer creation times first. The trailing `UUIDv7Key`
+distinguishes tasks created at the same time. Key fields must be required
+and final, so use the creation time here. Put an editable timestamp in a
+secondary index.
 
 ## Add only the indexes screens need
 
-Add secondary indexes for access paths that are not covered by the key.
+For a project screen that groups tasks by completion status, replace the
+previous `Task` declaration with the version below. The download uses this
+version. Keep only one declaration in the file.
 
-```kotlin
+```kotlin title="Task with status index"
 object Task : RootDataModel<Task>(
     minimumKeyScanByteRange = Project.Meta.keyByteSize.toUInt(),
     keyDefinition = {
@@ -110,45 +153,75 @@ object Task : RootDataModel<Task>(
 }
 ```
 
-Use that index for a project task list filtered by `done` and ordered newest first.
-
-Do not add indexes for every property. Persistent stores treat index additions as model/storage changes.
+The index starts with project and completion status. It supports a view of
+one project's unfinished tasks, newest first. The example below reads all
+tasks in the project using the key. It works with either declaration.
 
 ## Test with Memory Store
 
-Memory Store runs the same request API without persistence. Run this inside a coroutine:
+Add this `main` function and run `./gradlew run`. The add response supplies
+the project key for both task references and the scan filter.
 
-```kotlin
-import maryk.core.query.responses.statuses.AddSuccess
-InMemoryDataStore.open(
-    keepAllVersions = true,
-    keepUpdateHistoryIndex = true,
-    dataModelsById = mapOf(
-        1u to Project,
-        2u to Task,
-    )
-).use {
-    val added = execute(Project.add(Project.create { title with "Docs" }))
-    val status = added.statuses.single() as? AddSuccess<Project>
-        ?: error("Project creation failed: ${added.statuses.single()}")
-    val projectKey = status.key
-
-    execute(
-        Task.scan(
-            where = Equals(Task.ref { project } with projectKey),
-            limit = 50u,
+```kotlin title="Create and list tasks"
+fun main() = runBlocking {
+    InMemoryDataStore.open(
+        keepAllVersions = true,
+        keepUpdateHistoryIndex = true,
+        dataModelsById = mapOf(
+            1u to Project,
+            2u to Task,
         )
-    )
+    ).use {
+        val added = execute(Project.add(Project.create { title with "Docs" }))
+        val status = added.statuses.single() as? AddSuccess<Project>
+            ?: error("Project creation failed: ${added.statuses.single()}")
+        val projectKey = status.key
+
+        val tasks = execute(
+            Task.add(
+                Task.create {
+                    project with projectKey
+                    createdAt with LocalDateTime(2026, 1, 5, 9, 0)
+                    title with "Draft the guide"
+                },
+                Task.create {
+                    project with projectKey
+                    createdAt with LocalDateTime(2026, 1, 5, 10, 0)
+                    title with "Review the example"
+                }
+            )
+        )
+        check(tasks.statuses.all { it is AddSuccess })
+
+        val page = execute(
+            Task.scan(
+                where = Equals(Task.ref { project } with projectKey),
+                limit = 50u,
+            )
+        )
+        println(page.values.map { it.values { title } })
+    }
 }
 ```
 
-Keep model IDs stable before moving to a persistent store. ID `0u` is reserved.
+Swap the creation times and run again. The titles should switch places even
+though the tasks are still added in the same order.
+
+Next, [build an editable live list](../build-an-editable-list/) using these
+tasks. Follow a rename while someone is typing and see how to keep both
+the saved title and the draft.
+
+Keep the registry IDs `1u` for `Project` and `2u` for `Task` when you move to
+persistent storage. Maryk reserves ID `0u`.
 
 ## Persist in browsers with IndexedDB
 
-Use IndexedDB for durable local storage in JS and WasmJS browser apps:
+In a JS or WasmJS browser app, add the [IndexedDB module](../../stores/indexeddb/)
+and import `maryk.datastore.indexeddb.IndexedDbDataStore`. Put the request code from the
+Memory example inside the block. The browser manages the database on the
+user's device.
 
-```kotlin
+```kotlin title="Open IndexedDB"
 IndexedDbDataStore.open(
     databaseName = "maryk-local-app",
     keepAllVersions = true,
@@ -162,17 +235,17 @@ IndexedDbDataStore.open(
 }
 ```
 
-The IndexedDB store uses the browser's native IndexedDB database, key ranges, transactions, and cursor scans. It is the browser-local persistence path for web clients.
-
 ## Persist with RocksDB
 
-Use RocksDB for local-first durable storage:
+For an embedded JVM app, use the [RocksDB module](../../stores/rocksdb/)
+and open a directory instead. Use `maryk.datastore.rocksdb.RocksDBDataStore`
+in place of the Memory import.
 
-```kotlin
+```kotlin title="Open RocksDB"
 RocksDBDataStore.open(
     keepAllVersions = true,
     keepUpdateHistoryIndex = true,
-    relativePath = "data/maryk",
+    relativePath = "maryk.db",
     dataModelsById = mapOf(
         1u to Project,
         2u to Task,
@@ -182,31 +255,30 @@ RocksDBDataStore.open(
 }
 ```
 
-The request code stays the same across Memory, IndexedDB, and RocksDB.
+Each run creates a new project and two tasks. Before changing the keys or
+indexes of an existing store, read [Changing Models Safely](../change-models-safely/).
 
 ## Inspect early
 
-Use the CLI for fast checks after closing the app's RocksDB connection. A second
-process cannot open the same RocksDB directory while the app holds its lock.
-To inspect a running store, expose it through Remote Store and use the App Remote
-connection or a programmatic client.
+Close the RocksDB connection before opening the same directory in another
+process. Run these [CLI](../../cli/) commands in the directory containing
+`maryk.db`.
 
 ```text
-maryk --connect rocksdb --dir ./data/maryk --exec "list"
-maryk --connect rocksdb --dir ./data/maryk --exec "scan Task --limit 20"
+maryk --connect rocksdb --dir ./maryk.db --exec "list"
+maryk --connect rocksdb --dir ./maryk.db --exec "scan Task --limit 20"
 ```
 
-Use the desktop App when you need a visual loop: models, records, filters, form-based edits, and history in one place.
+The CLI viewer can scan across projects. The app query above supplies the
+project key to bound its work. Use the [desktop browser](../../app/) to
+inspect individual fields and history. For a store that needs to stay open,
+[connect to a running server](../expose-remote-store-and-inspect-it/).
 
 ## Checklist
 
-- One root per independently edited object.
-- Embedded objects are bounded and share the parent lifecycle.
-- Key matches the primary scan.
-- Key properties are stable.
-- Secondary indexes match real screens or workflows.
-- `dataModelsById` is stable before persistence.
-- Memory Store tests cover add, scan, change, and history.
-- RocksDB is inspected through CLI/App with sample data.
-
-Next: [Design Sync-Friendly Keys](../design-sync-friendly-keys/) and [Changing Models Safely](../change-models-safely/).
+- Each record that needs independent edits has its own key.
+- Embedded data stays bounded and shares its parent's lifetime.
+- The primary query supplies the required key prefix.
+- Secondary indexes correspond to specific queries.
+- Model IDs and field numbers stay stable across store openings.
+- Tests check the result order with more than one project and with equal timestamps.

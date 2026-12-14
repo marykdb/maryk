@@ -1,42 +1,32 @@
-# Core Documentation
+# Data modeling
 
-Maryk's core module defines the data contract: models, properties, keys, queries, serialization and version-aware behavior.
+Start with the record your application reads and edits. A Maryk model gives
+that record named fields, validation rules and stable field numbers. You can
+[create and validate values](datamodel.md#define-a-person) with Core alone.
+Add a store when you need to save, query or version the record.
 
-Recommended order for new users:
+## Design a record
 
-1. [Data Design](data-design.md)
-2. [Data Models](datamodel.md)
-3. [Properties](properties/README.md)
-4. [Keys](key.md)
-5. [Querying Data](query.md)
-6. [Versioning](versioning.md)
-7. [Serialization](serialization/README.md)
+1. Decide [what belongs together](data-design.md). Embed data that shares a
+   lifecycle. Give independently edited records their own keys.
+2. Choose a [model type](datamodel.md) and define its
+   [properties](properties/README.md). Each field number is local to one model.
+3. Pick a [key](key.md) for identity and the most common scan order. Add
+   [secondary indexes](index-design.md) for other access patterns.
+4. Decide how to [serialize values](serialization/README.md) for files and
+   APIs. A client reading ProtoBuf needs the same field numbers as the writer.
 
-## Contents
+## Work with stored data
 
-- [Data Design](data-design.md): choose embedding, references, keys, indexes and graphs.
-- [Data Models](datamodel.md): define model structures and property indexes.
-  - [Properties](properties/README.md): overview of property types, validations, operations and references.
-  - [Keys](key.md): design unique and efficient keys for data objects.
-  - [Index Design](index-design.md): choose between ordered, normalized, and search-oriented indexes.
-- [Versioning](versioning.md): track and request historical value versions.
-- [Querying Data](query.md): typed reads and writes, atomic change sets and serializable transactions.
-  - [Reading and writing](query/reads-writes.md): CRUD requests and paging.
-  - [History](query/history.md): field changes and bounded revision pages.
-  - [Sync and live views](query/updates.md): update streams and replication.
-  - [Choosing a write boundary](query.md#choosing-a-write-boundary): initial-state write sets versus ordered read/write scopes.
-  - [Reference Graphs](reference-graphs.md): select specific properties to return.
-  - [Filters](filters.md): filter operators for narrowing query results.
-  - [Aggregations](aggregations.md): aggregate data with value and bucket operators.
-- [Collect & Inject](collectAndInject.md): reuse values from previous responses in new requests.
-- [Serialization](serialization/README.md): write and read YAML, JSON or ProtoBuf.
-  - [ProtoBuf Transport](serialization/protobuf.md): details on ProtoBuf wire formats.
+| Task | Start with |
+| --- | --- |
+| Save, edit, delete or page through records | [Reading and writing](query/reads-writes.md) and [property operations](properties/operations.md) |
+| Return a subset of fields | [Property references](properties/references.md) and [reference graphs](reference-graphs.md) |
+| Find and summarize records | [Filters](filters.md) and [aggregations](aggregations.md) |
+| Use a response in another request | [Collect and inject](collectAndInject.md) |
+| Coordinate writes across records | [Atomic requests and transactions](query.md#choosing-a-write-boundary) |
+| Show a record at an earlier time | [Versioning](versioning.md) and [history](query/history.md) |
+| Keep a client up to date | [Synchronization and live views](query/updates.md) |
 
-### Properties Subfolder
-
-The [`properties`](properties/README.md) directory dives deeper into property concepts:
-
-- `README.md` – overview of property characteristics and validation
-- `operations.md` – property operations such as change or delete
-- `references.md` – creating references to properties
-- `types/` – documentation of each property type
+See the [query overview](query.md) for the full set of request types or
+[compare stores](../../store/README.md) to choose an engine.

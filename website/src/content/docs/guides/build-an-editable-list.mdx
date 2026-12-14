@@ -1,0 +1,183 @@
+---
+title: Build an Editable Live List
+description: Keep a task list up to date, guard a draft against a concurrent rename and see which titles reached history.
+---
+
+import StarterProject from '../../../components/StarterProject.astro';
+import LiveListExample from '../../../components/LiveListExample.astro';
+
+Two people open **Review the example**. While you type a new title, someone
+else renames the task. The list needs the latest title. Your editor needs
+to remember which version you started from.
+
+## Try a conflicting edit
+
+<LiveListExample />
+
+The browser simulation keeps changes on the page and numbers revisions
+for clarity. The Kotlin project uses Maryk’s Memory store and actual
+record versions.
+
+## Run the Kotlin example
+
+<StarterProject module="live-list">
+
+**Expected result** — The list updates to “Review the diagrams”. Your draft
+“Review the links” stays available, and only the other person's edit appears
+in history.
+
+</StarterProject>
+
+The project includes the [project and task models](../model-a-local-first-app/#add-only-the-indexes-screens-need),
+two tasks and a store with `keepAllVersions` and `keepUpdateHistoryIndex`
+enabled. Follow along in `Main.kt`. The blocks below run inside the open
+store's `use` block.
+
+<details>
+<summary>Imports added to the task example</summary>
+
+```kotlin title="Live list imports"
+import kotlinx.coroutines.flow.take
+import maryk.core.query.ValuesWithMetaData
+import maryk.core.query.changes.Change
+import maryk.core.query.requests.changeIfCurrent
+import maryk.core.query.requests.getUpdateHistory
+import maryk.core.query.responses.requireSingleSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DoesNotExist
+import maryk.core.query.responses.statuses.ValidationFail
+import maryk.datastore.shared.getOrNull
+import maryk.datastore.shared.historyStates
+import maryk.datastore.shared.observeRows
+```
+
+</details>
+
+## Follow the newest tasks
+
+Select the fields the list displays. The project key bounds the scan and
+the task key puts newer tasks first. Each row still includes its key and
+the version of the entire record.
+
+```kotlin title="Task list"
+val fields = Task.graph { listOf(title, done) }
+val query = Task.scan(
+    where = Equals(Task.ref { project } with projectKey),
+    select = fields,
+    limit = 20u,
+)
+```
+
+Collect [`observeRows`](../../querying/updates/#observe-current-rows) while the
+screen is visible. Replace the displayed rows on each emission. When someone
+opens the editor, keep that row and the draft separate from incoming updates.
+
+The console example opens the first task from the initial list. Once that
+list arrives it simulates another writer, then stops after the updated list.
+Run `./gradlew run --args=--alone` to skip the second writer.
+
+```kotlin title="Open and observe"
+val competingEdit = "--alone" !in args
+val draft = "Review the links"
+var opened: ValuesWithMetaData<Task>? = null
+observeRows(query).take(if (competingEdit) 2 else 1).collect { rows ->
+    println(rows.map { it.values { title } })
+    if (opened == null) {
+        val task = rows.first()
+        opened = task
+        if (competingEdit) {
+            val rename = Change(Task.ref { title } with "Review the diagrams")
+            execute(task.changeIfCurrent(rename)).requireSingleSuccess()
+        }
+    }
+}
+```
+
+```text
+[Review the example, Draft the guide]
+[Review the diagrams, Draft the guide]
+```
+
+The example always starts with two tasks. In an app, an empty list is a valid
+first result. Let the user select a row by key and save from a separate
+action. Omit the simulated write and `take` limit. Cancelling collection
+when the screen closes releases the subscription.
+
+## Save against the version you opened
+
+Build a [guarded change](../../querying/reads-writes/#guard-a-change-from-a-projected-read)
+from the row you kept. Using the newest row from the live list would silently
+accept an edit that the author of the draft has never seen.
+
+```kotlin title="Guard the edit"
+val original = checkNotNull(opened)
+val rename = Change(Task.ref { title } with draft)
+val saveStatus = execute(original.changeIfCurrent(rename)).statuses.single()
+when {
+    saveStatus is ChangeSuccess -> println("Saved your draft")
+    saveStatus is DoesNotExist -> println("The task no longer exists.")
+    saveStatus is ValidationFail && saveStatus.versionMismatch != null -> {
+        val current = getOrNull(Task, original.key, select = fields)
+        if (current == null) {
+            println("The task is no longer visible.")
+        } else {
+            println("Saved title: ${current.values { title }}")
+            println("Your draft: $draft")
+            if ("--apply" in args) {
+                execute(current.changeIfCurrent(rename)).requireSingleSuccess()
+            }
+        }
+    }
+    else -> error("Could not save the task: $saveStatus")
+}
+```
+
+A version mismatch tells you the task changed. Read the current row because
+the title may have changed again. Other validation failures need their own
+explanation.
+
+- **Keep saved title** closes the editor without another write.
+- **Apply my draft** uses the exact row the author reviewed as the new
+  guard. Run `./gradlew run --args=--apply` to try this path. If someone
+  saves again, the guard can fail again. The console example stops on
+  that failure. A screen should keep the draft and repeat the comparison.
+
+## Check the saved revisions
+
+[`historyStates`](../../querying/history/#read-the-selected-state-after-each-event)
+returns the selected fields after each edit, newest first. The request
+limit sets the page size. `take(5)` caps the total displayed.
+
+```kotlin title="Saved revisions"
+val edits = Task.getUpdateHistory(original.key, select = fields, limit = 5u)
+historyStates(edits).take(5).collect { revision ->
+    val row = revision.state
+    println(if (row == null) "Removed" else row.values { title })
+}
+```
+
+| Run | Saved titles, newest first |
+| --- | --- |
+| Default | Review the diagrams → Review the example |
+| `--alone` | Review the links → Review the example |
+| `--apply` | Review the links → Review the diagrams → Review the example |
+
+A rejected write leaves no revision. The third run creates one extra
+revision because the author explicitly chose to apply the draft.
+
+## Load older tasks
+
+Keep the live window small. For a separate **Load more** action, use the
+same scan as a finite request. The [cursor](../../querying/reads-writes/#continuing-a-scan)
+comes from the response, so keep it alongside the page.
+
+```kotlin
+val first = execute(query)
+val next = first.nextCursor?.let { query.withPage(it) }
+```
+
+Request `execute(next)` only when `next` is present and the user asks for
+more. The two example tasks fit on the first page. Set `limit = 1u` to
+see a continuation. A live list can move while a user browses older tasks.
+If the pages must stay consistent, browse them separately at
+[one retained version](../../querying/reads-writes/#read-several-results-at-one-version).

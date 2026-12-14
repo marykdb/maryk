@@ -1,66 +1,71 @@
 ---
 title: What is Maryk?
-description: A conceptual tour of Maryk's model, request, storage, serialization, and tooling layers.
+description: See how one Kotlin model defines valid values, serialized data, typed requests and the records you can inspect in a store.
 ---
 
-Maryk is a Kotlin Multiplatform data toolkit built around one idea: the data model should be the contract.
+Maryk is a Kotlin Multiplatform library for modeling, exchanging and storing data.
+You can use the model on its own or add a store when you need persistence,
+queries or history.
 
-You define the model once in Kotlin. Maryk uses it to validate values, serialize values, build typed requests, execute those requests against stores, retain history, stream updates, and drive tooling.
-
+Suppose two clients edit the same person's name. Both can use the same Kotlin
+field definition to validate the input. The server can apply that rule again,
+check which version each client read and reject a stale edit. A desktop tool
+can show the stored fields and their history using the schema saved with the data.
 
 ```mermaid
 flowchart TB
-    accTitle: One model connects the data layers
-    accDescr: A Kotlin model defines validation, serialization, requests and tooling. Stores execute the typed requests.
-    Model["Kotlin data model"] --> Values["Create and validate values"]
-    Model --> Serialization["JSON, YAML and ProtoBuf"]
+    accTitle: How one model connects applications and storage
+    accDescr: A Kotlin model defines validated values, serialization and typed requests. A datastore executes requests, and tools inspect the stored model and records.
+    Model["Kotlin model"] --> Values["Validated values"]
     Model --> Requests["Typed requests"]
-    Model --> Tools["App, CLI and generators"]
-    Requests --> Stores["Memory, IndexedDB, RocksDB, FoundationDB or Remote"]
+    Values --> Serialization["JSON, YAML or ProtoBuf"]
+    Values --> Requests
+    Requests --> Store["Datastore"]
+    Store --> Tools["Desktop browser and CLI"]
 ```
 
-## The pieces
-
-| Layer | Role |
-| --- | --- |
-| Data models | define properties, indexes, validations, keys, and references. |
-| Values | are typed records created and validated through those models. |
-| Requests | describe add/change/delete/get/scan/history/update operations, atomic change sets and serializable transaction journals. |
-| SQL | provides optional bounded queries, joins, reporting and mutations over those same models and requests. |
-| Stores | execute requests through one API: Memory, IndexedDB, RocksDB, FoundationDB, Remote. |
-| Serialization | writes the same values and requests as YAML, JSON, or ProtoBuf. |
-| Tools | let you inspect and edit records through the [CLI](../cli/) and [App](../app/). |
-
-## A tiny taste
+## From a field to a record
 
 ```kotlin
-object Person : RootDataModel<Person>() {
-  val firstName by string(index = 1u)
-  val lastName by string(index = 2u)
-}
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
 
-val john = Person.create { firstName with "John"; lastName with "Smith" }
-Person.validate(john) // throws if invalid
+object Person : RootDataModel<Person>() {
+    val firstName by string(index = 1u, minSize = 1u)
+    val lastName by string(index = 2u)
+}
 ```
 
-## Why the model matters
+Three identifiers do different work here.
 
-Maryk uses stable property indexes. This makes serialization compact and lets readers skip unknown fields. That is the basis for safe evolution, cross-platform compatibility, and history-aware storage.
+| Identifier | What it identifies | Example |
+| --- | --- | --- |
+| Property index | One field within the model | `1u` means `firstName` |
+| Model ID | One root model registered in a store | `1u to Person` in the store registry |
+| Record key | One person in that model | A generated UUID by default |
 
-Maryk also treats queries as typed request objects. Those requests can run locally, be serialized, be sent to a remote store, or be watched as update streams.
+The numbers can coincide because they have different scopes. Keep both sets of
+numbers stable as the model evolves. JSON and YAML normally use names, so
+[renames](../guides/change-models-safely/#rename-carefully) also need attention.
 
-## When Maryk fits
+## What the store adds
 
-- Multi-client apps that need one shared data contract.
-- Local-first apps that need embedded persistence and sync.
-- Kotlin backends that want typed operational storage and compact transport.
-- Tools that need to read, validate, export, import, or edit structured records.
-- Systems that benefit from historic reads, update streams, or incremental sync.
+- **Typed requests** use model references to read or change fields. An ordinary
+  write returns a [status for each record](../querying/reads-writes/#add). Use
+  [atomic requests or transactions](../querying/#choosing-a-write-boundary)
+  for changes that must commit together.
+- **History** lets you read an earlier state when the store retains versions.
+  [Update streams](../querying/updates/) let a client keep a view current.
+  Your application still decides how to handle conflicting offline edits.
+- **Optional SQL** supports [bounded queries and writes](../querying/sql/)
+  over registered models. The same data is available through the typed API.
+- **Tools** let you inspect a persistent store with the [desktop browser](../app/)
+  or [CLI](../cli/). A [Remote client](../stores/remote/) sends requests to a
+  running Maryk server.
 
-## Next steps
+## Where to start
 
-- Quick setup: [Getting Started](../getting-started/)
-- Complete tutorial: [First Store Tutorial](../tutorials/first-store/)
-- Model design: [Data Design](../data-modeling/data-design/)
-- Existing data: [Changing Models Safely](../guides/change-models-safely/)
-- Fit and comparisons: [Tradeoffs](../tradeoffs/)
+[Validate and serialize a person](../getting-started/) with Core, or
+[run the first store example](../tutorials/first-store/) to make a guarded
+edit and read the earlier version. If you are evaluating Maryk for a project,
+compare [storage engines](../stores/) and [tradeoffs](../tradeoffs/).

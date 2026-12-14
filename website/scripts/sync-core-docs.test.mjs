@@ -192,6 +192,17 @@ test('source links retain anchors and ungenerated repository targets', () => {
     '[code](https://github.com/marykdb/maryk/tree/main/store/foundationdb/src/commonMain)');
 });
 
+test('links to handwritten pages and public screenshots stay local to the preview', () => {
+  const source = sourceFile('app/docs/README.md');
+  const image = '../../website/public/images/library-browser.png';
+  assert.equal(rewriteLinks(`[![Browser](${image})](${image})`, '../', source),
+    '[![Browser](/images/library-browser.png)](/images/library-browser.png)');
+  assert.equal(rewriteLinks('[Example](https://maryk.io/in-practice/#app-workflow)', '../', source),
+    '[Example](../in-practice/#app-workflow)');
+  assert.equal(rewriteLinks('[External](https://maryk.io.example.org/)', '../', source),
+    '[External](https://maryk.io.example.org/)');
+});
+
 test('external links, fragment links and fenced code examples remain unchanged', () => {
   const md = '[web](https://example.com) [email](mailto:a@example.com) [here](#local)\n' +
     '```markdown\n[example](query.md)\n```\n~~~markdown\n[example](query.md)\n~~~';

@@ -1,0 +1,53 @@
+---
+import { LinkButton } from '@astrojs/starlight/components';
+
+interface Props {
+    module: 'core' | 'memory' | 'rocksdb' | 'catalog' | 'tasks' | 'live-list';
+}
+
+const { module } = Astro.props;
+const label = { core: 'Core', memory: 'Memory', rocksdb: 'RocksDB', catalog: 'catalog', tasks: 'task', 'live-list': 'live list' }[module];
+const project = 'maryk-' + module;
+---
+
+<div class="starter">
+    <div class="download">
+        <LinkButton href={`/examples/${project}.zip`} download icon="download" iconPlacement="start">Download {label} project</LinkButton>
+        <p>ZIP · JDK 21 · Gradle wrapper included</p>
+    </div>
+    <p>
+        Unzip the project. In <code>{project}</code>, run <code>./gradlew run</code> or <code>.\gradlew.bat run</code> in Windows PowerShell.
+        The first run downloads Gradle and the dependencies.
+    </p>
+    <slot />
+</div>
+
+<style>
+    .starter {
+        background: var(--maryk-surface);
+        border: 1px solid var(--maryk-line);
+        border-radius: .75rem;
+        padding: clamp(.9rem, 3vw, 1.25rem);
+        margin-block: 1.25rem;
+        font-size: .95rem;
+    }
+    .download { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem; }
+    .download :global(.sl-link-button) { margin: 0; font-size: .94rem; padding: .7rem .95rem; }
+    .download p { color: var(--maryk-muted); font-size: .85rem; margin: 0; }
+    .starter > p { margin-block: .9rem 0; }
+    .starter > p > code { white-space: nowrap; }
+    .starter :global(p:last-child:not(:first-of-type)) {
+        margin-top: .75rem;
+        padding-top: .75rem;
+        border-top: 1px solid var(--maryk-line);
+    }
+    .starter :global(strong) { color: var(--maryk-green); }
+    @media (max-width: 24rem) {
+        .download :global(.sl-link-button) {
+            width: 100%;
+            justify-content: center;
+            gap: .45rem;
+            padding-inline: .5rem;
+        }
+    }
+</style>

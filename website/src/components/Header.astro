@@ -1,0 +1,121 @@
+---
+import SiteTitle from '@astrojs/starlight/components/SiteTitle.astro';
+import SocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+import Search from '@astrojs/starlight/components/Search.astro';
+import ThemeSelect from '@astrojs/starlight/components/ThemeSelect.astro';
+import { Icon } from '@astrojs/starlight/components';
+
+const { pathname } = Astro.url;
+const { hasSidebar } = Astro.locals.starlightRoute;
+const links = [
+    { label: 'Docs', href: '/what/' },
+    { label: 'Guides', href: '/guides/' },
+    { label: 'Stores', href: '/stores/' },
+    { label: 'SQL', href: '/querying/sql/' },
+    { label: 'Data browser', href: '/app/' },
+    { label: 'CLI', href: '/cli/' },
+];
+---
+
+<div class="site-bar">
+    <div class="title-wrapper"><SiteTitle /></div>
+    <nav aria-label="Quick links" class="shortcuts print:hidden">
+        {links.map(({ label, href }) => (
+            <a href={href} aria-current={pathname === href ? 'page' : pathname.startsWith(href) ? 'location' : undefined}>
+                {label}
+            </a>
+        ))}
+    </nav>
+    <div class="search print:hidden"><Search /></div>
+    <div class="tools sl-hidden md:sl-flex print:hidden">
+        <SocialIcons />
+        <ThemeSelect />
+    </div>
+    {!hasSidebar && (
+        <div class="mobile-menu print:hidden">
+            <button type="button" popovertarget="site-menu" aria-label="Navigation menu">
+                <Icon name="bars" size="1.25rem" />
+            </button>
+            <div id="site-menu" popover="auto">
+                <nav aria-label="Main">
+                    {links.map(({ label, href }) => <a href={href}>{label}</a>)}
+                </nav>
+                <div class="preferences">
+                    <ThemeSelect />
+                    <SocialIcons />
+                </div>
+            </div>
+        </div>
+    )}
+</div>
+
+<style>
+    .site-bar, .shortcuts, .tools, .search { align-items: center; }
+    .site-bar { display: flex; gap: clamp(.85rem, 2.4vw, 2.5rem); height: 100%; }
+    .title-wrapper { display: flex; flex: none; }
+    .shortcuts { display: flex; gap: clamp(.8rem, 1.8vw, 2rem); }
+    nav a {
+        display: block;
+        padding-block: .6rem;
+        white-space: nowrap;
+        color: var(--maryk-muted);
+        text-decoration: none;
+        font-size: .92rem;
+        font-weight: 550;
+        border-block-end: 2px solid transparent;
+    }
+    nav a:is(:hover, :focus-visible, [aria-current]) { color: var(--sl-color-text-accent); }
+    nav a[aria-current] { border-color: currentColor; }
+    .search { display: flex; flex: 0 1 19rem; margin-inline-start: auto; }
+    .tools { gap: 1.5rem; }
+    .mobile-menu { display: none; }
+    button {
+        display: grid;
+        place-items: center;
+        width: 2.6rem;
+        height: 2.6rem;
+        color: var(--sl-color-white);
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+    }
+    #site-menu {
+        inset: var(--sl-nav-height) .75rem auto auto;
+        margin: 0;
+        padding: .5rem 1.25rem;
+        width: min(19rem, 100% - 1.5rem);
+        max-height: calc(100dvh - var(--sl-nav-height) - .75rem);
+        border-radius: .9rem;
+        border: 1px solid var(--maryk-line);
+        background: var(--sl-color-bg);
+        box-shadow: 0 .75rem 2rem rgb(0 10 30 / .18);
+    }
+    #site-menu a { font-size: 1rem; color: var(--sl-color-white); }
+    #site-menu a:hover { color: var(--sl-color-text-accent); }
+    .preferences {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        border-block-start: 1px solid var(--maryk-line);
+        padding-block: .75rem;
+    }
+    @media (min-width: 50rem) and (max-width: 62rem) {
+        .site-bar, .tools { gap: 1rem; }
+        .shortcuts { gap: .875rem; }
+    }
+    @media (min-width: 50rem) and (max-width: 55rem) {
+        .search :global(button[data-open-modal] > kbd) { display: none; }
+    }
+    @media (max-width: 49.99rem) {
+        .mobile-menu { display: block; }
+        .search { flex: none; }
+        .shortcuts { margin-inline-start: auto; gap: 1rem; }
+        .shortcuts + .search { margin-inline-start: 0; }
+        .shortcuts a:not([href='/what/'], [href='/app/']) { display: none; }
+        :global([data-has-sidebar]) .shortcuts { display: none; }
+        :global([data-has-sidebar]) .search { margin-inline-start: auto; }
+    }
+    @media (max-width: 26rem) {
+        .shortcuts a[href='/app/'] { display: none; }
+    }
+</style>

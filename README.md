@@ -16,9 +16,17 @@ Use Maryk when you want:
 
 Maryk is a good fit for local-first apps, cross-platform products, Kotlin-heavy backends, tools that need typed data files, and systems where schema evolution and incremental sync matter.
 
-Start with the [website](https://marykdb.github.io/maryk/) for the best reading path. Source docs live in this repository and the website is maintained in `website/`.
+Start with the [Maryk documentation](https://maryk.io/). Source docs live in this repository and the website is maintained in `website/`.
 
-Use the [typed request API](https://marykdb.github.io/maryk/querying/) as your main API for application reads, writes, history, and sync. [SQL](https://marykdb.github.io/maryk/querying/sql/) is an optional layer for reporting, ad hoc queries, and tabular integrations; it is not required to use Maryk stores.
+Use the [typed request API](https://maryk.io/querying/) for application reads, writes, history, and sync. [SQL](https://maryk.io/querying/sql/) adds reporting, ad hoc queries, and tabular integrations.
+
+## What a successful request guarantees
+
+- **Writes** — An ordinary multi-record request can partially succeed. Check each status. Use an [atomic request](core/docs/query/atomic.md) for a known set of changes or a [transaction](core/docs/query/transactions.md) when writes depend on reads.
+- **Power loss** — RocksDB's default `AsyncWal` may acknowledge a commit before its log reaches durable storage. Choose `SyncWal` when the caller must wait for a log sync; see [write acknowledgements](store/rocksdb/documentation/configuration.md#write-acknowledgements).
+- **Lost replies** — A write may have committed even if the caller timed out. [Resolve the outcome](store/README.md#if-a-write-loses-its-reply) before submitting another write.
+- **Paging** — A [scan cursor](core/docs/query/reads-writes.md#scan) preserves your position. Each page can see later commits. Use a fixed `toVersion` when paging through retained history.
+- **Recovery** — A hard delete erases even retained record history on persistent stores. Use soft deletion for reversible removal and [backups](store/shared/docs/backup-restore.md) for recovery outside the live store.
 
 ## Getting Started
 
@@ -51,19 +59,25 @@ object Person : RootDataModel<Person>() {
     val dateOfBirth by date(index = 3u)
 }
 
-val johnSmith = Person.create {
-    firstName with "John"
-    lastName with "Smith"
-    dateOfBirth with LocalDate(2017, 12, 5)
+fun main() {
+    val johnSmith = Person.create {
+        firstName with "John"
+        lastName with "Smith"
+        dateOfBirth with LocalDate(2017, 12, 5)
+    }
+    Person.validate(johnSmith)
+
+    val json = Person.Serializer.writeJson(johnSmith, pretty = true)
+    println(json)
+    val fromJson = Person.Serializer.readJson(json)
+    println(fromJson { firstName })
 }
-
-Person.validate(johnSmith)
-
-val json = Person.Serializer.writeJson(johnSmith, pretty = true)
-val fromJson = Person.Serializer.readJson(json)
 ```
 
-For a complete model → store → query flow, read [Getting Started](website/src/content/docs/getting-started.mdx) or [First Store Tutorial](website/src/content/docs/tutorials/first-store.mdx).
+[Getting Started](website/src/content/docs/getting-started.mdx) covers Core and choosing a store.
+To save a record, edit it and read the earlier version, run the
+[First Store Tutorial](website/src/content/docs/tutorials/first-store.mdx) in a fresh project.
+It uses a two-field `Person` model and shows how to reopen the saved data in the desktop app.
 
 ## Storage Engines
 

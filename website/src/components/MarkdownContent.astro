@@ -8,6 +8,36 @@ import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro
     const diagrams = new Map<HTMLElement, { source: string; id: string }>();
     let nextId = 0;
     let pending = Promise.resolve();
+    const scrollHints = new WeakMap<Element, HTMLElement>();
+    const scrollable = new ResizeObserver(entries => {
+        for (const { target } of entries) {
+            const overflows = target.scrollWidth > target.clientWidth;
+            if (overflows) target.setAttribute('tabindex', '0');
+            else target.removeAttribute('tabindex');
+            if (!target.matches('table, .property-table-scroll')) continue;
+            const hint = scrollHints.get(target);
+            if (overflows && !hint) {
+                const note = document.createElement('p');
+                note.className = 'scroll-hint';
+                note.textContent = '↔ Scroll for more columns';
+                target.before(note);
+                scrollHints.set(target, note);
+            } else if (!overflows && hint) {
+                hint.remove();
+                scrollHints.delete(target);
+            }
+        }
+    });
+    document.querySelectorAll('.sl-markdown-content > table, .property-table-scroll')
+        .forEach(table => scrollable.observe(table));
+
+    function showDiagram(output: HTMLElement, svg: string) {
+        output.innerHTML = svg;
+        const width = output.querySelector('svg')?.viewBox.baseVal.width;
+        // Fit small diagrams on phones. Larger ones can scroll before text
+        // shrinks below three quarters of its designed size.
+        if (width) output.style.setProperty('--diagram-min', `${width * 0.75}px`);
+    }
 
     async function renderDiagrams() {
         const blocks = document.querySelectorAll<HTMLPreElement>('pre[data-language="mermaid"]');
@@ -57,14 +87,18 @@ import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro
             caption.textContent = source.match(/^\s*accTitle:\s*(.+)$/m)?.[1] ?? 'Diagram';
             figure.append(caption, output);
             const id = `maryk-diagram-${nextId++}`;
+            caption.id = `${id}-caption`;
+            output.setAttribute('role', 'group');
+            output.setAttribute('aria-labelledby', caption.id);
             try {
                 const { svg } = await mermaid.render(id, source);
-                output.innerHTML = svg;
+                showDiagram(output, svg);
                 const wrapper = block.closest('.expressive-code') ?? block;
                 // Expressive Code puts shared styles and scripts in the first block.
                 // Keep them when replacing a diagram so later code blocks stay styled.
                 wrapper.before(...wrapper.querySelectorAll('style, link[rel="stylesheet"], script'));
                 wrapper.replaceWith(figure);
+                scrollable.observe(output);
                 diagrams.set(figure, { source, id });
                 renderedNow.add(figure);
             } catch (error) {
@@ -74,12 +108,13 @@ import MarkdownContent from '@astrojs/starlight/components/MarkdownContent.astro
         }
         for (const [figure, { source, id }] of diagrams) {
             if (!figure.isConnected) {
+                scrollable.unobserve(figure.querySelector('.diagram-output')!);
                 diagrams.delete(figure);
                 continue;
             }
             if (renderedNow.has(figure)) continue;
             const { svg } = await mermaid.render(id, source);
-            figure.querySelector('.diagram-output')!.innerHTML = svg;
+            showDiagram(figure.querySelector<HTMLElement>('.diagram-output')!, svg);
         }
     }
 

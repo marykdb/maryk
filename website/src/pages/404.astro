@@ -1,0 +1,23 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import ExploreCard from '../components/ExploreCard.astro';
+---
+
+<StarlightPage frontmatter={{
+    title: 'Page not found',
+    description: 'Return to the Maryk documentation or find an example.',
+    template: 'splash',
+    pagefind: false,
+    editUrl: false,
+    head: [{ tag: 'meta', attrs: { name: 'robots', content: 'noindex' } }],
+}}>
+    <p>This link doesn't lead to a Maryk page. Search for the model, store or command
+        you need, or start with one of these guides.</p>
+    <nav class="explore-grid" aria-label="Find a guide">
+        <ExploreCard icon="seti:kotlin" title="Getting started" description="Run your first Kotlin example." href="/getting-started/" />
+        <ExploreCard icon="database" title="First store tutorial" description="Save a record and read its history." href="/tutorials/first-store/" />
+        <ExploreCard icon="open-book" title="Guides" description="Find a walkthrough by task." href="/guides/" />
+        <ExploreCard icon="laptop" title="Data browser" description="Open a store in the desktop app." href="/app/" />
+    </nav>
+    <p><a href="/">Maryk home</a> · <a href="/what/">Documentation overview</a></p>
+</StarlightPage>

@@ -1,191 +1,213 @@
 ---
 title: First Store Tutorial
-description: Build one model, store records in memory, query them, and inspect versioned changes.
+description: Run a Kotlin program that saves a person, changes their surname, then reads both the original and the current value.
 ---
 
-This tutorial gives you the smallest useful Maryk loop:
+import StarterProject from '../../../components/StarterProject.astro';
 
-1. define a model,
-2. create and validate data,
-3. serialize it,
-4. store it,
-5. query it,
-6. read versioned changes.
+Save Jane Doe, change her surname to Lee and read both versions from a
+Memory store. The example runs on the JVM without a database server.
+
+<StarterProject module="memory">
+
+**Expected output** — `At creation: Doe` followed by `Current: Lee`.
+
+</StarterProject>
+
+The Memory store closes when the program exits. To open Jane’s record in
+the desktop app, [run the RocksDB project](#keep-the-records-on-disk).
+If you already ran the Memory project, [compare the two reads](#how-the-two-reads-differ).
 
 ## Gradle setup
 
-Follow [Getting Started](../../getting-started/#dependency) for the Maryk version used by these docs. Keep all Maryk modules on that version and use the coroutines version from your project.
+To build the example yourself, start in a new Kotlin/JVM project with a Gradle
+wrapper and JDK 21. Use the files below in place of any generated sample code.
+The Memory module brings in Maryk Core and the shared datastore APIs.
 
-Add the dependencies to your target source set:
+```kotlin title="build.gradle.kts"
+plugins {
+    kotlin("jvm") version "2.5.0"
+    application
+}
 
-```kotlin
 repositories {
     mavenCentral()
 }
 
 dependencies {
-    implementation("io.maryk:maryk-core:<maryk-version>")
-    implementation("io.maryk:maryk-memory:<maryk-version>")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:<coroutines-version>")
-}
-```
-
-## Model
-
-Every stored model extends `RootDataModel`. Property indexes are the field numbers in the wire/storage contract. Add new property indexes over time; do not reuse old property indexes for different meanings. Query indexes are separate and only needed for extra access paths.
-
-```kotlin
-import maryk.core.models.RootDataModel
-import maryk.core.models.key
-import maryk.core.properties.definitions.date
-import maryk.core.properties.definitions.string
-import kotlinx.datetime.LocalDate
-
-object Person : RootDataModel<Person>() {
-    val firstName by string(index = 1u)
-    val lastName by string(index = 2u)
-    val dateOfBirth by date(index = 3u)
-}
-```
-
-## Create and serialize
-
-```kotlin
-val jane = Person.create {
-    firstName with "Jane"
-    lastName with "Doe"
-    dateOfBirth with LocalDate(1990, 1, 15)
+    implementation("io.maryk:maryk-memory:0.16.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 }
 
-Person.validate(jane)
-
-val json = Person.Serializer.writeJson(jane, pretty = true)
-val sameJane = Person.Serializer.readJson(json)
-```
-
-Use the model serializer for JSON directly. The same serializer can also write through JSON-like writers, including YAML. Use ProtoBuf for compact binary transport once both sides already know the model.
-
-## Store and query
-
-```kotlin
-import kotlinx.coroutines.runBlocking
-import maryk.core.query.requests.add
-import maryk.core.query.requests.get
-import maryk.core.query.requests.getChanges
-import maryk.datastore.memory.InMemoryDataStore
-
-fun main() = runBlocking {
-    InMemoryDataStore.open(
-        keepAllVersions = true,
-        keepUpdateHistoryIndex = true,
-        dataModelsById = mapOf(1u to Person)
-    ).use {
-        val key = Person.key(jane)
-        execute(Person.add(key to jane))
-
-        val current = execute(Person.get(key))
-        val values = current.values.single().values
-
-        println(values { firstName }) // Jane
-    }
+application {
+    mainClass.set("MainKt")
 }
 ```
-
-`dataModelsById` is the store registry. Keep IDs stable for persistent stores. ID `0u` is reserved.
-
-Passing a known key keeps examples and tests easy to read. You can also let the store create keys and inspect add statuses when that better matches your app.
-
-## Read history
-
-With `keepAllVersions = true`, Maryk can answer “what changed?” and “what did this look like at version T?”
-
-Inside the same `.use` block:
-
-```kotlin
-val changes = execute(Person.getChanges(key))
-val firstVersion = changes.changes.first().changes.first().version
-
-val historic = execute(
-    Person.get(
-        key,
-        toVersion = firstVersion
-    )
-)
-```
-
-Use this for sync, audit views, debugging, and conflict-aware clients.
 
 ## Complete file
 
-```kotlin
+Create `src/main/kotlin/Main.kt` without a package declaration so Gradle can find `MainKt`.
+
+```kotlin title="src/main/kotlin/Main.kt"
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.RootDataModel
-import maryk.core.models.key
-import maryk.core.properties.definitions.date
 import maryk.core.properties.definitions.string
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.get
-import maryk.core.query.requests.getChanges
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.memory.InMemoryDataStore
-import kotlinx.datetime.LocalDate
 
 object Person : RootDataModel<Person>() {
-    val firstName by string(index = 1u)
+    val firstName by string(index = 1u, minSize = 1u)
     val lastName by string(index = 2u)
-    val dateOfBirth by date(index = 3u)
 }
 
 fun main() = runBlocking {
     val jane = Person.create {
         firstName with "Jane"
         lastName with "Doe"
-        dateOfBirth with LocalDate(1990, 1, 15)
     }
-
     Person.validate(jane)
-
-    val json = Person.Serializer.writeJson(jane, pretty = true)
-    val sameJane = Person.Serializer.readJson(json)
+    val json = Person.Serializer.writeJson(jane)
+    val decoded = Person.Serializer.readJson(json)
 
     InMemoryDataStore.open(
         keepAllVersions = true,
-        keepUpdateHistoryIndex = true,
         dataModelsById = mapOf(1u to Person)
     ).use {
-        val key = Person.key(sameJane)
-        execute(Person.add(key to sameJane))
+        val added = execute(Person.add(decoded)).statuses.single()
+        check(added is AddSuccess) { "Add failed: $added" }
 
-        val current = execute(Person.get(key))
-        val values = current.values.single().values
-        println(values { firstName })
-
-        val changes = execute(Person.getChanges(key))
-        val firstStoredChange = changes.changes.first().changes.first()
-
-        val historic = execute(
-            Person.get(
-                key,
-                toVersion = firstStoredChange.version
-            )
+        val edit = added.key.change(
+            Change(Person.ref { lastName } with "Lee"),
+            lastVersion = added.version
         )
+        val changed = execute(Person.change(edit)).statuses.single()
+        check(changed is ChangeSuccess) { "Change failed: $changed" }
 
-        println(historic.values.single().values { lastName })
+        val before = execute(Person.get(added.key, toVersion = added.version))
+        val now = execute(Person.get(added.key))
+        println("At creation: " + before.values.single().values { lastName })
+        println("Current: " + now.values.single().values { lastName })
     }
 }
 ```
 
-## Next choices
+## Run and check the result
 
-- Keep using [Memory Store](../../stores/memory/) for tests and examples.
-- Use [IndexedDB](../../stores/indexeddb/) when a JS/WasmJS browser app needs durable local browser storage.
-- Use [RocksDB](../../stores/rocksdb/) when your app needs embedded persistence.
-- Use [FoundationDB](../../stores/foundationdb/) when a server deployment needs distributed ACID storage.
-- Use [Remote Store](../../stores/remote/) when tools, the CLI, or the App need to connect over a network boundary.
+Run `./gradlew run` from the project directory, or `.\gradlew.bat run` in Windows PowerShell.
+Look for these two lines in the output.
 
-## What to learn next
+```text
+At creation: Doe
+Current: Lee
+```
 
-- [Data Design](../../data-modeling/data-design/) for embed/reference/key choices.
-- [Querying](../../querying/) for add/change/delete/get/scan/update APIs.
-- [Versioning](../../data-modeling/versioning/) for history and sync behavior.
-- [Changing Models Safely](../../guides/change-models-safely/) before changing models with existing data.
-- [Property types](../../data-modeling/properties/) for validation and modeling options.
+- **Wrapper missing** — Open the extracted directory that contains both `gradlew`
+  and `build.gradle.kts`. If your unzip tool removed the executable bit, use
+  `sh gradlew run` on macOS or Linux.
+- **Gradle cannot find `MainKt`** — Check the filename and package. If you added a
+  package, include it in `mainClass`, for example `example.MainKt` for `package example`.
+
+## How the two reads differ
+
+1. **Create and serialize.** The model checks the values and writes them as JSON.
+   Reading the JSON back gives the same kind of values that `Person.add` accepts.
+2. **Add.** The store returns a status for each input. A successful add gives you
+   the generated key and the version that committed. Save those values. Generating
+   a fresh UUID key would identify a different person.
+3. **Change.** The key identifies Jane. The field reference identifies the surname.
+   Passing `lastVersion` guards against overwriting a newer edit. On a conflict, read
+   the current record before deciding whether to try again.
+4. **Read history.** With `keepAllVersions = true`, `toVersion = added.version`
+   reads the original surname. Omitting the cutoff reads the latest committed surname.
+
+For a timeline of individual edits, use [getChanges](../../querying/history/).
+For newest-first pages across revisions, enable the extra `keepUpdateHistoryIndex`
+option. [Synchronization](../../querying/updates/) uses chronological updates instead.
+
+### Try a conflicting edit
+
+Imagine two people both read Jane Doe. One saves Lee. The other tries to
+save Smith using the version that still said Doe.
+
+In `Main.kt`, import `maryk.core.query.responses.statuses.ValidationFail`.
+Insert this block just after `check(changed is ChangeSuccess)` and before
+the two reads.
+
+```kotlin title="Try a stale version"
+val staleEdit = added.key.change(
+    Change(Person.ref { lastName } with "Smith"),
+    lastVersion = added.version
+)
+val status = execute(Person.change(staleEdit)).statuses.single()
+check(status is ValidationFail)
+println("Stale edit rejected")
+```
+
+Run the program again. You should see `Stale edit rejected` followed by
+the same two surnames, Doe and Lee. The failed edit leaves Lee in place.
+
+In an app, validation can fail for other reasons too. Read the
+[change status](../../querying/reads-writes/#guard-a-change-from-a-projected-read)
+and fetch the latest record before deciding whether to submit another edit.
+
+## Keep the records on disk
+
+The RocksDB example runs the same add and edit in a new, persistent store.
+It creates a directory named `people.db` next to `build.gradle.kts`.
+
+<StarterProject module="rocksdb">
+
+**Check the result** — The two names match the Memory example. After the program exits,
+open `people.db` in the [desktop browser](../../app/#first-time-workflow).
+
+</StarterProject>
+
+To adapt the Memory project yourself, make three changes.
+
+1. Replace `maryk-memory` with `maryk-rocksdb` in the Gradle dependency.
+2. Replace the Memory import with `import maryk.datastore.rocksdb.RocksDBDataStore`.
+3. Replace the opening call up to and including `.use {` with the following lines.
+   Keep the code inside the block and its closing braces.
+
+```kotlin title="Open RocksDB"
+RocksDBDataStore.open(
+    relativePath = "people.db",
+    keepAllVersions = true,
+    dataModelsById = mapOf(1u to Person)
+).use {
+```
+
+### Inspect the result
+
+Run the program once. In the [desktop app](../../app/#first-time-workflow),
+open the `people.db` directory, select **Person**, then open Jane's row and
+choose **History**. Each run adds a new person with a new key.
+
+If the directory is locked, close the process that has it open before trying
+again. The app, CLI and example program each need exclusive access. If you
+cannot find `people.db`, check that you ran the RocksDB project and look in
+the directory where the application ran.
+
+Reopening the database demonstrates persistence across a process exit. For
+production, decide whether a write can succeed before the operating system
+syncs the log to storage. See [RocksDB write acknowledgements](../../stores/rocksdb/configuration/#write-acknowledgements)
+and check which options your Maryk release supports.
+
+Keep the registry ID (`1u to Person`) stable when reopening a persistent store.
+It identifies the model. The numbers on `firstName` and `lastName` identify fields
+inside that model. See [Changing Models Safely](../../guides/change-models-safely/)
+before renaming or retiring fields.
+
+## Where to go next
+
+- [Query Jane’s record](../../querying/) to show a list and guard an edit against a concurrent change.
+- [Choose a store](../../stores/) for browser, embedded, or distributed storage.
+- [Read and write records](../../querying/reads-writes/) for filters, paging and deletion.
+- [Choose a write boundary](../../querying/#choosing-a-write-boundary) when several changes must succeed together.

@@ -1,131 +1,137 @@
 ---
 title: Getting Started
-description: Add Maryk, define your first model, validate values, serialize them, and run a store request.
+description: Add Maryk Core to a Kotlin project, validate a person and round-trip the values through JSON. Then choose a store.
 ---
 
-import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import StarterProject from '../../components/StarterProject.astro';
 
-Maryk runs on Kotlin Multiplatform and ships as modular artifacts. This guide shows the shortest path from model → value → validation → serialization → storage.
-
-<Aside type="tip" title="Prefer a complete example?">
-  The [First Store Tutorial](../tutorials/first-store/) takes you from a model to stored records, queries, and history. This page introduces each piece first.
-</Aside>
+Define a person in Kotlin, validate the name and read it back from JSON.
+You only need Maryk Core. To save records and query them, start with the
+[First Store Tutorial](../tutorials/first-store/).
 
 ## Dependency
 
-These docs describe the Maryk 0.15 API. Use `0.15.0` for `<maryk-version>`
-in the examples and keep every Maryk module on the same version. For another
-release, read its matching tag. Before opening an existing persistent store
-with 0.15, follow the [storage format upgrade guide](../stores/shared/storage-format-upgrades/)
-for the source version and storage engine.
+Add Core to your Kotlin/JVM project. In a multiplatform project, put the
+`implementation` line in `commonMain.dependencies`. Use the same version
+for every Maryk module.
 
-Add the core dependency to your target source set:
-
-```kotlin
+```kotlin title="build.gradle.kts"
 repositories {
-  mavenCentral()
+    mavenCentral()
 }
 
 dependencies {
-  implementation("io.maryk:maryk-core:<maryk-version>")
+    implementation("io.maryk:maryk-core:0.16.0")
 }
 ```
 
-For stores, add one engine:
+<details>
+<summary>Starting without a project? Download the Kotlin/JVM example</summary>
 
-```kotlin
-// In-memory (tests/dev)
-implementation("io.maryk:maryk-memory:<maryk-version>")
+<StarterProject module="core">
 
-// Browser IndexedDB (JS/WasmJS browser apps)
-implementation("io.maryk:maryk-indexeddb:<maryk-version>")
+The ZIP contains both files below, `Person.kt` and `Main.kt`, along with
+the Gradle configuration to run them. It uses no database.
 
-// Embedded RocksDB (apps/servers)
-implementation("io.maryk:maryk-rocksdb:<maryk-version>")
-
-// FoundationDB (JVM or supported native desktop targets; requires libfdb_c)
-implementation("io.maryk:maryk-foundationdb:<maryk-version>")
-```
+</StarterProject>
+</details>
 
 ## Define a model
 
-```kotlin
+Create `src/main/kotlin/Person.kt` in a JVM project. A `RootDataModel` describes records that can have their own
+keys in a store. Both names are required. The model also checks the length of
+the first name.
+
+```kotlin title="Person.kt"
 import maryk.core.models.RootDataModel
-import maryk.core.properties.definitions.date
 import maryk.core.properties.definitions.string
-import kotlinx.datetime.LocalDate
 
 object Person : RootDataModel<Person>() {
-  val firstName by string(index = 1u)
-  val lastName by string(index = 2u)
-  val dateOfBirth by date(index = 3u)
+    val firstName by string(index = 1u, minSize = 1u)
+    val lastName by string(index = 2u)
 }
 ```
 
-Create and validate:
-
-```kotlin
-val john = Person.create {
-  firstName with "John"
-  lastName with "Smith"
-  dateOfBirth with LocalDate(2017, 12, 5)
-}
-
-Person.validate(john)
-```
-
-Property indexes are stable field IDs. Keep them forever once data has been written or serialized. Add new property indexes for new fields; do not reuse old ones. These are different from secondary ordered indexes and search indexes used for query access paths.
+The numbers `1u` and `2u` identify fields in the binary format and in storage.
+Keep them stable and give each new field a fresh number. A
+[secondary index](../data-modeling/index-design/) has a different job. It
+provides another way to find or sort records.
 
 ## Serialize
 
-```kotlin
-val json = Person.Serializer.writeJson(john, pretty = true)
-val fromJson = Person.Serializer.readJson(json)
-```
+Put `Main.kt` beside `Person.kt` in the same package and run `main`.
 
-Also see YAML/ProtoBuf in [Serialization](../serialization/).
+```kotlin title="Main.kt"
+fun main() {
+    val jane = Person.create {
+        firstName with "Jane"
+        lastName with "Doe"
+    }
+    Person.validate(jane)
 
-## Pick a datastore
-
-Use in‑memory for tests:
-
-```kotlin
-import kotlinx.coroutines.runBlocking
-import maryk.core.query.requests.add
-import maryk.datastore.memory.InMemoryDataStore
-
-fun main() = runBlocking {
-  InMemoryDataStore.open(
-    keepAllVersions = true,
-    keepUpdateHistoryIndex = true,
-    dataModelsById = mapOf(1u to Person)
-  ).use {
-    execute(Person.add(john))
-  }
+    val json = Person.Serializer.writeJson(jane)
+    println(json)
+    val decoded = Person.Serializer.readJson(json)
+    println(decoded { firstName })
 }
 ```
 
-`dataModelsById` is the model registry for the store. Keep IDs stable for persistent stores. ID `0u` is reserved.
+The first line shows the encoded JSON. The second prints the name from
+the decoded values.
 
-Then advance to the [First Store Tutorial](../tutorials/first-store/) for a complete add/get/history example, or [Stores](../stores/) for engine selection.
-
-## CLI
-
-Use the [CLI](../cli/) to explore models and records, run scans, and edit values without writing code.
-
-## App
-
-Use the [Maryk App](../app/) for a desktop UI to browse models and edit records.
-
-```bash
-./gradlew :app:run
+```text
+{"firstName":"Jane","lastName":"Doe"}
+Jane
 ```
 
-## Next steps
+The same model also supports [YAML](../serialization/yaml/) and
+[ProtoBuf](../serialization/protobuf/).
 
-<CardGrid>
-<LinkCard title="Run the first store tutorial" description="Put these pieces together: add records, query them, and read history." href="../tutorials/first-store/" />
-<LinkCard title="Choose a store" description="Compare deployment targets, persistence, and engine capabilities." href="../stores/" />
-<LinkCard title="Design your data model" description="Learn about properties, stable field IDs, keys, and indexes." href="../data-modeling/" />
-<LinkCard title="Follow a practical guide" description="Apply Maryk to local-first apps, search, schema changes, and remote access." href="../guides/" />
-</CardGrid>
+## Try an invalid name
+
+Replace `"Jane"` with `""` in `Main.kt` and run the program again.
+`Person.validate(jane)` stops the program before it prints JSON. Look for
+`firstName` in the error. The field is present but shorter than the minimum
+length of one character.
+
+To handle the error in Kotlin, import
+`maryk.core.properties.exceptions.ValidationException` and replace the call
+to `Person.validate(jane)` with this block.
+
+```kotlin title="Handle invalid input"
+try {
+    Person.validate(jane)
+} catch (e: ValidationException) {
+    println("Check the name. ${e.message}")
+    return
+}
+```
+
+Run it once with the empty name, then restore `"Jane"`. You should see the
+original JSON and the decoded name again.
+
+## Pick a datastore
+
+For an existing project, add the module that matches where the code runs.
+For a first experiment, the [First Store Tutorial](../tutorials/first-store/)
+uses Memory and then shows how to persist the same data in RocksDB.
+
+| Goal | Module |
+| --- | --- |
+| Run a test without a service | [`maryk-memory`](../stores/memory/) |
+| Persist data in a JS or WasmJS browser app | [`maryk-indexeddb`](../stores/indexeddb/) |
+| Embed a persistent store in an app or server | [`maryk-rocksdb`](../stores/rocksdb/) |
+| Use a FoundationDB cluster with the native client library | [`maryk-foundationdb`](../stores/foundationdb/) |
+| Connect to an existing Maryk server | [`maryk-remote`](../stores/remote/) |
+
+Use the same `io.maryk` group and version as Core. Add platform-specific engines
+to a [supported target](../stores/) in a multiplatform build.
+Before opening an existing persistent store with a newer version, read the
+[storage upgrade guide](../stores/shared/storage-format-upgrades/).
+
+## Inspect stored data
+
+The [desktop browser](../app/) opens existing RocksDB and FoundationDB stores
+and connects to Remote endpoints. The [CLI](../cli/) opens local stores and
+can serve them to remote clients. Neither tool can reopen an in-memory store
+after your program exits.

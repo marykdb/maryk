@@ -167,6 +167,9 @@ function outsideCodeSpans(line, transform) {
 export function rewriteLinks(md, prefix, source, routes = documentationRoutes(repoRoot, coreDocs), repositoryRoot = repoRoot) {
   return outsideCodeFences(md, line => {
     return line.replace(/\]\(([^)\s]+)([^)]*)\)/g, (match, href, title) => {
+      // Handwritten site pages have public URLs in the repository. Keep
+      // readers on the current deployment when following them in a preview.
+      if (href.startsWith('https://maryk.io/')) return `](${prefix}${href.slice('https://maryk.io/'.length)}${title})`;
       if (/^(?:[a-z][a-z\d+.-]*:|[#/])/i.test(href)) return match;
       const [, path, suffix = ''] = href.match(/^([^?#]*)(.*)$/);
       const absolute = resolve(dirname(source), path);
@@ -174,6 +177,9 @@ export function rewriteLinks(md, prefix, source, routes = documentationRoutes(re
       if (route !== undefined) return `](${prefix}${route}${suffix}${title})`;
       const repositoryPath = relative(repositoryRoot, absolute).split(sep).join('/');
       if (repositoryPath.startsWith('../') || repositoryPath === '..') return match;
+      if (repositoryPath.startsWith('website/public/')) {
+        return `](/${repositoryPath.slice('website/public/'.length)}${suffix}${title})`;
+      }
       const kind = path.endsWith('/') ? 'tree' : 'blob';
       return `](https://github.com/marykdb/maryk/${kind}/main/${repositoryPath}${suffix}${title})`;
     });

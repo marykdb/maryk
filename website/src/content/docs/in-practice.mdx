@@ -1,85 +1,111 @@
 ---
 title: In Practice
-description: What using Maryk looks like through code, CLI, App, and deployment workflows.
+description: Inspect the same Person record in the desktop browser, CLI and SQL, then connect to a running Maryk server.
 ---
 
-Maryk is useful when the same model needs to move through code, storage, tools, and debugging without losing type information.
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import RecordHistoryPreview from '../../components/RecordHistoryPreview.astro';
 
-## Developer loop
+The [First Store Tutorial](../tutorials/first-store/#keep-the-records-on-disk)
+writes Jane Doe to a RocksDB directory called `people.db` and changes her name
+to Jane Lee. Use that directory to compare the tools below. If you ran only
+the Memory example, there is no directory to open.
 
-1. Define a `RootDataModel`.
-2. Use Memory Store in tests.
-3. Move to IndexedDB for browser-local persistence, RocksDB for embedded persistence, or FoundationDB for server-side storage.
-4. Inspect RocksDB, FoundationDB, or Remote records with the CLI or App.
-5. Use history/update requests for sync and audit views.
-
-## CLI workflow
-
-```text
-maryk --connect rocksdb --dir ./data --exec "list"
-maryk --connect rocksdb --dir ./data --exec "model Client"
-maryk --connect rocksdb --dir ./data --exec "scan Client --show info.name.firstNames,info.name.familyName"
-maryk --connect rocksdb --dir ./data --exec "get Client AbCdEf123 save ./exports"
-```
-
-Typical output is intentionally plain: model names, schema fields, keys, selected values, and command status. That makes it useful in terminals, scripts, and CI diagnostics.
-
-Example output:
-
-```text
-$ maryk --connect rocksdb --dir ./data --exec "list"
-Client
-Course
-Enrollment
-
-$ maryk --connect rocksdb --dir ./data --exec "scan Client --show info.name.firstNames,info.name.familyName"
-KEY        info.name.firstNames  info.name.familyName
-AbCdEf123  Jane                  Doe
-BcDeFg234  Sam                   Taylor
-
-$ maryk --connect rocksdb --dir ./data --exec "get Client AbCdEf123 save ./exports"
-Saved to ./exports/AbCdEf123.yaml
-```
+**Open the directory in one process at a time.** Wait for the example to
+exit before connecting. Close the browser window before running the CLI commands.
 
 ## App workflow
 
-Use the desktop App when you need a visual inspection loop:
+**Using the 0.15.0 app?** Choose **Add store**, select **RocksDB**, enter the
+name and directory, then choose **Save** and click the saved connection.
+You can inspect **History** and use **Diff** to compare revisions. The exact
+revision view below is available in the current source.
 
-1. Add a RocksDB, FoundationDB, or Remote store.
-2. Open the store.
-3. Select a model from the catalog.
-4. Scan records and pin useful fields as columns.
-5. Open a record in the inspector.
-6. Edit via form controls.
-7. Review the history tab before and after changes.
-8. Export selected records or full model data when debugging.
+1. In the [desktop browser](../app/), choose **RocksDB**. If you have saved
+   connections, choose **Add store** first. Name the connection **People**
+   and browse to the project's `people.db` directory.
+2. Choose **Save and open**. In **Catalog**, choose **Person**.
+3. In **Data**, open **Columns** and make sure `firstName` and `lastName` are pinned.
+4. Select Jane's row. Compare **Data** with **Raw** to see the same fields as
+   a tree and as YAML. Open **History** to see the change from Doe to Lee.
+5. Choose **Compare revisions** beside the latest edit. The change to `lastName`
+   reads `"Doe" → "Lee"`. The version numbers distinguish writes made in the same second.
+6. Close the comparison and choose the clock icon beside **Created** to
+   [view that exact revision](../app/#time-travel). Choose **Return to live**
+   to see the latest values again.
 
-This is the easiest way to understand an unfamiliar store because it exposes model structure, values, filters, edits, and history in one place.
+<Tabs>
+<TabItem label="Live" icon="database">
 
-The working screen is organized around the same loop:
+<figure class="app-preview not-content">
+  <RecordHistoryPreview />
+  <figcaption>Jane Lee is the current record. History shows the edit above the original values.</figcaption>
+</figure>
 
-```text
-Stores      Catalog       Results grid              Inspector
-rocksdb     Client        key, firstNames, family   Data | Raw YAML | History
-remote      Course        key, name, updatedAt      Edit | Save | Export
+</TabItem>
+<TabItem label="At creation" icon="clock">
+
+<figure class="app-preview not-content">
+  <RecordHistoryPreview atCreation />
+  <figcaption>Jane Doe appears in both the grid and the inspector. The time bar shows the creation version. The key stays the same.</figcaption>
+</figure>
+
+</TabItem>
+</Tabs>
+
+If there are several rows, the example ran several times. Each run generates
+a new record key. The screenshots use the [current source build](../app/#run-from-source).
+
+Try [filtering by both names](../app/#filter-records) in **Data**. A current scan
+matches Jane Lee. To find the old surname, inspect the retained revisions in **History**.
+
+## CLI workflow
+
+Run these commands from the example project with the [CLI](../cli/) on your path.
+
+```bash
+maryk --connect rocksdb --dir ./people.db --exec "list"
+maryk --connect rocksdb --dir ./people.db --exec "scan Person --show firstName,lastName --limit 10"
 ```
 
-## Local-first app path
+With a single run, the output looks like this. Your key will differ.
 
-- Use the shared model in common Kotlin code.
-- Persist user data with RocksDB.
-- Keep history enabled for sync and conflict-aware screens.
-- Use reference graphs to fetch only UI-visible fields.
-- Expose a Remote Store endpoint when a desktop tool needs to inspect a device/server store.
+```text
+Models:
+1 - Person
+Scan Person (1, end reached)
+Show: firstName, lastName
+> cxStbY4RQbEDUGs7bZ97Fg firstName=Jane | lastName=Lee
+```
 
-## Server path
+Use the key from your scan in `get Person <key>` or `changes Person <key>`.
+One-shot scans return a single page. For interactive paging, start `maryk`,
+run `connect rocksdb --dir ./people.db`, then `scan Person`.
+See [the same name filter in Kotlin and the CLI](../querying/filters/#try-the-same-filter-in-three-tools)
+or explore the [CLI commands](../cli/commands/) for exports.
 
-- Use the same models in backend code.
-- Choose FoundationDB when you need distributed transactions and ordered key-range scans.
-- Keep Memory Store tests around so request behavior stays fast to verify.
-- Use CLI one-shot commands for operational inspection.
-- Add migration hooks before changing persistent model layout.
+## SQL workflow
 
-## Good adoption pattern
+Open **SQL** in the desktop browser and run the following query, or use the
+one-shot command below after closing the browser window.
 
-Start small: one model, one Memory Store test, one CLI scan. Once that loop is clear, add keys and indexes for real access patterns, then choose the persistent engine.
+```sql
+SELECT firstName, lastName FROM Person LIMIT 10
+```
+
+```bash
+maryk --connect rocksdb --dir ./people.db --exec "sql SELECT firstName, lastName FROM Person LIMIT 10"
+```
+
+Expect two columns with the current values `Jane` and `Lee`. [Maryk SQL](../querying/sql/)
+uses the registered models directly. There is no separate schema to create.
+To find only people named Lee and see how the store ran the query,
+[try a parameter and inspect the plan](../app/#run-a-parameterized-query).
+
+## Connect to a running store
+
+The CLI can open RocksDB and FoundationDB directly and serve them over HTTP.
+For an endpoint that is already running, use **Remote** in the desktop browser
+or connect from Kotlin with `RemoteDataStore`. Follow the
+[remote inspection guide](../guides/expose-remote-store-and-inspect-it/) for
+the server command, authentication and SSH settings.

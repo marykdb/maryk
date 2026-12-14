@@ -1,0 +1,23 @@
+---
+interface Props {
+    atCreation?: boolean;
+}
+
+const { atCreation = false } = Astro.props;
+const path = atCreation ? '/images/record-at-creation' : '/images/record-history';
+const alt = atCreation
+    ? 'Open the full-size screenshot. The grid and inspector show Jane Doe at the creation revision. The time bar offers Return to live.'
+    : 'Open the full-size screenshot. The grid lists Jane Lee. History shows the change to Lee above the creation of Jane Doe.';
+---
+<a class="history-light" href={path + '.webp'}>
+    <img src={path + '.webp'} width="1200" height="532" loading="lazy" {alt} />
+</a>
+<a class="history-dark" href={path + '-dark.webp'} data-pagefind-ignore>
+    <img src={path + '-dark.webp'} width="1200" height="532" loading="lazy" {alt} />
+</a>
+<style>
+    /* Keep a single preview and full-size link for the selected site theme. */
+    :global(:root[data-theme='dark']) a.history-light,
+    :global(:root:not([data-theme='dark'])) a.history-dark { display: none; }
+    a.history-dark { margin-top: 0; }
+</style>

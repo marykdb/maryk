@@ -23,6 +23,41 @@ test('Markdown preserves code, all tab panels, and diagram source without interf
     assert.ok(!output.includes('<div'));
 });
 
+test('Markdown keeps command text and captions without the terminal frame label', () => {
+    const input = page(`<figure class="frame is-terminal">
+        <figcaption class="header"><span class="title">Check the store</span><span class="sr-only">Terminal window</span></figcaption>
+        <pre data-language="bash"><code><span class="ec-line">maryk --exec "list"</span></code></pre>
+    </figure><figure><figcaption>Inspect this revision</figcaption></figure>`);
+    const output = pageMarkdown(input, new Set());
+    assert.match(output, /Check the store/);
+    assert.match(output, /Inspect this revision/);
+    assert.ok(output.includes('```bash\nmaryk --exec "list"\n```'));
+    assert.doesNotMatch(output, /Terminal window/);
+});
+
+test('Markdown gives each card its own line and separates its title from the explanation', () => {
+    const input = page(`<div class="explore-grid"><a href="../one/"><svg></svg><span>
+        <span class="explore-title">First guide</span><span class="explore-description">Save a record.</span>
+        </span></a><a href="../two/"><span class="explore-title">Second guide</span></a></div>
+        <div class="store-list"><a href="../one/"><span><strong>Memory</strong><small>For tests</small></span></a></div>
+        <div class="sl-link-card"><span><a href="../one/">Start here</a><span class="description">Read the guide.</span></span></div>`);
+    const output = pageMarkdown(input, new Set(['https://maryk.io/one/', 'https://maryk.io/two/']));
+    assert.ok(output.includes('- [First guide](https://maryk.io/one/index.md) — Save a record.'));
+    assert.ok(output.includes('\n- [Second guide](https://maryk.io/two/index.md)'));
+    assert.ok(output.includes('[Memory](https://maryk.io/one/index.md) — For tests'));
+    assert.ok(output.includes('[Start here](https://maryk.io/one/index.md) Read the guide.'));
+});
+
+test('home actions outside the article appear before the feature links and code keeps blank lines', () => {
+    const input = page(`<div class="platform-strip"><a href="../stores/"> Stores</a></div>
+        <pre data-language="kotlin"><code><div class="ec-line">val a = 1</div><div class="ec-line">\n</div><div class="ec-line">println(a)</div></code></pre>`);
+    input.isHome = true;
+    input.tree = fromHtml('<div class="actions"><a href="../start/">Start<svg></svg></a></div>');
+    const output = pageMarkdown(input, new Set(['https://maryk.io/start/', 'https://maryk.io/stores/']));
+    assert.ok(output.includes('- [Start](https://maryk.io/start/index.md)\n- [Stores](https://maryk.io/stores/index.md)'));
+    assert.ok(output.includes('val a = 1\n\nprintln(a)'));
+});
+
 test('Markdown retains every table row and readable support states', () => {
     const output = pageMarkdown(page('<table><tbody><tr><th scope="row"><code>required</code></th><td>default true</td></tr><tr><th scope="row"><code>final</code></th><td>default false</td></tr></tbody></table><span role="img" aria-label="Map key only"><svg></svg></span>'), new Set());
     assert.match(output, /Property \/ option.*Details/);

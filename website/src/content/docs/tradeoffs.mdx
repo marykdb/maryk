@@ -3,47 +3,44 @@ title: Tradeoffs
 description: When Maryk is a strong fit, when it is not, and how to compare it with common alternatives.
 ---
 
-Maryk is not “a database” in the SQL sense and not only a serializer. It is a data model plus request protocol plus storage abstraction. The model is the contract. Stores execute the same typed requests against different engines.
+A good first test is to sketch the three queries your application runs most
+often. Can you express them as a key lookup, an ordered scan or a filtered
+range? Then try those queries on representative data. The cost of the scans,
+the indexes you need and the history you keep matter more than the number of
+fields in a model.
 
-## Choose Maryk when
+## What you take on
 
-- You want one Kotlin model shared by server, client, tooling, tests, and storage.
-- You need efficient sync, historic reads, or live update streams.
-- You want compact serialization without maintaining separate `.proto` files.
-- Your access patterns can be expressed as keys, indexes, filters, scans, and reference graphs.
-- You prefer local-first or embedded storage, but want a path to server-side distributed storage.
-- You need tools that can inspect, edit, export, and import the same typed records.
+| Decision | What you gain | What to plan for |
+| --- | --- | --- |
+| Share a Kotlin model | Validation, serialization and queries use the same field definitions. | Give each field a stable number. Keep old names as aliases when text clients still send them. |
+| Choose a key | Scans can follow the natural key order. | Key fields must be fixed-width, required and final. Changing the key layout of existing data requires a migration. |
+| Add a secondary index | A product list can open in name order without sorting every product in memory. | Each index takes space and has to be maintained on writes. Measure the common reads and writes together. |
+| Retain history | Users can inspect an earlier revision or resume synchronization. | Budget for storage, define a recovery path for clients that miss changes and enable the extra index for newest-first history pages. |
+| Change storage engines | You can reuse the same typed requests in another environment. | Transfer existing records, check backend limits and test the operations you depend on. |
 
-## Be careful when
+See [key design](../data-modeling/keys/), [index design](../data-modeling/index-design/),
+[model changes](../guides/change-models-safely/) and the [store comparison](../stores/).
 
-- Your main workload needs unbounded relational joins or a cost-based optimizer across large unrelated tables.
-- Your primary use case is analytical OLAP over huge fact tables.
-- You need full-text search as a core query path.
-- Your schema changes are unplanned and dynamic per tenant.
-- Your team does not want Kotlin models to be the source of truth.
+## Where another tool may fit better
 
-The optional [SQL layer](../querying/sql/) supports bounded joins, subqueries,
-windows and mutations over Maryk stores. Its budgets fail explicitly rather than
-truncating results; it does not provide DDL, JDBC or an OLAP engine. Pair Maryk
-with analytics or search tools when those workloads exceed this scope.
+- **A file or API payload.** Core can validate and serialize a model without
+  opening a store. If an existing serializer already covers your data formats
+  and validation, adopting a second model definition adds work.
+- **Relational queries.** [Maryk SQL](../querying/sql/) supports bounded joins,
+  subqueries, windows and mutations on Maryk models. Queries that exceed their
+  budgets fail explicitly. Choose a relational database if you depend on
+  JDBC, SQL schema management or unrestricted joins.
+- **Search and analytics.** Try [indexed prefix and token queries](../guides/build-searchable-catalog/)
+  for a product picker. Plan a dedicated search or analytics system for
+  relevance ranking or large, open-ended scans over historical facts.
+- **Device synchronization.** Maryk supplies versioned reads, update requests
+  and [live views](../querying/updates/). Your application still owns durable
+  checkpoints, retries and conflict resolution between offline writers.
 
-Atomic change sets and serializable transactions are available across the built-in
-local stores; Remote forwards backend capabilities. Choose FoundationDB for
-distributed storage rather than solely to obtain a transaction API.
+## Try one workflow before choosing
 
-## Compared with common choices
-
-| Alternative | Maryk difference |
-| --- | --- |
-| SQL ORM | Maryk models are storage/transport/query contracts. Typed requests use keys/indexes/scans; the optional SQL layer adds bounded relational queries over the same models. |
-| Kotlin serialization | Maryk adds property indexes, validation, typed references, requests, stores, and version-aware history. |
-| Protocol Buffers | Maryk avoids separate `.proto` files and derives JSON/YAML/ProtoBuf from the Kotlin model. |
-| Document stores | Maryk keeps strong property definitions, stable indexes, typed queries, and schema compatibility checks. |
-| Local key-value stores | Maryk adds model-aware encoding, indexes, history, update streams, and tooling. |
-| Firebase/Firestore-style systems | Maryk is Kotlin-first and store-pluggable; you own the storage engine and request protocol. |
-
-## Design principle
-
-Maryk rewards explicit data design. Pick stable property indexes, choose keys for your dominant access path, add indexes for secondary scans, and use reference graphs to fetch only needed fields.
-
-That extra upfront structure pays back when the same model has to run on multiple platforms, serialize consistently, migrate safely, and sync efficiently.
+Use the [first store tutorial](../tutorials/first-store/) to make and inspect
+an edit. Repeat it with your own schema and storage engine. If the edit spans
+multiple records, [choose a write boundary](../querying/#choosing-a-write-boundary)
+and test what a second writer observes when one of the checks fails.

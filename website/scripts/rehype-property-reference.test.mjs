@@ -30,9 +30,10 @@ test('numeric ranges become comparison columns and nested generic explanations s
     assert.equal((number.match(/<th scope="col">Range<\/th>/g) ?? []).length, 3);
     assert.ok(number.includes('18446744073709551615'));
     const map = (await render(readFileSync(new URL('types/map.md', sourceRoot), 'utf8'), 'types/map')).code;
-    assert.ok(map.includes('K for type of key definition'));
-    assert.ok(map.includes('V for type of value definition'));
-    assert.match(map, /<ul>\s*<li>Value<\/li>\s*<\/ul>/); // Short usage list remains a list.
+    assert.match(map, /<li><code>K<\/code> is the key type\.<\/li>/);
+    assert.match(map, /<li><code>V<\/code> is the value type\.<\/li>/);
+    assert.match(map, /<li><code>CX<\/code> is the property context\.<\/li>/);
+    assert.match(map, /<ul>\s*<li>Value<\/li>\s*<li>Map value<\/li>\s*<li>Multi-type case<\/li>\s*<\/ul>/);
 });
 
 test('overview replaces all six status symbols with accessible SVGs and keeps conditional meanings', async () => {
@@ -43,7 +44,8 @@ test('overview replaces all six status symbols with accessible SVGs and keeps co
     for (const label of ['Supported', 'Not supported', 'Type ID only', 'Map key only', 'Nested values only', 'Numeric types']) {
         assert.ok(result.includes(`role="img" aria-label="${label}"`), label);
     }
-    assert.equal((result.match(/class="property-table-scroll"/g) ?? []).length, 3);
+    assert.equal((result.match(/class="property-table-scroll"/g) ?? []).length, 4);
+    assert.match(result, /aria-label="Choosing a property"/);
     assert.ok(result.includes('<th scope="row"><strong>Keyable</strong>'));
     assert.ok(md.includes('✅')); // The source stays ordinary Markdown with its original symbols.
 });

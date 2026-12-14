@@ -1,33 +1,43 @@
 ---
 title: Why choose Maryk?
-description: Reasons to pick Maryk when you need Kotlin-first typed data, version-aware storage, and portable queries.
+description: Evaluate a shared Kotlin data model for typed queries, versioned storage, synchronization and schema evolution.
 ---
 
-Choose Maryk when your data model is important enough to be the source of truth.
+Maryk is most useful when several parts of a system need to agree on the shape
+and meaning of the same record. Here is what that buys you in a Kotlin application.
 
-## Reasons to pick Maryk
+## Share validation across clients and services
 
-1. **One model, everywhere**: Define the schema once in Kotlin. Reuse it on mobile, desktop, server, tools, tests, and storage.
+A field can carry a length limit, a range, or a reference to another model.
+Use the same definition in a form, on the server, and when reading a file.
+[Core](../getting-started/) works without a datastore.
 
-2. **Version-aware by design**: Ask for “only changes since X” or “what did this look like at time T?” Stream live additions, changes, and removals from the same store API.
+## Read less and keep track of changes
 
-3. **Smaller, focused payloads**: Fetch only the fields you need with reference graphs (field selection). Compose filters and aggregations to move less data over the wire.
+Fetch only the fields needed for a list with a [reference graph](../querying/reference-graphs/).
+Open a row to fetch the rest. Use the record's version to guard the next edit.
+With [retained history](../data-modeling/versioning/), you can also show the
+previous values or catch a client up on missed changes.
 
-4. **Storage freedom without rewrites**: Start with the in‑memory store for tests. Use IndexedDB for durable browser-local JS/WasmJS apps. Embed RocksDB for apps and single-node servers. Use shared atomic changes and serializable transactions across local engines; move to FoundationDB for distributed storage and scale. Same query API across engines via a shared store layer.
+## Reuse requests across storage engines
 
-5. **Safer evolution**: Stable property indexes let old readers skip new fields and new readers handle missing old fields. Persistent stores add migration hooks when physical layout changes.
+Test requests in Memory, persist browser data in IndexedDB or embed RocksDB.
+For distributed storage, use FoundationDB. The [store comparison](../stores/)
+covers platform support and setup. Moving existing data still takes a transfer
+plan, and history, indexes and resource limits affect which requests can run.
 
-6. **Operational tooling included**: Use the CLI and App to inspect models, scan records, edit values, import/export data, and debug stores without writing one-off scripts.
+## Evolve a model with existing data
 
-## When not to use Maryk
+Stable field numbers preserve the identity of stored fields as you add optional
+properties. Keep aliases for old names when exchanging text, retire unused
+numbers, and [plan migrations](../guides/change-models-safely/) for incompatible
+layouts. Inspect the result with the [desktop browser](../app/) or [CLI](../cli/).
 
-- You need an unrestricted SQL database, JDBC/DDL compatibility, or large relational workloads beyond Maryk SQL's bounded execution.
-- You’re doing heavy OLAP or full‑text search (pair Maryk with analytics/search tools).
-- Your team does not want Kotlin models to be the contract.
+## Check the limits before adopting
 
-## If that sounds good
+[Maryk SQL](../querying/sql/) supports bounded joins, reports and writes. If your
+project needs an unrestricted relational database, heavy analytics or ranked
+full-text search, read the [tradeoffs](../tradeoffs/) first.
 
-- Run the [First Store Tutorial](../tutorials/first-store/).
-- Read [Data Design](../data-modeling/data-design/) to understand the building blocks.
-- Choose an engine in [Stores](../stores/) to match your deployment.
-- Check [Tradeoffs](../tradeoffs/) before committing a larger system.
+Try the [First Store Tutorial](../tutorials/first-store/) to see the same
+field move through JSON, a guarded write and a historical read.

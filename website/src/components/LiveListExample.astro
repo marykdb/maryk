@@ -1,0 +1,161 @@
+<maryk-live-list class="not-content" data-pagefind-ignore hidden>
+    <p>Change the draft, choose <strong>Simulate another save</strong>, then <strong>Save title</strong>.
+        Decide which title to keep and check <strong>Saved revisions</strong>.</p>
+    <div class="example">
+        <header>
+            <strong>Project tasks</strong>
+            <button type="button" data-reset>Reset</button>
+        </header>
+        <div class="task">
+            <strong data-title></strong>
+            <span data-revision></span>
+        </div>
+        <div class="task">Draft the guide</div>
+        <form>
+            <label for="draft-title">Your draft <span data-opened></span></label>
+            <input id="draft-title" type="text" required maxlength="80" autocomplete="off" />
+            <div class="actions">
+                <button type="submit">Save title</button>
+                <button type="button" data-other>Simulate another save</button>
+            </div>
+            <p role="status"></p>
+            <div class="actions" data-review hidden>
+                <button type="button" data-keep>Keep saved title</button>
+                <button type="button" data-apply>Apply my draft</button>
+            </div>
+        </form>
+        <details>
+            <summary>Saved revisions <span data-count></span></summary>
+            <ol reversed></ol>
+        </details>
+    </div>
+</maryk-live-list>
+
+<script>
+    // A local illustration of the guard. The companion Kotlin project runs Maryk.
+    class LiveListExample extends HTMLElement {
+        connectedCallback() {
+            if (!this.hidden) return;
+            const form = this.querySelector('form')!;
+            const input = this.querySelector('input')!;
+            const status = this.querySelector('[role=status]')!;
+            const review = this.querySelector<HTMLElement>('[data-review]')!;
+            const history = this.querySelector('ol')!;
+            const submit = this.querySelector<HTMLButtonElement>('[type=submit]')!;
+            const other = this.querySelector<HTMLButtonElement>('[data-other]')!;
+            let version = 0;
+            let opened = 0;
+            let reviewed = 0;
+            let title = '';
+
+            const record = (value: string) => {
+                if (title === value) return;
+                title = value;
+                version++;
+                this.querySelector('[data-title]')!.textContent = title;
+                this.querySelector('[data-revision]')!.textContent = 'Revision ' + version;
+                this.querySelector('[data-count]')!.textContent = '(' + version + ')';
+                const item = document.createElement('li');
+                item.textContent = title;
+                history.prepend(item);
+            };
+            const open = (draft: string, message: string) => {
+                opened = version;
+                input.value = draft;
+                input.setCustomValidity('');
+                this.querySelector('[data-opened]')!.textContent = 'from revision ' + opened;
+                status.textContent = message;
+                review.hidden = true;
+                submit.disabled = false;
+            };
+            const reset = () => {
+                history.replaceChildren();
+                this.querySelector('details')!.open = false;
+                version = 0;
+                title = '';
+                record('Review the example');
+                open('Review the links', 'Try saving directly, or simulate another save first.');
+            };
+            const save = (expected: number) => {
+                if (!input.value.trim()) input.setCustomValidity('Enter a title.');
+                if (!input.reportValidity()) return;
+                if (expected !== version) {
+                    reviewed = version;
+                    status.textContent = 'Your draft is still here. Someone saved “' + title +
+                        '” after you opened the editor. Which title should stay?';
+                    review.hidden = false;
+                    submit.disabled = true;
+                    this.querySelector<HTMLButtonElement>('[data-keep]')!.focus();
+                } else {
+                    const changed = input.value !== title;
+                    record(input.value);
+                    open(title, changed ? 'Saved your title as revision ' + version + '.' : 'The title is unchanged.');
+                    input.focus();
+                }
+            };
+            input.oninput = () => input.setCustomValidity('');
+            form.onsubmit = (event) => {
+                event.preventDefault();
+                if (review.hidden) save(opened);
+            };
+            other.onclick = () => {
+                record(title === 'Review the diagrams' ? 'Review the captions' : 'Review the diagrams');
+                status.textContent = review.hidden
+                    ? 'The list has changed. Save your draft to check its revision.'
+                    : 'Someone saved again. Applying your draft will check the revision you reviewed.';
+            };
+            this.querySelector<HTMLButtonElement>('[data-apply]')!.onclick = () => save(reviewed);
+            this.querySelector<HTMLButtonElement>('[data-keep]')!.onclick = () => {
+                open(title, 'Kept the saved title. No new revision was created.');
+                input.focus();
+            };
+            this.querySelector<HTMLButtonElement>('[data-reset]')!.onclick = reset;
+            reset();
+            this.hidden = false;
+        }
+    }
+    if (!customElements.get('maryk-live-list')) customElements.define('maryk-live-list', LiveListExample);
+</script>
+
+<style>
+    maryk-live-list:not([hidden]) { display: block; }
+    .example {
+        display: block;
+        border: 1px solid var(--maryk-line);
+        border-radius: .75rem;
+        margin-block: 1.25rem;
+        font-size: .95rem;
+        overflow-wrap: anywhere;
+    }
+    header, .task, .actions:not([hidden]) { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+    header, .task { justify-content: space-between; padding: .55rem 1rem; border-bottom: 1px solid var(--maryk-line); }
+    header, form { background: var(--maryk-surface); }
+    header { border-radius: .75rem .75rem 0 0; }
+    .task strong { color: var(--sl-color-text-accent); }
+    form { padding: .9rem 1rem; }
+    label { display: block; font-weight: 600; }
+    span, [role=status] { color: var(--maryk-muted); font-weight: 400; font-size: .875rem; }
+    input, button {
+        background: var(--sl-color-bg);
+        color: var(--sl-color-white);
+        font: inherit;
+        padding: .5rem .75rem;
+        border: 1px solid var(--sl-color-gray-3);
+        border-radius: .4rem;
+    }
+    input { width: 100%; margin: .35rem 0 .75rem; }
+    button { font-size: .875rem; font-weight: 600; cursor: pointer; }
+    [type=submit], [data-apply] {
+        background: var(--sl-color-text-accent);
+        color: var(--sl-color-bg);
+        border-color: transparent;
+    }
+    [data-reset] { padding: .2rem .4rem; border: 0; background: transparent; color: var(--sl-color-text-accent); }
+    button:enabled:hover { text-decoration: underline; }
+    button:disabled { opacity: .55; cursor: default; }
+    [role=status] { margin: .65rem 0 0; }
+    [data-review] { margin-top: .75rem; }
+    details { padding: .6rem 1rem; border-top: 1px solid var(--maryk-line); }
+    summary { cursor: pointer; font-size: .9rem; font-weight: 600; }
+    ol { padding-inline-start: 1.5rem; }
+</style>

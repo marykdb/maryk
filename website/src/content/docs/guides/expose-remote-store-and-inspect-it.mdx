@@ -3,14 +3,10 @@ title: Expose a Remote Store and Inspect It
 description: Serve a local Maryk store over HTTP, connect with the App or RemoteDataStore, and inspect records safely.
 ---
 
-Remote Store exposes a RocksDB or FoundationDB store over HTTP. The client still uses Maryk requests; the storage stays where it is.
-
-Use this when:
-
-- the desktop App needs to inspect a server or device store
-- code using `RemoteDataStore` needs access over a network boundary
-- you want a thin operational endpoint without rewriting store logic
-
+Run the CLI on the machine that owns the RocksDB directory or can reach the
+FoundationDB cluster. The desktop browser and Kotlin clients send Maryk requests
+to that process. For RocksDB, this lets you inspect data without a second process
+trying to open the same directory.
 
 ```mermaid
 flowchart TB
@@ -24,13 +20,13 @@ flowchart TB
 
 ## Start with local-only serving
 
-For RocksDB:
+For RocksDB, close any other process using the directory, then run
 
 ```text
 maryk --exec "serve rocksdb --dir ./data --host 127.0.0.1 --port 8210"
 ```
 
-For FoundationDB:
+For FoundationDB, supply the cluster directory and connection file.
 
 ```text
 maryk --exec "serve foundationdb --dir maryk/app/store --cluster /path/to/fdb.cluster --host 127.0.0.1 --port 8210"
@@ -41,9 +37,11 @@ maryk --exec "serve foundationdb --dir maryk/app/store --cluster /path/to/fdb.cl
 Loopback serving needs no authentication. Any non-loopback plaintext bind,
 including one protected by a bearer token, requires the explicit unsafe
 `--allow-insecure-remote-binding` opt-in. Bearer authentication does not encrypt
-traffic; keep Maryk loopback-bound behind TLS termination or use SSH tunneling.
+traffic. Keep Maryk loopback-bound behind TLS termination or use SSH tunneling.
 
 ## Use a config file
+
+For a server that requires a token, save the following as `serve.conf`. Put the token in a separate single-line file named `maryk-token`.
 
 ```text
 store: rocksdb
@@ -61,87 +59,76 @@ Supported store types are `rocksdb` and `foundationdb`.
 
 ## Connect with the App
 
-In the desktop App:
-
-1. Open Stores.
-2. Add store type `Remote`.
-3. Set URL to `http://127.0.0.1:8210` or the tunnel URL.
-4. Enable SSH tunnel when the server is bound to loopback on another host.
-5. Open the store.
-6. Pick a model, scan records, inspect history, and edit only when intended.
-
-The App stores saved configs in `~/.maryk/app/stores.conf`.
+1. In the [desktop browser](../../app/), choose **Remote** in **Stores**. If you have saved connections, click **Add store** first.
+2. Enter a connection name. On the same machine, use `http://127.0.0.1:8210`. Behind a TLS proxy, enter its HTTPS URL instead.
+3. For an SSH connection, enable **Use SSH tunnel**. Use the HTTP URL as seen from the SSH host and specify the machine in **SSH host**.
+4. If the server requires authentication, select the client copy of the bearer token file.
+5. Choose **Save and open**. If your version only offers **Save**, click the saved connection in **Stores** to open it. Confirm the model and environment before editing data.
 
 ## Connect programmatically
 
-```kotlin
-val remote = RemoteDataStore.connect(
-    RemoteStoreConfig(
-        baseUrl = "https://store.example.test",
-        bearerToken = System.getenv("MARYK_BEARER_TOKEN"),
-    )
-)
+This JVM example assumes a server behind a TLS proxy, the same `Person` model
+on both sides and a token supplied through the environment. Call it from a coroutine.
 
-val records = remote.execute(
-    Task.scan(limit = 20u)
-)
+```kotlin
+import maryk.core.query.requests.scan
+import maryk.datastore.remote.RemoteDataStore
+import maryk.datastore.remote.RemoteStoreConfig
+
+suspend fun inspectPeople() {
+    val remote = RemoteDataStore.connect(
+        RemoteStoreConfig(
+            baseUrl = "https://store.example.test",
+            bearerToken = System.getenv("MARYK_BEARER_TOKEN"),
+        )
+    )
+    try {
+        val page = remote.execute(Person.scan(limit = 20u, allowTableScan = true))
+        println(page.values.size)
+    } finally {
+        remote.close()
+    }
+}
 ```
 
-`RemoteDataStore.connect` is `suspend`. The remote client implements `IsDataStore`, so normal `execute(...)` code works.
-It rejects a bearer token over public `http://` by default before any request is
-made. Use HTTPS, SSH tunneling, or loopback HTTP. `allowInsecureBearerTransport = true`
-on the two-argument `RemoteDataStore.connect` overload is available only for a
-deliberate public plaintext exception.
-
-Deploy the remote client and server together before using batched execute
-requests. Mixed execute-protocol generations are not a supported batch
-compatibility target; legacy single-request framing is only a transition aid.
+The client rejects bearer tokens over public plain HTTP by default.
+Use HTTPS, SSH tunneling or loopback HTTP. Upgrade client and server together
+before using batched requests. See [client configuration and recovery](../../stores/remote/client/)
+for compatibility, retries and flow reconnects.
 
 ## Use SSH when crossing machines
 
-If the server is on another host, keep the Maryk server bound to loopback and tunnel to it:
+For a server listening on loopback on `remote-host`, replace the configuration
+inside `connect` with the following. Import `maryk.datastore.remote.RemoteSshConfig`.
 
 ```kotlin
-val remote = RemoteDataStore.connect(
-    RemoteStoreConfig(
-        baseUrl = "http://remote-host:8210",
-        ssh = RemoteSshConfig(
-            host = "remote-host",
-            user = "maryk",
-            remotePort = 8210,
-            localPort = 9821,
-            identityFile = "~/.ssh/id_ed25519",
-        )
-    )
+RemoteStoreConfig(
+    baseUrl = "http://127.0.0.1:8210",
+    ssh = RemoteSshConfig(host = "remote-host", user = "maryk"),
+    bearerToken = System.getenv("MARYK_BEARER_TOKEN"),
 )
 ```
 
-The tunnel uses the system `ssh` binary with local port forwarding. `localPort` can be omitted to auto-select a free port.
+Leave `localPort` unset. The system `ssh` client forwards through a private
+Unix-domain socket. The SSH login uses port 22 by default. The separate HTTP
+port, 8210 here, comes from the URL. The tunnel requires an HTTP destination.
+For an HTTPS endpoint or a platform without Unix socket support, use direct HTTPS.
 
 ## Inspect local data with the CLI
 
 The CLI can inspect a local store directly. Stop the server before opening the
-same RocksDB directory: RocksDB allows only one process to hold its store lock.
+same RocksDB directory. RocksDB allows only one process to hold its store lock.
 For concurrent inspection of a running server, use the App Remote connection or
 a programmatic `RemoteDataStore` client instead.
 
 ```text
 maryk --connect rocksdb --dir ./data --exec "list"
-maryk --connect rocksdb --dir ./data --exec "scan Task --limit 20"
+maryk --connect rocksdb --dir ./data --exec "scan Person --limit 20"
 ```
 
-For a served endpoint, use the App Remote store flow or a programmatic `RemoteDataStore` client.
-
-## Operational checks
-
-Before editing remote data:
-
-- confirm the URL points to the intended environment
-- verify the model list
-- scan with a small `--limit`
-- inspect one record and its history
-- keep exports before bulk changes
-- use `--if-version` or App stale-state checks for guarded edits
+Replace `Person` with a name from `list`. For remote data, run a small read in the
+desktop browser or Kotlin client before editing. Check the current version and
+export the records you intend to change.
 
 ## Troubleshooting
 
@@ -157,7 +144,7 @@ Before editing remote data:
 
 - Server binds to loopback unless explicitly allowed to use plaintext remotely.
 - No raw HTTP endpoint is exposed publicly.
-- App Remote URL matches the served endpoint or tunnel.
+- The app uses the endpoint as seen from the client or SSH host.
 - Store model IDs match the expected app/server build.
 - First scan uses a small limit.
 - Edits are guarded and verified in history.

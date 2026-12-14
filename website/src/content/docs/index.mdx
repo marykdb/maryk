@@ -7,7 +7,7 @@ description: Define your data once in Kotlin. Reuse the same model for validatio
 template: splash
 hero:
   title: 'One model.<br /><span class="hero-accent">Every layer.</span>'
-  tagline: A Kotlin Multiplatform data toolkit. Define your model once, then use it to validate, serialize, query, and store your data across clients and servers.
+  tagline: Maryk is a Kotlin Multiplatform library. Define a model once to validate input, exchange JSON, query records and read earlier versions.
   image:
     file: ../../assets/maryk-hero.webp
     alt: Maryk’s layered M with a browser window and data-storage blocks
@@ -20,53 +20,31 @@ hero:
       variant: secondary
 ---
 
-import { Card, LinkCard, Icon, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Icon, Tabs, TabItem } from '@astrojs/starlight/components';
 import ExploreCard from '../../components/ExploreCard.astro';
+import RecordHistoryPreview from '../../components/RecordHistoryPreview.astro';
 
 <div class="platform-strip" aria-label="Maryk at a glance">
-  <span><Icon name="seti:kotlin" /> Kotlin Multiplatform</span>
-  <span><Icon name="database" /> Local & distributed stores</span>
-  <span><Icon name="clock" /> Version-aware data</span>
-  <a href="https://github.com/marykdb/maryk"><Icon name="github" /> <span>Apache 2.0 · GitHub</span> <Icon name="external" size="0.9em" /></a>
-</div>
-
-<div class="section-intro">
-<p class="section-label">The idea</p>
-
-## Your data contract, from app to storage
-
-Keep validation, transport, and persistence working from the same typed model. Start with the pieces you need; add storage and tooling as your application grows.
-</div>
-
-<div class="feature-grid">
-<Card title="Model with confidence" icon="puzzle">
-  Define properties, validation rules, keys, and indexes in Kotlin. Share the contract across your application.
-
-  [Explore data modeling](data-modeling/)
-</Card>
-<Card title="Keep the history" icon="clock">
-  Read earlier versions, query changes, and watch updates. Configure the history your store needs to retain.
-
-  [Understand history & updates](querying/history/)
-</Card>
-<Card title="Use one request API" icon="database">
-  Read and write through typed requests across Memory, IndexedDB, RocksDB, FoundationDB, and Remote.
-
-  [Compare the stores](stores/)
-</Card>
+  <a href="what/"><Icon name="seti:kotlin" /> Kotlin Multiplatform</a>
+  <a href="stores/"><Icon name="database" /> Local & distributed stores</a>
+  <a href="querying/history/"><Icon name="clock" /> Record history</a>
+  <a href="https://github.com/marykdb/maryk"><Icon name="github" /> Apache 2.0 · GitHub <Icon name="external" size="0.9em" /></a>
 </div>
 
 <div class="example-grid">
 <div>
 <p class="section-label">In Kotlin</p>
 
-## Small model. Shared foundation.
+## From a field to a stored record
 
-Start with a model, store and query its values, then look back through its history. Each tab shows another part of the same data flow.
+Start with Jane Doe. The `Person` model gives both names a type and requires
+at least one character for `firstName`. The compiler checks the field names.
+Maryk checks Jane’s values when you call `validate`.
 
-The same model also drives JSON, YAML, and ProtoBuf serialization. Stable field IDs let your data contract evolve over time.
+`Person.kt` needs only Core. The other two examples reuse it and each open
+a fresh Memory store.
 
-[Set up your first model →](getting-started/)
+[Run the first store tutorial →](tutorials/first-store/)
 </div>
 <div>
 
@@ -78,7 +56,7 @@ import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.string
 
 object Person : RootDataModel<Person>() {
-    val firstName by string(index = 1u)
+    val firstName by string(index = 1u, minSize = 1u)
     val lastName by string(index = 2u)
 }
 
@@ -87,62 +65,89 @@ val jane = Person.create {
     lastName with "Doe"
 }
 
-Person.validate(jane)
-val json = Person.Serializer.writeJson(jane)
+fun toJson(): String {
+    Person.validate(jane)
+    return Person.Serializer.writeJson(jane)
+}
 ```
+
+<div class="example-output">
+
+**Returns** `{"firstName":"Jane","lastName":"Doe"}`
+
+</div>
 
 </TabItem>
 <TabItem label="Store.kt" icon="database">
 
 ```kotlin
-import kotlinx.coroutines.runBlocking
-import maryk.core.models.key
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.memory.InMemoryDataStore
 
 // Uses Person and jane from Person.kt.
-fun storePerson() = runBlocking {
+suspend fun storePerson() {
     InMemoryDataStore.open(
         dataModelsById = mapOf(1u to Person)
     ).use {
-        val key = Person.key(jane)
-        execute(Person.add(key to jane))
-        val current = execute(Person.get(key))
-        println(current.values.single().values)
+        val added = execute(Person.add(jane))
+            .statuses.single()
+        check(added is AddSuccess)
+        val current = execute(Person.get(added.key))
+        println(current.values.single().values { firstName })
     }
 }
 ```
+
+<div class="example-output">
+
+**Prints** `Jane` from the saved record.
+
+</div>
 
 </TabItem>
 <TabItem label="History.kt" icon="clock">
 
 ```kotlin
-import kotlinx.coroutines.runBlocking
-import maryk.core.models.key
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
+import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.change
 import maryk.core.query.requests.get
-import maryk.core.query.requests.getChanges
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.memory.InMemoryDataStore
 
 // Uses Person and jane from Person.kt.
-fun readPersonHistory() = runBlocking {
+suspend fun readPersonHistory() {
     InMemoryDataStore.open(
         keepAllVersions = true,
         dataModelsById = mapOf(1u to Person)
     ).use {
-        val key = Person.key(jane)
-        execute(Person.add(key to jane))
-        val changes = execute(Person.getChanges(key))
-        val version = changes.changes.first()
-            .changes.first().version
-        val earlier = execute(
-            Person.get(key, toVersion = version)
+        val added = execute(Person.add(jane))
+            .statuses.single()
+        check(added is AddSuccess)
+        val edit = added.key.change(
+            Change(Person.ref { lastName } with "Lee"),
+            lastVersion = added.version
         )
-        println(earlier.values.single().values)
+        val result = execute(Person.change(edit))
+        check(result.statuses.single() is ChangeSuccess)
+        val original = execute(
+            Person.get(added.key, toVersion = added.version)
+        )
+        println(original.values.single().values { lastName })
     }
 }
 ```
+
+<div class="example-output">
+
+**Prints** `Doe` because the read uses the version before the edit.
+
+</div>
 
 </TabItem>
 </Tabs>
@@ -150,54 +155,54 @@ fun readPersonHistory() = runBlocking {
 </div>
 </div>
 
+<div class="record-example">
 <div class="section-intro">
-<p class="section-label">Start here</p>
+<p class="section-label">In the data browser</p>
 
-## A clear path to your first store
+## One record, two revisions
 
-New to Maryk? Follow these three steps. Already building? Jump to the reference below.
+Jane changes her surname from **Doe** to **Lee**. Her key stays the same.
+The grid shows her current name. **History** shows both writes.
+
+To try it, [save the example to disk](tutorials/first-store/#keep-the-records-on-disk)
+with RocksDB. When the program exits, open `people.db` in the
+[desktop browser](in-practice/#app-workflow).
+
+[Query by surname in SQL](app/#run-a-parameterized-query) or
+[inspect the record in the CLI](in-practice/#cli-workflow).
 </div>
-
-<div class="journey-grid">
-<LinkCard title="01 · Understand the pieces" description="See how models, requests, stores, and serialization fit together." href="what/" />
-<LinkCard title="02 · Set up your project" description="Add dependencies, define a model, and validate your first values." href="getting-started/" />
-<LinkCard title="03 · Run your first store" description="Store records in memory, query them, and read versioned changes." href="tutorials/first-store/" />
+<RecordHistoryPreview />
 </div>
-
-<div class="section-intro">
-<p class="section-label">Choose your storage</p>
-
-## Same models. Different places to run.
-
-Choose an engine for your deployment. Platform support and capabilities vary by module; the store guide explains the differences.
-</div>
-
-<div class="store-list">
-<a href="stores/memory/"><Icon name="rocket" /><span><strong>Memory</strong><small>Tests & fast local feedback</small></span><Icon name="right-arrow" /></a>
-<a href="stores/indexeddb/"><Icon name="window" /><span><strong>IndexedDB</strong><small>Persistent browser apps</small></span><Icon name="right-arrow" /></a>
-<a href="stores/rocksdb/"><Icon name="database" /><span><strong>RocksDB</strong><small>Embedded app & server storage</small></span><Icon name="right-arrow" /></a>
-<a href="stores/foundationdb/"><Icon name="server" /><span><strong>FoundationDB</strong><small>Distributed transactional storage</small></span><Icon name="right-arrow" /></a>
-<a href="stores/remote/"><Icon name="cloud-download" /><span><strong>Remote</strong><small>Access a Maryk store over HTTP</small></span><Icon name="right-arrow" /></a>
-</div>
-
-[Compare platforms, capabilities, and tradeoffs →](stores/)
 
 <div class="section-intro">
-<p class="section-label">Explore the reference</p>
+<p class="section-label">Using Maryk</p>
 
-## Go deeper
+## What are you building?
 </div>
 
 <div class="explore-grid">
-<ExploreCard icon="puzzle" title="Data modeling" description="Properties, keys, indexes, and safe schema evolution." href="data-modeling/" />
-<ExploreCard icon="magnifier" title="Querying" description="Typed reads, writes, filters, history, and live updates." href="querying/" />
-<ExploreCard icon="seti:json" title="Serialization" description="Use your models with JSON, YAML, and ProtoBuf." href="serialization/" />
-<ExploreCard icon="open-book" title="Practical guides" description="Work through local-first modeling, search, sync, and migrations." href="guides/" />
-<ExploreCard icon="laptop" title="App & CLI" description="Inspect your models and explore or edit records." href="in-practice/" />
-<ExploreCard icon="list-format" title="Fit & tradeoffs" description="Understand where Maryk fits and what to consider before adopting it." href="tradeoffs/" />
+<ExploreCard icon="puzzle" title="A shared data model" description="Define fields, validation rules, keys and indexes. Plan how the schema can change." href="data-modeling/" />
+<ExploreCard icon="seti:json" title="A file or API format" description="Read and write JSON, YAML and ProtoBuf using the model you already have." href="serialization/" />
+<ExploreCard icon="magnifier" title="A searchable catalog" description="Choose indexes for sorting, prefix lookup and matching across fields." href="guides/build-searchable-catalog/" />
+<ExploreCard icon="clock" title="A live view" description="Catch up on missed changes and follow new ones in order." href="querying/updates/" />
+<ExploreCard icon="database" title="A multi-record edit" description="Choose per-record writes, an atomic change set or a serializable transaction." href="querying/#choosing-a-write-boundary" />
+<ExploreCard icon="list-format" title="A report" description="Run bounded SQL queries, joins and aggregations over the same records." href="querying/sql/" />
 </div>
 
-<div class="landing-footer">
-  <p>Build on a data model you can share.</p>
-  <a href="tutorials/first-store/">Try the first store tutorial <Icon name="right-arrow" /></a>
+<div class="section-intro">
+<p class="section-label">Storage</p>
+
+## Where should the data live?
+
+Keep the same typed requests as you move from tests to an embedded database or a cluster. Choose an engine for your target platform and check its history settings and limits.
 </div>
+
+<div class="store-list">
+<a href="stores/memory/"><Icon name="rocket" /><span><strong>Memory</strong><small>Tests and local experiments</small></span><Icon name="right-arrow" /></a>
+<a href="stores/indexeddb/"><Icon name="window" /><span><strong>IndexedDB</strong><small>Persistent browser storage for JS and WasmJS</small></span><Icon name="right-arrow" /></a>
+<a href="stores/rocksdb/"><Icon name="database" /><span><strong>RocksDB</strong><small>Embedded storage for apps and servers</small></span><Icon name="right-arrow" /></a>
+<a href="stores/foundationdb/"><Icon name="server" /><span><strong>FoundationDB</strong><small>Distributed transactional storage</small></span><Icon name="right-arrow" /></a>
+<a href="stores/remote/"><Icon name="cloud-download" /><span><strong>Remote</strong><small>Access a running Maryk server over HTTP or HTTPS</small></span><Icon name="right-arrow" /></a>
+</div>
+
+[Compare stores and their limits →](stores/)

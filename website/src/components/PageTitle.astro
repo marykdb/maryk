@@ -1,0 +1,71 @@
+---
+import PageTitle from '@astrojs/starlight/components/PageTitle.astro';
+import { Icon } from '@astrojs/starlight/components';
+
+const { hasSidebar, sidebar } = Astro.locals.starlightRoute;
+const { pathname } = Astro.url;
+type Crumb = { label: string; href: string };
+
+// Keep the sidebar's section names for links that would otherwise read "Overview".
+// The backup guides are siblings of their overview in the URL hierarchy.
+function parents(entries: typeof sidebar, section?: string): Crumb[] {
+    return entries.flatMap((entry, index) => {
+        if (entry.type === 'group') return parents(entry.entries, entry.label);
+        const { href, label, isCurrent } = entry;
+        if (isCurrent) return [];
+        const backupGuide = label === 'Choose a backup' && entries.some(item => item.type === 'link' && item.isCurrent);
+        if (!pathname.startsWith(href) && !backupGuide) return [];
+        const overview = section && index === 0 && (label === 'Overview' || backupGuide);
+        return [{ href, label: overview ? section : label }];
+    });
+}
+
+const crumbs = pathname === '/what/' ? [] : [{ label: 'Docs', href: '/what/' }, ...parents(sidebar)];
+const filename = 'maryk-' + pathname.split('/').filter(Boolean).join('-') + '.md';
+---
+
+{hasSidebar && (
+    <div class="page-links print:hidden" data-pagefind-ignore>
+        {crumbs.length > 0 && (
+            <nav aria-label="Breadcrumb">
+                {crumbs.map(({ label, href }, index) => (
+                    <a href={href}>
+                        {index > 0 && <Icon name="right-caret" class="separator" size="1em" />}
+                        {index === crumbs.length - 1 && <Icon name="left-arrow" class="back" size="1.1em" />}
+                        {label}
+                    </a>
+                ))}
+            </nav>
+        )}
+        {import.meta.env.PROD && (
+            <a class="markdown" href={pathname + 'index.md'} download={filename} type="text/markdown"
+                title="Download this page as Markdown" aria-label="Download this page as Markdown">
+                <Icon name="download" size="1.15em" />
+                Markdown
+            </a>
+        )}
+    </div>
+)}
+<PageTitle />
+
+<style>
+    .page-links, nav, a { display: flex; align-items: center; }
+    .page-links { gap: .75rem; font-size: var(--sl-text-sm); }
+    nav { flex-wrap: wrap; column-gap: .35rem; }
+    a {
+        gap: .35rem;
+        min-height: 2rem;
+        color: var(--maryk-muted);
+        text-decoration: none;
+    }
+    nav a:last-child { color: var(--sl-color-text-accent); font-weight: 600; }
+    a:hover, a:focus-visible { color: var(--sl-color-white); text-decoration: underline; }
+    .markdown { margin-inline-start: auto; }
+    .page-links :global(.back) { display: none; }
+    .page-links + :global(h1) { margin-top: .45rem; }
+    @media (max-width: 32rem) {
+        nav a:not(:last-child), nav :global(.separator) { display: none; }
+        .page-links :global(.back) { display: block; }
+        .page-links { font-size: .8125rem; }
+    }
+</style>

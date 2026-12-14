@@ -1,18 +1,31 @@
-# What is a DataModel?
-A DataModel is the blueprint for a record. It contains [property definitions](properties/README.md) that describe the type of each field, how it is validated, and how it is stored. These definitions are used to create data objects that can be validated or serialised.
+# Data models
+
+A model describes the fields of a record. In Kotlin, `Person` is the definition.
+`Person.create { ... }` produces one set of values for that definition. You can
+validate the values or serialize them before opening a store.
+
+| Choose | When | Example |
+| --- | --- | --- |
+| [RootDataModel](#rootdatamodel) | The record needs its own key and can be queried independently. | A person or a diary entry. |
+| [DataModel](#basic-datamodels) | The fields belong to a parent record and are read or changed through it. | A postal address. |
+| [ValueDataModel](#valuedatamodel) | Several fixed-width fields form a single value. | A role assigned to a person for a date range. |
 
 ## Properties with Unique Identifiers
 
-Every property in a DataModel has both a name and a unique integer index. The index must stay the same for the lifetime of the application and removes the need for reflection during serialisation, keeping processing fast.
+Give every [property](properties/README.md) a name and a number that is unique
+within its model. Keep the number stable when you rename a field and reserve it
+if you remove the field. The property number identifies the field in stored
+data and ProtoBuf. A [secondary index](index-design.md) is a separate choice
+that lets you look up records in a different order.
 
-### Example of a DataModel Representing a Person
-
-Consider a simple `Person` DataModel with first name, last name and date of birth.
-
-To create a model for a data object within Kotlin, you start by creating a Kotlin object that extends from `RootDataModel`.
-Within this object, you define properties by name, index, type and optional validations.
+### Define a person
 
 ```kotlin
+import kotlinx.datetime.LocalDate
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.date
+import maryk.core.properties.definitions.string
+
 object Person : RootDataModel<Person>() {
     val firstName by string(index = 1u)
     val lastName by string(index = 2u)
@@ -20,112 +33,119 @@ object Person : RootDataModel<Person>() {
 }
 ```
 
-### Usage Example
+### Create and validate values
 
-Here's how to create a new `Person` object, validate it and generate a key.
+Add this function to the same file. All three fields are required by default.
+Validation reports missing or invalid values with a `ValidationUmbrellaException`.
 
 ```kotlin
-// Concise DSL
-val johnSmith = Person.create {
-    firstName with "John"
-    lastName with "Smith"
-    dateOfBirth with LocalDate(2017, 12, 5)
+fun main() {
+    val johnSmith = Person.create {
+        firstName with "John"
+        lastName with "Smith"
+        dateOfBirth with LocalDate(2017, 12, 5)
+    }
+    Person.validate(johnSmith)
+    println(johnSmith { firstName }) // John
 }
-
-// Validate the object, which will throw a ValidationUmbrellaException if it's invalid
-// All required fields are supplied and satisfy their property definitions
-Person.validate(johnSmith)
-
-// Because no key definition was provided, this model will return a UUIDv4-based key
-val key = Person.key(johnSmith)
 ```
 
 Builder blocks (`create { ... }` and `Values.copy { ... }`) run synchronously.
 Use the fields of the current model inside each block. Inside an embedded block,
 assign the child model’s fields even when the parent uses the same field number.
-Finish construction before passing results to another thread; mutable results
+Finish construction before passing results to another thread. Mutable results
 still need application-level synchronization.
 
 ## Basic DataModels
 
-Basic DataModels form the foundation for defining data structures. DataModels consist of properties and can be
-validated. Except for RootDataModels, they can be nested within other DataModels to group data more specifically. For
-example, address details can be stored within a Person DataModel.
-
-When defining the model using Kotlin, any DataModel should extend from the `DataModel` class.
-
-**Example**
+Embed an address when it belongs to a single contact. The two fields with
+`index = 1u` below belong to different models. To edit the city, follow
+the path from the contact through `address` to `city`.
 
 ```kotlin
+import maryk.core.models.DataModel
+import maryk.core.properties.definitions.embed
+
 object Address : DataModel<Address>() {
     val streetName by string(index = 1u)
     val city by string(index = 2u)
     val zipCode by string(index = 3u)
 }
+
+object Contact : RootDataModel<Contact>() {
+    val name by string(index = 1u)
+    val address by embed(index = 2u, dataModel = { Address })
+}
 ```
+
+The remaining examples build on the imports above. Put each additional import
+at the top of the file. If many records share an address that can change
+independently, make it a root and store a [reference](data-design.md) instead.
 
 ## RootDataModel
 
-A RootDataModel is essential for storing all DataModel structures, serving as the root element. This model has
-additional methods for creating a unique key based on the data within the object. For more information about keys, refer
-to the [key documentation](key.md).
+A root has a [key](key.md), optional secondary indexes and a schema version.
+The default key for `Person` is a random UUIDv4. After an [add](query/reads-writes.md#add),
+save the key from the success status. Generating another UUID from the same
+values would give you a different key.
 
-RootDataModels provide ways to set a version for easy migrations and to set ordered indexes for more efficient data
-retrieval.
-
-The first example above uses a RootDataModel.
-
-Below is an example:
+A diary needs a different order. Group entries by person and put the newest
+entry first within that group. A UUID suffix lets the same person post more
+than once at the same timestamp. The secondary index creates a lookup for
+each tag used by that person.
 
 ```kotlin
+import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.dateTime
+import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.UUIDv4Key
+import maryk.core.properties.definitions.reference
+import maryk.core.properties.definitions.set
+
 object PersonalDiaryItem : RootDataModel<PersonalDiaryItem>(
     keyDefinition = {
         Multiple(
             PersonalDiaryItem.user.ref(),
             Reversed(PersonalDiaryItem.dateOfPosting.ref()),
+            UUIDv4Key,
         )
     },
     indexes = {
         listOf(
             Multiple(
                 PersonalDiaryItem.user.ref(),
-                PersonalDiaryItem.tags.any(),
+                PersonalDiaryItem.ref { tags.any() },
             ),
         )
     },
 ) {
-    val user by reference(index = 1u, dataModel = { User }, final = true)
+    val user by reference(index = 1u, dataModel = { Person }, final = true)
     val dateOfPosting by dateTime(index = 2u, final = true)
-    val message by string(index = 3u, minSize = 3u, maxSize = 5u)
-    val tags by set(index = 4u, valueDefinition = StringDefinition())
+    val message by string(index = 3u, minSize = 1u)
+    val tags by set(index = 4u, valueDefinition = StringDefinition(maxSize = 40u))
 }
 ```
 
 ## ValueDataModel
 
-ValueDataModels are designed to store objects in a more compact and efficient manner compared to regular DataModels.
-They are treated as values rather than objects, allowing for varied usage.
+A value model packs its fields into a fixed number of bytes. You can use it
+as a map key or an indexed value. Every component must have a fixed width,
+which rules out strings, flexible byte arrays and collections.
 
-Some of the key advantages of using ValueDataModels include:
-
-- They can be used as keys in maps, enabling fast and efficient data retrieval.
-- They can be used as values in lists, making it easier to store and manage multiple values.
-- They can be indexed with multiple values simultaneously, facilitating management of large amounts of data.
-
-ValueDataModels are constructed from properties that can be represented by a fixed number of bytes. This means that
-simple properties such as integers, booleans, dates, times, and floating-point numbers can be used, but more complex
-properties like strings and flexible bytes cannot. Additionally, ValueDataModels cannot contain more complex properties
-like sets, lists, and maps, as this would increase their size and reduce efficiency.
-
-For example, consider a simple ValueDataModel representing a period defined by a start and end date. The properties in
-this model could include both dates, all represented by fixed-size data types. This model could then be used as a key in
-a map for quick information retrieval related to that period.
-
-### Example:
-
-**Kotlin description**
+Here the person key, role and two dates form one value. The Kotlin class
+converts the fields to bytes. Its companion describes those fields and
+reconstructs the class from `ObjectValues`.
 
 ```kotlin
+import maryk.core.models.ValueDataModel
+import maryk.core.properties.definitions.enum
+import maryk.core.properties.enum.IndexedEnumComparable
+import maryk.core.properties.enum.IndexedEnumDefinition
+import maryk.core.properties.types.Key
+import maryk.core.properties.types.ValueDataObject
+import maryk.core.values.ObjectValues
+
 enum class Role(override val index: UInt, override val alternativeNames: Set<String>? = null) :
     IndexedEnumComparable<Role> {
     Admin(1u),
@@ -163,42 +183,47 @@ Referenced and embedded model names are part of schema identity. Changing a
 property to point at another model requires migration, including changing it to
 the containing model. Recursive references follow the same identity rules.
 Changing the referenced model's key byte size also requires migration of its
-referencing properties; retained keys cannot be read using a different width.
+referencing properties. Retained keys cannot be read using a different width.
 
 ## Creating Derived DataModels
 
-While it is not possible to extend DataModels in a traditional object-oriented way, it is feasible to include properties
-of different types within a DataModel. This allows for the creation of a generic RootDataModel, like a Timeline, that
-can contain various types of DataModels.
-
-To achieve this, you can create a MultiTypeDefinition that maps the different types of DataModels. The property holding
-the value will receive an additional type identifier. This type identifier can also be encoded into the key,
-facilitating quick querying based on type.
-
-**Example**
+If timeline entries share a key layout but carry different kinds of data,
+use a multi-type property. Each case has a stable numeric identifier and its
+own definition. This example stores a short note or a longer link as text.
+For structured cases, use embedded definitions as the payloads.
 
 ```kotlin
+import maryk.core.properties.definitions.multiType
+import maryk.core.properties.enum.MultiTypeEnum
+import maryk.core.properties.enum.MultiTypeEnumDefinition
+
+enum class TimelineItemType(
+    override val index: UInt,
+    override val definition: StringDefinition,
+) : IndexedEnumComparable<TimelineItemType>, MultiTypeEnum<String> {
+    Note(1u, StringDefinition(maxSize = 280u)),
+    Link(2u, StringDefinition(maxSize = 2048u));
+
+    override val alternativeNames: Set<String>? = null
+
+    companion object : MultiTypeEnumDefinition<TimelineItemType>(
+        TimelineItemType::class, { entries }
+    )
+}
+
 object TimelineItem : RootDataModel<TimelineItem>(
     keyDefinition = {
         Multiple(
             Reversed(TimelineItem.dateOfPosting.ref()),
-            TimelineItem.ref { item.type }
+            TimelineItem.item.typeRef(),
+            UUIDv4Key,
         )
     }
 ) {
-    val dateOfPosting by dateTime(
-        index = 1u,
-        final = true,
-        precision = TimePrecision.SECONDS
-    )
-
-    val item by multiType(
-        index = 2u,
-        final = true,
-        typeEnum = TimelineItemType
-    )
+    val dateOfPosting by dateTime(index = 1u, final = true)
+    val item by multiType(index = 2u, final = true, typeEnum = TimelineItemType)
 }
 ```
 
-`TimelineItemType` is a `MultiTypeEnumDefinition` which maps each type id to an embedded definition
-(for example post/event/advertisement models).
+The type identifier participates in the key, so the item is final. If users
+need to change the type, keep it out of the key and consider a secondary index.

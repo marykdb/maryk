@@ -47,13 +47,9 @@ class MapKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal constru
         mapDefinition.keyDefinition.writeTransportBytes(key, cacheGetter, writer)
     }
 
-    override fun calculateSelfStorageByteLength(): Int {
-        throw NotImplementedError("Map Key reference is not supported to convert to storage bytes.")
-    }
-
-    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit) {
-        throw NotImplementedError("Map Key reference is not supported to convert to storage bytes.")
-    }
+    override fun calculateSelfStorageByteLength(): Int = rejectNonStoredReference()
+    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
+    override fun writeStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
 
     internal fun entryReference() = mapDefinition.valueRef(key, parentReference)
 

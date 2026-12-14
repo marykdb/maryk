@@ -215,8 +215,9 @@ open class MultiTypeEnumDefinition<E : MultiTypeEnum<*>> internal constructor(
     }
 
     override fun hashCode(): Int {
-        var result = optionalCases?.invoke().hashCode()
-        result = 31 * result + name.hashCode()
+        // As with IndexedEnumDefinition, equality of complete definitions compares cases only.
+        if (optionalCases != null) return optionalCases.invoke().hashCode()
+        var result = name.hashCode()
         result = 31 * result + reservedIndices.hashCode()
         result = 31 * result + reservedNames.hashCode()
         return result

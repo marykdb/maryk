@@ -2,27 +2,43 @@ package maryk.generator.kotlin
 
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.net.URLClassLoader
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlinx.datetime.LocalDate
 import maryk.core.models.DataModel
+import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.EmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsUsableInMultiType
+import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.definitions.date
 import maryk.core.properties.definitions.multiType
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.reference
+import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.properties.enum.IndexedEnumDefinition
+import maryk.core.properties.enum.IndexedEnum
 import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.MultiTypeEnumDefinition
 import maryk.core.properties.enum.IndexedEnumImpl
+import maryk.core.properties.types.TypedValue
+import maryk.core.properties.types.invoke
+import maryk.core.properties.types.numeric.SInt64
 import maryk.core.query.DefinitionsConversionContext
+import maryk.core.values.Values
 import maryk.core.yaml.MarykYamlModelReader
 import maryk.generator.build.SchemaBuildEngine
+import maryk.test.models.AnyValueIncMapIndexModel
+import maryk.test.models.AnyValueMapIndexModel
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.test.models.ValueMarykObject
 import org.jetbrains.kotlin.cli.common.ExitCode
 import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler
@@ -78,6 +94,7 @@ private sealed class SimpleIndexType<T : Any>(
 
 private object NestedTypedIndex : DataModel<NestedTypedIndex>() {
     val value by multiType(index = 1u, typeEnum = SimpleIndexType)
+    val `when` by set(index = 2u, valueDefinition = StringDefinition(maxSize = 20u))
 }
 
 private object SimpleTypedIndexes : RootDataModel<SimpleTypedIndexes>(
@@ -85,6 +102,7 @@ private object SimpleTypedIndexes : RootDataModel<SimpleTypedIndexes>(
         listOf(
             SimpleTypedIndexes.ref { value simpleAtType SimpleIndexType.Text },
             SimpleTypedIndexes.ref { nested { value simpleAtType SimpleIndexType.Text } },
+            SimpleTypedIndexes.ref { nested { `when`.any() } },
         )
     },
 ) {
@@ -92,7 +110,78 @@ private object SimpleTypedIndexes : RootDataModel<SimpleTypedIndexes>(
     val nested by embed(index = 2u, dataModel = { NestedTypedIndex })
 }
 
+private object DefaultDetail : DataModel<DefaultDetail>() {
+    val `when` by string(index = 1u)
+    val day by date(index = 2u, required = false)
+    val optional by string(index = 3u, required = false, default = "fallback")
+}
+
+private sealed class DefaultVariant<T : Any>(
+    index: UInt,
+    override val definition: IsUsableInMultiType<T, *>?,
+) : IndexedEnumImpl<DefaultVariant<Any>>(index), MultiTypeEnum<T> {
+    object Count : DefaultVariant<Long>(1u, NumberDefinition(type = SInt64))
+    object Detail : DefaultVariant<Values<DefaultDetail>>(2u, EmbeddedValuesDefinition(dataModel = { DefaultDetail }))
+
+    companion object : MultiTypeEnumDefinition<DefaultVariant<out Any>>(
+        DefaultVariant::class, values = { listOf(Count, Detail) },
+    )
+}
+
+private object NestedDefaults : RootDataModel<NestedDefaults>() {
+    val nested by embed(index = 1u, dataModel = { DefaultDetail }, default = DefaultDetail.create(setDefaults = false) {
+        `when` with "One"
+        day with LocalDate(2026, 12, 12)
+    })
+    val quantity by multiType(index = 2u, typeEnum = DefaultVariant, default = DefaultVariant.Count(23L))
+    val alternative by multiType(index = 3u, typeEnum = DefaultVariant, default = DefaultVariant.Detail(
+        DefaultDetail.create(setDefaults = false) { `when` with "Two" }
+    ))
+    val kind by enum(
+        index = 4u, enum = SharedKotlinEnum,
+        minValue = SharedKotlinEnum.UnknownSharedKotlinEnum(0u, "Below"),
+        default = SharedKotlinEnum.UnknownSharedKotlinEnum(9u, "future \"case\""),
+    )
+}
+
 class GeneratedKotlinCompilationTest {
+    @Test
+    fun preservesEmbeddedAndTypedDefaultsInConsumerCode() {
+        val source = createTempDirectory()
+        val output = createTempDirectory()
+        val detail = source.resolve("DefaultDetail.kt")
+        val root = source.resolve("NestedDefaults.kt")
+        DefaultDetail.generateKotlin("example.generated") { detail.writeText(it) }
+        NestedDefaults.generateKotlin("example.generated") { root.writeText(it) }
+        val messages = ByteArrayOutputStream()
+        val result = K2JVMCompiler().exec(
+            PrintStream(messages),
+            "-classpath", System.getProperty("java.class.path"),
+            "-no-stdlib", "-no-reflect", "-jvm-target", "17",
+            "-d", output.toString(), detail.toString(), root.toString(),
+        )
+        assertEquals(ExitCode.OK, result, messages.toString())
+        URLClassLoader(arrayOf(output.toUri().toURL()), javaClass.classLoader).use { loader ->
+            val generated = loader.loadClass("example.generated.NestedDefaults").getField("INSTANCE").get(null) as RootDataModel<*>
+            val row = generated.create {}
+            val nested = row.original(1u) as Values<*>
+            assertEquals("One", nested.original(1u))
+            assertEquals(LocalDate(2026, 12, 12), nested.original(2u))
+            assertNull(nested.original(3u))
+            val quantity = row.original(2u) as TypedValue<*, *>
+            assertEquals("Count", quantity.type.name)
+            assertEquals(23L, quantity.value)
+            val alternative = row.original(3u) as TypedValue<*, *>
+            assertEquals("Detail", alternative.type.name)
+            val embedded = alternative.value as Values<*>
+            assertEquals("Two", embedded.original(1u))
+            assertNull(embedded.original(3u))
+            val kind = row.original(4u) as IndexedEnum
+            assertEquals(9u, kind.index)
+            assertEquals("future \"case\"", kind.name)
+        }
+    }
+
     @Test
     fun compilesSchemaBuildWithSharedAndNestedEnums() {
         val schemaDirectory = createTempDirectory()
@@ -238,13 +327,13 @@ class GeneratedKotlinCompilationTest {
     }
 
     @Test
-    fun compilesGeneratedTopLevelAndNestedSimpleTypedIndexes() {
+    fun preservesGeneratedTopLevelAndNestedTypedAndCollectionIndexes() {
         val packageName = "example.generated"
         val generationContext = GenerationContext()
+        val roots = listOf(SimpleTypedIndexes, AnyValueSetIndexModel, AnyValueMapIndexModel, AnyValueIncMapIndexModel)
         val sources = listOf(
             buildString { NestedTypedIndex.generateKotlin(packageName, generationContext) { append(it) } },
-            buildString { SimpleTypedIndexes.generateKotlin(packageName, generationContext) { append(it) } },
-        )
+        ) + roots.map { model -> buildString { model.generateKotlin(packageName, generationContext) { append(it) } } }
         val sourceDirectory = createTempDirectory()
         val outputDirectory = createTempDirectory()
         val sourceFiles = sources.mapIndexed { index, source ->
@@ -262,6 +351,16 @@ class GeneratedKotlinCompilationTest {
         )
 
         assertEquals(ExitCode.OK, result, compilerOutput.toString())
+        URLClassLoader(arrayOf(outputDirectory.toUri().toURL()), javaClass.classLoader).use { loader ->
+            for (model in roots) {
+                val generated = loader.loadClass("$packageName.${model.Meta.name}").getField("INSTANCE").get(null) as IsRootDataModel
+                assertEquals(
+                    model.Meta.indexes?.map { it.referenceStorageByteArray },
+                    generated.Meta.indexes?.map { it.referenceStorageByteArray },
+                    model.Meta.name,
+                )
+            }
+        }
     }
 
     @Test

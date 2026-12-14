@@ -1,8 +1,14 @@
 # Reference
-References another DataObject by key.
+Use `reference` to store the key of another record. For example, an order
+can store its customer's key. When the customer changes their name, the
+order still points to the same person. Use [embedded values](embeddedValues.md)
+when the order should keep its own copy of an address.
 
-- Kotlin Definition: `ReferenceDefinition<T>` In which T is the DataModel name
-- Kotlin Value : `Key<T>` In which T is the DataModel
+A [property reference](../references.md) selects a field for a query or edit.
+For example, `Order.ref { customer }` selects the field containing the key.
+
+- Kotlin Definition: `ReferenceDefinition<DM>` where `DM` is the referenced root model
+- Kotlin Value: `Key<DM>`
 - Maryk Yaml Definition: `Reference`
 
 ## Usage options
@@ -23,14 +29,17 @@ References another DataObject by key.
 
 ## Examples
 
-**Example of a Reference property definition for use within a Model**
+**A customer on an order**
+
+Several orders can refer to the same person. Setting `unique = true` on
+this field would prevent two orders from using the same customer key.
 ```kotlin
-val friend by reference(
+val customer by reference(
     index = 1u,
     dataModel = { Person },
-    required = false,
+    required = true,
     final = true,
-    unique = true
+    unique = false
 )
 ```
 
@@ -39,14 +48,15 @@ val friend by reference(
 val def = ReferenceDefinition(
     required = true,
     final = true,
-    unique = true,
+    unique = false,
     dataModel = { Person }
 )
 ```
 
 ## Storage/Transport Byte representation
-The key of the referenced DataObject as bytes. With transport the Length Delimited
-wiretype is used
+The stored value contains the referenced record's key bytes. ProtoBuf uses
+the length-delimited wire type.
 
 ## String representation
-Key as base64 value
+The Base64-encoded key. You can copy it from the record inspector in the
+[data browser](../../../../app/docs/README.md#add-edit-or-delete-a-record).

@@ -38,6 +38,14 @@ to each call. Inline enums, including those inside collections and maps, are emi
 once. Conflicting definitions with the same enum name fail generation. The Gradle
 plugin shares this context automatically across its input schemas.
 
+Generated Kotlin uses `Model.create(setDefaults = false) { … }` for embedded
+defaults. This preserves the fields in the schema, including the absence of an
+optional field that has its own default. Typed defaults use the public enum
+case operator, for example `Variant.Count(23L)`. An enum bound or default
+outside the declared cases retains its original index and name through the
+generated unknown-case constructor. Regenerate sources that still
+call `TypedValue(...)` or refer to `Model.Properties`.
+
 ## Generate Proto3 schema
 
 Use a generation context to avoid duplicate enum/submodel output.

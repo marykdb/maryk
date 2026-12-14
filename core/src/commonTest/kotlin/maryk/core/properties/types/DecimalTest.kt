@@ -7,6 +7,22 @@ import kotlin.test.assertTrue
 
 class DecimalTest {
     @Test
+    fun preservesIntegerBoundariesAndLeadingZeros() {
+        for (value in listOf(Long.MIN_VALUE, Long.MIN_VALUE + 1, -256L, -1L, 0L, 1L, 255L, 256L, Long.MAX_VALUE)) {
+            for (scale in listOf(0u, 2u, 18u)) {
+                val decimal = Decimal.fromUnscaled(value, scale)
+                assertEquals(value, decimal.unscaledValue)
+                assertEquals(decimal, Decimal.parse(decimal.toString()))
+            }
+        }
+        assertEquals("0.000", Decimal.parse("-000.000").toString())
+        assertEquals("18446744073709551616.00", Decimal.parse("+00018446744073709551616.00").toString())
+        assertEquals("1000000000000000000000000000000000001", Decimal.parse("1000000000000000000000000000000000001").toString())
+        assertFailsWith<IllegalArgumentException> { Decimal.parse("-9223372036854775809").unscaledValue }
+        assertFailsWith<IllegalArgumentException> { Decimal.parse("18446744073709551616").unscaledValue }
+    }
+
+    @Test
     fun convertsKotlinIntegerValuesExactly() {
         assertEquals("-128", (-128).toByte().toDecimal().toString())
         assertEquals("32767", Short.MAX_VALUE.toDecimal().toString())
@@ -57,6 +73,33 @@ class DecimalTest {
     }
 
     @Test
+    fun dividesAcrossUnsignedWordBoundariesAndRoundsTiesToEven() {
+        val max = Decimal.parse("18446744073709551615")
+        val two = Decimal.parse("2")
+        assertEquals("6148914691236517205", (max / Decimal.parse("3")).toString())
+        assertEquals(max, Decimal.parse("340282366920938463463374607431768211455") / Decimal.parse("18446744073709551617"))
+        assertEquals("18446744073709551614", (Decimal.parse("36893488147419103229") % max).toString())
+        assertEquals("-18446744073709551614", (Decimal.parse("-36893488147419103229") % max).toString())
+        assertEquals("18446744073709551616", Decimal.parse("36893488147419103233").divideRounded(two, 0u).toString())
+        assertEquals("-18446744073709551618", Decimal.parse("-36893488147419103235").divideRounded(two, 0u).toString())
+    }
+
+    @Test
+    fun dividesWideValuesAcrossTheThreeByteDivisorBoundary() {
+        val quotient = Decimal.parse("18446744073709551617")
+        for (text in listOf("1", "3", "1000000", "8388609", "16777215", "16777216")) {
+            val divisor = Decimal.parse(text)
+            val remainder = divisor - Decimal.parse("1")
+            val value = quotient * divisor
+            assertEquals(quotient, value / divisor)
+            assertEquals(remainder, (value + remainder) % divisor)
+            assertEquals(-remainder, -(value + remainder) % divisor)
+            assertEquals(-quotient, value / -divisor)
+            if (text != "1") assertFailsWith<ArithmeticException> { (value + remainder) / divisor }
+        }
+    }
+
+    @Test
     fun dividesSignedValuesOnlyWhenTheResultIsExact() {
         assertEquals("-25.00", (Decimal.parse("100.00") / Decimal.parse("-4")).toString())
         assertEquals("25.00", Decimal.parse("-100.00").divideExact(Decimal.parse("-4")).toString())
@@ -83,7 +126,7 @@ class DecimalTest {
 
     @Test
     fun rejectsInvalidValues() {
-        listOf("", ".", "1.", ".1", "1e2", "NaN", "Infinity").forEach {
+        listOf("", ".", "1.", ".1", "1e2", "NaN", "Infinity", "1.٢", "０").forEach {
             assertFailsWith<IllegalArgumentException>(it) { Decimal.parse(it) }
         }
         assertFailsWith<IllegalArgumentException> {

@@ -86,13 +86,9 @@ class ListAnyItemReference<T : Any, CX : IsPropertyContext> internal constructor
         ProtoBuf.writeKey(1u, VAR_INT, writer)
     }
 
-    override fun calculateSelfStorageByteLength(): Int {
-        throw NotImplementedError("List any item reference is not supported to convert to storage bytes. It uses fuzzy matchers instead")
-    }
-
-    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit) {
-        throw NotImplementedError("List any item reference is not supported to convert to storage bytes. It uses fuzzy matchers instead")
-    }
+    override fun calculateSelfStorageByteLength(): Int = rejectNonStoredReference()
+    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
+    override fun writeStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
 
     override fun resolve(values: List<T>): List<T> = values
 

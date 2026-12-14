@@ -1,17 +1,33 @@
 package maryk.core.properties.enum
 
+import maryk.core.definitions.MarykPrimitive
 import maryk.core.aggregations.AggregationRequestType.SumType
 import maryk.core.aggregations.AggregationRequestType.ValueCountType
 import maryk.core.properties.definitions.IsUsableInMultiType
+import maryk.core.properties.definitions.MultiTypeDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.test.models.MarykTypeEnum.T1
 import maryk.test.models.MarykTypeEnum.T2
 import maryk.test.models.MarykTypeEnum.T3
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class MultiTypeEnumDefinitionTest {
+    @Test
+    fun equalCaseListsKeepBothNamedSchemaDependencies() {
+        val first = MultiTypeEnumDefinition("First", { listOf(T1, T2) })
+        val second = MultiTypeEnumDefinition("Second", { listOf(T1, T2) })
+        assertEquals(first, second)
+        assertEquals(first.hashCode(), second.hashCode())
+        val dependencies = mutableListOf<MarykPrimitive>()
+        for (definition in listOf(first, second, first)) {
+            MultiTypeDefinition(typeEnum = definition).getAllDependencies(dependencies)
+        }
+        assertEquals(listOf("First", "Second"), dependencies.filterIsInstance<MultiTypeEnumDefinition<*>>().map { it.name })
+    }
+
     @Test
     fun isCompatible() {
         assertTrue {

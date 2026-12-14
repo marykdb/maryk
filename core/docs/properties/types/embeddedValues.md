@@ -1,6 +1,11 @@
 # Embedded Values Property
-A property that contains values from a selected DataModel. See
-[DataModels](../../datamodel.md) for more details on how to define DataModels.
+Use `embed` when a group of fields belongs to its parent record. An address
+embedded in a person can be read or changed one field at a time. It shares
+the person's key and revision history.
+
+Choose a [reference](reference.md) when several records should point to the
+same independently stored address. See [data models](../../datamodel.md#basic-datamodels)
+for an example of a nested model.
 
 - Kotlin Definition: `EmbeddedValuesDefinition<DM>` where DM is the embedded DataModel
 - Kotlin Value: `Values<DM>` where DM is the embedded DataModel
@@ -9,6 +14,7 @@ A property that contains values from a selected DataModel. See
 ## Usage options
 - Value
 - Map value
+- Multi-type case
 
 ## Validation Options
 - `required` - default true

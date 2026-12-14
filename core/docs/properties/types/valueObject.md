@@ -1,11 +1,11 @@
 # Value Object Property
-Contains another DataModel as a fixed-size value. See
-[DataModels](../../datamodel.md) for more details on how to define DataModels.
+Use a value object to treat several fixed-width fields as one value. For
+example, [`PersonRoleInPeriod`](../../datamodel.md#valuedatamodel) combines
+a person's key, role and two dates. The result can serve as a map key or a
+list or set member. Use [embedded values](embeddedValues.md) when the fields
+need separate edits or include variable-length text.
 
-ValueDataModel objects are stored and transported as fixed length byte objects.
-This makes them usable as map keys and list/set items.
-
-- Kotlin Definition: `ValueObjectDefinition<T>` T is for the name of DataModel
+- Kotlin Definition: `ValueObjectDefinition<T, DM>` where `DM` is the value model
 - Kotlin Value: `T` T stands for the data class which extends `ValueDataObject`; its companion defines the `ValueDataModel`
 - Maryk Yaml Definition: `Value`
 
@@ -26,7 +26,7 @@ This makes them usable as map keys and list/set items.
 
 **Example of a Value Object property definition for use within a Model**
 ```kotlin
-val arrivalTime by valueObject(
+val assignment by valueObject(
     index = 1u,
     required = false,
     final = true,

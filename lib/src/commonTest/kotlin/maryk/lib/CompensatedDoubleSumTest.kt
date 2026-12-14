@@ -6,6 +6,19 @@ import kotlin.test.assertTrue
 
 class CompensatedDoubleSumTest {
     @Test
+    fun descendingExponentsKeepTheEntireRangeAvailableForCancellation() {
+        val bands = (2023 downTo 1 step 32).map { Double.fromBits(it.toLong() shl 52) }
+        val total = CompensatedDoubleSum(0.0)
+        bands.forEach(total::add)
+        total.add(Double.MIN_VALUE)
+        bands.asReversed().forEach { total.add(-it) }
+        assertEquals(Double.MIN_VALUE, total.sum())
+        total.add(-Double.MAX_VALUE)
+        total.add(Double.MAX_VALUE)
+        assertEquals(Double.MIN_VALUE, total.sum())
+    }
+
+    @Test
     fun roundsTheExactResultDirectlyToFloat32() {
         val minSubnormal = Float.fromBits(1).toDouble()
         val sum = CompensatedDoubleSum(1.0)

@@ -63,13 +63,9 @@ class MapAnyKeyReference<K : Any, V : Any, CX : IsPropertyContext> internal cons
         ProtoBuf.writeKey(4u, VAR_INT, writer)
     }
 
-    override fun calculateSelfStorageByteLength(): Int {
-        throw NotImplementedError("Map Any Key is not supported to convert to storage bytes. It uses fuzzy matchers instead")
-    }
-
-    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit) {
-        throw NotImplementedError("Map Any Key is not supported to convert to storage bytes. It uses fuzzy matchers instead")
-    }
+    override fun calculateSelfStorageByteLength(): Int = rejectNonStoredReference()
+    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
+    override fun writeStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
 
     @Suppress("UNCHECKED_CAST")
     private val bytesDefinition: IsStorageBytesEncodable<K>

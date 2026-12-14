@@ -1,12 +1,13 @@
 # Property References
 
-To filter on a property you need a property reference. For example, to find all people named `Smith` you need a reference to the `firstName` property. Other databases might call this a column. Any [`DataModel`](../datamodel.md) can supply these references.
-
-These operations can be defined in Kotlin or any of the serialization formats Maryk supports. 
+A property reference is the path to a field in a [data model](../datamodel.md).
+To find everyone with the surname `Lee`, use `Person.ref { lastName }` in Kotlin
+or `lastName` in a JSON or YAML request. A [reference property](types/reference.md)
+serves a different purpose. It stores a link to another record.
 
 ## Example models
 
-This `Person` model has two top level fields (`firstName`, `lastName`) and an embedded `Address`:
+This `Person` model has two name fields and an embedded `Address`.
 ```kotlin
 object Person : RootDataModel<Person>() {
     val firstName by string(index = 1u)
@@ -27,15 +28,12 @@ object Address : DataModel<Address>() {
 
 ## Creating property references
 
-With compiled models Kotlin produces type strict property definitions. This means your IDE will
-help to validate and autocomplete them.
-
-`RootDataModel`, `DataModel`, and `ObjectDataModel` inherit `ref`. Return the property you want; no
-helper import is needed:
+`RootDataModel`, `DataModel` and `ObjectDataModel` inherit `ref`. Return the field
+you want. Your IDE can suggest field names as you type.
 
 ```kotlin
-// Reference to firstName property
-Person.ref { firstName }
+// A field on Person
+Person.ref { lastName }
 
 // Reference to street through a Person
 Person.ref { livingAddress { street } }
@@ -46,7 +44,7 @@ properties in the outer block and Address properties in the embedded block.
 The selected property's value type is preserved for typed query operands:
 
 ```kotlin
-Equals(Person.ref { firstName } with "Jane")
+Equals(Person.ref { lastName } with "Lee")
 ```
 
 This syntax uses the existing model receivers; it does not hide their other
@@ -101,19 +99,17 @@ inline value in their cell layout.
 
 ## Creating property references with String notation
 
-When defined in YAML or JSON, property references can use a simple string format without including the model name.
-
-To refer to the firstName on Person you use `firstName` and for the street on Address within Person you 
-use `livingAddress.street`
+In YAML or JSON, start at the model selected by the request. Use `lastName`
+for the surname and `livingAddress.street` for the street within the address.
 
 ## Referring to values of maps
 
-It is also possible to refer to a value inside a map to filter or order:
+To select one value from a map keyed by time, pass a `LocalTime` to `at`.
 
 ```kotlin
-// Model contains map with Time as a key
-// Refer to the value at 12:23
-Model.ref { map.at(Time(12, 23)) }
+import kotlinx.datetime.LocalTime
+
+Model.ref { map.at(LocalTime(12, 23)) }
 ```
 
 In string notation this becomes `map.@12:23`. References to the key itself use `map.#12:23`.
@@ -145,11 +141,9 @@ inputs; persisted entries use `map.@key` with the allocated key instead.
 
 ## Referring to specific values in sets
 
-Items in sets can be selected by value
+Select a set member by its value.
 ```kotlin
-// Model with a set property of Time
-// Refer to the value at Time(12, 23)
-Model.ref { set.item(Time(12, 23)) }
+Model.ref { set.item(LocalTime(12, 23)) }
 ```
 
 In string notation this is `set.#12:23`.

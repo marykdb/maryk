@@ -29,7 +29,7 @@ data class GeoPoint(
 
     /** Represent latitude as an int. Will base it on 7th decimal (11mm accuracy)*/
     fun latitudeAsInt() = (latitude * 10000000).roundToInt()
-    /** Represent latitude as an int. Will base it on 7th decimal (11mm accuracy)*/
+    /** Longitude in ten-millionths of a degree. */
     fun longitudeAsInt() = (longitude * 10000000).roundToInt()
 
     /** Returns a long encoded GeoPoint */
@@ -50,8 +50,9 @@ fun String.toGeoPoint(): GeoPoint {
 
     val latitude = elements[0].toDoubleOrNull()
         ?: throw ParseException("Invalid latitude format: ${elements[0]}")
-    val longitude = elements[1].trimStart().toDoubleOrNull()
-        ?: throw ParseException("Invalid longitude format: ${elements[0]}")
+    val longitudeText = elements[1].trimStart()
+    val longitude = longitudeText.toDoubleOrNull()
+        ?: throw ParseException("Invalid longitude format: $longitudeText")
 
     return GeoPoint(latitude, longitude)
 }

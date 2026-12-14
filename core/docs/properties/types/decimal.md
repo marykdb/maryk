@@ -38,11 +38,9 @@ It still has Decimal's sortable fixed-width storage and aggregation behavior.
 
 ## Value format and range
 
-A value consists of:
-
-- an arbitrary-size signed unscaled integer
-- `scale`: the number of digits after the decimal point, from `0` through `18`
-- `byteSize`: the signed storage width, from `1` through `128`, default `8`
+A `Decimal` value has a signed unscaled integer and a `scale` of `0` through
+`18` fractional digits. The property definition specifies the storage scale
+and a signed storage width (`byteSize`) of `1` through `128` bytes, default `8`.
 
 For example, `Decimal.fromUnscaled(1230L, 2u)` represents `12.30`.
 
@@ -117,8 +115,8 @@ storage migration.
 
 ## Scale and exactness
 
-The property `scale` is required. Maryk normalizes accepted values to that
-scale without rounding:
+The property `scale` is required. Storage and decoding use this scale.
+To give a value that scale before sending it, call `rescaleExact`.
 
 ```kotlin
 Decimal.parse("12.3").rescaleExact(2u)   // 12.30
@@ -181,18 +179,23 @@ object Invoice : RootDataModel<Invoice>() {
 }
 ```
 
-Values with fewer fractional digits are normalized:
+Try a value with one fractional digit on the two-place `amount` field.
 
 ```kotlin
 val invoice = Invoice.create {
-    amount with Decimal.parse("10.5") // stored and transported as 10.50
+    amount with Decimal.parse("10.5")
 }
+val json = Invoice.Serializer.writeJson(invoice)
+println(json) // {"amount":"10.5"}
+val decoded = Invoice.Serializer.readJson(json)
+println(decoded { amount }) // 10.50
 ```
 
 **Example of a separate Decimal property definition**
 
 ```kotlin
 import maryk.core.properties.definitions.DecimalDefinition
+import maryk.core.properties.types.Decimal
 
 val definition = DecimalDefinition(
     scale = 4u,
@@ -247,9 +250,8 @@ Changing the property scale or byte size changes stored values and index keys.
 
 ## Transport Byte representation
 
-Transport uses the ProtoBuf `LENGTH_DELIMITED` wire type containing the UTF-8
-decimal string at the property's fixed scale. JSON and YAML also write the
-value as a string. Generated Proto3 schemas therefore use `string`:
+ProtoBuf uses the `LENGTH_DELIMITED` wire type with a UTF-8 decimal string.
+JSON and YAML also write a string. Generated Proto3 schemas use `string`.
 
 ```proto
 message Invoice {
@@ -257,8 +259,10 @@ message Invoice {
 }
 ```
 
-This avoids binary floating-point conversion and preserves trailing fractional
-zeros across Kotlin, JavaScript, ProtoBuf, JSON, and YAML.
+Writers check that the value fits the property's scale and width, then emit the
+value's own decimal text. For a scale of two, `10.5`, `10.50` and `10.500` can
+therefore produce different bytes. All three decode to `10.50`. A value of
+`10.501` cannot be represented exactly at this scale and is rejected.
 
 ## Schema evolution
 

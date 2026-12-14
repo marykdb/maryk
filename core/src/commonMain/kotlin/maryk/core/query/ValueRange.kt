@@ -32,12 +32,12 @@ data class ValueRange<T : Comparable<T>>(
     val inclusiveTo: Boolean = true
 ) {
     /** Check if value is contained in range */
-    operator fun contains(value: T): Boolean = when {
-        value < from -> false
-        value > to -> false
-        value == from && !inclusiveFrom -> false
-        value == to && !inclusiveTo -> false
-        else -> true
+    operator fun contains(value: T): Boolean {
+        // Ordering can consider differently scaled decimals equal even when equals does not.
+        val lower = value.compareTo(from)
+        if (lower < 0 || lower == 0 && !inclusiveFrom) return false
+        val upper = value.compareTo(to)
+        return upper < 0 || upper == 0 && inclusiveTo
     }
 
     companion object : QueryModel<ValueRange<*>, Companion>() {

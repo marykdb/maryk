@@ -1,8 +1,13 @@
 # String
-Represents textual values.
+Use a string for text such as a person's name. A required string must be
+present but may be empty. Set `minSize = 1u` to reject `""`. That still
+accepts a single space. Add a pattern if the field must contain non-space text.
+
+Size limits use Kotlin's `String.length` in UTF-16 code units. For example,
+`"😀"` has length two. The encoded UTF-8 byte length can differ.
 
 - Kotlin Definition: `StringDefinition`
-- Kotlin Value : `String`
+- Kotlin Value: `String`
 - Maryk Yaml Definition: `String`
 
 ## Usage options
@@ -17,21 +22,24 @@ Represents textual values.
 - `regEx` - regular expression to match complete value against
 - `minSize` - minimum length of the string. Default unset.
 - `maxSize` - maximum length of the string. Default unset.
-- `minValue` - default unset. Minimum value (Sort start value)
-- `maxValue` - default unset. Maximum value (Sort end value)
+- `minValue` - inclusive lower bound in string order. Default unset.
+- `maxValue` - inclusive upper bound in string order. Default unset.
 
 ## Other options
 - `default` - the default value to be used if value was not set.
 
 ## Examples
 
-**Example of a String property definition for use within a Model**
+**A code on a model**
+
+The regular expression matches the entire value. Here it narrows the allowed
+length to three or four characters, each chosen from `a` through `d`.
 ```kotlin
 val codeName by string(
     index = 1u,
     required = true,
     final = true,
-    unique = true,
+    unique = false,
     minSize = 3u,
     maxSize = 6u,
     default = "baa",
@@ -46,7 +54,7 @@ val codeName by string(
 val def = StringDefinition(
     required = true,
     final = true,
-    unique = true,
+    unique = false,
     minSize = 3u,
     maxSize = 6u,
     default = "baa",

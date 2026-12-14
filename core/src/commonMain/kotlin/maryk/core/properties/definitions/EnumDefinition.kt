@@ -167,7 +167,9 @@ data class EnumDefinition<E : IndexedEnumComparable<E>>(
     }
 
     override fun getAllDependencies(dependencySet: MutableList<MarykPrimitive>) {
-        if (!dependencySet.contains(enum)) {
+        // Case equality can span separately named enums, especially after dynamic decoding.
+        // A stored definition is referenced by name and must retain both declarations.
+        if (dependencySet.none { it === enum || (it is IndexedEnumDefinition<*> && it.name == enum.name && enum == it) }) {
             dependencySet += enum
         }
     }

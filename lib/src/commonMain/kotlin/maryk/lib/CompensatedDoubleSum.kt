@@ -66,8 +66,12 @@ class CompensatedDoubleSum(initial: Double) {
         var carry = addend
         while (carry != 0L) {
             if (index < firstWord || index - firstWord >= digits.size) {
-                val newFirst = if (digits.isEmpty()) index else minOf(index, firstWord)
-                val size = maxOf(4, digits.size * 2, index - newFirst + 1, lastWord - newFirst + 1)
+                // Put spare capacity on the side that grew. Otherwise each smaller
+                // exponent can double the buffer while leaving all spare words above it.
+                val low = if (digits.isEmpty()) index else minOf(index, firstWord)
+                val high = maxOf(index, lastWord)
+                val size = maxOf(4, minOf(digits.size * 2, MaxSumWords), high - low + 1)
+                val newFirst = if (index < firstWord) maxOf(0, high - size + 1) else low
                 val expanded = LongArray(size)
                 if (lastWord >= 0) {
                     digits.copyInto(expanded, firstWord - newFirst, endIndex = lastWord - firstWord + 1)
@@ -182,6 +186,8 @@ class CompensatedDoubleSum(initial: Double) {
 }
 
 private const val WordBits = 32
+// Double.MAX_VALUE in units of Double.MIN_VALUE needs 2098 bits, plus 63 for a Long count.
+private const val MaxSumWords = (2098 + 63 + WordBits - 1) / WordBits
 private const val WordMask = 0xffff_ffffL
 private const val DigitLimit = 1L shl 60
 private const val HiddenBit = 1L shl 52

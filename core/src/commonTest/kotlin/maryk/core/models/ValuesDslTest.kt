@@ -1,5 +1,6 @@
 package maryk.core.models
 
+import maryk.core.properties.MutablePropertiesCollection
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.string
@@ -15,7 +16,9 @@ import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.test.expect
 
 private class EditableDefaultsModel : DataModel<EditableDefaultsModel>() {
@@ -27,7 +30,7 @@ private class PropertyRegistrationModel : DataModel<PropertyRegistrationModel>()
 }
 private class ExtraProperties : DataModel<ExtraProperties>() {
     val conflict by string(2u, alternativeNames = linkedSetOf("unusedAlias", "first"))
-    val later by string(3u, default = "registered")
+    val later by string(3u, alternativeNames = setOf("laterAlias"), default = "registered")
 }
 
 class ValuesDslTest {
@@ -71,6 +74,34 @@ class ValuesDslTest {
         assertEquals(listOf("original"), second { labels })
         assertEquals(listOf("original"), absent { labels })
         assertEquals(listOf("original"), model.labels.definition.default)
+    }
+
+    @Test
+    fun propertyBatchesKeepNamesIndexesAndDefaultsTogether() {
+        val registry = MutablePropertiesCollection<Any>()
+        val original = PropertyRegistrationModel()
+        val extra = ExtraProperties()
+        val later = requireNotNull(extra[3u])
+        val conflict = requireNotNull(extra[2u])
+        assertFalse(registry.addAll(emptyList()))
+        assertTrue(registry.addAll(original))
+        assertFailsWith<ParseException> { registry.addAll(listOf(later, conflict)) }
+        assertEquals(listOf("first"), registry.map { it.name })
+        assertEquals(original[1u], registry["first"])
+        assertNull(registry[3u])
+        assertNull(registry["later"])
+        assertNull(registry["laterAlias"])
+        assertTrue(registry.allWithDefaults.isEmpty())
+        assertTrue(registry.add(later))
+        assertEquals(later, registry["laterAlias"])
+        assertFalse(registry.remove(conflict))
+        assertFalse(registry.retainAll(registry))
+        assertFailsWith<UnsupportedOperationException> { registry.remove(later) }
+        assertFailsWith<UnsupportedOperationException> { registry.removeAll(listOf(later)) }
+        assertFailsWith<UnsupportedOperationException> { registry.retainAll(original) }
+        assertFailsWith<UnsupportedOperationException> { registry.clear() }
+        assertEquals(listOf("first", "later"), registry.map { it.name })
+        assertEquals(listOf(later), registry.allWithDefaults)
     }
 
     @Test

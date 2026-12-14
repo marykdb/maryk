@@ -104,7 +104,10 @@ val nearby = store.execute(
 `nearby.values` contains only points inside the requested radius. At either pole,
 longitude does not affect distance. The two stored antimeridian longitudes
 represent the same meridian for distance, even with a zero radius. The GeoHash
-index narrows candidates; the radius predicate performs the exact final check.
+index narrows candidates. Maryk expands the search bounds slightly to keep
+points on cell boundaries. It still checks the original radius in metres
+against each candidate. Near the antipode, Maryk computes the remaining
+distance to the opposite point directly to preserve centimetre differences.
 
 ## Polygon geofences
 
@@ -121,13 +124,25 @@ GeoWithinPolygon(
 )
 ```
 
-Polygon edges and vertices are inclusive. Edges take the shortest longitude
-path, so a polygon can cross the antimeridian. This filter targets a `GeoPoint`
-property; holes, multipolygons, stored shapes, and shape-to-shape relations are
-not supported. A compatible GeoHash index uses the polygon bounds for candidate
+Polygon edges and vertices are inclusive. An edge is a straight line in
+latitude and longitude, using the shortest longitude path across the
+antimeridian. It does not follow a great-circle route. This filter targets
+one `GeoPoint` property. Holes, multipolygons, stored shapes and shape-to-shape
+relations are unsupported. A compatible GeoHash index uses the polygon bounds for candidate
 scanning and exact point-in-polygon matching removes false positives. Candidate
 bounds follow the continuous edges even for wide polygons, and an edge on the
 antimeridian includes both stored longitudes, `180` and `-180`.
+
+For rings that wind around the world an odd number of times, the interior
+includes the pole closest to the midpoint of the minimum and maximum
+latitudes. An exact tie includes the north pole. With even winding both
+poles start outside. Moving north along a meridian toggles membership at
+each crossing. Points on an edge remain included. Rotating or reversing the
+vertex list preserves the result. Index bounds extend to the included pole.
+
+Earlier versions could change membership when the first vertex changed.
+Review saved winding filters when upgrading, especially near the poles.
+The stored point and index formats are unchanged.
 
 `GeoHash` index precision is byte-aligned: use 8, 16, 24, 32, 40, or 48 bits.
 

@@ -112,6 +112,14 @@ class GeoHashTest {
     }
 
     @Test
+    fun wrappedBoxVisitingTheSameCellTwiceUsesOnePrefixPerColumn() {
+        val index = GeoHash(GeoModel.location.ref(), 8u)
+        val prefixes = index.coveringPrefixes(GeoBounds(0.0, 2.0, 0.0, 1.0), maxCells = 16)
+        assertEquals(16, prefixes.map { it.single() }.distinct().size)
+        assertEquals(16, prefixes.size)
+    }
+
+    @Test
     fun boundedCoverageContainsCandidatePoint() {
         val index = GeoHash(GeoModel.location.ref(), 32u)
         val point = GeoPoint(52.0907, 5.1214)

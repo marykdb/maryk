@@ -1,11 +1,13 @@
 # Embedded Object Property
-*Note:* This type can only be used in object DataModels defined in code and cannot be used for queries.
+Use `embedObject` to serialize a nested Kotlin object using its object model.
+The model supplies getters for writing the fields and a constructor for
+reading them back. Both are defined in Kotlin code.
 
-A property which contains another DataModel as embedded object. See 
-[DataModels](../../datamodel.md) for more details on how to define DataModels.
+For a nested record in a datastore model, use [embedded values](embeddedValues.md).
+They let you query individual fields using the stored schema.
 
 - Kotlin Definition: `EmbeddedObjectDefinition`
-- Kotlin Value: `T` T stands for the DataModel data class 
+- Kotlin Value: an instance of the nested Kotlin class
 
 ## Usage options
 - Value
@@ -21,21 +23,48 @@ A property which contains another DataModel as embedded object. See
 
 ## Examples
 
-**Example of an Embedded Object property definition for use within a Model**
+**A contact with an optional address**
+
+The `getter` reads the address from a `Contact`. The nested `Address` model
+handles its own fields.
+
 ```kotlin
-val address by embedObject(
-    index = 1u,
-    required = false,
-    final = true,
-    dataModel = { Address }
-)
+import maryk.core.models.ObjectDataModel
+import maryk.core.properties.definitions.embedObject
+import maryk.core.properties.definitions.string
+import maryk.core.values.ObjectValues
+
+data class Address(val city: String) {
+    companion object : ObjectDataModel<Address, Companion>(Address::class) {
+        val city by string(index = 1u, getter = Address::city)
+
+        override fun invoke(values: ObjectValues<Address, Companion>) =
+            Address(city = values(city.index))
+    }
+}
+
+data class Contact(val address: Address?) {
+    companion object : ObjectDataModel<Contact, Companion>(Contact::class) {
+        val address by embedObject(
+            index = 1u,
+            getter = Contact::address,
+            required = false,
+            dataModel = { Address }
+        )
+
+        override fun invoke(values: ObjectValues<Contact, Companion>) =
+            Contact(address = values(address.index))
+    }
+}
 ```
 
-**Example of a separate EmbeddedObject property definition**
+**Standalone definition using the same address model**
+
 ```kotlin
+import maryk.core.properties.definitions.EmbeddedObjectDefinition
+
 val def = EmbeddedObjectDefinition(
     required = false,
-    final = true,
     dataModel = { Address }
 )
 ```

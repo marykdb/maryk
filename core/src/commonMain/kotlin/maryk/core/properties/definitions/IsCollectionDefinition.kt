@@ -3,6 +3,7 @@ package maryk.core.properties.definitions
 import maryk.core.models.migration.transportWireType
 
 import maryk.core.definitions.MarykPrimitive
+import maryk.core.exceptions.RequestException
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.properties.IsPropertyContext
@@ -245,7 +246,7 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
 
     /** Get a property reference creator for collection [item] and [index] */
     fun getItemPropertyRefCreator(index: UInt, item: T): (AnyPropertyReference?) -> IsPropertyReference<Any, *, *> {
-        throw NotImplementedError()
+        throw RequestException("This collection does not support item references")
     }
 
     override fun readTransportBytes(length: Int, reader: () -> Byte, context: CX?, earlierValue: C?): C {

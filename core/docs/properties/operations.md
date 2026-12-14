@@ -1,6 +1,8 @@
 # Property Operations
 
-Properties can be changed, deleted or checked with property operations.
+Use [property references](references.md) to check or edit individual fields.
+The first two examples follow Jane's change of surname from Doe to Lee.
+Place the check before the edit in the same record change.
 
 ## Check property value
 A `Check` compares the complete property value at its position in the change
@@ -8,21 +10,20 @@ request, including changes preceding it. A failed check rolls back that record's
 changes. Empty lists, sets, and maps differ from absent properties; list order
 matters, while sets and maps compare their complete contents.
 
-Check if firstName is `John`
+Check both names before editing.
 ```kotlin
 Check(
-    Person.ref { firstName } with "John",
-    Person.ref { lastName } with "Smith"
+    Person.ref { firstName } with "Jane",
+    Person.ref { lastName } with "Doe"
 )
 ```
 
 ## Change property value
-Use `Change` to update a property value.
+Update just the surname. The first name stays the same.
 
 ```kotlin
 Change(
-    Person.ref { firstName } with "Jane",
-    Person.ref { lastName } with "Doe"
+    Person.ref { lastName } with "Lee"
 )
 ```
 
@@ -43,10 +44,13 @@ addresses the active case only: deleting an inactive child has no effect, while
 setting it rejects the change. Replace the multi-type parent to select a new case.
 
 ### Deletion
-Set a property to `null` to delete it.
+Set an optional, editable field to `null` to remove it. For example, suppose
+you add `val nickname by string(index = 3u, required = false)` to the tutorial's
+two-field `Person` model. A change to `""` stores an empty string. This change
+removes the field entirely.
 ```kotlin
 Change(
-    Person.ref { firstName } with null
+    Person.ref { nickname } with null
 )
 ```
 

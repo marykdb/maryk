@@ -1,11 +1,14 @@
 # Number
-Used to store numbers in specific formats. Signed and unsigned integers as well as floating‑point types are available.
+Choose an integer for whole values such as a count. Use a signed type if
+negative values are possible. Choose `Float32` or `Float64` for measurements
+where an approximate binary representation is acceptable.
 
 Choose [Decimal](decimal.md) when a value must be exact at a fixed scale, such
 as money or a rate, or when a whole number needs more than the built-in 64-bit
-integer range. `Decimal(scale = 0u)` is its exact whole-number form.
+integer range. For exact whole numbers, set `scale = 0u` on the decimal
+definition and choose a `byteSize` that covers the required range.
 
-- Kotlin Definition: `NumberDefinition`
+- Kotlin Definition: `NumberDefinition<T>` where `type` selects the Kotlin number type `T`
 - Kotlin Value: `UByte` | `UShort` | `UInt` | `ULong` | `Byte` |
                 `Short` | `Int` | `Long` | `Float` | `Double`
 - Maryk Yaml Definition: `UInt8` | `UInt16` | `UInt32` | `UInt64` | `SInt8` |
@@ -13,31 +16,37 @@ integer range. `Decimal(scale = 0u)` is its exact whole-number form.
 
 ## Types
 
+Each entry pairs the Maryk type passed to `number` with the Kotlin type for
+defaults, bounds and values. For example, `UInt64` takes `ULong` values such
+as `42uL`.
+
 ### Unsigned Integers
-- `UInt8` - 8 bit Unsigned Integer
+- `UInt8` - `UByte` (8 bits)
     * Range: `0..255`
-- `UInt16` - 16 bit Unsigned Integer
+- `UInt16` - `UShort` (16 bits)
     * Range: `0..65535`
-- `UInt32` - 32 bit Unsigned Integer
+- `UInt32` - `UInt` (32 bits)
     * Range: `0..4294967295`
-- `UInt64` - 64 bit Unsigned Integer
+- `UInt64` - `ULong` (64 bits)
     * Range: `0..18446744073709551615`
 
 ### Signed Integers
-- `SInt8` - 8 bit Signed Integer
+- `SInt8` - `Byte` (8 bits)
     * Range: `-128..127`
-- `SInt16` - 16 bit Signed Integer
+- `SInt16` - `Short` (16 bits)
     * Range: `-32768..32767`
-- `SInt32` - 32 bit signed Integer
+- `SInt32` - `Int` (32 bits)
     * Range: `-2147483648..2147483647`
-- `SInt64` - 64 bit Signed Integer
+- `SInt64` - `Long` (64 bits)
     * Range: `-9223372036854775808..9223372036854775807`
 
 ### Signed Floats
-- `Float32` - 32 bit single precision signed floating point
+- `Float32` - `Float` (single precision)
     * Range: `-Infinity..Infinity`
-- `Float64` - 64 bit double precision signed floating point
-    * Range: -`Infinity..Infinity`
+- `Float64` - `Double` (double precision)
+    * Range: `-Infinity..Infinity`
+
+Both floating-point types also represent `NaN`.
 
 ## Usage options
 - Value
@@ -97,8 +106,8 @@ val def = NumberDefinition(
 ```
 
 ## Storage Byte representation
-All numbers are encoded to a fixed length byte format fitting their type.
-For example 4 bytes for Int32 and 1 for Int8. Integer storage bytes follow
+Each number occupies a fixed number of bytes, for example four bytes for
+`SInt32` and one for `SInt8`. Integer storage bytes follow
 natural numeric order. Signed integers switch the sign bit so negative
 numbers come before positive ones.
 
@@ -138,15 +147,12 @@ Examples:
 ```
 
 ## Transport Byte representation
-The numbers are differently encoded depending on their type.
+ProtoBuf uses a different encoding for each family.
 
- - `UInt8` `UInt16` `UInt32` `UInt64` Encoded as VarInt as unsigned
- number.
- - `SInt8` `SInt16` `SInt32` `SInt64` Encoded as VarInt zigzaging
- between positive and negative numbers. This means 0 as 0, -1 as 1, 1 as 2,
- -2 as 3 etc. This way small positive and negative numbers take less space
- - `Float32` Encoded as 32-bit
- - `Float64` Encoded as 64-bit
+- Unsigned integers use an unsigned varint.
+- Signed integers use ZigZag encoding followed by a varint. The values
+  `0, -1, 1, -2` become `0, 1, 2, 3`, so small magnitudes use fewer bytes.
+- `Float32` and `Float64` use 32 and 64 bits respectively.
 
 Integer readers reject varints whose bits exceed the declared width, including
 8-bit and 16-bit numbers, instead of truncating them to a different value.

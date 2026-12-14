@@ -80,11 +80,7 @@ class IncMapAddIndexReference<K : Any, V : Any, CX : IsPropertyContext> internal
         index.writeVarBytes(writer)
     }
 
-    override fun calculateSelfStorageByteLength(): Int {
-        throw NotImplementedError("Inc Map Add Index reference is not supported to convert to storage bytes.")
-    }
-
-    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit) {
-        throw NotImplementedError("Inc Map Add Index reference is not supported to convert to storage bytes.")
-    }
+    override fun calculateSelfStorageByteLength(): Int = rejectNonStoredReference()
+    override fun writeSelfStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
+    override fun writeStorageBytes(writer: (byte: Byte) -> Unit): Unit = rejectNonStoredReference()
 }

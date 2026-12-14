@@ -40,7 +40,7 @@ sealed class MarykTypeEnum<T: Any>(
             maxValue = 2000
         )
     )
-    object T3: MarykTypeEnum<Values<EmbeddedMarykModel, EmbeddedMarykModel.Properties>>(3u,
+    object T3: MarykTypeEnum<Values<EmbeddedMarykModel>>(3u,
         EmbeddedValuesDefinition(
             dataModel = { EmbeddedMarykModel }
         )

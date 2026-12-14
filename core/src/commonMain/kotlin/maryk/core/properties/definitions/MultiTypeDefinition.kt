@@ -78,7 +78,8 @@ data class MultiTypeDefinition<E : MultiTypeEnum<out T>, T: Any>(
 
 
     override fun getAllDependencies(dependencySet: MutableList<MarykPrimitive>) {
-        if (!dependencySet.contains(typeEnum)) {
+        // Two type enums with equal cases can have different names in the schema catalogue.
+        if (dependencySet.none { it === typeEnum || (it is MultiTypeEnumDefinition<*> && it.name == typeEnum.name && typeEnum == it) }) {
             dependencySet.add(typeEnum)
             typeEnum.getAllDependencies(dependencySet)
         }

@@ -272,6 +272,7 @@ import maryk.core.properties.types.Key
 import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.Version
+import maryk.core.properties.types.invoke
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.values.Values
@@ -353,7 +354,7 @@ object CompleteMarykModel : RootDataModel<CompleteMarykModel>(
         final = true,
         unique = true,
         enum = Option,
-        minValue = Option.V0,
+        minValue = Option.UnknownOption(0u, "V0"),
         maxValue = Option.V3,
         default = Option.V1
     )
@@ -422,9 +423,9 @@ object CompleteMarykModel : RootDataModel<CompleteMarykModel>(
         required = false,
         final = true,
         dataModel = { SimpleMarykModel },
-        default = SimpleMarykModel(
-            value = "haha"
-        )
+        default = SimpleMarykModel.create(setDefaults = false) {
+            value with "haha"
+        }
     )
     val valueModel by valueObject(
         index = 12u,
@@ -483,7 +484,7 @@ object CompleteMarykModel : RootDataModel<CompleteMarykModel>(
         required = false,
         final = true,
         typeEnum = MarykTypeEnum,
-        default = TypedValue(MarykTypeEnum.T1, "a value")
+        default = MarykTypeEnum.T1("a value")
     )
     val booleanForKey by boolean(
         index = 17u,

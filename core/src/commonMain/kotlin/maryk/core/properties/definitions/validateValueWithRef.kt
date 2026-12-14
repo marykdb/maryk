@@ -37,6 +37,14 @@ fun IsPropertyDefinition<*>.validateValueType(value: Any?, refGetter: () -> AnyP
 /** Check container contents before generic bridges can cast or coerce them. */
 private fun IsPropertyDefinition<*>.requireValueType(value: Any?, refGetter: () -> AnyPropertyReference?, member: Boolean = false) {
     if (this is StringDefinition && value is String) return
+    // Embedded objects validate their fields in their own serializer. They
+    // are not embedded Values or collections, even inside transaction lists.
+    if (value != null && this is EmbeddedObjectDefinition<*, *, *, *>) return
+    if (value != null && this is NumberDefinition<*> && type.isOfType(value)) return
+    if (this is InternalMultiTypeDefinition<*, *, *> && value is TypedValue<*, *>) {
+        definition(value.type.index)?.requireValueType(value.value, refGetter)
+        return
+    }
     requireOtherValueType(value, refGetter, member)
 }
 

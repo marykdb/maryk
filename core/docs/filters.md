@@ -1,17 +1,50 @@
 # Filters
 
-Filters narrow query results. They can be applied to [Get](query.md#get) and [Scan](query.md#scan) requests.
+Pass a filter as `where` to [Get](query.md#get) or [Scan](query.md#scan).
+A **property filter** tests the value of a field. A **named search filter**
+tests terms emitted by a [search index](index-design.md). Choose the field
+or index according to what the user is looking for.
 
-Maryk has two filter groups:
+| What should match? | Filter |
+| --- | --- |
+| A property with a value, including an empty collection | [Exists](#exists) |
+| A specific value or one of several allowed values | [Equals](#equals) or [ValueIn](#valuein) |
+| Values between two bounds | [Range](#range) |
+| The beginning of a string or a pattern for the whole string | [Prefix](#prefix) or [RegEx](#regex) |
+| A point inside an area | [Geo filters](#geo-filters) |
+| Words or word prefixes across indexed fields | [Named search filters](#named-search-filters) |
 
-- property filters
-- named search filters
+## Try the same filter in three tools
 
-Property filters target explicit property references.
+The [First Store Tutorial](https://maryk.io/tutorials/first-store/) changes Jane Doe's last name to Lee.
+After that change, the following scan finds Jane Lee. Use it inside the open store's
+`use` block with imports for `maryk.core.query.filters.And`, `maryk.core.query.filters.Equals`
+and `maryk.core.query.requests.scan`.
 
-Named search filters target a named search surface such as `"name"`.
+```kotlin
+val matches = execute(Person.scan(
+    where = And(
+        Equals(Person.ref { lastName } with "Lee"),
+        Equals(Person.ref { firstName } with "Jane"),
+    ),
+    limit = 10u,
+    allowTableScan = true,
+))
+```
 
-For index design and when to use ordered indexes versus search indexes, see [Index Design](index-design.md). This page focuses on the filters themselves.
+The tutorial uses a generated UUID key and has no index on either name.
+This small example permits a table scan. The limit caps the number of matches
+returned. Maryk may need to examine many more records to find them. See
+[Scan](query/reads-writes.md#scan) before applying it to a large store.
+
+If you used RocksDB, close the example and open `people.db` in the
+[data browser](../../app/docs/README.md#filter-records). **Match All** combines
+the two **Equals** conditions with **And**. Close the browser before running the
+equivalent [CLI](../../cli/docs/commands.md) command from the project directory.
+
+```bash
+maryk --connect rocksdb --dir ./people.db --exec 'scan Person --where "!And [!Equals {lastName: Lee}, !Equals {firstName: Jane}]" --show firstName,lastName'
+```
 
 ## Property filters
 
@@ -58,6 +91,12 @@ Exists(
 ### Equals
 
 Matches when a property equals the provided value.
+
+Decimal filters compare amounts by numeric value. For a scale-2 property,
+`1.2`, `1.20` and `1.200` match the same amount in `Equals` and `ValueIn`.
+An exclusive `Range` endpoint at `1.2` also excludes `1.20`. Supply operands
+that fit the property's scale and storage width exactly for indexed and
+remote queries. Kotlin's `Decimal.equals()` still distinguishes scales.
 
 For a list property below a wildcard, one selected list must contain all the
 requested members. For example, requesting `[1, 2]` matches a child with
@@ -121,7 +160,8 @@ LessThanEquals(
 
 ### Range
 
-Checks whether the value falls within a range.
+Both ends of `2..42` are included. Use `ValueRange` to exclude either end.
+In the second comparison below, `"abba"` matches and `"zeplin"` does not.
 
 ```kotlin
 Range(
@@ -147,7 +187,8 @@ Prefix(
 
 ### RegEx
 
-Matches values that satisfy a regular expression.
+The pattern must match the whole string. For example, `Regex("Lee")` matches
+`"Lee"` alone. Use `Regex(".*Lee.*")` to match that text within a longer name.
 
 ```kotlin
 RegEx(
@@ -158,7 +199,19 @@ RegEx(
 
 ### ValueIn
 
-Matches when the value is included in a provided set.
+Matches when the value is included in a provided set. Maryk compares values
+at the property's stored precision. For example, two timestamps within the
+same millisecond select a matching record once on a millisecond-precision
+key, leaving the rest of the page available for other records.
+
+When several leading parts of a composite key or index use `ValueIn`, Maryk
+computes each range as the scan needs it. Three sets of 32 distinct stored
+values describe 32,768 ranges. An ordered scan can skip empty gaps by
+seeking to the next stored key. If every range has rows and another filter
+rejects them all, `limit = 1u` can still require visiting every range.
+Bound the input sets separately from the page size, especially for
+user-supplied filters. Maryk rejects plans with more than `Int.MAX_VALUE`
+combinations.
 
 ```kotlin
 ValueIn(
@@ -333,17 +386,11 @@ Not(
 
 ## Choosing the right filter
 
-Use a property filter when:
+To find an exact surname, use `Equals(Person.ref { surname } with "Mous")`
+on a model with a `surname` field. For a search box that spans given names
+and surnames, define a search index called `name` over those fields. Then
+`Matches("name" with "mous")` looks for the term in that index. Case handling,
+accent folding and word boundaries depend on the index definition.
 
-- the query is about one explicit field
-- exact field semantics matter
-
-Use a named search filter when:
-
-- the query should search one named search surface
-- the query should behave like user-entered search text
-
-Rule of thumb:
-
-- `Equals(surname.ref() with "Mous")` means "surname equals Mous"
-- `Matches("name" with "mous")` means "search the named name surface"
+See [Index Design](index-design.md) for advice on selecting an index and
+[Combining filters](#combining-filters) to narrow search results by another field.

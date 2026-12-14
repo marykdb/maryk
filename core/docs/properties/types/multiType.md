@@ -1,15 +1,13 @@
 # Multi Type Property
-A property that can contain a value of one of multiple predefined types. Each type has its own property definition. Refer to [properties](../README.md) for supported definitions.
+A multi-type property stores one named case and its value. For example, a
+contact method can hold either an email address with a verification flag
+or a phone number with a country code. Each case defines its own fields.
+Use an [enum](enum.md) when the case name alone is enough.
 
-This multi type property could be useful to use different DataModels inside one field. 
-For example in a Timeline in which multiple types of data like posts, photos, videos
-events and more are shown, it is useful to store everything in one RootDataModel. This way it 
-is easy to query all the time ordered data while they each can have different data structures. 
-It is also easy to use other types of structures like single values, maps, sets or even deeper 
-multi types.
-
-It is also possible to store the type in the key or index with a Type Reference. This way it will be
-cheaper to query on type.
+The type reference selects the case ID. You can include this ID in a
+secondary index or, for a required field with an immutable case, in the
+record key. See [property types](../README.md#property-type-characteristics)
+for the values each case can hold.
 
 - Kotlin Definition: `MultiTypeDefinition`
 - Kotlin Value: `TypedValue`
@@ -17,6 +15,8 @@ cheaper to query on type.
 
 ## Usage options
 - Value
+- Map value
+- Case inside another multi type
 
 ## Validation Options
 - `required` - default true
@@ -24,16 +24,17 @@ cheaper to query on type.
 
 ## Other options
 - `default` - the default value to be used if value was not set.
-- `typeIsFinal` - default true. Set to true to make type non changable once set.
+- `typeIsFinal` - defaults to true. Once set, the case stays the same. Its value can still change if the field is editable. A final field requires a final case.
 - `typeEnum` - `MultiTypeEnumDefinition` which maps ids to definitions
 
 ## Examples
 
-**Example of a separately defined Multi type enum**
-This example is useful if the multi type definition is used in multiple locations.
-
-**Example of a Multi type enum**
+**A reusable enum with a string, a number and an embedded record**
 ```kotlin
+object EmbeddedModel : DataModel<EmbeddedModel>() {
+    val value by string(index = 1u)
+}
+
 sealed class MultiType<T: Any>(
     index: UInt,
     override val definition: IsUsableInMultiType<T, IsPropertyContext>?
@@ -74,41 +75,30 @@ val def = MultiTypeDefinition(
 ```
 
 ## Setting Values (invoke DSL)
-Multi-type fields are assigned using a typed wrapper (`TypedValue`). To keep code concise, enums that implement `MultiTypeEnum` support an invoke DSL.
-
-- Regular (non-embedded) type values: call the enum option like a function with the value.
-- Embedded values: build the embedded `Values` via a builder lambda on the enum option.
-
-The snippets below illustrate both styles using a sample enum `SimpleMultiType` with:
-- `S1: String`
-- `S3: Values<EmbeddedModel>`
+Call the case with its value to create a `TypedValue`. Use the
+`maryk.core.properties.types.invoke` import for a scalar and
+`maryk.core.properties.enum.invoke` for the embedded builder.
+Both examples use the `MultiType` enum above.
 
 ```kotlin
-// Property on a DataModel
-val multi by multiType(
-    index = 1u,
-    required = false,
-    typeEnum = SimpleMultiType,
-)
-
-// 1) Setting a regular value
-val v1 = Values(YourModel) {
-    multi with S1("value")
+object Entry : RootDataModel<Entry>() {
+    val content by multiType(index = 1u, typeEnum = MultiType)
 }
 
-// 2) Setting an embedded value
-// Add: import maryk.core.properties.enum.invoke
-val v2 = Values(YourModel) {
-    multi with S3 {
+val textEntry = Entry.create {
+    content with MultiType.S1("value")
+}
+
+val embeddedEntry = Entry.create {
+    content with MultiType.S3 {
         value with "v1"
     }
 }
-
 ```
 
 ## Design recipes
 
-Example — contact variants on a user:
+**Contact methods on a user**
 ```kotlin
 object EmailContact : DataModel<EmailContact>() {
     val address by string(index = 1u)
@@ -134,14 +124,14 @@ object User : RootDataModel<User>() {
 }
 ```
 
-Read only fields for the email variant:
+Select the name and the two fields of the email variant.
 ```kotlin
-val g = User.graph {
+val emailFields = User.graph {
     listOf(name, contact.withTypeGraph(ContactMT.Email) { listOf(address, verified) })
 }
 ```
 
-Polymorphic collections with MultiType:
+**Attachments with different fields**
 ```kotlin
 object ImageAttachment : DataModel<ImageAttachment>() {
     val url by string(index = 1u)
@@ -170,14 +160,17 @@ object Message : RootDataModel<Message>() {
     )
 }
 
-// Fetch the bounded attachment map; its keys identify individual attachments.
-val g = Message.graph { listOf(text, attachments) }
+// Each map key identifies one attachment.
+val messageFields = Message.graph { listOf(text, attachments) }
 ```
 
 Use a keyed map for structured or multi-type collection entries; public list/set
 elements must have a collection-compatible scalar or fixed-value definition.
 
-MultiType with keys: cluster by variant for fast scans using `Model.ref { property.type }` in the key. This keeps same‑type values together on disk.
+The order of key components determines which records are adjacent. Here the
+key starts with the user, then sorts by descending timestamp. The case ID
+distinguishes entries at the same time for that user. A second entry with all
+three components identical would have the same key.
 ```kotlin
 object Activity : RootDataModel<Activity>(
     keyDefinition = { Multiple(Activity.user.ref(), Reversed(Activity.timestamp.ref()), Activity.ref { item.type }) }

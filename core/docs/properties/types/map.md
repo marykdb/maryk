@@ -1,18 +1,23 @@
 # Map Property
-Represents a map from keys to values.
+Use a map when each entry has its own key, such as a translation keyed by
+language. Choose an [incrementing map](incrementingMap.md) when Maryk should
+allocate a numeric key for each new entry.
 
-See [properties page](../README.md) to see which property types it can contain for
-as key and as value. Property definitions need to be required and values can thus not
-be null.
+The map can be optional. The key definition must be required. Entries have
+non-null keys and values. Values can include other collections, embedded records
+and multi types. See the [property type table](../README.md#property-type-characteristics).
 
-- Kotlin Definition: `MapDefinition<K, V>` 
-    - K for type of key definition 
-    - V for type of value definition
-- Kotlin Value: `Map`
+- Kotlin Definition: `MapDefinition<K, V, CX>`
+    - `K` is the key type.
+    - `V` is the value type.
+    - `CX` is the property context.
+- Kotlin Value: `Map<K, V>`
 - Maryk Yaml Definition: `Map`
 
 ## Usage options
 - Value
+- Map value
+- Multi-type case
 
 ## Validation Options
 - `required` - default true
@@ -27,12 +32,12 @@ be null.
 
 ## Examples
 
-**Example of a Map property definition for use within a Model**
+**Property on a model named `Model`**
 ```kotlin
 val mappedNames by map(
     index = 1u,
     required = false,
-    final = true,
+    final = false,
     keyDefinition = NumberDefinition(type = UInt32),
     valueDefinition = StringDefinition()
 )
@@ -42,7 +47,7 @@ val mappedNames by map(
 ```kotlin
 val def = MapDefinition(
     required = false,
-    final = true,
+    final = false,
     keyDefinition = NumberDefinition(type = UInt32),
     valueDefinition = StringDefinition()
 )
@@ -57,31 +62,35 @@ For a map with `UInt32` keys and string values:
 
 ```kotlin
 Change(
-    Model.ref { mapOfIntToString.at(3u) } with "three",
-    Model.ref { mapOfIntToString.at(4u) } with "four",
-    Model.ref { mapOfIntToString.at(1u) } with null,
-    Model.ref { mapOfIntToString.at(2u) } with null
+    Model.ref { mappedNames.at(3u) } with "three",
+    Model.ref { mappedNames.at(4u) } with "four",
+    Model.ref { mappedNames.at(1u) } with null,
+    Model.ref { mappedNames.at(2u) } with null
 )
 ```
 
 ## Indexing map keys
 
-Map properties can be indexed on:
-- any map key with `anyKey()` (`map.~` in string notation)
-- specific map value/key refs like `at(key)` / `key(key)`
+Use `anyKey()` to create a secondary index over the keys present in each map.
+For a translations map, this lets you find records that have a French entry.
 
-`anyValue()` (`map.*`) is available for filtering, but is not indexable.
+| Reference for a string key | Purpose |
+| --- | --- |
+| `anyKey()` or `map.~` | Select any key. You can use this in an index definition. |
+| `key("fr")` or `map.#fr` | Select the key `fr` itself. |
+| `at("fr")` or `map.@fr` | Read or change the value stored under `fr`. |
+| `anyValue()` or `map.*` | Filter across supported values. See [wildcards for maps](../references.md#wildcards-for-maps). |
 
-Example:
+Of these four references, only `anyKey()` can go directly into `indexes`.
 ```kotlin
 object ExampleModel : RootDataModel<ExampleModel>(
     indexes = {
         listOf(
-            ExampleModel.ref { mapValues.anyKey() }
+            ExampleModel.ref { translations.anyKey() }
         )
     }
 ) {
-    val mapValues by map(
+    val translations by map(
         index = 1u,
         required = false,
         keyDefinition = StringDefinition(),

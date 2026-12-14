@@ -1,15 +1,19 @@
 # List Property
-Stores an ordered list of items where duplicates are allowed.
+Use a list when order matters or a value can appear more than once.
+For example, the same stop can occur twice on a route.
 
-See [properties page](../README.md) to see which property types it can contain.
-Property definitions need to be required and values can thus not be null.
+The list can be optional. Its [element definition](../README.md#property-type-characteristics)
+must have `required = true`. An absent list, an empty list and a list
+containing one empty string are three different values.
 
-- Kotlin Definition: `ListDefinition<T>` T is for type of value definition
-- Kotlin Value: `List`
+- Kotlin Definition: `ListDefinition<T, CX>` for element type `T` and context `CX`
+- Kotlin Value: `List<T>`
 - Maryk Yaml Definition: `List`
 
 ## Usage options
 - Value
+- Map value
+- Multi-type case
 
 ## Validation Options
 - `required` - default true
@@ -26,12 +30,12 @@ already initialized final list is rejected; a no-op preserves its revision.
 
 ## Examples
 
-**Example of a List property definition for use within a Model**
+**Property on a model named `Model`**
 ```kotlin
 val names by list(
     index = 1u,
     required = false,
-    final = true,
+    final = false,
     valueDefinition = StringDefinition()
 )
 ```
@@ -40,7 +44,7 @@ val names by list(
 ```kotlin
 val def = ListDefinition(
     required = false,
-    final = true,
+    final = false,
     valueDefinition = StringDefinition()
 )
 ```
@@ -55,14 +59,12 @@ complete current list before changing it.
 Each requested `deleteValues` entry removes its first remaining occurrence
 using the stored representation. For example, a geographic point supplied
 with extra precision matches its rounded stored coordinates.
-For example, deleting `"one"` once from `["one", "one", "two"]` leaves
+Deleting `"one"` once from `["one", "one", "two"]` leaves
 `["one", "two"]`. Repeat the requested value to remove another occurrence.
-Embedded and typed list items retain their complete contents when insertions or
-deletions shift their positions.
 
 ```kotlin
 ListChange(
-    Model.ref { listOfStrings }.change(
+    Model.ref { names }.change(
         deleteValues = listOf("one", "two"),
         addValuesToEnd = listOf("three", "four")
     )
@@ -73,7 +75,7 @@ Indexed insertions use `UInt` indexes:
 
 ```kotlin
 ListChange(
-    Model.ref { listOfStrings }.change(
+    Model.ref { names }.change(
         addValuesAtIndex = mapOf(
             0u to "three",
             1u to "four"
@@ -85,8 +87,8 @@ ListChange(
 For replacement or deletion of one item, use its reference:
 
 ```kotlin
-Change(Model.ref { listOfStrings.at(0u) } with "replacement")
-Change(Model.ref { listOfStrings.at(0u) } with null)
+Change(Model.ref { names.at(0u) } with "replacement")
+Change(Model.ref { names.at(0u) } with null)
 ```
 
 ## Indexing list values

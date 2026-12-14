@@ -78,6 +78,19 @@ class ByteArrayKtTest {
     }
 
     @Test
+    fun predecessorCannotBorrowAcrossItsSuffix() {
+        val key = "0100".hexToByteArray()
+        for (limit in listOf(Int.MIN_VALUE, -1)) {
+            assertFailsWith<IndexOutOfBoundsException> { key.prevByteInSameLength(limit) }
+        }
+        for (limit in listOf(0, 1)) {
+            assertFailsWith<IllegalStateException> { key.prevByteInSameLength(limit) }
+        }
+        expect("00ff") { key.prevByteInSameLength(Int.MAX_VALUE).toHexString() }
+        expect("0100") { key.toHexString() }
+    }
+
+    @Test
     fun prevByteInSameLength() {
         assertFailsWith<IllegalStateException> {
             ("000000").hexToByteArray().prevByteInSameLength()

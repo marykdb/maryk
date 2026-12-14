@@ -1,12 +1,13 @@
 package maryk.core.properties.types
 
-import kotlin.math.atan2
+import kotlin.math.abs
 import kotlin.math.asin
-import kotlin.math.ceil
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.ulp
 
 const val MEAN_EARTH_RADIUS_METERS = 6_371_008.8
 
@@ -22,14 +23,17 @@ fun GeoPoint.distanceTo(other: GeoPoint): Double {
     if (latitude == other.latitude && (longitude == other.longitude || latitude == 90.0 || latitude == -90.0)) return 0.0
 
     val latitudeDelta = (other.latitude - latitude).toRadians()
-    val longitudeDelta = (other.longitude - longitude).normalizedLongitudeDegrees().toRadians()
-    val latitude1 = latitude.toRadians()
-    val latitude2 = other.latitude.toRadians()
-    val haversine = sin(latitudeDelta / 2).let { it * it } +
-        cos(latitude1) * cos(latitude2) *
-        sin(longitudeDelta / 2).let { it * it }
-    return MEAN_EARTH_RADIUS_METERS * 2 *
-        atan2(sqrt(haversine), sqrt((1.0 - haversine).coerceAtLeast(0.0)))
+    if (abs(latitude) == 90.0 || abs(other.latitude) == 90.0) return MEAN_EARTH_RADIUS_METERS * abs(latitudeDelta)
+    val longitudeDelta = (other.longitude - longitude).normalizedLongitudeDegrees()
+    val cosines = cos(latitude.toRadians()) * cos(other.latitude.toRadians())
+    val haversine = sin(latitudeDelta / 2).squared() + cosines * sin(longitudeDelta.toRadians() / 2).squared()
+    // Near the antipode, subtracting from one loses the last centimetres.
+    // The complement is itself the haversine to the opposite point.
+    val complement = if (haversine <= 0.5) 1.0 - haversine else {
+        sin((latitude + other.latitude).toRadians() / 2).squared() +
+            cosines * sin((180.0 - abs(longitudeDelta)).toRadians() / 2).squared()
+    }
+    return MEAN_EARTH_RADIUS_METERS * 2 * atan2(sqrt(haversine), sqrt(complement))
 }
 
 /** Inclusive geographic box. A west bound above east denotes antimeridian crossing. */
@@ -51,10 +55,11 @@ fun GeoPoint.isWithinBox(south: Double, west: Double, north: Double, east: Doubl
 /**
  * Inclusive point-in-polygon test. Polygon edges follow the shortest longitude path,
  * so polygons may cross the antimeridian without repeating or shifting vertices.
+ * Odd winding includes the pole nearer the latitude range midpoint (north on ties).
  */
 fun GeoPoint.isWithinPolygon(vertices: List<GeoPoint>): Boolean = GeoPolygonGeometry(vertices).contains(this)
 
-/** Latitude and longitude bounds of the continuous edges, including the antimeridian when touched. */
+/** Bounds of the edges and interior, including any enclosed polar cap. */
 fun List<GeoPoint>.polygonBounds(): GeoBounds = GeoPolygonGeometry(this).bounds
 
 internal class GeoPolygonGeometry(vertices: List<GeoPoint>) {
@@ -63,8 +68,8 @@ internal class GeoPolygonGeometry(vertices: List<GeoPoint>) {
     private val signedWest: Double
     private val westTurns: Int
     private val east: Double
-    private val closingLongitude: Double
     private val windsAroundWorld: Boolean
+    private val includesSouthPole: Boolean
     val bounds: GeoBounds
 
     init {
@@ -92,29 +97,29 @@ internal class GeoPolygonGeometry(vertices: List<GeoPoint>) {
         westTurns = westernTurns
         east = longitudes[eastIndex]
         val closingTurns = turns + longitudeStep(previous, first)
-        closingLongitude = first + 360.0 * closingTurns
         windsAroundWorld = closingTurns != 0
+        val south = latitudes.min()
+        val north = latitudes.max()
+        val separatesPoles = closingTurns % 2 != 0
+        includesSouthPole = separatesPoles && south + north < 0.0
+        // Use the original signed endpoints for every winding edge so rotating
+        // the ring cannot change rounding through a different longitude lift.
+        if (windsAroundWorld) for (i in vertices.indices) longitudes[i] = vertices[i].longitude
         val allLongitudes = windsAroundWorld || east - longitudes[westIndex] >= 360.0
         val signedEast = vertices[eastIndex].longitude
         // An endpoint on the meridian is stored as either +180 or -180. A
         // wrapped interval reaches both representations in the GeoHash index.
         bounds = GeoBounds(
-            south = latitudes.min(),
+            south = if (includesSouthPole) -90.0 else south,
             west = if (allLongitudes) -180.0 else signedWest.asWestIncludingMeridian(),
-            north = latitudes.max(),
+            north = if (separatesPoles && !includesSouthPole) 90.0 else north,
             east = if (allLongitudes) 180.0 else signedEast.asEastIncludingMeridian(),
         )
     }
 
     fun contains(point: GeoPoint): Boolean {
         if (point.latitude !in bounds.south..bounds.north) return false
-        if (windsAroundWorld) {
-            // Preserve the original nearest lift for rings whose closing edge
-            // winds around the world. Their candidate bounds are unrestricted.
-            val first = longitudes[0]
-            return isOnWindingBoundary(point) ||
-                containsUnwrapped(first - first.relativeTo(point.longitude), point.latitude)
-        }
+        if (windsAroundWorld) return containsWinding(point)
         // Test the copies of the point at the same longitudes as the unwrapped ring.
         val offset = when {
             signedWest == -180.0 && point.longitude == 180.0 -> -1
@@ -129,19 +134,28 @@ internal class GeoPolygonGeometry(vertices: List<GeoPoint>) {
         return false
     }
 
-    private fun isOnWindingBoundary(point: GeoPoint): Boolean {
+    private fun containsWinding(point: GeoPoint): Boolean {
+        // Walk up the point's meridian from the south pole. Count each edge
+        // on [west, east) so a shared vertex toggles parity only on a crossing.
+        var inside = includesSouthPole
         for (index in longitudes.indices) {
             val next = (index + 1) % longitudes.size
-            val start = longitudes[index]
-            val end = if (next == 0) closingLongitude else longitudes[next]
-            val west = minOf(start, end)
-            val lift = point.longitude + 360.0 * ceil((west - point.longitude) / 360.0)
-            if (lift <= maxOf(start, end) && isOnLineSegment(
-                    lift, point.latitude, start, latitudes[index], end, latitudes[next],
-                )
-            ) return true
+            val low = if (longitudes[index] <= longitudes[next]) index else next
+            val high = if (low == index) next else index
+            val wraps = longitudes[high] - longitudes[low] > 180.0
+            val west = if (wraps) high else low
+            val east = if (wraps) low else high
+            val x1 = longitudes[west]
+            val x2 = longitudes[east] + if (wraps) 360.0 else 0.0
+            val signed = if (point.longitude == 180.0) -180.0 else point.longitude
+            val x = if (signed < x1) signed + 360.0 else signed
+            if (x > x2) continue
+            val y1 = latitudes[west]
+            val y2 = latitudes[east]
+            if (isOnLineSegment(x, point.latitude, x1, y1, x2, y2)) return true
+            if (x < x2 && y1 + (x - x1) * (y2 - y1) / (x2 - x1) < point.latitude) inside = !inside
         }
-        return false
+        return inside
     }
 
     private fun containsUnwrapped(longitude: Double, latitude: Double): Boolean {
@@ -178,7 +192,11 @@ fun GeoPoint.radiusBounds(radiusMeters: Double): GeoBounds {
         return GeoBounds(-90.0, -180.0, 90.0, 180.0)
     }
 
-    val angularDistance = radiusMeters / MEAN_EARTH_RADIUS_METERS
+    // Round the candidate envelope outwards before the trigonometric
+    // conversions. A tiny inward error at a cell split can lose an entire
+    // geohash prefix. The final distance check uses the unmodified radius.
+    val guard = if (radiusMeters == 0.0) 0.0 else 16 * PI.ulp
+    val angularDistance = radiusMeters / MEAN_EARTH_RADIUS_METERS + guard
     val latitudeRadians = latitude.toRadians()
     // Convert the distance rather than round-tripping the center through radians.
     val latitudeDelta = angularDistance.toDegrees()
@@ -188,7 +206,7 @@ fun GeoPoint.radiusBounds(radiusMeters: Double): GeoBounds {
         return GeoBounds(south, -180.0, north, 180.0)
     }
 
-    val longitudeDelta = asin((sin(angularDistance) / cos(latitudeRadians)).coerceIn(-1.0, 1.0)).toDegrees()
+    val longitudeDelta = asin((sin(angularDistance) / cos(latitudeRadians) + guard).coerceAtMost(1.0)).toDegrees()
     return GeoBounds(
         south = south,
         west = (longitude - longitudeDelta).normalizedLongitudeDegrees().asWestIncludingMeridian(),
@@ -238,9 +256,9 @@ fun GeoPoint.geoHashBits(precisionBits: UInt = 32u): ByteArray {
     return result
 }
 
-private fun Double.toRadians() = this * kotlin.math.PI / 180.0
-private fun Double.toDegrees() = this * 180.0 / kotlin.math.PI
-private fun Double.relativeTo(center: Double): Double = (this - center).normalizedLongitudeDegrees()
+private fun Double.squared() = this * this
+private fun Double.toRadians() = this * PI / 180.0
+private fun Double.toDegrees() = this * 180.0 / PI
 private fun Double.asWestIncludingMeridian() = if (this == -180.0) 180.0 else this
 private fun Double.asEastIncludingMeridian() = if (this == 180.0) -180.0 else this
 private fun Double.normalizedLongitudeDegrees(): Double {
@@ -257,10 +275,14 @@ private fun isOnLineSegment(
     endX: Double,
     endY: Double,
 ): Boolean {
+    if (pointX < minOf(startX, endX) || pointX > maxOf(startX, endX) ||
+        pointY < minOf(startY, endY) || pointY > maxOf(startY, endY)
+    ) return false
     val deltaX = endX - startX
     val deltaY = endY - startY
     val cross = (pointX - startX) * deltaY - (pointY - startY) * deltaX
-    if (kotlin.math.abs(cross) > 1e-10) return false
-    val dot = (pointX - startX) * (pointX - endX) + (pointY - startY) * (pointY - endY)
-    return dot <= 1e-10
+    // The cross product scales with the edge length. Allow rounding of the
+    // coordinates and products without imposing a fixed area on small rings.
+    val tolerance = 8 * (maxOf(startX.ulp, endX.ulp) * abs(deltaY) + maxOf(startY.ulp, endY.ulp) * abs(deltaX))
+    return abs(cross) <= tolerance
 }

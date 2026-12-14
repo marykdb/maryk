@@ -3,6 +3,7 @@ package maryk.core.properties.types
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import maryk.lib.exceptions.ParseException
 
 class GeoPointTest {
     @Test
@@ -47,6 +48,12 @@ class GeoPointTest {
     fun convertToString() {
         assertEquals("52.0906448,5.1212607", GeoPoint(52.0906448, 5.1212607).toString())
         assertEquals("-54.8034246,-68.2969808", GeoPoint(-54.8034246, -68.2969808).toString())
+    }
+
+    @Test
+    fun invalidLongitudeReportsTheFailingCoordinate() {
+        val error = assertFailsWith<ParseException> { "52.09, west".toGeoPoint() }
+        assertEquals("Property value could not be parsed: Invalid longitude format: west", error.message)
     }
 
     @Test

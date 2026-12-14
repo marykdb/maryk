@@ -40,9 +40,7 @@ infix operator fun ByteArray.compareTo(other: ByteArray): Int {
  * Comparison is lexicographical on unsigned byte values (`0..255`), then on
  * `this.size - length`.
  *
- * Contract:
- * - Caller must ensure `offset >= 0`, `length >= 0`, and `offset + length <= other.size`.
- * - No defensive bounds checks are performed for performance.
+ * @throws IndexOutOfBoundsException if the requested window lies outside [other].
  *
  * Example:
  * - `byteArrayOf(2, 3).compareToRange(byteArrayOf(1, 2, 3, 4), 1, 2) == 0`
@@ -74,9 +72,7 @@ fun ByteArray.compareToRange(other: ByteArray, offset: Int, length: Int = other.
  * - `< 0` when this is lexicographically smaller
  * - `> 0` when this is lexicographically greater, or when equal prefix but `this` is longer
  *
- * Contract:
- * - Caller must ensure `offset >= 0`, `length >= 0`, and `offset + length <= other.size`.
- * - No defensive bounds checks are performed for performance.
+ * @throws IndexOutOfBoundsException if the requested window lies outside [other].
  */
 fun ByteArray.compareDefinedRange(other: ByteArray, offset: Int = 0, length: Int = other.size - offset): Int {
     validateRange(offset = offset, length = length, arraySize = other.size)
@@ -104,9 +100,8 @@ fun ByteArray.compareDefinedRange(other: ByteArray, offset: Int = 0, length: Int
  * [sourceLength] is expected size of the source range and must be equal to [length]
  * for a match to be possible.
  *
- * Contract:
- * - Caller must ensure compared ranges are within bounds.
- * - No defensive bounds checks are performed for performance.
+ * Offsets and nonnegative lengths are checked even when the lengths differ.
+ * Equal lengths require both windows to fit, or [IndexOutOfBoundsException] is thrown.
  */
 fun ByteArray.matchesRange(fromOffset: Int, bytes: ByteArray, sourceLength: Int = size, offset: Int = 0, length: Int = bytes.size): Boolean {
     validateOffset(fromOffset, size)
@@ -137,9 +132,9 @@ fun ByteArray.matchesRange(fromOffset: Int, bytes: ByteArray, sourceLength: Int 
  *
  * Returns false when [length] is larger than [sourceLength].
  *
- * Contract:
- * - Caller must ensure compared ranges are within bounds.
- * - No defensive bounds checks are performed for performance.
+ * Offsets and nonnegative lengths are checked before comparing lengths. If the
+ * prefix fits [sourceLength], both windows must contain [length] bytes or the
+ * comparison throws [IndexOutOfBoundsException].
  */
 fun ByteArray.matchesRangePart(fromOffset: Int, bytes: ByteArray, sourceLength: Int = size, offset: Int = 0, length: Int = bytes.size): Boolean {
     validateOffset(fromOffset, size)
@@ -178,10 +173,14 @@ fun ByteArray.nextByteInSameLength(): ByteArray {
 }
 
 /**
- * Lower the range with 1 byte while keeping length the same
- * Will throw IllegalStateException if byte array cannot be lowered further
+ * Decrement the unsigned value in the last [maxLengthToRead] bytes of a copy.
+ * A missing or oversized limit selects the whole array. A borrow never changes the prefix.
+ *
+ * @throws IndexOutOfBoundsException for a negative limit.
+ * @throws IllegalStateException if the selected suffix is empty or all zero.
  */
 fun ByteArray.prevByteInSameLength(maxLengthToRead: Int? = null): ByteArray {
+    if (maxLengthToRead != null) requireNonNegative(maxLengthToRead)
     val newArray = copyOf()
     val startIndex = maxLengthToRead?.let { newArray.size - it.coerceAtMost(newArray.size) } ?: 0
     for (i in newArray.lastIndex downTo startIndex) {

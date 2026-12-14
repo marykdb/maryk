@@ -46,6 +46,9 @@ private fun longitudeRanges(west: Double, east: Double, bits: Int): List<LongRan
     val eastIndex = coordinateIndex(east, -180.0, 180.0, bits)
     return if (west <= east) {
         listOf(westIndex..eastIndex)
+    } else if (westIndex == eastIndex) {
+        // A wrapped interval ending in its starting cell covers every column.
+        listOf(0L until (1L shl bits))
     } else {
         listOf(westIndex until (1L shl bits), 0L..eastIndex)
     }

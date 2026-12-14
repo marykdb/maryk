@@ -58,8 +58,15 @@ internal fun generateKotlinValue(
         value.name
     }
     is IndexedEnum -> {
-        val enumDefinition = definition as EnumDefinition<*>
-        "${enumDefinition.enum.name.kotlinIdentifier()}.${value.name.kotlinIdentifier()}"
+        val enum = (definition as EnumDefinition<*>).enum
+        val owner = enum.name.kotlinIdentifier()
+        if (enum.cases().any { it.index == value.index && it.name == value.name }) {
+            "$owner.${value.name.kotlinIdentifier()}"
+        } else {
+            // Bounds and open-enum defaults can name a value outside the declared cases.
+            val unknown = "Unknown${enum.name}".kotlinIdentifier()
+            "$owner.$unknown(${value.index}u, ${value.name.kotlinStringLiteral()})"
+        }
     }
     is UByte -> {
         "${value.toInt()}.toUByte()"
@@ -77,6 +84,7 @@ internal fun generateKotlinValue(
     is Float -> value.kotlinLiteral()
     is Double -> value.kotlinLiteral()
     is LocalTime -> {
+        addImport("kotlinx.datetime.LocalTime")
         when {
             value.nanosecond != 0 -> "LocalTime(${value.hour}, ${value.minute}, ${value.second}, ${value.nanosecond})"
             value.second != 0 -> "LocalTime(${value.hour}, ${value.minute}, ${value.second})"
@@ -84,16 +92,23 @@ internal fun generateKotlinValue(
         }
     }
     is LocalDateTime -> {
+        addImport("kotlinx.datetime.LocalDateTime")
         when {
             value.nanosecond != 0 -> "LocalDateTime(${value.year}, ${value.month.number}, ${value.day}, ${value.hour}, ${value.minute}, ${value.second}, ${value.nanosecond})"
             value.second != 0 -> "LocalDateTime(${value.year}, ${value.month.number}, ${value.day}, ${value.hour}, ${value.minute}, ${value.second})"
             else -> "LocalDateTime(${value.year}, ${value.month.number}, ${value.day}, ${value.hour}, ${value.minute})"
         }
     }
-    is LocalDate -> "LocalDate(${value.year}, ${value.month.number}, ${value.day})"
+    is LocalDate -> {
+        addImport("kotlinx.datetime.LocalDate")
+        "LocalDate(${value.year}, ${value.month.number}, ${value.day})"
+    }
     is IsIndexedEnumDefinition<*> -> value.name.kotlinIdentifier()
     is ValueDataModelDefinition -> value.name.kotlinIdentifier()
-    is Key<*> -> """Key("$value")"""
+    is Key<*> -> {
+        addImport("maryk.core.properties.types.Key")
+        """Key("$value")"""
+    }
     is Bytes -> {
         addImport("maryk.core.properties.types.Bytes")
         """Bytes("$value")"""
@@ -167,18 +182,19 @@ internal fun generateKotlinValue(
         "mapOf$type(${kotlinStringValues.joinToString(", ")})"
     }
     is TypedValue<*, *> -> {
-        addImport("maryk.core.properties.types.TypedValue")
+        addImport("maryk.core.properties.types.invoke")
 
         val multiTypeDefinition = definition as MultiTypeDefinition<MultiTypeEnum<*>, *>
         val valueDefinition = (value.type as MultiTypeEnum<Any>).definition
 
-        val valueAsString = generateKotlinValue(valueDefinition as IsPropertyDefinition<Any>, value.value, addImport)
-        "TypedValue(${multiTypeDefinition.typeEnum.name.kotlinIdentifier()}.${value.type.name.kotlinIdentifier()}, $valueAsString)"
+        val valueAsString = generateKotlinDefinitionValue(valueDefinition as IsPropertyDefinition<Any>, value.value, addImport)
+        "${multiTypeDefinition.typeEnum.name.kotlinIdentifier()}.${value.type.name.kotlinIdentifier()}($valueAsString)"
     }
     is NumberDescriptor<*> -> {
         value.type.name
     }
     is GeoPoint -> {
+        addImport("maryk.core.properties.types.GeoPoint")
         "GeoPoint(${value.latitude}, ${value.longitude})"
     }
     else -> {
@@ -274,13 +290,11 @@ private fun IsValuesDataModel.generateKotlinValue(value: ValuesImpl, addImport: 
 
     for (property in this) {
         value.original(property.index)?.let {
-            values.add("${property.name.kotlinIdentifier()} = ${generateKotlinValue(property.definition, it, addImport)}")
+            values.add("${property.name.kotlinIdentifier()} with ${generateKotlinDefinitionValue(property.definition, it, addImport)}")
         }
     }
 
-    return if (values.isEmpty()) {
-        "${this.Meta.name.kotlinIdentifier()}()"
-    } else {
-        "${this.Meta.name.kotlinIdentifier()}(\n${values.joinToString(",\n").prependIndent()}\n)"
-    }
+    // The source may intentionally omit optional fields that have defaults of their own.
+    val create = "${Meta.name.kotlinIdentifier()}.create(setDefaults = false)"
+    return if (values.isEmpty()) "$create {}" else "$create {\n${values.joinToString("\n").prependIndent()}\n}"
 }

@@ -110,6 +110,13 @@ private fun <T : Any> IsStorageBytesEncodable<T>.requireDistinctQualifiers(value
 /** Preflight the entire supplied value before a writer emits collection sizes or nested cells. */
 @Suppress("UNCHECKED_CAST")
 internal fun IsPropertyDefinition<*>.validateCollectionStorageIdentities(value: Any, context: IsPropertyContext? = null) {
+    // The fields of embedded objects are encoded separately. Unlike embedded
+    // Values, the object itself has no collection qualifiers to visit here.
+    if (this is EmbeddedObjectDefinition<*, *, *, *> || this is NumberDefinition<*> || this is StringDefinition) return
+    if (this is InternalMultiTypeDefinition<*, *, *> && value is TypedValue<*, *>) {
+        definition(value.type.index)?.validateCollectionStorageIdentities(value.value, context)
+        return
+    }
     if (this is IsDefinitionWrapper<*, *, *, *>) {
         definition.validateCollectionStorageIdentities(value, context)
         return

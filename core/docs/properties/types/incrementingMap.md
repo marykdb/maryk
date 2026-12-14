@@ -1,17 +1,20 @@
 # Incrementing Map Property
-Stores items indexed by an auto-incrementing number.
+Use an incrementing map when new entries need stable numeric keys.
+Appending an item allocates a key within this map. Removing an earlier
+entry leaves the other keys unchanged.
 
-See [properties page](../README.md) to see which property types it can contain for value. 
-Property definitions need to be required and values can thus not be null.
+The map can be optional. Its entries have non-null keys and values. The same
+[value types](../README.md#property-type-characteristics) work here as in a
+[regular map](map.md).
 
-- Kotlin Definition: `IncrementingMapDefinition<K, V>` 
-    - K for type of comparable to autoincrement
-    - V for type of value definition
-- Kotlin Value: `Map`
+- Kotlin Definition: `IncrementingMapDefinition<K, V, CX>` for numeric key type `K`, value type `V` and context `CX`
+- Kotlin Value: `Map<K, V>`
 - Maryk Yaml Definition: `IncMap`
 
 ## Usage options
 - Value
+- Map value
+- Multi-type case
 
 ## Validation Options
 - `required` - default true
@@ -20,27 +23,27 @@ Property definitions need to be required and values can thus not be null.
 - `maxSize` - default unset. Maximum size of map
 
 ## Other options
-- `keyDefinition` - definition of keys contained in map
+- `keyNumberDescriptor` - numeric type used to generate keys, for example `UInt32`
 - `valueDefinition` - definition of values contained in map
 
 ## Examples
 
-**Example of a Map property definition for use within a Model**
+**Incrementing map on a model named `Model`**
 ```kotlin
 val orderNames by incrementingMap(
     index = 1u,
     required = false,
-    final = true,
+    final = false,
     keyNumberDescriptor = UInt32,
     valueDefinition = StringDefinition()
 )
 ```
 
-**Example of a separate Map property definition**
+**Standalone definition**
 ```kotlin
 val def = IncrementingMapDefinition(
     required = false,
-    final = true,
+    final = false,
     keyNumberDescriptor = UInt32,
     valueDefinition = StringDefinition()
 )
@@ -57,11 +60,18 @@ allocation starts at the descriptor's minimum value plus one, preserving the
 existing reversed-storage ordering. Floating-point key definitions remain readable
 and accept explicit keys; automatic allocation with `Float32` or `Float64` is rejected.
 
-Example on a model with a map containing integers mapped to strings:
-```kotlin
+An ordered scan on an `anyKey()` index follows that stored allocator order:
+`ascending()` visits larger generated keys first, while `descending()` visits
+smaller keys first. If one record has several map entries, the first eligible
+entry in the requested direction determines its position; the record appears
+once in that scan. Use a separate scalar index when the query needs ordinary
+numeric ascending order.
 
+Append two order names in a single change.
+
+```kotlin
 IncMapChange(
-    Model.ref { incMap }.change(
+    Model.ref { orderNames }.change(
         addValues = listOf(
             "a",
             "b"

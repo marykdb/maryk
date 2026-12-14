@@ -21,6 +21,7 @@ import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.query.ValueRange
 import maryk.core.query.pairs.operandDefinition
+import maryk.core.properties.types.Decimal
 import maryk.core.properties.types.GeoPoint
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.distanceTo
@@ -323,6 +324,9 @@ private fun filterScalarEquals(
         }
     }
     if (actual == expected) return true
+    // Transport and storage rescale decimal operands to the property's scale.
+    // Compare the same amounts locally without rounding a finer operand.
+    if (actual is Decimal && expected is Decimal) return actual.compareTo(expected) == 0
     if (actual is GeoPoint && expected is GeoPoint) return actual.asLong() == expected.asLong()
     return definition.atComparisonPrecision(actual) == definition.atComparisonPrecision(expected)
 }

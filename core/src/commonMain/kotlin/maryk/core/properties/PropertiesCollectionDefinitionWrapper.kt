@@ -1,6 +1,7 @@
 package maryk.core.properties
 
 import maryk.core.definitions.MarykPrimitive
+import maryk.core.exceptions.RequestException
 import maryk.core.models.IsTypedDataModel
 import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
@@ -33,7 +34,8 @@ data class PropertiesCollectionDefinitionWrapper<DO : Any>(
     override val shouldSerialize: ((Any) -> Boolean)? = null
     override val capturer: ((DefinitionsConversionContext, IsTypedDataModel<DO>) -> Unit)? = null
 
-    override fun ref(parentRef: AnyPropertyReference?) = throw NotImplementedError()
+    override fun ref(parentRef: AnyPropertyReference?): Nothing =
+        throw RequestException("Model property declarations cannot be addressed as record values")
 
     override fun validateWithRef(
         previousValue: IsTypedDataModel<DO>?,

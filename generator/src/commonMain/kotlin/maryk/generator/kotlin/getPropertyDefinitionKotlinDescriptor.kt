@@ -23,7 +23,6 @@ import maryk.core.properties.definitions.SetDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.definitions.ValueObjectDefinition
-import maryk.core.properties.enum.IndexedEnum
 import maryk.core.properties.types.numeric.NumberType.Float32Type
 import maryk.core.properties.types.numeric.NumberType.Float64Type
 import maryk.core.properties.types.numeric.NumberType.SInt16Type
@@ -61,7 +60,7 @@ private val float32Imports = arrayOf("maryk.core.properties.types.numeric.Float3
 private val float64Imports = arrayOf("maryk.core.properties.types.numeric.Float64")
 private val valuesImports = arrayOf("maryk.core.values.Values")
 
-private val generateKotlinValueWithDefinition: (IsTransportablePropertyDefinitionType<*>, Any, (String) -> Unit) -> String =
+private val generateKotlinValueWithDefinition: (IsTransportablePropertyDefinitionType<*>, Any, (String) -> Unit) -> String? =
     { definition, value, addImport ->
         generateKotlinValue(definition, value, addImport)
     }
@@ -100,18 +99,9 @@ private val definitionNamesMap = mapOf(
         kotlinTypeName = { it.enum.name.kotlinIdentifier() },
         definitionModel = EnumDefinition.Model,
         propertyValueOverride = mapOf(
-            "maxValue" to { definition, value, _ ->
-                val enumDefinition = definition as EnumDefinition<*>
-                "${enumDefinition.enum.name.kotlinIdentifier()}.${(value as IndexedEnum).name.kotlinIdentifier()}"
-            },
-            "minValue" to { definition, value, _ ->
-                val enumDefinition = definition as EnumDefinition<*>
-                "${enumDefinition.enum.name.kotlinIdentifier()}.${(value as IndexedEnum).name.kotlinIdentifier()}"
-            },
-            "default" to { definition, value, _ ->
-                val enumDefinition = definition as EnumDefinition<*>
-                "${enumDefinition.enum.name.kotlinIdentifier()}.${(value as IndexedEnum).name.kotlinIdentifier()}"
-            },
+            "maxValue" to generateKotlinValueWithDefinition,
+            "minValue" to generateKotlinValueWithDefinition,
+            "default" to generateKotlinValueWithDefinition,
             "values" to { _, _, _ ->
                 null
             },
@@ -309,7 +299,7 @@ private val definitionNamesMap = mapOf(
         wrapFunctionName = "embed",
         kotlinTypeName = {
             val modelName = it.dataModel.Meta.name
-            "Values<${modelName.kotlinIdentifier()}, ${modelName.kotlinIdentifier()}.Properties>"
+            "Values<${modelName.kotlinIdentifier()}>"
         },
         imports = { valuesImports },
         definitionModel = EmbeddedValuesDefinition.Model,

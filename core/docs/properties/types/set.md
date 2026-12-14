@@ -1,15 +1,18 @@
 # Set Property
-Stores an unordered set of unique items.
+Use a set for distinct members such as tags. Adding the same tag twice
+leaves one copy. Choose a [list](list.md) if order matters.
 
-See [properties page](../README.md) to see which property types it can contain.
-Property definitions need to be required and values can thus not be null.
+The set can be optional. Its [element definition](../README.md#property-type-characteristics)
+must have `required = true`. An empty set is different from an absent set.
 
-- Kotlin Definition: `SetDefinition<T>` T is for type of value definition
-- Kotlin Value: `Set`
+- Kotlin Definition: `SetDefinition<T, CX>` for element type `T` and context `CX`
+- Kotlin Value: `Set<T>`
 - Maryk Yaml Definition: `Set`
 
 ## Usage options
 - Value
+- Map value
+- Multi-type case
 
 ## Validation Options
 - `required` - default true
@@ -23,12 +26,12 @@ Property definitions need to be required and values can thus not be null.
 
 ## Examples
 
-**Example of a Set property definition for use within a Model**
+**Property on a model named `Model`**
 ```kotlin
 val names by set(
     index = 1u,
     required = false,
-    final = true,
+    final = false,
     valueDefinition = StringDefinition()
 )
 ```
@@ -36,8 +39,8 @@ val names by set(
 **Example of a separate Set property definition**
 ```kotlin
 val def = SetDefinition(
-    required = true,
-    final = true,
+    required = false,
+    final = false,
     valueDefinition = StringDefinition()
 )
 ```
@@ -49,14 +52,14 @@ current set must be compared before changing it.
 
 ```kotlin
 SetChange(
-    Model.ref { setOfStrings }.change(
+    Model.ref { names }.change(
         addValues = setOf("three", "four")
     )
 )
 
 Change(
-    Model.ref { setOfStrings.item("one") } with null,
-    Model.ref { setOfStrings.item("two") } with null
+    Model.ref { names.item("one") } with null,
+    Model.ref { names.item("two") } with null
 )
 ```
 

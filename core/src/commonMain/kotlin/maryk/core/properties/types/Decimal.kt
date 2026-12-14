@@ -1,5 +1,6 @@
 package maryk.core.properties.types
 
+import maryk.lib.extensions.compare.compareTo
 import kotlin.experimental.inv
 
 /** Exact fixed-point decimal with an arbitrary-size signed unscaled integer. */
@@ -67,7 +68,8 @@ class Decimal private constructor(
     }
 
     /** Change scale, rounding ties to the nearest even unscaled integer. */
-    fun rescaleRounded(newScale: UInt): Decimal = divideRounded(fromUnscaled(1L, 0u), newScale)
+    fun rescaleRounded(newScale: UInt): Decimal =
+        if (newScale >= scale) rescaleExact(newScale) else divideRounded(fromUnscaled(1L, 0u), newScale)
 
     private fun divideHalfEven(numerator: SignedInteger, denominator: SignedInteger): SignedInteger {
         val (quotient, remainder) = numerator.divideAndRemainder(denominator)
@@ -102,6 +104,7 @@ class Decimal private constructor(
     }
 
     override fun compareTo(other: Decimal): Int {
+        if (scale == other.scale) return integer.compareTo(other.integer)
         val resultScale = maxOf(scale, other.scale)
         return integer.multiplyPowerOfTen((resultScale - scale).toInt()).compareTo(
             other.integer.multiplyPowerOfTen((resultScale - other.scale).toInt())
@@ -137,6 +140,8 @@ class Decimal private constructor(
 
         fun fromUnscaled(unscaledValue: Long, scale: UInt): Decimal = Decimal(SignedInteger.fromLong(unscaledValue), scale)
 
+        internal fun fromUnsigned(value: ULong) = Decimal(SignedInteger(false, UnsignedInteger.fromULong(value)), 0u)
+
         /** Creates a decimal from an arbitrary-size signed integer and an explicit fixed-point [scale]. */
         fun fromUnscaled(unscaledValue: String, scale: UInt): Decimal {
             require(integerPattern.matches(unscaledValue)) { "Invalid unscaled decimal value `$unscaledValue`" }
@@ -160,8 +165,8 @@ class Decimal private constructor(
         internal fun maximumForSignedBytes(byteSize: Int, scale: UInt): Decimal =
             Decimal(SignedInteger.maximumForSignedBytes(byteSize), scale)
 
-        private val integerPattern = Regex("[+-]?\\d+")
-        private val decimalPattern = Regex("[+-]?\\d+(?:\\.\\d+)?")
+        private val integerPattern = Regex("[+-]?[0-9]+")
+        private val decimalPattern = Regex("[+-]?[0-9]+(?:\\.[0-9]+)?")
     }
 }
 
@@ -187,7 +192,7 @@ fun UShort.toDecimal(scale: UInt = 0u): Decimal = toULong().toDecimal(scale)
 fun UInt.toDecimal(scale: UInt = 0u): Decimal = toULong().toDecimal(scale)
 
 /** Creates an exact decimal integer value, optionally preserving [scale] trailing zeros. */
-fun ULong.toDecimal(scale: UInt = 0u): Decimal = Decimal.fromUnscaled(toString(), 0u).rescaleExact(scale)
+fun ULong.toDecimal(scale: UInt = 0u): Decimal = Decimal.fromUnsigned(this).rescaleExact(scale)
 
 private class UnsignedInteger private constructor(private val bytes: ByteArray) : Comparable<UnsignedInteger> {
     val isZero get() = bytes.isEmpty()
@@ -233,18 +238,21 @@ private class UnsignedInteger private constructor(private val bytes: ByteArray) 
 
     operator fun times(other: UnsignedInteger): UnsignedInteger {
         if (isZero || other.isZero) return ZERO
-        val result = IntArray(bytes.size + other.bytes.size)
+        // Carry after each product so the accumulator stays below 256 squared,
+        // independent of the number of digits in either operand.
+        val result = ByteArray(bytes.size + other.bytes.size)
         for (leftIndex in bytes.indices.reversed()) {
+            val left = bytes[leftIndex].toUByte().toInt()
+            var carry = 0
             for (rightIndex in other.bytes.indices.reversed()) {
                 val target = leftIndex + rightIndex + 1
-                result[target] += bytes[leftIndex].toUByte().toInt() * other.bytes[rightIndex].toUByte().toInt()
+                val sum = left * other.bytes[rightIndex].toUByte().toInt() + result[target].toUByte().toInt() + carry
+                result[target] = sum.toByte()
+                carry = sum ushr 8
             }
+            result[leftIndex] = carry.toByte()
         }
-        for (index in result.indices.reversed()) {
-            if (index > 0) result[index - 1] += result[index] ushr 8
-            result[index] = result[index] and 0xff
-        }
-        return ofBytes(ByteArray(result.size) { result[it].toByte() })
+        return ofBytes(result)
     }
 
     fun multiplySmall(value: Int): UnsignedInteger {
@@ -267,41 +275,89 @@ private class UnsignedInteger private constructor(private val bytes: ByteArray) 
     fun divideAndRemainder(divisor: UnsignedInteger): Pair<UnsignedInteger, UnsignedInteger> {
         require(!divisor.isZero) { "Cannot divide by zero" }
         if (this < divisor) return ZERO to this
-        var quotient = ZERO
-        var remainder = ZERO
-        for (bit in bitLength - 1 downTo 0) {
-            quotient = quotient.shiftLeftOne()
-            remainder = remainder.shiftLeftOne()
-            if (bitAt(bit)) remainder += ONE
-            if (remainder >= divisor) {
-                remainder = remainder.subtract(divisor)
-                quotient += ONE
-            }
+        if (bytes.size <= ULong.SIZE_BYTES) {
+            val n = toULongExact()
+            val d = divisor.toULongExact()
+            return fromULong(n / d) to fromULong(n % d)
         }
-        return quotient to remainder
+
+        if (divisor.bytes.size <= 3) return divideBySmall(divisor)
+
+        // Binary long division in two fixed buffers. The first divisor.size - 1
+        // bytes cannot produce a quotient digit, so start with that remainder.
+        val denominator = divisor.bytes
+        val prefix = denominator.size - 1
+        val quotient = ByteArray(bytes.size - prefix)
+        val remainder = ByteArray(denominator.size)
+        bytes.copyInto(remainder, destinationOffset = 1, endIndex = prefix)
+        for (index in quotient.indices) {
+            val next = bytes[prefix + index].toInt()
+            var digit = 0
+            for (bit in 7 downTo 0) {
+                var carry = (next ushr bit) and 1
+                for (i in remainder.indices.reversed()) {
+                    val doubled = (remainder[i].toUByte().toInt() shl 1) or carry
+                    remainder[i] = doubled.toByte()
+                    carry = doubled ushr 8
+                }
+                // Before each shift the remainder is below the denominator.
+                // One subtraction suffices and absorbs any high carry bit.
+                if (carry != 0 || remainder >= denominator) {
+                    var borrow = 0
+                    for (i in remainder.indices.reversed()) {
+                        val difference = remainder[i].toUByte().toInt() - denominator[i].toUByte().toInt() - borrow
+                        remainder[i] = difference.toByte()
+                        borrow = difference ushr 31
+                    }
+                    digit = digit or (1 shl bit)
+                }
+            }
+            quotient[index] = digit.toByte()
+        }
+        return ofBytes(quotient) to ofBytes(remainder)
+    }
+
+    private fun divideBySmall(divisor: UnsignedInteger): Pair<UnsignedInteger, UnsignedInteger> {
+        // A remainder below 2^24 leaves room for another byte in UInt on every target.
+        val denominator = divisor.toULongExact().toUInt()
+        val quotient = ByteArray(bytes.size)
+        var remainder = 0u
+        for (index in bytes.indices) {
+            val digit = (remainder shl 8) or bytes[index].toUByte().toUInt()
+            quotient[index] = (digit / denominator).toByte()
+            remainder = digit % denominator
+        }
+        return ofBytes(quotient) to fromULong(remainder.toULong())
     }
 
     fun toDecimalString(): String {
-        if (isZero) return "0"
-        var value = this
+        if (bytes.size <= ULong.SIZE_BYTES) return toULongExact().toString()
+
+        // Divide a working copy in place. Six digits keep remainder * 256
+        // plus the next byte within signed Int on every target.
+        val remaining = bytes.copyOf()
+        var first = 0
         val groups = mutableListOf<Int>()
-        val divisor = fromLong(1_000_000_000L)
-        while (!value.isZero) {
-            val (quotient, remainder) = value.divideAndRemainder(divisor)
-            groups += remainder.toLongExact().toInt()
-            value = quotient
+        while (first < remaining.size) {
+            var remainder = 0
+            for (index in first until remaining.size) {
+                val value = (remainder shl 8) or remaining[index].toUByte().toInt()
+                remaining[index] = (value / 1_000_000).toByte()
+                remainder = value % 1_000_000
+            }
+            groups += remainder
+            while (first < remaining.size && remaining[first] == 0.toByte()) first++
         }
         return buildString {
             append(groups.last())
-            for (index in groups.lastIndex - 1 downTo 0) append(groups[index].toString().padStart(9, '0'))
+            for (index in groups.lastIndex - 1 downTo 0) append(groups[index].toString().padStart(6, '0'))
         }
     }
 
-    fun toLongExact(): Long {
-        require(bytes.size <= 8) { "Value does not fit in Long" }
-        var result = 0L
-        bytes.forEach { result = (result shl 8) or it.toUByte().toLong() }
-        require(result >= 0L) { "Value does not fit in Long" }
+    fun toULongExact(): ULong {
+        if (bytes.size > ULong.SIZE_BYTES) throw NumberFormatException("Value does not fit in Long")
+        var result = 0uL
+        bytes.forEach { result = (result shl 8) or it.toUByte().toULong() }
         return result
     }
 
@@ -310,19 +366,6 @@ private class UnsignedInteger private constructor(private val bytes: ByteArray) 
     fun timesTwo() = multiplySmall(2)
 
     fun isOdd() = !isZero && (bytes.last().toInt() and 1) != 0
-
-    private fun shiftLeftOne() = multiplySmall(2)
-
-    private fun bitAt(bit: Int): Boolean {
-        val byteOffset = bytes.size - 1 - bit / 8
-        return byteOffset >= 0 && (bytes[byteOffset].toInt() and (1 shl (bit % 8))) != 0
-    }
-
-    private val bitLength: Int get() {
-        if (isZero) return 0
-        val leading = bytes.first().toUByte().toInt()
-        return (bytes.size - 1) * 8 + (32 - leading.countLeadingZeroBits())
-    }
 
     override fun equals(other: Any?) = other is UnsignedInteger && bytes.contentEquals(other.bytes)
     override fun hashCode() = bytes.contentHashCode()
@@ -336,15 +379,36 @@ private class UnsignedInteger private constructor(private val bytes: ByteArray) 
             return if (first < 0) ZERO else UnsignedInteger(bytes.copyOfRange(first, bytes.size))
         }
 
-        fun fromLong(value: Long): UnsignedInteger {
-            require(value >= 0) { "Unsigned value cannot be negative" }
-            return parseDecimal(value.toString())
+        fun fromULong(value: ULong): UnsignedInteger {
+            if (value == 0uL) return ZERO
+            val size = ULong.SIZE_BYTES - value.countLeadingZeroBits() / 8
+            return UnsignedInteger(ByteArray(size) { (value shr ((size - 1 - it) * 8)).toByte() })
         }
 
         fun parseDecimal(value: String): UnsignedInteger {
-            var result = ZERO
-            value.forEach { result = result.multiplySmall(10) + UnsignedInteger(byteArrayOf((it - '0').toByte())) }
-            return result
+            // Two decimal digits always fit in a byte. Take up to six digits
+            // at a time so each byte times the factor plus carry fits in Int.
+            val result = ByteArray(value.length / 2 + 1)
+            var first = result.size
+            var start = 0
+            while (start < value.length) {
+                var carry = 0
+                var factor = 1
+                repeat(minOf(6, value.length - start)) {
+                    carry = carry * 10 + (value[start++] - '0')
+                    factor *= 10
+                }
+                for (index in result.lastIndex downTo first) {
+                    val next = result[index].toUByte().toInt() * factor + carry
+                    result[index] = next.toByte()
+                    carry = next ushr 8
+                }
+                while (carry != 0) {
+                    result[--first] = carry.toByte()
+                    carry = carry ushr 8
+                }
+            }
+            return if (first == result.size) ZERO else UnsignedInteger(result.copyOfRange(first, result.size))
         }
     }
 }
@@ -368,8 +432,12 @@ private class SignedInteger(val negative: Boolean, val magnitude: UnsignedIntege
     }
 
     fun multiplyPowerOfTen(power: Int): SignedInteger {
+        if (power == 0 || magnitude.isZero) return this
         var result = magnitude
-        repeat(power) { result = result.multiplySmall(10) }
+        repeat(power / 6) { result = result.multiplySmall(1_000_000) }
+        var factor = 1
+        repeat(power % 6) { factor *= 10 }
+        if (factor != 1) result = result.multiplySmall(factor)
         return of(negative, result)
     }
 
@@ -381,10 +449,10 @@ private class SignedInteger(val negative: Boolean, val magnitude: UnsignedIntege
 
     fun isNotZero() = !magnitude.isZero
     fun toLongExact(): Long {
-        val value = magnitude.toDecimalString()
-        if (!negative) return value.toLong()
-        if (value == "9223372036854775808") return Long.MIN_VALUE
-        return -value.toLong()
+        val value = magnitude.toULongExact()
+        if (negative && value == Long.MIN_VALUE.toULong()) return Long.MIN_VALUE
+        if (value > Long.MAX_VALUE.toULong()) throw NumberFormatException("Value does not fit in Long")
+        return if (negative) -value.toLong() else value.toLong()
     }
 
     fun fitsInSignedBytes(byteSize: Int): Boolean = try {
@@ -422,9 +490,9 @@ private class SignedInteger(val negative: Boolean, val magnitude: UnsignedIntege
         fun of(negative: Boolean, magnitude: UnsignedInteger) =
             if (magnitude.isZero) SignedInteger(false, magnitude) else SignedInteger(negative, magnitude)
 
-        fun fromLong(value: Long): SignedInteger =
-            if (value < 0) SignedInteger(true, UnsignedInteger.parseDecimal(value.toString().removePrefix("-")))
-            else SignedInteger(false, UnsignedInteger.fromLong(value))
+        fun fromLong(value: Long): SignedInteger = SignedInteger(
+            value < 0, UnsignedInteger.fromULong(if (value < 0) 0uL - value.toULong() else value.toULong())
+        )
 
         fun powerOfTen(power: Int) = SignedInteger(false, UnsignedInteger.parseDecimal("1" + "0".repeat(power)))
 

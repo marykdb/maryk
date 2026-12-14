@@ -1,5 +1,7 @@
 package maryk.core.properties.references
 
+import kotlinx.datetime.LocalTime
+import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.UnexpectedValueException
 import maryk.core.models.RootDataModel
 import maryk.core.processors.datastore.matchers.FuzzyExactLengthMatch
@@ -40,6 +42,27 @@ private val ref = test.ref()
 private val subRef = test.ref(Model.embeddedObject.ref())
 
 internal class PropertyReferenceTest {
+    @Test
+    fun queryAndPendingReferencesRejectStorageBeforeWritingAParentPrefix() {
+        val references = listOf<AnyPropertyReference>(
+            TestMarykModel.ref { listOfString.any() },
+            TestMarykModel.ref { map.anyKey() },
+            TestMarykModel.ref { map.anyValue() },
+            TestMarykModel.ref { setOfString.any() },
+            TestMarykModel.ref { map.key(LocalTime(0, 0)) },
+            TestMarykModel.incMap.addIndexRef(0, TestMarykModel.incMap.ref()),
+            TestMarykModel.ref { embeddedValues { marykModel { map.anyValue() } } },
+        )
+        for (reference in references) {
+            var written = 0
+            val failure = assertFailsWith<RequestException> { reference.writeStorageBytes { written++ } }
+            assertTrue(reference.completeName in failure.message.orEmpty())
+            assertFailsWith<RequestException> { reference.writeSelfStorageBytes { written++ } }
+            assertFailsWith<RequestException> { reference.toStorageByteArray() }
+            assertEquals(0, written, reference.completeName)
+        }
+    }
+
     @Test
     fun legacyReferenceMemberBackslashesRemainLiteral() {
         assertEquals("a\\b", "a\\b".unescapeReferenceSegment())

@@ -16,7 +16,10 @@ import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.definitions.index.UUIDv7Key
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
+import maryk.core.properties.references.MapAnyKeyReference
+import maryk.core.properties.references.SetAnyValueReference
 import maryk.core.properties.references.SimpleTypedValueReference
 import maryk.core.properties.references.TypeReference
 import maryk.core.properties.references.ValueWithFixedBytesPropertyReference
@@ -134,6 +137,8 @@ private fun IsIndexable.generateKotlin(
     is SimpleTypedValueReference<*, *, *> -> {
         generateKotlin(name)
     }
+    is SetAnyValueReference<*, *> -> parentReference.generateIndexRef(name, ".any()")
+    is MapAnyKeyReference<*, *, *> -> parentReference.generateIndexRef(name, ".anyKey()")
     is Multiple -> {
         addImport("maryk.core.properties.definitions.index.Multiple")
         val output = mutableListOf<String>()
@@ -196,29 +201,22 @@ private fun SimpleTypedValueReference<*, *, *>.generateKotlin(
 ): String {
     val parentRef = this.parentReference as? IsPropertyReferenceForValues<*, *, *, *>
         ?: throw TypeException("SimpleTypedValueReference is missing a parent reference: $this")
-    parentRef.generateRef()
-
     val multiTypeDefinition = parentRef.propertyDefinition as? IsMultiTypeDefinition<*, *, *>
         ?: throw TypeException("SimpleTypedValueReference parent is not a multi type definition: $parentRef")
 
     val typeEnumName = multiTypeDefinition.typeEnum.name.kotlinIdentifier()
     val typeName = this.type.name.kotlinIdentifier()
-    val segments = parentRef.completeName.split(".")
+    return parentRef.generateIndexRef(modelName, " simpleAtType $typeEnumName.$typeName")
+}
 
-    val parentSegments = segments.dropLast(1)
-    val expression = buildString {
-        parentSegments.forEach { segment ->
-            append(segment.kotlinIdentifier()).append(" { ")
-        }
-        append(segments.last().kotlinIdentifier())
-            .append(" simpleAtType ")
-            .append(typeEnumName)
-            .append('.')
-            .append(typeName)
-        repeat(parentSegments.size) {
-            append(" }")
-        }
+private fun AnyPropertyReference?.generateIndexRef(modelName: String, selector: String): String {
+    var property = this as? IsPropertyReferenceForValues<*, *, *, *>
+        ?: throw TypeException("Missing property for index selector $selector on $this")
+    var expression = property.name.kotlinIdentifier() + selector
+    while (property.parentReference != null) {
+        property = property.parentReference as? IsPropertyReferenceForValues<*, *, *, *>
+            ?: throw TypeException("Unsupported parent of indexed property $property")
+        expression = "${property.name.kotlinIdentifier()} { $expression }"
     }
-
     return "${modelName.kotlinIdentifier()}.ref { $expression }"
 }

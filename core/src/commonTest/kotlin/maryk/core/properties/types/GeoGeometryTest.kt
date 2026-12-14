@@ -1,5 +1,6 @@
 package maryk.core.properties.types
 
+import kotlin.math.PI
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -8,6 +9,38 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class GeoGeometryTest {
+    @Test
+    fun radiusBoundsContainTheInclusiveBoundaryEvenAtCellSplits() {
+        for ((center, target) in listOf(
+            GeoPoint(-22.0795101, 140.6402108) to GeoPoint(0.0, 140.6402108),
+            GeoPoint(0.0, -1.7470402) to GeoPoint(0.0, 0.0),
+            GeoPoint(0.0, 130.045697) to GeoPoint(0.0, -180.0),
+            GeoPoint(86.2854471, -66.8008757) to GeoPoint(-90.0, 113.1991243),
+        )) {
+            val bounds = center.radiusBounds(center.distanceTo(target))
+            assertTrue(target.isWithinBox(bounds.south, bounds.west, bounds.north, bounds.east), "$target in $bounds")
+        }
+    }
+
+    @Test
+    fun measuresTheLastStoredStepBeforeTheAntipode() {
+        val source = GeoPoint(0.0, 0.0)
+        val opposite = GeoPoint(0.0, 179.9999999)
+        val expected = MEAN_EARTH_RADIUS_METERS * opposite.longitude * PI / 180.0
+        assertEquals(expected, source.distanceTo(opposite), 0.000001)
+        assertEquals(expected, opposite.distanceTo(source), 0.000001)
+    }
+
+    @Test
+    fun aShortEdgeDoesNotAdmitTheRestOfItsBoundingBox() {
+        val triangle = listOf(GeoPoint(31.0, 12.0), GeoPoint(31.0, 12.000002), GeoPoint(31.000002, 12.0))
+        for (ring in listOf(triangle, triangle.reversed(), triangle + triangle.first())) {
+            assertTrue(GeoPoint(31.000001, 12.000001).isWithinPolygon(ring))
+            assertFalse(GeoPoint(31.0000011, 12.000001).isWithinPolygon(ring))
+            assertFalse(GeoPoint(31.000002, 12.000002).isWithinPolygon(ring))
+        }
+    }
+
     @Test
     fun validatesAndMeasuresPoints() {
         assertFailsWith<IllegalArgumentException> { GeoPoint(Double.NaN, 0.0) }
@@ -87,6 +120,27 @@ class GeoGeometryTest {
                 assertTrue(onEdge.isWithinPolygon(vertices), "$onEdge on $vertices")
             }
         }
+    }
+
+    @Test
+    fun windingInteriorAndBoundsAreIndependentOfStartAndDirection() {
+        val ring = listOf(GeoPoint(-36.4162, 127.7632), GeoPoint(17.7333, -72.5047), GeoPoint(6.1545, -8.8342))
+        for (index in ring.indices) {
+            val rotated = ring.drop(index) + ring.take(index)
+            for (vertices in listOf(rotated, rotated.reversed(), rotated + rotated.first())) {
+                assertEquals(GeoBounds(-90.0, -180.0, 17.7333, 180.0), vertices.polygonBounds())
+                assertTrue(GeoPoint(-18.6185, -161.6602).isWithinPolygon(vertices))
+                assertFalse(GeoPoint(0.0, -161.6602).isWithinPolygon(vertices))
+                for (longitude in listOf(-180.0, 180.0, 127.7632, -72.5047)) {
+                    assertTrue(GeoPoint(-85.0, longitude).isWithinPolygon(vertices))
+                    assertFalse(GeoPoint(85.0, longitude).isWithinPolygon(vertices))
+                }
+            }
+        }
+        val equator = listOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 120.0), GeoPoint(0.0, -120.0))
+        assertTrue(GeoPoint(90.0, 0.0).isWithinPolygon(equator))
+        assertFalse(GeoPoint(-90.0, 0.0).isWithinPolygon(equator))
+        assertFalse(GeoPoint(45.0, 0.0).isWithinPolygon(equator + equator))
     }
 
     @Test

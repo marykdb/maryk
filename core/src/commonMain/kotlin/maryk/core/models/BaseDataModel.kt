@@ -88,6 +88,25 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
         if (default != null) defaultProperties = defaultProperties.adding(wrapper)
     }
 
+    /** Keep a failed batch out of the model, including its aliases and default values. */
+    internal fun appendPropertyBatch(elements: Collection<AnyTypedDefinitionWrapper<DO>>): Boolean {
+        val start = _allProperties.size
+        val previousDefaults = defaultProperties
+        try {
+            for (element in elements) addSingle(element)
+        } catch (failure: Throwable) {
+            while (_allProperties.size > start) {
+                val added = _allProperties.removeAt(_allProperties.lastIndex)
+                indexToDefinition.remove(added.index)
+                nameToDefinition.remove(added.name)
+                for (alias in added.alternativeNames.orEmpty()) nameToDefinition.remove(alias)
+            }
+            defaultProperties = previousDefaults
+            throw failure
+        }
+        return _allProperties.size != start
+    }
+
     /** Get PropertyReference by [referenceName] */
     final override fun getPropertyReferenceByName(
         referenceName: String,

@@ -15,12 +15,12 @@ import kotlin.random.Random
  * writing multiple files must still define their own set publication contract.
  */
 fun File.writeTextViaTemporaryFile(path: String, contents: String) {
-    writeAtomically(path, contents.encodeToByteArray())
+    writeAtomically(path, contents.encodeToByteArray(throwOnInvalidSequence = true))
 }
 
 /** Internal seam for exercising failed durable publication without platform-specific fault injection. */
 internal fun File.writeTextViaTemporaryFile(path: String, contents: String, syncTemporaryFile: (String) -> Boolean) {
-    writeAtomically(path, contents.encodeToByteArray(), syncTemporaryFile)
+    writeAtomically(path, contents.encodeToByteArray(throwOnInvalidSequence = true), syncTemporaryFile)
 }
 
 /** See [writeTextViaTemporaryFile]. */
@@ -35,13 +35,14 @@ internal fun File.writeAtomically(
     beforeReplace: () -> Unit = {},
     temporaryPath: String = temporarySiblingPath(path),
     syncDirectory: Boolean = true,
+    replace: (String, String) -> Unit = ::moveReplace,
 ) {
     var ownsTemporaryFile = false
     try {
         writeBytesExclusively(temporaryPath, contents) { ownsTemporaryFile = true }
         check(syncTemporaryFile(temporaryPath)) { "Could not sync temporary file: $temporaryPath" }
         beforeReplace()
-        moveReplace(temporaryPath, path)
+        replace(temporaryPath, path)
         ownsTemporaryFile = false
         if (syncDirectory) syncParentDirectory(path)
     } finally {

@@ -1,11 +1,14 @@
 package maryk.file
 
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.readValue
+import kotlinx.cinterop.toKStringFromUtf16
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import platform.windows.CloseHandle
@@ -22,6 +25,7 @@ import platform.windows.FlushFileBuffers
 import platform.windows.GENERIC_READ
 import platform.windows.GENERIC_WRITE
 import platform.windows.GetFileAttributesW
+import platform.windows.GetFullPathNameW
 import platform.windows.GetLastError
 import platform.windows.GetFileSizeEx
 import platform.windows.HANDLE
@@ -36,13 +40,15 @@ import platform.windows.RemoveDirectoryW
 import platform.windows.SetFilePointerEx
 import platform.windows.WriteFile
 
-private const val maxFileSize = Int.MAX_VALUE.toLong()
 private const val invalidFileAttributes = UInt.MAX_VALUE
 
 private fun isDirectory(path: String): Boolean {
     val attributes = GetFileAttributesW(path)
     return attributes != invalidFileAttributes && (attributes and FILE_ATTRIBUTE_DIRECTORY.toUInt()) != 0u
 }
+
+internal actual fun moveAtomicReplace(sourcePath: String, destinationPath: String) =
+    File.moveReplace(sourcePath, destinationPath)
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
@@ -120,11 +126,11 @@ actual object File {
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun readText(path: String): String? {
-        return readBytes(path)?.decodeToString()
+        return readBytes(path)?.decodeToString(throwOnInvalidSequence = true)
     }
 
     actual fun readText(path: String, maxBytes: Int): String? =
-        readBytes(path, maxBytes)?.decodeToString()
+        readBytes(path, maxBytes)?.decodeToString(throwOnInvalidSequence = true)
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun readBytes(path: String): ByteArray? {
@@ -147,30 +153,18 @@ actual object File {
         if (handle == null || handle == INVALID_HANDLE_VALUE) return null
         try {
             val size = fileSize(handle) ?: return null
-            if (size <= 0) return ByteArray(0)
-            if (size > minOf(maxFileSize, maxBytes.toLong())) return null
-            val buffer = ByteArray(size.toInt())
-            buffer.usePinned { pinned ->
-                var offset = 0
-                while (offset < buffer.size) {
-                    memScoped {
-                        val read = alloc<DWORDVar>()
-                        val chunkSize = (buffer.size - offset).toUInt()
-                        if (ReadFile(handle, pinned.addressOf(offset), chunkSize, read.ptr, null) == 0) {
-                            return null
-                        }
-                        if (read.value == 0u) {
-                            return if (offset == buffer.size) buffer else buffer.copyOf(offset)
-                        }
-                        offset += read.value.toInt()
+            return memScoped {
+                val count = alloc<DWORDVar>()
+                readBoundedBytes(size, maxBytes) { bytes, offset, length ->
+                    bytes.usePinned { pinned ->
+                        if (ReadFile(handle, pinned.addressOf(offset), length.toUInt(), count.ptr, null) == 0) -1
+                        else count.value.toInt()
                     }
                 }
-                return buffer
             }
         } finally {
             CloseHandle(handle)
         }
-        return null
     }
 
     @OptIn(ExperimentalForeignApi::class)
@@ -199,27 +193,8 @@ actual object File {
     }
 
     @OptIn(ExperimentalForeignApi::class)
-    actual fun writeText(path: String, contents: String) {
-        if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
-        val handle: HANDLE? = CreateFileW(
-            path,
-            GENERIC_WRITE.toUInt(),
-            0u,
-            null,
-            CREATE_ALWAYS.toUInt(),
-            FILE_ATTRIBUTE_NORMAL.toUInt(),
-            null
-        )
-        if (handle == null || handle == INVALID_HANDLE_VALUE) {
-            throw IllegalStateException("Could not open file for writing: $path (${GetLastError()})")
-        }
-        try {
-            val bytes = contents.encodeToByteArray()
-            writeAll(handle, bytes)
-        } finally {
-            CloseHandle(handle)
-        }
-    }
+    actual fun writeText(path: String, contents: String) =
+        writeBytes(path, contents.encodeToByteArray(throwOnInvalidSequence = true))
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun writeBytes(path: String, contents: ByteArray) {
@@ -245,6 +220,7 @@ actual object File {
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun appendText(path: String, contents: String) {
+        val bytes = contents.encodeToByteArray(throwOnInvalidSequence = true)
         if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
         val handle: HANDLE? = CreateFileW(
             path,
@@ -262,7 +238,6 @@ actual object File {
             if (!seekToEnd(handle)) {
                 throw IllegalStateException("Could not seek to end of file for appending: $path (${GetLastError()})")
             }
-            val bytes = contents.encodeToByteArray()
             writeAll(handle, bytes)
         } finally {
             CloseHandle(handle)
@@ -297,6 +272,18 @@ actual object File {
 internal actual fun managedExportDirectorySyncRequired(): Boolean = false
 
 internal actual val filePathSeparator: Char = '\\'
+
+internal actual typealias Sha256 = PortableSha256
+
+@OptIn(ExperimentalForeignApi::class)
+internal actual fun resolvedInputPath(path: String): String = memScoped {
+    val capacity = GetFullPathNameW(path, 0u, null, null)
+    require(capacity > 0u) { "Cannot resolve input path: $path" }
+    val buffer = allocArray<UShortVar>(capacity.toInt())
+    val length = GetFullPathNameW(path, capacity, buffer, null)
+    require(length in 1u until capacity) { "Cannot resolve input path: $path" }
+    buffer.toKStringFromUtf16()
+}
 
 @OptIn(ExperimentalForeignApi::class)
 private fun writeAll(handle: HANDLE?, bytes: ByteArray) {

@@ -9,6 +9,7 @@ import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import platform.posix.EINTR
 import platform.posix.F_OK
@@ -21,16 +22,18 @@ import platform.posix.O_WRONLY
 import platform.posix.access
 import platform.posix.close
 import platform.posix.errno
+import platform.posix.free
+import platform.posix.fstat
 import platform.posix.mkdir
 import platform.posix.open
 import platform.posix.read
+import platform.posix.realpath
 import platform.posix.rename
 import platform.posix.fsync
 import platform.posix.stat
 import platform.posix.write
 
 private fun fileExists(path: String): Boolean = access(path, F_OK) == 0
-private const val maxFileSize = Int.MAX_VALUE.toLong()
 private const val posixFileTypeMask = 0xF000
 private const val posixRegularFile = 0x8000
 
@@ -59,6 +62,9 @@ private fun createParentDirectories(path: String): Boolean {
 
     return true
 }
+
+internal actual fun moveAtomicReplace(sourcePath: String, destinationPath: String) =
+    File.moveReplace(sourcePath, destinationPath)
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
@@ -95,11 +101,11 @@ actual object File {
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun readText(path: String): String? {
-        return readBytes(path)?.decodeToString()
+        return readBytes(path)?.decodeToString(throwOnInvalidSequence = true)
     }
 
     actual fun readText(path: String, maxBytes: Int): String? =
-        readBytes(path, maxBytes)?.decodeToString()
+        readBytes(path, maxBytes)?.decodeToString(throwOnInvalidSequence = true)
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun readBytes(path: String): ByteArray? {
@@ -109,35 +115,23 @@ actual object File {
     @OptIn(ExperimentalForeignApi::class)
     actual fun readBytes(path: String, maxBytes: Int): ByteArray? {
         require(maxBytes >= 0) { "Maximum byte count cannot be negative" }
-        if (!fileExists(path)) return null
-        val size = fileSize(path) ?: return null
-        if (size <= 0) return ByteArray(0)
-        if (size > minOf(maxFileSize, maxBytes.toLong())) return null
+        if (fileSize(path) == null) return null
         val fd = open(path, O_RDONLY, 0)
         if (fd < 0) return null
         try {
-            val buffer = ByteArray(size.toInt())
-            buffer.usePinned { pinned ->
-                var offset = 0
-                while (offset < buffer.size) {
-                    val readBytes = read(fd, pinned.addressOf(offset), (buffer.size - offset).convert())
-                    if (readBytes < 0 && errno == EINTR) continue
-                    if (readBytes < 0) return null
-                    if (readBytes.toLong() == 0L) break
-                    offset += readBytes.toInt()
+            val size = memScoped {
+                val st = alloc<stat>()
+                if (fstat(fd, st.ptr) != 0 || (st.st_mode.toInt() and posixFileTypeMask) != posixRegularFile) return null
+                st.st_size
+            }
+            return readBoundedBytes(size, maxBytes) { bytes, offset, length ->
+                bytes.usePinned { pinned ->
+                    var count: Int
+                    do {
+                        count = read(fd, pinned.addressOf(offset), length.convert()).toInt()
+                    } while (count < 0 && errno == EINTR)
+                    count
                 }
-                if (offset != buffer.size) return buffer.copyOf(offset)
-
-                val probe = ByteArray(1)
-                probe.usePinned { probePinned ->
-                    while (true) {
-                        val count = read(fd, probePinned.addressOf(0), 1.convert())
-                        if (count < 0 && errno == EINTR) continue
-                        if (count < 0) return null
-                        return if (count.toLong() == 0L) buffer else null
-                    }
-                }
-                return null
             }
         } finally {
             close(fd)
@@ -168,17 +162,8 @@ actual object File {
     }
 
     @OptIn(ExperimentalForeignApi::class)
-    actual fun writeText(path: String, contents: String) {
-        if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
-        val fd = open(path, O_WRONLY or O_CREAT or O_TRUNC, 0x1A4) // 0644
-        if (fd < 0) throw IllegalStateException("Could not open file for writing: $path")
-        try {
-            val bytes = contents.encodeToByteArray()
-            writeAll(fd, bytes)
-        } finally {
-            close(fd)
-        }
-    }
+    actual fun writeText(path: String, contents: String) =
+        writeBytes(path, contents.encodeToByteArray(throwOnInvalidSequence = true))
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun writeBytes(path: String, contents: ByteArray) {
@@ -194,11 +179,11 @@ actual object File {
 
     @OptIn(ExperimentalForeignApi::class)
     actual fun appendText(path: String, contents: String) {
+        val bytes = contents.encodeToByteArray(throwOnInvalidSequence = true)
         if (!createParentDirectories(path)) throw IllegalStateException("Could not create parent directories for $path")
         val fd = open(path, O_WRONLY or O_CREAT or O_APPEND, 0x1A4)
         if (fd < 0) throw IllegalStateException("Could not open file for appending: $path")
         try {
-            val bytes = contents.encodeToByteArray()
             writeAll(fd, bytes)
         } finally {
             close(fd)
@@ -237,6 +222,14 @@ private fun sync(path: String): Boolean {
 internal actual fun managedExportDirectorySyncRequired(): Boolean = true
 
 internal actual val filePathSeparator: Char = '/'
+
+internal actual typealias Sha256 = PortableSha256
+
+@OptIn(ExperimentalForeignApi::class)
+internal actual fun resolvedInputPath(path: String): String {
+    val resolved = requireNotNull(realpath(path, null)) { "Cannot resolve input path: $path" }
+    return try { resolved.toKString() } finally { free(resolved) }
+}
 
 private fun parentDirectory(path: String): String {
     val separatorIndex = path.lastIndexOf('/')

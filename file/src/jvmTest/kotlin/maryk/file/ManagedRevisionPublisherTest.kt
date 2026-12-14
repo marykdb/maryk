@@ -1,6 +1,8 @@
 package maryk.file
 
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.security.MessageDigest
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
@@ -9,13 +11,33 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.startCoroutine
+import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ManagedRevisionPublisherTest {
+    @Test
+    fun portableChecksumsAgreeWithTheJdkAcrossBlockAndFileChunkBoundaries() {
+        val random = Random(493)
+        val reference = MessageDigest.getInstance("SHA-256")
+        for (size in (0..256) + listOf(65535, 65536, 65537, 131073)) {
+            val input = random.nextBytes(size)
+            val hash = reference.digest(input)
+            assertEquals(hash.toHexString(), sha256Hex(input))
+            for (chunk in listOf(7, 55, 64, 65, 65536)) {
+                val portable = PortableSha256()
+                for (offset in input.indices step chunk) {
+                    portable.update(input.copyOfRange(offset, minOf(size, offset + chunk)))
+                }
+                assertContentEquals(hash, portable.finish(), "size=$size, chunk=$chunk")
+            }
+        }
+    }
+
     @Test
     fun publishesToALiteralBackslashDirectoryOnPosix() {
         if (filePathSeparator == '\\') return
@@ -196,7 +218,7 @@ class ManagedRevisionPublisherTest {
             publishManagedRevision("", listOf(ManagedExportFile("data.json", byteArrayOf())), revisionId = "blank")
         }
         val output = Files.createTempDirectory("managed-export-")
-        listOf("CON", "aux.txt", "folder/NUL", "trailing.", "trailing ").forEach { path ->
+        listOf("CON", "aux.txt", "folder/NUL", "broken\uD800", "trailing.", "trailing ").forEach { path ->
             assertFailsWith<IllegalArgumentException> {
                 publishManagedRevision(output.toString(), listOf(ManagedExportFile(path, byteArrayOf())), revisionId = "bad")
             }
@@ -339,6 +361,59 @@ class ManagedRevisionPublisherTest {
             )
             assertEquals("previous\n", Files.readString(root.resolve("current")))
             assertTrue(Files.notExists(target))
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun keepsTheSelectedRevisionWhenTheMoveSucceedsButReportsFailure() {
+        val output = Files.createTempDirectory("managed-export-pointer-uncertain-")
+        val root = output.resolve(".maryk-export")
+        val revisions = root.resolve("revisions")
+        val target = revisions.resolve("next")
+        try {
+            publishManagedRevision(output.toString(), revisionId = "previous") { writeText("data.json", "[]") }
+            val staging = ManagedExportStaging(revisions.resolve(".staging-next").toString())
+            staging.writeText("data.json", "[1]")
+            assertFailsWith<IllegalStateException> {
+                publishStagedRevision(root.toString(), target.toString(), "next", staging) { source, destination ->
+                    moveAtomicReplace(source, destination)
+                    error("Lost acknowledgement of the pointer move")
+                }
+            }
+            assertEquals("next\n", Files.readString(root.resolve("current")))
+            assertEquals("[]", Files.readString(revisions.resolve("previous/data.json")))
+            assertEquals("[1]", Files.readString(target.resolve("data.json")))
+            assertTrue(Files.isRegularFile(target.resolve("manifest.sha256")))
+        } finally {
+            output.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unsupportedAtomicReplacementKeepsTheOldSelectionAndAllowsRetry() {
+        val output = Files.createTempDirectory("managed-export-pointer-unsupported-")
+        val root = output.resolve(".maryk-export")
+        val revisions = root.resolve("revisions")
+        val target = revisions.resolve("next")
+        try {
+            publishManagedRevision(output.toString(), revisionId = "previous") { writeText("data.json", "[]") }
+            val staging = ManagedExportStaging(revisions.resolve(".staging-next").toString())
+            staging.writeText("data.json", "[1]")
+            assertFailsWith<AtomicMoveNotSupportedException> {
+                publishStagedRevision(root.toString(), target.toString(), "next", staging) { source, destination ->
+                    assertEquals("next\n", File.readText(source))
+                    assertEquals("previous\n", File.readText(destination))
+                    throw AtomicMoveNotSupportedException(source, destination, "unsupported")
+                }
+            }
+            assertEquals("previous\n", Files.readString(root.resolve("current")))
+            assertTrue(Files.notExists(target))
+            assertTrue(Files.list(root).use { paths -> paths.noneMatch { it.toString().endsWith(".tmp") } })
+            publishManagedRevision(output.toString(), revisionId = "next") { writeText("data.json", "[2]") }
+            assertEquals("[2]", Files.readString(target.resolve("data.json")))
+            assertEquals("next\n", Files.readString(root.resolve("current")))
         } finally {
             output.toFile().deleteRecursively()
         }

@@ -1,6 +1,5 @@
 package maryk.file
 
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.channels.FileChannel
@@ -15,8 +14,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
-
-private const val maxFileSize = Int.MAX_VALUE.toLong()
+import java.security.MessageDigest
 
 actual object File {
     actual fun size(path: String): Long? {
@@ -25,11 +23,11 @@ actual object File {
     }
 
     actual fun readText(path: String): String? {
-        return readBytes(path)?.decodeToString()
+        return readBytes(path)?.decodeToString(throwOnInvalidSequence = true)
     }
 
     actual fun readText(path: String, maxBytes: Int): String? =
-        readBytes(path, maxBytes)?.decodeToString()
+        readBytes(path, maxBytes)?.decodeToString(throwOnInvalidSequence = true)
 
     actual fun readBytes(path: String): ByteArray? {
         return readBytes(path, Int.MAX_VALUE)
@@ -39,21 +37,10 @@ actual object File {
         require(maxBytes >= 0) { "Maximum byte count cannot be negative" }
         val file = File(path)
         if (!file.isFile) return null
-        if ((size(path) ?: return null) > minOf(maxFileSize, maxBytes.toLong())) return null
         file.inputStream().use { input ->
-            val initialCapacity = minOf(file.length(), maxBytes.toLong(), 8192L).toInt()
-            val output = ByteArrayOutputStream(initialCapacity)
-            val buffer = ByteArray(64 * 1024)
-            var total = 0
-            while (total < maxBytes) {
-                val count = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
-                if (count < 0) return output.toByteArray()
-                if (count > 0) {
-                    output.write(buffer, 0, count)
-                    total += count
-                }
+            return readBoundedBytes(input.channel.size(), maxBytes) { bytes, offset, length ->
+                input.read(bytes, offset, length).coerceAtLeast(0)
             }
-            return if (input.read() < 0) output.toByteArray() else null
         }
     }
 
@@ -72,11 +59,8 @@ actual object File {
         return true
     }
 
-    actual fun writeText(path: String, contents: String) {
-        val file = File(path)
-        file.parentFile?.mkdirs()
-        file.writeText(contents)
-    }
+    actual fun writeText(path: String, contents: String) =
+        writeBytes(path, contents.encodeToByteArray(throwOnInvalidSequence = true))
 
     actual fun writeBytes(path: String, contents: ByteArray) {
         val file = File(path)
@@ -85,14 +69,15 @@ actual object File {
     }
 
     actual fun appendText(path: String, contents: String) {
+        val bytes = contents.encodeToByteArray(throwOnInvalidSequence = true)
         val file = File(path)
         file.parentFile?.mkdirs()
-        file.appendText(contents)
+        file.appendBytes(bytes)
     }
 
     actual fun moveReplace(sourcePath: String, destinationPath: String) {
         try {
-            Files.move(Path.of(sourcePath), Path.of(destinationPath), ATOMIC_MOVE, REPLACE_EXISTING)
+            moveAtomicReplace(sourcePath, destinationPath)
         } catch (_: AtomicMoveNotSupportedException) {
             Files.move(Path.of(sourcePath), Path.of(destinationPath), REPLACE_EXISTING)
         }
@@ -110,6 +95,10 @@ actual object File {
         }.isSuccess
 
     actual fun delete(path: String): Boolean = File(path).delete()
+}
+
+internal actual fun moveAtomicReplace(sourcePath: String, destinationPath: String) {
+    Files.move(Path.of(sourcePath), Path.of(destinationPath), ATOMIC_MOVE, REPLACE_EXISTING)
 }
 
 internal actual fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit) {
@@ -143,6 +132,14 @@ private fun supportsPosixPermissions(directory: Path): Boolean {
 internal actual fun managedExportDirectorySyncRequired(): Boolean = File.separatorChar != '\\'
 
 internal actual val filePathSeparator: Char = File.separatorChar
+
+internal actual fun resolvedInputPath(path: String): String = Path.of(path).toRealPath().toString()
+
+internal actual class Sha256 actual constructor() {
+    private val digest = MessageDigest.getInstance("SHA-256")
+    actual fun update(input: ByteArray) = digest.update(input)
+    actual fun finish(): ByteArray = digest.digest()
+}
 
 internal fun writeFully(channel: WritableByteChannel, contents: ByteArray) {
     val buffer = ByteBuffer.wrap(contents)

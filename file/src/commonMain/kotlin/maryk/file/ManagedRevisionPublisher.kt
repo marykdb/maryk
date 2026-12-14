@@ -3,6 +3,7 @@ package maryk.file
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.random.Random
+import kotlin.text.CharacterCodingException
 
 /** One file in a managed export revision. [relativePath] is relative to that revision. */
 data class ManagedExportFile(
@@ -18,13 +19,15 @@ data class ManagedExportRevision(
 )
 
 /**
- * Publishes a complete export set behind an atomic pointer.
+ * Publishes a complete export set behind a single revision pointer.
  *
  * Files and their SHA-256 manifest are written below
  * `<output>/.maryk-export/revisions/<id>` before `current` is replaced. Readers
- * must resolve `current` before reading a revision. Failures before replacement
- * leave the previous revision selected. If the directory sync after replacing
- * `current` fails, both complete revisions remain available.
+ * must resolve `current` once and read all files from that revision. Pointer
+ * replacement requires a native rename. The JVM rejects filesystems without
+ * atomic move support. Failures before replacement leave the previous revision
+ * selected. If replacement or the subsequent directory sync has an uncertain
+ * outcome, both complete revisions remain available.
  */
 fun publishManagedRevision(
     outputDirectory: String,
@@ -96,12 +99,10 @@ suspend fun publishManagedRevisionStreaming(
     try {
         staging.write()
         context.ensureActive()
-        return publishStagedRevision(root, revisionDirectory, revisionId, staging, outputAncestors) { pointerRoot, id ->
-            File.writeAtomically("$pointerRoot/current", "$id\n".encodeToByteArray(), syncDirectory = false, beforeReplace = {
-                beforePublish()
-                context.ensureActive()
-            })
-        }
+        return publishStagedRevision(root, revisionDirectory, revisionId, staging, outputAncestors, beforePublish = {
+            beforePublish()
+            context.ensureActive()
+        })
     } catch (exception: Throwable) {
         staging.cleanup()
         throw exception
@@ -115,13 +116,17 @@ internal fun publishStagedRevision(
     staging: ManagedExportStaging,
     outputAncestors: List<String> = emptyList(),
     syncDirectoryEntry: (String) -> Unit = ::syncExportDirectoryEntry,
-    publishCurrent: (String, String) -> Unit = { pointerRoot, id ->
-        File.writeAtomically("$pointerRoot/current", "$id\n".encodeToByteArray(), syncDirectory = false)
-    },
+    beforePublish: () -> Unit = {},
+    maxManifestBytes: Long = MAX_MANIFEST_BYTES,
+    replaceCurrent: (String, String) -> Unit = ::moveAtomicReplace,
 ): ManagedExportRevision {
     require(staging.paths.isNotEmpty()) { "Managed export revision cannot be empty" }
     staging.checkFilesystemAliases()
+    var manifestBytes = 0L
     val manifest = staging.paths.sorted().joinToString(separator = "") { relativePath ->
+        // A SHA-256 hex digest, two spaces and a newline occupy 67 bytes.
+        manifestBytes += 67L + relativePath.encodeToByteArray().size
+        require(manifestBytes <= maxManifestBytes) { "Export manifest exceeds the publication size limit." }
         "${sha256Hex(staging.pathOf(relativePath))}  $relativePath\n"
     }
     File.writeText("${staging.directory}/manifest.sha256", manifest)
@@ -141,7 +146,7 @@ internal fun publishStagedRevision(
     }
 
     var moved = false
-    var pointerReplaced = false
+    var pointerMayBeVisible = false
     try {
         File.moveReplace(staging.directory, revisionDirectory)
         moved = true
@@ -149,12 +154,22 @@ internal fun publishStagedRevision(
         syncDirectoryEntry("$root/revisions")
         syncDirectoryEntry(root)
         outputAncestors.forEach(syncDirectoryEntry)
-        publishCurrent(root, revisionId)
-        pointerReplaced = true
+        File.writeAtomically("$root/current", "$revisionId\n".encodeToByteArray(),
+            syncDirectory = false, beforeReplace = beforePublish, replace = { source, destination ->
+                // A failed acknowledgement can follow a successful rename. Only
+                // remove the revision if our exclusively owned source remains.
+                pointerMayBeVisible = true
+                try {
+                    replaceCurrent(source, destination)
+                } catch (error: Throwable) {
+                    pointerMayBeVisible = !pathExists(source)
+                    throw error
+                }
+            })
         syncDirectoryEntry("$root/current")
         return ManagedExportRevision(revisionId, revisionDirectory, "$revisionDirectory/manifest.sha256")
     } catch (exception: Throwable) {
-        if (moved && !pointerReplaced) staging.cleanup(revisionDirectory)
+        if (moved && !pointerMayBeVisible) staging.cleanup(revisionDirectory)
         throw exception
     }
 }
@@ -263,7 +278,7 @@ class ManagedExportStaging internal constructor(
     }
 }
 
-private fun String.isSafeRevisionId(): Boolean =
+internal fun String.isSafeRevisionId(): Boolean =
     isNotEmpty() && all { it.isLetterOrDigit() || it == '-' || it == '_' }
 
 private fun String.managedExportRoot(): String {
@@ -273,6 +288,13 @@ private fun String.managedExportRoot(): String {
 
 private fun String.isSafeExportPath(): Boolean {
     if (isEmpty() || equals("manifest.sha256", ignoreCase = true) || startsWith('/') || startsWith('\\') || contains('\\') || contains('\u0000')) return false
+    if (any { it.isSurrogate() }) {
+        try {
+            val _ = encodeToByteArray(throwOnInvalidSequence = true)
+        } catch (_: CharacterCodingException) {
+            return false
+        }
+    }
     return split('/').all { component ->
         component.isNotEmpty() && component != "." && component != ".." &&
             !component.endsWith('.') && !component.endsWith(' ') &&
@@ -308,9 +330,15 @@ private fun sha256Hex(path: String): String {
 /** Stable content digest used for portable artifact names and revision manifests. */
 fun sha256Hex(contents: ByteArray): String = Sha256().also { it.update(contents) }.finish().toHexString()
 
-private class Sha256 {
+internal expect class Sha256() {
+    fun update(input: ByteArray)
+    fun finish(): ByteArray
+}
+
+internal class PortableSha256 {
     private val state = intArrayOf(0x6a09e667, 0xbb67ae85.toInt(), 0x3c6ef372, 0xa54ff53a.toInt(), 0x510e527f, 0x9b05688c.toInt(), 0x1f83d9ab, 0x5be0cd19)
     private val pending = ByteArray(64)
+    private val words = IntArray(64)
     private var pendingSize = 0
     private var totalBytes = 0L
 
@@ -327,7 +355,7 @@ private class Sha256 {
                 pendingSize = 0
             }
         }
-        while (offset + 64 <= input.size) {
+        while (offset <= input.size - 64) {
             processBlock(input, offset)
             offset += 64
         }
@@ -349,7 +377,6 @@ private class Sha256 {
     }
 
     private fun processBlock(input: ByteArray, offset: Int = 0) {
-        val words = IntArray(64)
         for (index in 0 until 16) {
             val start = offset + index * 4
             words[index] = ((input[start].toInt() and 255) shl 24) or ((input[start + 1].toInt() and 255) shl 16) or

@@ -10,6 +10,7 @@ expect object File {
     fun readText(path: String): String?
     fun readText(path: String, maxBytes: Int): String?
     fun readBytes(path: String): ByteArray?
+    /** Read through EOF, returning null if the file is unavailable or exceeds [maxBytes] during the read. */
     fun readBytes(path: String, maxBytes: Int): ByteArray?
     /** Calls [onChunk] with bounded chunks from a regular file. Returns false when unavailable. */
     fun readChunks(path: String, chunkSize: Int = 64 * 1024, onChunk: (ByteArray) -> Unit): Boolean
@@ -24,6 +25,9 @@ expect object File {
     /** Deletes a file or an empty directory. */
     fun delete(path: String): Boolean
 }
+
+/** Replace a sibling file using the platform rename operation, without a copy/delete fallback. */
+internal expect fun moveAtomicReplace(sourcePath: String, destinationPath: String)
 
 /** Writes a new file only when its path was absent at creation time. */
 internal expect fun writeBytesExclusively(path: String, contents: ByteArray, onClaimed: () -> Unit = {})

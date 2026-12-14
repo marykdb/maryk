@@ -20,11 +20,14 @@ import maryk.datastore.test.UniqueModel
 import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupManifest
 import maryk.datastore.shared.DataStoreStateBackupOptions
+import maryk.datastore.shared.StateArchiveFormat
 import maryk.datastore.shared.StateBackupArchiveWriter
 import maryk.datastore.shared.backupState
 import maryk.datastore.shared.openStateBackupArchive
 import maryk.datastore.shared.restoreState
 import maryk.lib.exceptions.ParseException
+import maryk.test.models.CompleteMarykModel
+import maryk.test.models.ModelWithDependents
 import maryk.test.models.SimpleMarykModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -104,7 +107,9 @@ class StateBackupArchiveTest {
             val frames = mutableListOf<ByteArray>()
             source.backupState(StateBackupArchiveWriter(source.dataModelsById, { frames += it }, {}))
             val bytes = frames.reduce { a, b -> a + b }
-            assertFailsWith<ParseException> { target.restoreState(openStateBackupArchive(models, input(bytes))) }
+            // The archive now rejects the wrong source schema before reading a single record.
+            assertFailsWith<RequestException> { openStateBackupArchive(models, input(bytes)) }
+            assertFailsWith<RequestException> { target.restoreState(openStateBackupArchive(input(bytes))) }
             val logical = SerializedStateBackup(source)
             source.backupState(logical)
             assertFailsWith<ParseException> { target.restoreState(logical) }
@@ -129,6 +134,78 @@ class StateBackupArchiveTest {
     }
 
     @Test
+    fun embeddedDefinitionsRestoreWithoutTheApplicationRegistryAndAcrossModelIds() = runTest {
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedArchiveRecord))
+        val target = InMemoryDataStore.open(dataModelsById = mapOf(93u to SignedArchiveRecord))
+        try {
+            source.execute(SignedArchiveRecord.add(SignedArchiveRecord.create { value with -4 }))
+            val frames = mutableListOf<ByteArray>()
+            source.backupState(StateBackupArchiveWriter(source.dataModelsById, { frames += it }, {}))
+            assertEquals("MARYK-STATE-3\n", frames.first().decodeToString())
+            val archive = frames.reduce(ByteArray::plus)
+            assertEquals(1uL, target.restoreState(openStateBackupArchive(input(archive))).records)
+            val row = target.execute(SignedArchiveRecord.scan(allowTableScan = true)).values.single()
+            assertEquals(-4, row.values { value })
+        } finally { source.close(); target.close() }
+    }
+
+    @Test
+    fun namedEnumDependenciesSurviveDynamicSchemaReconstruction() = runTest {
+        // Each root reaches two named enums with the same numeric cases. Both names are
+        // needed to reproduce the original schema identity after reading the catalogue.
+        val registry = mapOf(1u to CompleteMarykModel, 2u to ModelWithDependents)
+        val names = registry.values.map { it.Meta.name }
+        val manifest = DataStoreStateBackupManifest(names, registry.values.associate { it.Meta.name to it.Meta.version.major })
+        val frames = mutableListOf<ByteArray>()
+        val writer = StateBackupArchiveWriter(registry, { frames += it }, {})
+        writer.begin(manifest)
+        writer.complete()
+        val bytes = frames.reduce(ByteArray::plus)
+        for (reader in listOf(openStateBackupArchive(input(bytes)), openStateBackupArchive(registry, input(bytes)))) {
+            assertEquals(manifest, reader.manifest)
+            reader.read { error("Expected empty models") }
+        }
+    }
+
+    @Test
+    fun legacyArchivesRequireExplicitOriginalDefinitions() = runTest {
+        val source = store()
+        val target = store()
+        try {
+            source.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha old" }))
+            val frames = mutableListOf<ByteArray>()
+            source.backupState(StateBackupArchiveWriter(models, { frames += it }, {}, format = StateArchiveFormat.V2))
+            assertEquals("MARYK-STATE-2\n", frames.first().decodeToString())
+            val archive = frames.reduce(ByteArray::plus)
+            assertFailsWith<RequestException> { openStateBackupArchive(input(archive)) }
+            assertEquals(1uL, target.restoreState(openStateBackupArchive(models, input(archive))).records)
+        } finally { source.close(); target.close() }
+    }
+
+    @Test
+    fun wrongCaptureDefinitionIsRejectedEvenForAnEmptyModel() = runTest {
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedArchiveRecord))
+        try {
+            val writer = StateBackupArchiveWriter(mapOf(1u to UnsignedArchiveRecord), { error("Unexpected output") }, {})
+            assertFailsWith<RequestException> { source.backupState(writer) }
+        } finally { source.close() }
+    }
+
+    @Test
+    fun cannotOpenSignedValuesWithAnUnsignedSourceRegistry() = runTest {
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to SignedArchiveRecord))
+        try {
+            source.execute(SignedArchiveRecord.add(SignedArchiveRecord.create { value with -4 }))
+            val frames = mutableListOf<ByteArray>()
+            source.backupState(StateBackupArchiveWriter(source.dataModelsById, { frames += it }, {}))
+            val wrongRegistry = mapOf(93u to UnsignedArchiveRecord)
+            assertFailsWith<RequestException> {
+                openStateBackupArchive(wrongRegistry, input(frames.reduce(ByteArray::plus)))
+            }
+        } finally { source.close() }
+    }
+
+    @Test
     fun restoringAnArchiveDecodedWithItsSourceSchemaRejectsSameWireTypeMismatch() = runTest {
         val sourceModels = mapOf(1u to SignedArchiveRecord)
         val source = InMemoryDataStore.open(dataModelsById = sourceModels)
@@ -143,6 +220,52 @@ class StateBackupArchiveTest {
             val reader = openStateBackupArchive(sourceModels, input(archive))
             assertFailsWith<RequestException> { target.restoreState(reader) }
             assertTrue(target.execute(UnsignedArchiveRecord.scan(allowTableScan = true)).values.isEmpty())
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
+    @Test
+    fun incompatibleLaterModelRejectsTheArchiveBeforeAnyRecordsAreReadOrRestored() = runTest {
+        val sourceModels = mapOf(1u to ArchiveFirstRecord, 2u to SignedArchiveRecord)
+        val source = InMemoryDataStore.open(dataModelsById = sourceModels)
+        val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to ArchiveFirstRecord, 2u to UnsignedArchiveRecord))
+        try {
+            source.execute(ArchiveFirstRecord.add(ArchiveFirstRecord.create { value with "first" }))
+            source.execute(SignedArchiveRecord.add(SignedArchiveRecord.create { value with -4 }))
+            val frames = mutableListOf<ByteArray>()
+            source.backupState(StateBackupArchiveWriter(sourceModels, { frames += it }, {}))
+            val read = input(frames.reduce(ByteArray::plus))
+            var reads = 0
+            val reader = openStateBackupArchive(sourceModels) { size ->
+                reads++
+                read(size)
+            }
+            assertEquals(listOf(ArchiveFirstRecord.Meta.name, SignedArchiveRecord.Meta.name), reader.manifest.modelNames)
+            val manifestReads = reads
+
+            assertFailsWith<RequestException> { target.restoreState(reader) }
+            assertTrue(target.execute(ArchiveFirstRecord.scan(allowTableScan = true)).values.isEmpty())
+            assertEquals(manifestReads, reads)
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
+    @Test
+    fun stateArchiveAllowsACompatibleOptionalFieldOnTheTarget() = runTest {
+        val source = store()
+        val target = InMemoryDataStore.open(dataModelsById = mapOf(1u to EvolvedStateArchiveModel))
+        try {
+            source.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha old" }))
+            val frames = mutableListOf<ByteArray>()
+            source.backupState(StateBackupArchiveWriter(models, { frames += it }, {}))
+            val reader = openStateBackupArchive(models, input(frames.reduce(ByteArray::plus)))
+            assertEquals(1uL, target.restoreState(reader).records)
+            val restored = target.execute(EvolvedStateArchiveModel.scan(allowTableScan = true)).values.single()
+            assertEquals("ha old", restored.values { value })
         } finally {
             source.close()
             target.close()
@@ -264,7 +387,8 @@ class StateBackupArchiveTest {
             source.backupState(StateBackupArchiveWriter(models, { frames += it }, {}), DataStoreStateBackupOptions(batchSize = 1u))
             val valid = frames.reduce { a, b -> a + b }
             val corrupt = valid.copyOf().also { it[frames[0].size + frames[1].size + 12] = (it[frames[0].size + frames[1].size + 12].toInt() xor 1).toByte() }
-            val reordered = (listOf(frames[0], frames[1], frames[3], frames[2], frames[4])).reduce { a, b -> a + b }
+            val (first, second, footer) = frames.takeLast(3)
+            val reordered = (frames.dropLast(3) + listOf(second, first, footer)).reduce(ByteArray::plus)
             val hugeLength = valid.copyOf().also { bytes ->
                 val offset = frames[0].size + 4
                 bytes[offset] = 127
@@ -279,6 +403,10 @@ class StateBackupArchiveTest {
             }
         } finally { source.close() }
     }
+}
+
+private object ArchiveFirstRecord : RootDataModel<ArchiveFirstRecord>() {
+    val value by string(1u)
 }
 
 internal object SignedArchiveRecord : RootDataModel<SignedArchiveRecord>(name = "ArchiveRecord") {

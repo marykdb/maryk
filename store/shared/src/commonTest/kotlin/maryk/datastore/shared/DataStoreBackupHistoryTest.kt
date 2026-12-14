@@ -1,6 +1,9 @@
 package maryk.datastore.shared
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
@@ -29,6 +32,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private object BackupHistoryModel : RootDataModel<BackupHistoryModel>() {
@@ -37,6 +41,31 @@ private object BackupHistoryModel : RootDataModel<BackupHistoryModel>() {
 }
 
 class DataStoreBackupHistoryTest {
+    @Test
+    fun concurrentOrFailedConsumptionStopsFurtherChunksEvenWhenCaught() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val accepted = mutableListOf<Int>()
+        lateinit var rejected: RequestException
+        val failure = assertFailsWith<RequestException> {
+            readBackupChunks<Int>(read = { consumer ->
+                coroutineScope {
+                    launch { consumer(1) }
+                    entered.await()
+                    rejected = assertFailsWith<RequestException> { consumer(2) }
+                    resume.complete(Unit)
+                }
+                assertSame(rejected, assertFailsWith<RequestException> { consumer(3) })
+            }) { chunk ->
+                accepted += chunk
+                entered.complete(Unit)
+                resume.await()
+            }
+        }
+        assertSame(rejected, failure)
+        assertEquals(listOf(1), accepted)
+    }
+
     @Test
     fun scanAndHistoryMustIdentifyTheSameRecordLifetime() = runTest {
         assertSourceRejected(QualifierPagedHistoryStore(scanRecords = { listOf(it.copy(firstVersion = 2uL)) }))

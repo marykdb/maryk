@@ -347,6 +347,20 @@
       "method": "restoringAnArchiveDecodedWithItsSourceSchemaRejectsSameWireTypeMismatch"
     },
     {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/StateBackupArchiveTest.kt",
+      "class": "StateBackupArchiveTest",
+      "method": "incompatibleLaterModelRejectsTheArchiveBeforeAnyRecordsAreReadOrRestored"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/StateBackupArchiveTest.kt",
+      "class": "StateBackupArchiveTest",
+      "method": "stateArchiveAllowsACompatibleOptionalFieldOnTheTarget"
+    },
+    {
       "project": "store/remote",
       "task": "jvmTest",
       "source": "store/remote/src/jvmTest/kotlin/maryk/datastore/remote/RemoteStateBackupTest.kt",
@@ -865,6 +879,13 @@
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricKeyPackingTest.kt",
       "class": "HistoricKeyPackingTest",
       "method": "newestEligibleHistoricalMarkerMatchesAnIndependentCutoff"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/HistoricIndexTimeTravelTest.kt",
+      "class": "HistoricIndexTimeTravelTest",
+      "method": "cursorPagesSelectTheLatestEligibleMarkerAcrossReadBatches"
     }
   ],
   "Maryk.Recovery.HistoricalExportEvidence": [
@@ -2634,6 +2655,13 @@
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/DataStoreBackupTest.kt",
       "class": "DataStoreBackupTest",
       "method": "allocationOnlyRevisionsFitLargerReplayByteBudgets"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/DataStoreBackupTest.kt",
+      "class": "DataStoreBackupTest",
+      "method": "swallowedChunkFailurePreventsReplayOfEarlierHistory"
     }
   ],
   "Maryk.History.RetiredChangeReplay": [
@@ -2720,6 +2748,20 @@
     }
   ],
   "Maryk.Transactions.Savepoints": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "cancellationWithoutAnotherSuspensionCannotReleaseASavepoint"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "cancellingASavepointScopeDiscardsItsWritesEvenWhenTheJournalLockIsBusy"
+    },
     {
       "project": "store/memory",
       "task": "jvmTest",
@@ -3269,6 +3311,20 @@
       "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/UpdateHistoryMalformedEntryTest.kt",
       "class": "UpdateHistoryMalformedEntryTest",
       "method": "historyPageContinuesAfterTheOpeningBatchContainsOnlySoftDeletes"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "removingBeforeRegistrationWinsEvenWithAnotherListenerOnTheModel"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/updates/ProcessUpdateActorTest.kt",
+      "class": "ProcessUpdateActorTest",
+      "method": "cancelledListenerLeavesOtherCollectorsAndFutureRegistrationsRunning"
     }
   ],
   "Maryk.Sql.SqlBagOperations": [
@@ -3469,6 +3525,20 @@
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/PortableStateBackupTest.kt",
       "class": "PortableStateBackupTest",
       "method": "interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MemoryStateBackupTest.kt",
+      "class": "MemoryStateBackupTest",
+      "method": "cancelledCaptureCannotPublishWhileTheCallerIsCleaningUp"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/MemoryStateBackupTest.kt",
+      "class": "MemoryStateBackupTest",
+      "method": "aRetainedReaderCallbackCannotWriteAfterRestoreReturns"
     }
   ],
   "Maryk.Storage.StorageUpgrade": [
@@ -3683,6 +3753,27 @@
       "task": "jvmTest",
       "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
       "class": "TransactionTest",
+      "method": "cancelledCallbackDoesNotSubmitACommitEvenIfItReturnsNormally"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "aFailingChildOfTheCallbackCannotFailAfterPublication"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "cancelledPreviewCannotLeaveAnUnacknowledgedWriteInTheJournal"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
       "method": "nestedStoreCommitLeavesOuterStoreWriteSubjectToRollback"
     },
     {
@@ -3852,6 +3943,27 @@
     }
   ],
   "Maryk.Transactions.TransactionReceipts": [
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "confirmedCommitAtTheDeadlineKeepsItsReceiptAndCallbackValue"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "cancellationWhileReturningAKnownCommitRetainsTheReceipt"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/TransactionTest.kt",
+      "class": "TransactionTest",
+      "method": "retryRequiresAnAbortedConflictAndCannotRepeatAnExplicitCommit"
+    },
     {
       "project": "store/rocksdb",
       "task": "jvmTest",

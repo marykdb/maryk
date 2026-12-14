@@ -225,7 +225,8 @@ suspend fun assertAdvancedStateRoundTrip(source: IsDataStore, target: IsDataStor
     source.backupState(object : DataStoreStateBackupWriter by ordinaryWriter {}, DataStoreStateBackupOptions(batchSize = 2u))
     assertContentEquals(bytes, ordinaryFrames.reduce { a, b -> a + b })
     var position = 0
-    val reader = openStateBackupArchive(target.dataModelsById) { maximum ->
+    // Recover the source definitions from the archive itself, including nested allocation types.
+    val reader = openStateBackupArchive { maximum ->
         val end = minOf(bytes.size, position + minOf(maximum, 7))
         bytes.copyOfRange(position, end).also { position = end }
     }

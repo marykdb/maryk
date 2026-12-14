@@ -17,14 +17,15 @@ For engine recovery or retained history, start with [choosing a backup](backup-r
   missing from an apparently empty target's directory before reading the archive.
 
 Source history can be enabled or disabled. The export includes all registered models.
-An archive registry must have a unique name for each model. When an input record
-supplies its source definition, the encoder checks it for compatibility with the
-registered definition. Keep the source model definitions with the archive.
-The manifest stores model names and major versions. A matching major version
-does not establish that two definitions give the same meaning to a field.
-For example, signed and unsigned integers can use the same wire type.
-Open the archive with its original definitions so restore can check them
-against the target before applying each batch.
+Every registered model needs a unique name. New binary archives (v3) contain
+the source definitions, dependencies and their schema fingerprints. The
+reader resolves these definitions before decoding data. Give the reader
+directly to `restoreState` so Maryk can check every model against the target,
+including empty models, before importing any record. A compatible target
+can use different model IDs or add optional fields.
+
+For a custom reader, Maryk checks the definitions carried by each batch as it
+arrives. Later errors can still leave earlier batches in the target.
 
 ## Create a backup
 
@@ -53,21 +54,29 @@ fails before publication.
 
 ## Restore and switch
 
-Here, `target` is the empty, history-disabled datastore opened above,
-`archivedSourceModels` is the original model registry, and `input`
-is your archive reader. Its `readUpTo` returns up to the requested byte count,
+Here, `target` is the empty, history-disabled datastore opened above and
+`input` is your archive reader. Its `readUpTo` returns up to the requested byte count,
 including short reads, and an empty array only at EOF.
 
 ```kotlin
 import maryk.datastore.shared.openStateBackupArchive
 import maryk.datastore.shared.restoreState
 
-val reader = openStateBackupArchive(
-    dataModelsById = archivedSourceModels,
-    readBytes = { maximumBytes -> input.readUpTo(maximumBytes) },
-)
+val reader = openStateBackupArchive { maximumBytes -> input.readUpTo(maximumBytes) }
 val result = target.restoreState(reader)
 ```
+
+For an older v2 archive, use
+`openStateBackupArchive(archivedSourceModels) { input.readUpTo(it) }`.
+Keep those original definitions with every v2 backup. A v2 archive only
+identifies each model by name and major version. Substituting the target
+registry can silently reinterpret signed values as unsigned. With a v3
+archive, the same overload checks the supplied registry against the saved
+fingerprints. Older readers need a v2 export or an upgrade before reading v3.
+To write for a v2 reader, import `maryk.datastore.shared.StateArchiveFormat`
+and pass `format = StateArchiveFormat.V2` to the writer above. Test the restore
+on the oldest reader you still deploy. The format is selected when writing,
+so keep a v2 copy until every recovery environment can open v3.
 
 Remote state restore requires a server that can verify that every addressed model
 is empty before the client reads the first archive batch.

@@ -8,8 +8,10 @@ For normal use, start with [choosing a backup](backup-restore.md), then follow t
 
 | Format | Current version | Payload |
 | --- | --- | --- |
-| State | 2 | Current values, keys, creation/update versions, soft-delete state and lifetime allocation maxima |
+| State records | 2 | Current values, keys, creation/update versions, soft-delete state and lifetime allocation maxima |
+| State archive | 3 | Source definitions, dependencies, SHA-256 schema identities and state records |
 | History | 4 | Retained creation and change history and versioned allocation maxima at a Maryk boundary |
+| History archive | 1 | Embedded definitions, history format 4, chained checksums and per-model record and revision totals |
 
 Readers require a supported format version. History format 3 is supported for
 models without incrementing maps. State, history and native engine backups
@@ -51,17 +53,35 @@ allocation maxima after entries have been removed.
 Writers must keep partial output private and publish it durably and atomically
 only when `complete()` succeeds. During state capture, a callback that calls the
 source can wait on its own read scope. Keep callbacks bounded and
-cancellation-aware, and discard failed output.
+cancellation-aware, and discard failed output. Cancelling a local capture signals
+its worker even while the caller runs cleanup. If cancellation races with a
+publication already in progress, check the destination for a completed archive
+before deciding whether to retry.
 
 `StateBackupArchiveWriter` encodes contextual protobuf records inside bounded
 binary frames. Chained SHA-256 checksums, a required completion frame and EOF
 checks reject corruption, truncation, reordered frames and trailing content.
-`openStateBackupArchive` validates model registrations and major versions before
-record decoding. Checksums detect corruption but do not authenticate the archive.
+The `MARYK-STATE-3` envelope contains one schema frame per model in manifest
+order before the first record frame. Each frame carries the schema codec
+marker, the same definition identity used by migrations, the root model
+and its dependencies. Each frame payload is limited to 2 MiB. All schema
+frames together may contain up to 32 MiB of payload. A failed export must
+be discarded. The record format and allocation encoding remain at version 2.
+
+`openStateBackupArchive` can recover the definitions directly from v3.
+Pass the original registry for typed decoding or to read a v2 archive.
+Set `format = StateArchiveFormat.V2` on `StateBackupArchiveWriter` for consumers
+that still require the older envelope. When `restoreState` receives an archive reader,
+it checks the source definitions against the target before reading records.
+See [state backup requirements](state-backups.md#requirements) for why the
+source definitions matter. Checksums detect corruption but do not authenticate the archive.
 Storage, compression, encryption, scheduling and retention belong to the caller.
 
-State readers are consumed once. Invoke and await the consumer sequentially,
-propagate its failures, and verify the complete archive before returning. Exported
+State and history readers are consumed once. Invoke and await the consumer
+sequentially during `read`, propagate its failures, and verify the complete
+archive before returning. Restore rejects overlapping or late calls and remembers
+consumer failures even if the reader catches them. Only the reader can detect
+that a transport stopped sending chunks early. Exported
 values are detached from backend buffers; restore detaches and bounds input before
 replay. Custom transports must preserve all record metadata and allocation maps.
 

@@ -2,6 +2,7 @@ package maryk.datastore.shared
 
 import dev.whyoleg.cryptography.CryptographyProvider
 import dev.whyoleg.cryptography.algorithms.SHA256
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
@@ -95,7 +96,48 @@ interface DataStoreBackupWriter {
 /** Streaming source for a backup previously written through [DataStoreBackupWriter]. */
 interface DataStoreBackupReader {
     val manifest: DataStoreBackupManifest
+
+    /**
+     * Deliver the complete archive in order. Await each call before starting the next one,
+     * propagate failures and reject incomplete input. The consumer is valid only during [read].
+     */
     suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit)
+}
+
+private enum class ReaderPhase { Ready, Consuming, Closed }
+
+/** A reader may catch a callback exception. It must never turn a failed restore into success. */
+internal suspend fun <T> readBackupChunks(
+    read: suspend (suspend (T) -> Unit) -> Unit,
+    consume: suspend (T) -> Unit,
+) {
+    val phase = atomic(ReaderPhase.Ready)
+    val failure = atomic<Throwable?>(null)
+    fun reject(cause: Throwable): Nothing {
+        failure.compareAndSet(null, cause)
+        throw checkNotNull(failure.value)
+    }
+
+    val finished: ReaderPhase
+    try {
+        read { chunk ->
+            if (!phase.compareAndSet(ReaderPhase.Ready, ReaderPhase.Consuming)) {
+                reject(RequestException("Backup reader invoked the consumer concurrently or after it returned"))
+            }
+            try {
+                failure.value?.let { throw it }
+                consume(chunk)
+            } catch (cause: Throwable) {
+                reject(cause)
+            } finally {
+                phase.compareAndSet(ReaderPhase.Consuming, ReaderPhase.Ready)
+            }
+        }
+    } finally {
+        finished = phase.getAndSet(ReaderPhase.Closed)
+    }
+    failure.value?.let { throw it }
+    if (finished == ReaderPhase.Consuming) throw RequestException("Backup reader did not await its consumer")
 }
 
 data class DataStoreRestoreResult(
@@ -311,7 +353,11 @@ suspend fun IsDataStore.restore(
     if (!keepAllVersions) {
         throw RequestException("Portable backup restore requires keepAllVersions")
     }
-    val manifest = reader.manifest
+    val inputManifest = reader.manifest
+    val manifest = inputManifest.copy(
+        modelNames = inputManifest.modelNames.toList(),
+        modelMajorVersions = inputManifest.modelMajorVersions.toMap(),
+    )
     if (manifest.formatVersion !in 3u..DATA_STORE_BACKUP_FORMAT_VERSION) {
         throw RequestException("Unsupported backup format version ${manifest.formatVersion}")
     }
@@ -363,7 +409,7 @@ suspend fun IsDataStore.restore(
     val creationVerifier = (restoreTargetAbsenceVerifier as? RestoreTargetCreationVerifier)
         ?.takeIf { requireEmpty && it.supportsRestoreTargetCreation }
     var restored = 0uL
-    reader.read { chunk ->
+    readBackupChunks(reader::read) { chunk ->
         currentCoroutineContext().ensureActive()
         val model = models[chunk.modelName]
             ?: throw RequestException("Backup chunk references undeclared model `${chunk.modelName}`")

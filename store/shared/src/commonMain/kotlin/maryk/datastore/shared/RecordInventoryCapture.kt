@@ -13,9 +13,12 @@ import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.requests.ScanCursor
+import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.TransactionRequest
+import maryk.core.query.requests.createCursor
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.ValuesResponse
 import kotlin.uuid.Uuid
 
 /** Capture model scans sequentially into private output and verify their inventory before returning. */
@@ -33,13 +36,36 @@ suspend fun IsDataStore.readVerifiedExportRecord(read: suspend () -> ByteArray):
     val afterRead = readInventoryRevision()
     if (opening != null && opening == afterRead) return exported
 
-    if (!exported.contentEquals(read())) {
+    // The encoder may reuse the same scratch buffer on its next invocation.
+    val captured = exported.copyOf()
+    if (!captured.contentEquals(read())) {
         throw RequestException("Datastore record changed during capture; retry the export")
     }
     if (afterRead != null && readInventoryRevision() != afterRead) {
         throw RequestException("Datastore changed while verifying the capture; retry the export")
     }
-    return exported
+    return captured
+}
+
+/** Both backup scans traverse primary keys. A cursor beyond the last returned key would
+ * silently skip records, even if a second pass returned exactly the same pages. */
+internal fun ScanRequest<IsRootDataModel>.verifyBackupPage(page: ValuesResponse<IsRootDataModel>) {
+    if (page.dataModel != dataModel || page.values.size.toUInt() > limit) {
+        throw RequestException("Backup scan returned an unexpected model or page size")
+    }
+    if (page.nextCursor != null) {
+        val last = page.values.lastOrNull() ?: throw RequestException("Backup scan returned an empty continuation page")
+        if (page.nextCursor != createCursor(last.key, null)) {
+            throw RequestException("Backup scan cursor does not continue from the last returned key")
+        }
+    }
+    val cutoff = toVersion
+    for (record in page.values) {
+        if (record.values.dataModel.Meta.name != dataModel.Meta.name ||
+            record.firstVersion > record.lastVersion || record.lastVersion >= FIRST_UNSAFE_UPDATE_VERSION ||
+            (cutoff != null && record.lastVersion > cutoff) || (filterSoftDeleted && record.isDeleted)
+        ) throw RequestException("Backup scan returned a record outside the requested model, version or deletion filter")
+    }
 }
 
 class RecordInventoryCapture internal constructor(private val store: IsDataStore, private val initialRevision: Bytes?) {
@@ -148,19 +174,17 @@ class RecordInventoryCapture internal constructor(private val store: IsDataStore
         var previous: Key<IsRootDataModel>? = null
         while (true) {
             currentCoroutineContext().ensureActive()
-            val page = store.execute(scan.model.scan(
+            val request = scan.model.scan(
                 cursor = cursor,
                 limit = scan.batchSize,
                 toVersion = scan.toVersion,
                 select = select,
                 filterSoftDeleted = scan.filterSoftDeleted,
                 allowTableScan = true,
-            ))
-            if (page.dataModel != scan.model) throw RequestException("Capture scan returned a different model")
-            if (page.values.isEmpty()) {
-                if (page.nextCursor != null) throw RequestException("Capture scan returned an empty continuation page")
-                break
-            }
+            )
+            val page = store.execute(request)
+            request.verifyBackupPage(page)
+            if (page.values.isEmpty()) break
             val materialized = if (consume == null) null else ArrayList<T>(page.values.size)
             for (value in page.values) {
                 if (value.key.size != scan.model.Meta.keyByteSize || previous?.let { it >= value.key } == true) {
@@ -192,5 +216,11 @@ class RecordInventoryCapture internal constructor(private val store: IsDataStore
 private suspend fun IsDataStore.readInventoryRevision(): Bytes? {
     if (transactionCapabilities == null) return null
     val response = executeTransaction(TransactionRequest(Uuid.random().toString(), readOnly = true))
-    return response.revision.takeIf { response.status == TransactionStatus.Staged }
+    // Only adapters without transaction support use the revision-free fallback.
+    // A failed probe on an advertised transactional store leaves the final
+    // verification window unguarded, even if a repeated scan happens to match.
+    if (response.status != TransactionStatus.Staged || response.revision == null) {
+        throw RequestException("Could not verify the datastore revision for export (${response.status}). Retry the capture.")
+    }
+    return response.revision
 }

@@ -6,6 +6,8 @@ import maryk.datastore.test.assertInterruptedStateRestoreKeepsCommittedPrefix
 
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -14,6 +16,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.ValuesWithMetaData
@@ -60,6 +64,27 @@ class MemoryStateBackupTest {
     private val models = mapOf(1u to SimpleMarykModel)
     private fun store(history: Boolean = false) = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = history)
 
+    @Test
+    fun aRetainedReaderCallbackCannotWriteAfterRestoreReturns() = runTest {
+        val source = store()
+        val target = store()
+        try {
+            source.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha late" }))
+            val archive = SerializedStateBackup(source)
+            source.backupState(archive)
+            lateinit var retained: suspend (DataStoreStateBackupChunk) -> Unit
+            target.restoreState(object : DataStoreStateBackupReader by archive {
+                override suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit) {
+                    retained = consumer
+                }
+            })
+            assertFailsWith<RequestException> { archive.read(retained) }
+            assertTrue(target.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
 
     @Test
     fun cancelledReaderCannotReportACompletedRestore() = runTest {
@@ -169,6 +194,45 @@ class MemoryStateBackupTest {
             try { assertEquals(1uL, target.restoreState(archive).records) }
             finally { target.close() }
         } finally { release.complete(Unit); source.close() }
+    }
+
+    @Test
+    fun cancelledCaptureCannotPublishWhileTheCallerIsCleaningUp() = runTest {
+        withContext(Dispatchers.Default) {
+            val source = store()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val published = CompletableDeferred<Unit>()
+            try {
+                val backup = launch {
+                    try {
+                        source.backupState(object : DataStoreStateBackupWriter {
+                            override suspend fun begin(manifest: DataStoreStateBackupManifest) {
+                                entered.complete(Unit)
+                                release.await()
+                            }
+                            override suspend fun write(chunk: DataStoreStateBackupChunk) = Unit
+                            override suspend fun complete() { published.complete(Unit) }
+                        })
+                    } finally {
+                        withContext(NonCancellable) {
+                            release.complete(Unit)
+                            // A write drains the capture worker before we inspect its output.
+                            withTimeout(5_000) {
+                                source.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha after" }))
+                            }
+                        }
+                    }
+                }
+                entered.await()
+                backup.cancelAndJoin()
+                assertFalse(published.isCompleted)
+                assertEquals(1, source.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+            } finally {
+                release.complete(Unit)
+                source.close()
+            }
+        }
     }
 
     @Test

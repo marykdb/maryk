@@ -15,6 +15,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import maryk.core.models.IsRootDataModel
+import maryk.core.query.requests.add
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupManifest
@@ -32,6 +33,7 @@ import maryk.datastore.test.assertDeletedStateAllocations
 import maryk.datastore.test.assertStateBatchRollback
 import maryk.datastore.test.stateBackupModels
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
@@ -63,6 +65,30 @@ internal fun typedStateBackupView(remote: RemoteDataStore, models: Map<UInt, IsR
     }
 
 class RemoteStateBackupConformanceTest {
+    @Test
+    fun largeStateFramesPreserveEveryByteAcrossRemoteBoundaries() = runStateBackupIntegrationTest {
+        val models = mapOf(1u to StateAllocationRecord)
+        val store = InMemoryDataStore.open(dataModelsById = models)
+        try {
+            val text = "🍋0123456789".repeat(12_000)
+            store.execute(StateAllocationRecord.add(StateAllocationRecord.create { entries with mapOf(1u to text) }))
+            val local = SerializedStateBackup(store)
+            store.backupState(local)
+            val expected = local.chunks.single().second.single()
+            assertTrue(expected.size > 2 * 65536)
+            withRemoteStateStore(store) { remote, _, _ ->
+                val backup = SerializedStateBackup(store)
+                typedStateBackupView(remote, models).backupState(backup)
+                assertTrue(backup.completed)
+                assertContentEquals(expected, backup.chunks.single().second.single())
+                backup.read { chunk ->
+                    val bytes = encodeStateRestoreBatch(StateAllocationRecord, chunk)
+                    assertEquals(chunk.records, decodeStateRestoreBatch(models, bytes).records)
+                }
+            }
+        } finally { store.close() }
+    }
+
     @Test
     fun interruptedArchiveRestoreKeepsExactlyTheVerifiedPrefix() = runStateBackupIntegrationTest {
         val models = mapOf(1u to StateAllocationRecord)

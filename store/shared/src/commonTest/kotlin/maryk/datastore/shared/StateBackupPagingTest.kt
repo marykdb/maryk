@@ -3,6 +3,7 @@ package maryk.datastore.shared
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
@@ -15,6 +16,7 @@ import maryk.core.query.requests.AtomicCapabilities
 import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.createCursor
 import maryk.core.query.requests.resolveCursor
+import maryk.core.query.requests.scan
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.values.Values
@@ -36,6 +38,22 @@ private object StateBackupPagingRecord : RootDataModel<StateBackupPagingRecord>(
 private object StateBackupEmptyRecord : RootDataModel<StateBackupEmptyRecord>()
 
 class StateBackupPagingTest {
+    @Test
+    fun backupScansEnforceTheRequestedHistoryAndDeletionBoundary() {
+        val model: IsRootDataModel = StateBackupPagingRecord
+        val query = model.scan(toVersion = 2uL, filterSoftDeleted = true)
+        @Suppress("UNCHECKED_CAST")
+        val values = StateBackupPagingRecord.create {
+            id with 1u
+            payload with "at cutoff"
+        } as Values<IsRootDataModel>
+        val record = ValuesWithMetaData(model.key(values), values, 1uL, 2uL, false)
+        query.verifyBackupPage(ValuesResponse(model, listOf(record)))
+        for (invalid in listOf(record.copy(firstVersion = 3uL), record.copy(lastVersion = 3uL), record.copy(isDeleted = true))) {
+            assertFailsWith<RequestException> { query.verifyBackupPage(ValuesResponse(model, listOf(invalid))) }
+        }
+    }
+
     @Test
     fun cannotPublishWhileAnArchiveWriteIsSuspended() = runTest {
         val model = StateBackupPagingRecord

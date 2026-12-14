@@ -10,6 +10,12 @@ import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
 
+internal fun IsRootDataModel.requireCompatibleStateSource(source: IsRootDataModel) {
+    if (this !== source && isMigrationNeeded(source) is MigrationStatus.NeedsMigration) {
+        throw RequestException("State backup uses an incompatible definition for `${Meta.name}`")
+    }
+}
+
 /** The state format uses the existing contextual, portable record encoding. */
 internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>) {
     private val references: Map<String, IsDataModelReference<*>> = models.mapValues { DataModelReference(it.value) }
@@ -21,7 +27,18 @@ internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>
         }), model,
     ).also { it.rejectUnknownProtoBufFields = true }
 
-    fun encode(name: String, record: ValuesWithMetaData<IsRootDataModel>, remaining: Int): ByteArray {
+    fun encode(name: String, record: ValuesWithMetaData<IsRootDataModel>, remaining: Int): ByteArray =
+        serialize(name, record, remaining).also { bytes ->
+            if (record.values.dataModel !== models.getValue(name)) decodeFrom(name, record.values.dataModel, bytes)
+        }
+
+    /** A single decode both validates the source and detaches mutable record values. */
+    fun detach(name: String, record: ValuesWithMetaData<IsRootDataModel>, remaining: Int): Pair<ByteArray, ValuesWithMetaData<IsRootDataModel>> {
+        val bytes = serialize(name, record, remaining)
+        return bytes to decodeFrom(name, record.values.dataModel, bytes)
+    }
+
+    private fun serialize(name: String, record: ValuesWithMetaData<IsRootDataModel>, remaining: Int): ByteArray {
         val model = models.getValue(name)
         if (record.key.size != model.Meta.keyByteSize || record.values.dataModel.Meta.name != name ||
             record.values.dataModel.Meta.version.major != model.Meta.version.major
@@ -37,17 +54,17 @@ internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>
         var index = 0
         return ByteArray(size).also { bytes ->
             ValuesWithMetaData.Serializer.writeObjectProtoBuf(record, cache, { bytes[index++] = it }, context)
-            if (record.values.dataModel !== model) {
-                decode(name, bytes)
-                val source = record.values.dataModel
-                if (acceptedSources[name] !== source) {
-                    if (model.isMigrationNeeded(source) is MigrationStatus.NeedsMigration) {
-                        throw RequestException("State backup record uses an incompatible definition for `$name`")
-                    }
-                    acceptedSources[name] = source
-                }
-            }
         }
+    }
+
+    private fun decodeFrom(name: String, source: IsRootDataModel, bytes: ByteArray): ValuesWithMetaData<IsRootDataModel> {
+        val record = decode(name, bytes)
+        val model = models.getValue(name)
+        if (source !== model && acceptedSources[name] !== source) {
+            model.requireCompatibleStateSource(source)
+            acceptedSources[name] = source
+        }
+        return record
     }
 
     fun decode(name: String, bytes: ByteArray): ValuesWithMetaData<IsRootDataModel> = decode(name, bytes, 0, bytes.size)
@@ -61,6 +78,10 @@ internal class StateBackupCodec(private val models: Map<String, IsRootDataModel>
             bytes[index++]
         }, context(name)).toDataObject() as ValuesWithMetaData<IsRootDataModel>
         if (index != end) throw RequestException("State backup record contains trailing bytes")
+        val model = models.getValue(name)
+        if (record.key.size != model.Meta.keyByteSize || record.values.dataModel !== model) {
+            throw RequestException("Decoded state backup record does not match its declared model")
+        }
         return record
     }
 }

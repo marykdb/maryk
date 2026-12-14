@@ -22,10 +22,31 @@ restore. For current records or backend transfer without earlier revisions, use
 
 ## Export and restore
 
-Your application implements `DataStoreBackupWriter` and `DataStoreBackupReader`
-for its storage format. Keep output private until the writer's `complete()`
-succeeds, and make the reader reject incomplete or corrupt input. The binary
-`StateBackupArchiveWriter` is for state archives and cannot store history archives.
+For a portable binary file, supply a private output and a reader that returns
+up to the requested byte count, with an empty array at end of file.
+
+```kotlin
+source.backupHistoryArchive(
+    writeBytes = { output.append(it) },
+    publish = { output.syncAndPublish() },
+)
+val restored = target.restoreHistoryArchive { input.readUpTo(it) }
+```
+
+The application owns durable publication and removal of failed private output.
+The archive embeds the source definitions. Restore requires matching schema
+identities and an empty destination for each included model. It checks chained
+SHA-256 checksums, per-model record and revision totals, a completion frame and
+end of input before replay. A record frame including its allocation history
+must fit in 64 MiB. The total staged restore also has a separate limit in
+`DataStoreRestoreOptions`. A replay failure can leave a partial target.
+
+### Custom formats and merge
+
+Existing applications can keep their `DataStoreBackupWriter` and
+`DataStoreBackupReader` implementations. Use these adapters for custom
+formats, compatible schema changes or merge. Keep output private until
+`complete()` succeeds and make the reader reject incomplete or corrupt input.
 
 With an open source, target and those application-owned adapters:
 
@@ -57,10 +78,16 @@ even when the historical scan would return no record at all.
 IndexedDB also cross-checks retained snapshots and change-log entries in both
 directions, then verifies that each change reproduces its intermediate snapshot.
 A capture checks the ordered keys, complete archived histories, and allocation
-evidence again before publication when the source changed or cannot provide a
-transaction revision. This detects a replacement with the same key, revision
+evidence again before publication when the source changed or lacks
+transaction support. The inventory check detects a replacement with the same key, revision
 numbers and final value. Writes above the cutoff can coexist with export.
 If writes overlap a verification pass on a transactional store, retry the capture.
+
+An adapter that advertises transactions must supply a revision on each probe.
+Each continuation cursor must identify the last key returned. The next page
+starts strictly after that key. If a probe fails, a cursor skips ahead or a row
+exceeds the cutoff, discard the private output and investigate the adapter
+before retrying.
 
 Restore replays complete source-version groups atomically, including groups across
 models. Before replay starts, it checks creation values and keys and rejects

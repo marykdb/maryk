@@ -15,6 +15,7 @@ import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.retainsHardDeletedHistory
 import maryk.datastore.shared.AtomicDataStore
 import maryk.datastore.shared.ReplicationTombstoneCompactor
 import maryk.datastore.shared.ScanPageStore
@@ -566,6 +567,7 @@ class HistoryBoundsRegressionTest {
     fun widePolygonAndMeridianEdgesReachTheSamePrimaryAndIndexRows() = runBoundedIntegrationTest {
         val store = openRemote(true, mapOf(1u to GeoLocation))
         try {
+            assertEquals(true, store.retainsHardDeletedHistory)
             assertGeoPolygonCandidateCoverage(store)
         } finally {
             store.close()

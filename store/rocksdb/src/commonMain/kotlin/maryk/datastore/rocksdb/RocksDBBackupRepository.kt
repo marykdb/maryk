@@ -287,7 +287,7 @@ internal data class PhysicalBackupMetadata(val history: Boolean, val updateHisto
 internal fun encodeBackupMetadata(history: Boolean, updateHistory: Boolean, storeMeta: String): String {
     // JNI uses modified UTF-8 for jstring, while Native uses UTF-8. Keep the C API
     // string ASCII so supplementary characters and control escapes survive both.
-    val payload = Base64Maryk.encode(storeMeta.encodeToByteArray())
+    val payload = Base64Maryk.encode(storeMeta.encodeToByteArray(throwOnInvalidSequence = true))
     val encoded = "$BACKUP_METADATA_HEADER\n$history\n$updateHistory\n$payload"
     require(encoded.encodeToByteArray().size <= MAX_BACKUP_META_BYTES) { "Physical backup metadata exceeds RocksDB's 1 MiB limit" }
     parseStoreMeta(storeMeta)
@@ -295,7 +295,7 @@ internal fun encodeBackupMetadata(history: Boolean, updateHistory: Boolean, stor
 }
 
 internal fun decodeBackupMetadata(value: String?): PhysicalBackupMetadata {
-    require(value != null && value.length <= MAX_BACKUP_META_BYTES && value.encodeToByteArray().size <= MAX_BACKUP_META_BYTES) { "Missing or oversized Maryk backup metadata" }
+    require(value != null && value.length <= MAX_BACKUP_META_BYTES && value.encodeToByteArray(throwOnInvalidSequence = true).size <= MAX_BACKUP_META_BYTES) { "Missing or oversized Maryk backup metadata" }
     val parts = value.split('\n', limit = 4)
     require(parts.size == 4 && parts[0] in setOf(BACKUP_METADATA_HEADER, LEGACY_BACKUP_METADATA_HEADER)) { "Unsupported Maryk physical backup format" }
     val history = requireNotNull(parts[1].toBooleanStrictOrNull()) { "Invalid backup history flag" }

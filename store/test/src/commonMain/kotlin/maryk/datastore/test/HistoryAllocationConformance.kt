@@ -19,7 +19,9 @@ import maryk.datastore.shared.DataStoreBackupReader
 import maryk.datastore.shared.DataStoreBackupWriter
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.backup
+import maryk.datastore.shared.backupHistoryArchive
 import maryk.datastore.shared.restore
+import maryk.datastore.shared.restoreHistoryArchive
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -114,7 +116,13 @@ suspend fun assertHistoryAllocationRoundTrip(source: IsDataStore, target: IsData
         }
     }
     assertFailsWith<RequestException> { target.restore(incomplete) }
-    target.restore(after)
+    var archive = byteArrayOf()
+    source.backupHistoryArchive({ archive += it }, {}, snapshotVersion = later.version)
+    var offset = 0
+    target.restoreHistoryArchive { requested ->
+        val end = minOf(offset + requested, archive.size)
+        archive.copyOfRange(offset, end).also { offset = end }
+    }
     target.restore(after, requireEmpty = false)
     assertEquals(emptyMap(), target.execute(record.get(key)).values.single().values { entries })
 

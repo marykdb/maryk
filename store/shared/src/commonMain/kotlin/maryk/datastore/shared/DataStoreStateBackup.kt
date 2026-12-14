@@ -70,6 +70,7 @@ interface DataStoreStateBackupReader {
     /**
      * Read one complete, integrity-checked archive. Invoke and await the consumer sequentially,
      * propagate its failures, and throw on truncation or corruption before returning.
+     * The consumer is valid only during [read].
      */
     suspend fun read(consumer: suspend (DataStoreStateBackupChunk) -> Unit)
 }
@@ -98,7 +99,12 @@ val IsDataStore.supportsStateBackup: Boolean
 suspend fun IsDataStore.backupState(
     writer: DataStoreStateBackupWriter,
     options: DataStoreStateBackupOptions = DataStoreStateBackupOptions(),
-): DataStoreStateBackupManifest = stateBackupStore().writeStateBackup(writer, options)
+): DataStoreStateBackupManifest {
+    val store = stateBackupStore()
+    // Check even empty models and Remote captures before a writer can publish a different schema.
+    (writer as? StateBackupArchiveWriter)?.checkSourceModels(dataModelsById.values)
+    return store.writeStateBackup(writer, options)
+}
 
 private fun IsDataStore.stateBackupStore(): StateBackupDataStore =
     (this as? StateBackupDataStore)?.takeIf { it.supportsStateBackup }
@@ -172,8 +178,9 @@ internal suspend fun IsDataStore.captureStateBackup(
         }
         while (true) {
             currentCoroutineContext().ensureActive()
+            val query = model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true)
             val page = try {
-                scan(model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true))
+                scan(query)
             } catch (error: RequestException) {
                 if (pageSize == 1u || !isReadLimitExceeded(error)) throw error
                 // Retry from the same key. No records from a rejected page were emitted.
@@ -181,22 +188,18 @@ internal suspend fun IsDataStore.captureStateBackup(
                 maxPageSize = pageSize
                 continue
             }
-            if (page.dataModel != model || page.values.size.toUInt() > pageSize) {
-                throw RequestException("State backup scan returned an unexpected model or page size")
-            }
+            query.verifyBackupPage(page)
             for (record in page.values) {
                 validateStateRecord(record)
                 if (previous?.let { it >= record.key } == true) throw RequestException("State backup scan returned duplicate or unordered keys")
                 previous = record.key
-                val encoded = codec.encode(model.Meta.name, record, request.options.maxChunkBytes)
+                val (encoded, detached) = codec.detach(model.Meta.name, record, request.options.maxChunkBytes)
                 val recordAllocations = if (hasAllocationState) snapshotStateAllocations(model, readAllocations(model, record.key))
                     else emptyMap()
                 val allocationBytes = stateAllocationBytes(recordAllocations)
                 if (encoded.size.toLong() + allocationBytes > request.options.maxChunkBytes) throw RequestException("State record and allocation metadata exceed byte limit")
                 maximumRecordBytes = maxOf(maximumRecordBytes, encoded.size + allocationBytes)
                 if (bytes + encoded.size + allocationBytes > request.options.maxChunkBytes) flush()
-                // Detach the exported values from backend-owned mutable buffers.
-                val detached = codec.decode(model.Meta.name, encoded)
                 records += detached
                 encodings?.put(record.key, if (record.values.dataModel === model) encoded
                     else codec.encode(model.Meta.name, detached, request.options.maxChunkBytes))
@@ -209,7 +212,6 @@ internal suspend fun IsDataStore.captureStateBackup(
             val estimatedLimit = request.options.maxChunkBytes / maximumRecordBytes.coerceAtLeast(1)
             pageSize = minOf(maxPageSize, estimatedLimit.coerceAtLeast(1).toUInt())
             cursor = page.nextCursor ?: break
-            if (page.values.isEmpty()) throw RequestException("State backup scan returned an empty continuation page")
         }
         flush()
     }
@@ -253,17 +255,23 @@ suspend fun IsDataStore.restoreState(reader: DataStoreStateBackupReader): DataSt
     val models = manifest.modelNames.associateWith { name ->
         val model = dataModelIdsByString[name]?.let(dataModelsById::get) ?: throw RequestException("State backup model `$name` is not registered")
         if (model.Meta.version.major != manifest.modelMajorVersions.getValue(name)) throw RequestException("State backup model `$name` has an incompatible major version")
+        // Check the whole archive before a compatible first batch can commit.
+        // Custom readers still get the per-record check when we detach each batch.
+        if (reader is StateArchiveReader) model.requireCompatibleStateSource(reader.sourceModel(name))
         model
     }
     for (model in models.values) verifyEmptyRestoreTarget(model)
     val order = StateBackupOrder(manifest.modelNames)
     var restored = 0uL
-    reader.read { chunk ->
+    val archive = reader as? StateArchiveReader
+    readBackupChunks<DataStoreStateBackupChunk>({ consume ->
+        if (archive == null) reader.read(consume) else archive.readWithTarget(models, consume)
+    }) { chunk ->
         currentCoroutineContext().ensureActive()
         order.startChunk(chunk.modelName)
         if (chunk.records.size > 1000) throw RequestException("State backup chunk exceeds record limit")
         val model = models.getValue(chunk.modelName)
-        val detached = prepareStateBackupChunk(model, chunk)
+        val detached = if (archive == null) prepareStateBackupChunk(model, chunk) else chunk
         for (record in detached.records) order.acceptKey(record.key)
         if (detached.records.isNotEmpty()) target.restoreStateVersion(model, detached.records, detached.allocations)
         restored += detached.records.size.toULong()
@@ -283,9 +291,9 @@ fun prepareStateBackupChunk(model: IsRootDataModel, chunk: DataStoreStateBackupC
         if (previous?.let { it >= record.key } == true) throw RequestException("State backup contains duplicate or unordered keys")
         previous = record.key
         bytes += stateAllocationBytes(allocations[record.key].orEmpty())
-        val encoded = codec.encode(chunk.modelName, record, MAX_ATOMIC_BYTES - bytes)
+        val (encoded, detached) = codec.detach(chunk.modelName, record, MAX_ATOMIC_BYTES - bytes)
         bytes += encoded.size
-        codec.decode(chunk.modelName, encoded).also(::validateStateRecord)
+        detached.also(::validateStateRecord)
     }
     return DataStoreStateBackupChunk(model.Meta.name, records, allocations)
 }

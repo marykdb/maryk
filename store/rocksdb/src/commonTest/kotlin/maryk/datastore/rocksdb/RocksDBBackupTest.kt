@@ -41,6 +41,7 @@ import maryk.rocksdb.WriteOptions
 import maryk.rocksdb.mutableColumnFamilyOptionsBuilder
 import maryk.test.models.Log
 import kotlin.test.Test
+import kotlin.text.CharacterCodingException
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -497,6 +498,9 @@ class RocksDBBackupTest {
             }
         }
         val unicode = "models: {1: {name: 'Unicode 🧪', keySize: 16}}"
+        val broken = unicode.replace("🧪", "\uD800")
+        assertFailsWith<CharacterCodingException> { encodeBackupMetadata(true, false, broken) }
+        assertFailsWith<CharacterCodingException> { decodeBackupMetadata("maryk-rocksdb-backup:1\ntrue\nfalse\n$broken") }
         val encoded = encodeBackupMetadata(true, false, unicode)
         assertTrue(encoded.all { it.code < 128 })
         assertEquals(unicode, decodeBackupMetadata(encoded).storeMeta)

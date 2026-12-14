@@ -44,7 +44,7 @@ using state backup; an older remote server reports it as unsupported.
 
 | | State | History |
 | --- | --- | --- |
-| API | `backupState` / `restoreState` | `backup` / `restore` |
+| API | `backupState` / `restoreState` | `backupHistoryArchive` / `restoreHistoryArchive`, or `backup` / `restore` for custom formats |
 | Saves | Current records, including soft deletes | Current and earlier retained values |
 | Source `keepAllVersions` | Either setting | Must be enabled before writes |
 | Target `keepAllVersions` | Must be disabled | Must be enabled |
@@ -59,6 +59,28 @@ whole archive, check the recovered data, and only then switch application traffi
 A failed restore can leave earlier batches applied: discard that target and retry.
 Built-in portable decoders reject unknown fields rather than silently discarding
 archive data.
+
+Use `restoreAndPublish` to enforce the order of operations. The application
+provides the storage and routing operations. For example, with a state archive
+and an independently recorded source count, use
+
+```kotlin
+restoreAndPublish(
+    createIsolated = { createFreshStore() },
+    restore = { it.restoreState(reader) },
+    validate = { store, result ->
+        check(result.records == expectedRecords)
+        verifyKnownRecords(store)
+    },
+    discard = { closeAndDeletePrivateStore(it) },
+    publish = { switchToValidatedStore(it) },
+)
+```
+
+Restore, validation or cancellation failure before publication triggers
+`discard`. Once `publish` starts, it owns the target even if it throws.
+Use an atomic switch and reconcile an uncertain outcome before deleting
+either store. The switch can succeed even if its acknowledgement is lost.
 
 Protect backup storage and transport as production data. Keep encryption keys
 separately, store recovery copies off-device, and rehearse restores. Portable

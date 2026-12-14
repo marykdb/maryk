@@ -24,13 +24,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.Buffer
-import kotlinx.io.readByteArray
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.datastore.shared.DataStoreStateBackupChunk
 import maryk.datastore.shared.DataStoreStateBackupManifest
 import maryk.datastore.shared.DataStoreStateBackupWriter
+import maryk.datastore.shared.StateArchiveFormat
 import maryk.datastore.shared.StateBackupArchiveWriter
 import maryk.datastore.shared.openStateBackupArchive
 import maryk.datastore.shared.prepareStateBackupChunk
@@ -44,17 +43,23 @@ private const val STATE_STREAM_HEARTBEAT_MILLIS = 1_000L
 internal suspend fun encodeStateRestoreBatch(model: IsRootDataModel, chunk: DataStoreStateBackupChunk): ByteArray {
     val detached = prepareStateBackupChunk(model, chunk)
     require(detached.records.isNotEmpty()) { "A remote state batch cannot be empty" }
-    val buffer = Buffer()
+    val frames = ArrayList<ByteArray>(4)
     var size = 0
     val writer = StateBackupArchiveWriter(mapOf(1u to model), { bytes ->
         if (bytes.size > MAX_STATE_BATCH_ARCHIVE_BYTES - size) throw RequestException("Remote state batch exceeds byte limit")
         size += bytes.size
-        buffer.write(bytes)
-    }, {})
+        frames.add(bytes)
+    }, {}, format = StateArchiveFormat.V2)
     writer.begin(DataStoreStateBackupManifest(listOf(model.Meta.name), mapOf(model.Meta.name to model.Meta.version.major)))
     writer.write(detached)
     writer.complete()
-    return buffer.readByteArray()
+    val result = ByteArray(size)
+    var offset = 0
+    for (frame in frames) {
+        frame.copyInto(result, offset)
+        offset += frame.size
+    }
+    return result
 }
 
 /** Finish integrity verification and EOF before allowing the server to mutate its target. */
@@ -106,7 +111,9 @@ internal suspend fun receiveStateBackup(
                 offset = 0
             }
             val end = minOf(payload.size, offset + maximum)
-            payload.copyOfRange(offset, end).also { offset = end }
+            val bytes = if (offset == 0 && end == payload.size) payload else payload.copyOfRange(offset, end)
+            offset = end
+            bytes
         }
         writer.begin(reader.manifest)
         reader.read { writer.write(it) }
@@ -153,13 +160,18 @@ internal suspend fun ByteWriteChannel.writeStateBackupStream(
     suspend fun authorizeAll() {
         if (names.isEmpty()) authorize(null) else names.forEach { authorize(it) }
     }
-    val stream = produce<ByteArray>(capacity = 0) {
+    // The archive writer publishes complete, immutable frames. Pass slices over
+    // the rendezvous channel to keep backpressure without copying each 64 KiB.
+    class Slice(val bytes: ByteArray, val offset: Int, val length: Int)
+    val stream = produce<Slice>(capacity = 0) {
+        // The negotiated Remote protocol already binds the schema in its request headers.
         val archive = StateBackupArchiveWriter(
             store.dataModelsById,
+            format = StateArchiveFormat.V2,
             writeBytes = { bytes ->
                 // Transport chunks stay small and do not depend on the archive's internal frame layout.
                 for (offset in bytes.indices step MAX_STATE_STREAM_FRAME_BYTES) {
-                    send(bytes.copyOfRange(offset, minOf(bytes.size, offset + MAX_STATE_STREAM_FRAME_BYTES)))
+                    send(Slice(bytes, offset, minOf(bytes.size - offset, MAX_STATE_STREAM_FRAME_BYTES)))
                 }
             },
             publish = {},
@@ -171,16 +183,16 @@ internal suspend fun ByteWriteChannel.writeStateBackupStream(
     try {
         while (true) {
             val result = withTimeoutOrNull(STATE_STREAM_HEARTBEAT_MILLIS) { stream.receiveCatching() }
-            val bytes = if (result == null) {
+            val slice = if (result == null) {
                 authorizeAll()
-                byteArrayOf()
+                Slice(byteArrayOf(), 0, 0)
             } else {
                 result.exceptionOrNull()?.let { throw it }
                 result.getOrNull() ?: break
             }
             withTimeout(idleTimeoutMillis) {
-                writeFully(RemoteStoreCodec.lengthPrefix(bytes.size))
-                writeFully(bytes)
+                writeFully(RemoteStoreCodec.lengthPrefix(slice.length))
+                writeFully(slice.bytes, startIndex = slice.offset, endIndex = slice.offset + slice.length)
                 flush()
             }
         }

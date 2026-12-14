@@ -1,6 +1,7 @@
 package maryk.datastore.shared
 
 import maryk.core.definitions.Definitions
+import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.models.migration.MigrationException
 import maryk.core.models.migration.StorageFormat
@@ -15,6 +16,7 @@ import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -24,6 +26,11 @@ private object SameNameRegistryModel : RootDataModel<SameNameRegistryModel>(name
 private object DuplicateRegistryModelA : RootDataModel<DuplicateRegistryModelA>(name = "DuplicateRegistryModel")
 private object DuplicateRegistryModelB : RootDataModel<DuplicateRegistryModelB>(name = "DuplicateRegistryModel")
 private object BlankRegistryModel : RootDataModel<BlankRegistryModel>(name = "")
+// Kotlin/JS incremental compilation can replace a lone surrogate in a string literal with '?'.
+private object BrokenRegistryModel : RootDataModel<BrokenRegistryModel>(
+    name = "broken" + charArrayOf(Char.MIN_HIGH_SURROGATE).concatToString()
+)
+private object MultilineRegistryModel : RootDataModel<MultilineRegistryModel>(name = "first\nsecond")
 private object AddedRegistryModel : RootDataModel<AddedRegistryModel>(name = "AddedRegistryModel")
 private object StringDependency : DataModel<StringDependency>({ DataModelDefinition(name = "SharedFields") }) {
     val value by string(1u)
@@ -139,6 +146,14 @@ class DataModelRegistryTest {
     }
 
     @Test
+    fun rejectsNamesThatCannotRoundTripThroughStoreMetadata() {
+        for (model in listOf(BrokenRegistryModel, MultilineRegistryModel)) {
+            assertFailsWith<StorageException> { validatedDataModelRegistry(mapOf(1u to model)) }
+            assertFailsWith<RequestException> { archiveModelsByName(mapOf(1u to model)) }
+        }
+    }
+
+    @Test
     fun rejectsBlankModelName() {
         val exception = assertFailsWith<StorageException> {
             validatedDataModelRegistry(mapOf(1u to BlankRegistryModel))
@@ -162,6 +177,14 @@ class DataModelRegistryTest {
         assertTrue(exception.message.orEmpty().contains("DuplicateRegistryModel"))
         assertTrue(exception.message.orEmpty().contains("1"))
         assertTrue(exception.message.orEmpty().contains("2"))
+    }
+
+    @Test
+    fun publishedRegistryCannotBeChangedThroughMutableMapViews() {
+        val registry = validatedDataModelRegistry(mapOf(1u to RegistryModel, 2u to AddedRegistryModel))
+        assertFails { (registry.dataModelsById as MutableMap).clear() }
+        assertFails { (registry.dataModelIdsByString as MutableMap).clear() }
+        assertEquals(1u, registry.getDataModelId(RegistryModel))
     }
 
     @Test

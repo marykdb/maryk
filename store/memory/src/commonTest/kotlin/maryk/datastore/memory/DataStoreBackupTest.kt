@@ -72,6 +72,30 @@ import kotlin.test.assertTrue
 
 class DataStoreBackupTest {
     @Test
+    fun swallowedChunkFailurePreventsReplayOfEarlierHistory() = runTest {
+        val model = SimpleMarykModel
+        val models = mapOf(1u to model)
+        val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+        val target = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = models)
+        try {
+            source.execute(model.add(model.create { value with "ha staged" }))
+            val archive = CollectingBackup()
+            source.backup(archive)
+            val reader = object : DataStoreBackupReader by archive {
+                override suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit) {
+                    archive.read(consumer)
+                    assertFailsWith<RequestException> { consumer(archive.chunks.single().copy(modelName = "Undeclared")) }
+                }
+            }
+            assertFailsWith<RequestException> { target.restore(reader) }
+            assertTrue(target.execute(model.scan(allowTableScan = true)).values.isEmpty())
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
+    @Test
     fun historyChunksCountPayloadBytesAndKeepCompleteRecords() = runTest {
         val model = SimpleMarykModel
         val source = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))

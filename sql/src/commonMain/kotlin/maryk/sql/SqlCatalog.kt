@@ -44,14 +44,17 @@ class SqlTable(val name: String, val model: IsRootDataModel, val schema: String 
             if (all.none { it.column.name == requested }) throw SqlException(SqlErrorCode.BINDING, "Unknown exposed column '$requested'")
         }
         bindings = all.filter { it.isSystem || exposedColumns == null || it.column.name in exposedColumns }.map {
-            it.copy(reference = if (it.isSystem) null else model.getPropertyReferenceByName(it.column.name))
+            it.copy(
+                reference = if (it.isSystem) null else model.getPropertyReferenceByName(it.column.name),
+                collectionElementColumns = collectionColumns(it.wrapper?.definition),
+            )
         }
         columns = bindings.map { it.column }
-        collectionNames = bindings.filter { collectionColumns(it.wrapper?.definition) != null }.mapTo(mutableSetOf()) { it.column.name }
+        collectionNames = bindings.filter { it.collectionElementColumns != null }.mapTo(mutableSetOf()) { it.column.name }
     }
     /** Columns produced by UNNEST for an exposed model collection, excluding optional ordinality. */
     fun collectionColumns(name: String): List<SqlColumn>? = bindings.singleOrNull { it.column.name == name }
-        ?.let { collectionColumns(it.wrapper?.definition)?.map { binding -> binding.column } }
+        ?.collectionElementColumns?.map { it.column }
 
 }
 
@@ -86,6 +89,10 @@ internal data class CatalogColumn(
     val enumDefinition: EnumDefinition<*>? = wrapper?.definition as? EnumDefinition<*>,
 ) {
     val isSystem: Boolean get() = isKey || isVersion
+
+    // Row lookups need only a stable bucket. Avoid walking model definitions,
+    // references and collection descriptors for every cell access.
+    override fun hashCode(): Int = 31 * sourceId + (outputIndex ?: column.name.hashCode())
 
     fun read(record: ValuesWithMetaData<*>): SqlValue {
         if (isKey) return SqlValue.Key(domain!!, record.key)
@@ -130,7 +137,7 @@ internal data class CatalogColumn(
             SqlType.FLOAT64 -> (value as? Number)?.let { SqlValue.Float64(it.toDouble()) } ?: SqlValue.of(value)
             SqlType.KEY -> SqlValue.Key(domain!!, value as Bytes)
             SqlType.ENUM -> (value as IndexedEnum).let { SqlValue.Enum(domain!!, it.index, it.name) }
-            SqlType.ANY, SqlType.COLLECTION -> collectionValue(wrapper?.definition, value) ?: throw SqlException(SqlErrorCode.UNSUPPORTED, "Column '${column.name}' is not scalar; select supported columns explicitly")
+            SqlType.ANY, SqlType.COLLECTION -> collectionValue(wrapper?.definition, value, collectionElementColumns) ?: throw SqlException(SqlErrorCode.UNSUPPORTED, "Column '${column.name}' is not scalar; select supported columns explicitly")
             else -> SqlValue.of(value)
         }
     }

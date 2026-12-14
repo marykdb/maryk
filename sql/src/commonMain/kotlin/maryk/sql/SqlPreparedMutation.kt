@@ -13,15 +13,23 @@ import maryk.sql.syntax.SqlQuery
 import maryk.sql.syntax.SqlSelect
 import maryk.sql.syntax.SqlTableSource
 
+/** Reusable plans contain neither parameter values nor a transaction or an evaluator. */
+internal class BoundMutation(
+    val syntax: SqlMutation,
+    val returning: AtomicReturning,
+    val conflict: BoundQuery?,
+    val literals: Map<SqlExpr.Literal, SqlValue>,
+)
+
 /** Binding reads no records. Each execution starts a new autocommit or joins its owning scope. */
-class PreparedSqlMutation internal constructor(private val sql: MarykSql, private val statement: String, private val syntax: SqlMutation, private val binding: PreparedSqlQuery, private val lock: Mutex? = null, private val validateScope: (suspend () -> Unit)? = null) {
+class PreparedSqlMutation internal constructor(private val sql: MarykSql, private val statement: String, private val plan: BoundMutation, private val binding: PreparedSqlQuery, private val lock: Mutex? = null, private val validateScope: (suspend () -> Unit)? = null) {
     val parameters get() = binding.parameters
-    internal fun inScope(lock: Mutex, validate: suspend () -> Unit) = PreparedSqlMutation(sql, statement, syntax, binding, lock, validate)
+    internal fun inScope(lock: Mutex, validate: suspend () -> Unit) = PreparedSqlMutation(sql, statement, plan, binding, lock, validate)
     suspend fun execute(parameters: List<SqlValue> = emptyList()): SqlAtomicWriteResult {
         val bound = binding.bindParameters(parameters)
-        return if (lock == null) sql.executeWithOwnedParameters(statement, bound, syntax) else lock.withLock {
+        return if (lock == null) sql.executeWithOwnedParameters(statement, bound, plan) else lock.withLock {
             validateScope?.invoke()
-            sql.executeWithOwnedParameters(statement, bound, syntax)
+            sql.executeWithOwnedParameters(statement, bound, plan)
         }
     }
 }
@@ -39,13 +47,25 @@ fun MarykSql.prepareMutation(statement: String): PreparedSqlMutation {
     val state = BindingState()
     var last: BoundQuery? = null
     fun bind(query: SqlQuery): BoundQuery = SqlBinder(catalog, options, state).bind(query).also { last = it }
-    state.bindWriteParameters(mutation.rows.flatMap { row -> columns.zip(row) } + assignmentColumns.zip(mutation.assignments.map { it.second }))
+    var literals = emptyMap<SqlExpr.Literal, SqlValue>()
+    mutation.assignments.forEachIndexed { i, assignment -> state.bindWriteParameter(assignmentColumns[i], assignment.second) }
     if (mutation.kind == SqlMutationKind.INSERT) {
         if (mutation.rows.any { it.size != mutation.columns.size }) throw SqlException(SqlErrorCode.SYNTAX, "INSERT width does not match columns")
-        if (mutation.rows.isNotEmpty()) bind(query(mutation.rows.flatten().map { SqlSelect(it, null) }))
+        if (mutation.rows.isNotEmpty()) {
+            // A parameter-only VALUES list has no expressions to resolve. Bind
+            // every destination domain but keep just one output for the plan.
+            val parametersOnly = mutation.rows.all { row -> row.all { it is SqlExpr.Parameter } }
+            val selections = mutableListOf<SqlSelect>()
+            for (row in mutation.rows) row.forEachIndexed { i, expression ->
+                state.bindWriteParameter(columns[i], expression)
+                if (!parametersOnly || selections.isEmpty()) selections += SqlSelect(expression, null)
+            }
+            literals = bind(query(selections)).literals
+        }
         mutation.sourceQuery?.let { if (bind(it).columns.size != mutation.columns.size) throw SqlException(SqlErrorCode.SYNTAX, "INSERT width does not match columns") }
     } else bind(query(mutation.assignments.map { SqlSelect(it.second, null) }.ifEmpty { listOf(SqlSelect(SqlExpr.Literal("1", LiteralKind.NUMBER, 0), null)) }, source, mutation.where))
-    if (mutation.returning.isNotEmpty()) { SqlAtomicWriter(this).bindReturning(table, mutation); bind(query(mutation.returning, writer.mutationSource(table, mutation, joined = false))) }
-    writer.bindConflictAssignments(table, mutation, state)?.let { last = it }
-    return PreparedSqlMutation(this, statement, mutation, PreparedSqlQuery(this, requireNotNull(last)))
+    val returning = SqlAtomicWriter(this).bindReturning(table, mutation, state)
+    val conflict = writer.bindConflictAssignments(table, mutation, state)
+    val plan = BoundMutation(mutation, returning, conflict, literals)
+    return PreparedSqlMutation(this, statement, plan, PreparedSqlQuery(this, conflict ?: returning.plan ?: requireNotNull(last)))
 }

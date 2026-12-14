@@ -1,6 +1,8 @@
 # SQL writes and transactions
 
-Start with the [SQL overview](../README.md) for installation and a first query.
+Choose between a single SQL mutation and a transaction that stages several
+statements. Learn when changes become visible and how to resolve a commit
+if the client loses its response. For setup, see the [SQL overview](../README.md).
 
 ## Choosing a SQL write API
 
@@ -53,8 +55,21 @@ savepoints and the connection-style control statements are described below.
 `INSERT … ON CONFLICT` is supported through serializable execution. Primary-key
 conflict targets include soft-deleted rows. `DO NOTHING` leaves the row and its
 revision as they were, and `DO UPDATE` preserves its soft-delete state.
-Secondary unique targets consider only live claims. Joined UPDATE … FROM and
-DELETE … USING use the same serializable execution.
+Primary-key checks use one transaction read per input page. Matched updates
+use the stored record and its version from that same read. Duplicate targets
+are checked across all pages. The first occurrence wins for `DO NOTHING`,
+and `DO UPDATE` rejects repeated targets. `RETURNING` follows input order
+and omits skipped rows. Secondary unique targets consider only live claims.
+For a top-level unique text property, SQL can submit a page of equality
+lookups in one transaction preview. This keeps earlier staged writes visible
+without replaying the transaction for each input row. Each lookup still counts
+towards the request limit. Other property types retain individual lookups.
+
+When an update changes embedded fields, SQL fetches the original parents by
+page and matches them by record key. This preserves sibling fields even when
+the store returns records in a different order.
+
+Joined UPDATE … FROM and DELETE … USING use the same serializable execution.
 
 ## SQL transactions
 
@@ -219,9 +234,11 @@ Use target `__version` when an assignment needs the observed stored version.
 
 Other uniqueness violations reject the complete statement. Selection and writes
 share the transaction's revision fence, so a concurrent insertion cannot silently
-escape conflict protection. Conflict selection observes live rows; an occupied
-soft-deleted key can still reject insertion. Use UNDELETE explicitly when restoring
-such a record. There is no automatic resurrection or overwrite of another key.
+escape conflict protection. A primary-key target matches even a soft-deleted
+record. A secondary unique target such as `email` matches only live claims.
+If no live email matches, the proposed insert can still fail because a
+soft-deleted record occupies its primary key. Use `UNDELETE` to restore it.
+An upsert never restores a record implicitly or overwrites another key.
 
 ## Joined mutations
 

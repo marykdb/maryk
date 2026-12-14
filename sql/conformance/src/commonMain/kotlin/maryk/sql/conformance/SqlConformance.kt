@@ -56,6 +56,7 @@ import maryk.sql.SqlTable
 import maryk.sql.SqlValue
 import maryk.sql.SqlWriteStatement
 import maryk.sql.beginTransaction
+import maryk.sql.readSnapshot
 import maryk.sql.transaction
 import maryk.sql.session
 import maryk.sql.prepareMutation
@@ -185,6 +186,13 @@ suspend fun assertSqlConformance(store: IsDataStore) {
     assertTrue(zero.rows.toList().isEmpty())
     assertEquals(0, zero.awaitCompletion().storeRequests)
 
+    if (store.transactionCapabilities != null) {
+        sql.readSnapshot { view ->
+            assertEquals(SqlValue.Int64(7), view.query("SELECT COUNT(*) FROM items").rows.single()[0])
+            val ordered = view.prepare("SELECT id FROM items ORDER BY id").execute()
+            assertEquals((1uL..7uL).toList(), ordered.rows.toList().map { (it[0] as SqlValue.UInt64).value })
+        }
+    }
     if (store.supportsSnapshotVersion) {
         val snapshot = sql.prepare("SELECT COUNT(*) FROM items").execute(options = SqlReadOptions(SqlConsistency.Snapshot))
         assertEquals(SqlValue.Int64(7), snapshot.rows.toList().single()[0])
@@ -300,6 +308,18 @@ private suspend fun assertSqlTransactionConformance(store: IsDataStore, sql: Mar
     assertTrue(sql.query("SELECT id FROM items WHERE id >= 300").rows.isEmpty())
     assertEquals(2, tx.query("SELECT id FROM items WHERE category = 'first'").rows.size)
     val point = tx.savepoint()
+    // The conflict lookup spans two pages and must see earlier staged rows.
+    // Match by key even if a backend returns its GET results in another order.
+    val merged = tx.execute(
+        "INSERT INTO items (id, category, amount) VALUES (302, 'b', 8), (303, 'new', 3), (301, 'a', 5) " +
+            "ON CONFLICT (id) DO UPDATE SET category = excluded.category, amount = amount + excluded.amount " +
+            "RETURNING id, category, amount"
+    ).returning.single().rows
+    assertEquals(listOf(302uL, 303uL, 301uL), merged.map { (it[0] as SqlValue.UInt64).value })
+    assertEquals(listOf("b", "new", "a"), merged.map { (it[1] as SqlValue.Text).value })
+    assertEquals(listOf("10.00", "3.00", "6.00"), merged.map { (it[2] as SqlValue.Exact).value.toString() })
+    tx.rollbackTo(point)
+    assertTrue(tx.query("SELECT id FROM items WHERE id = 303").rows.isEmpty())
     assertEquals(2, tx.execute("UPDATE items SET category = 'discard' WHERE category = 'first'").affectedRows)
     tx.rollbackTo(point)
     assertEquals(2, tx.query("SELECT id FROM items WHERE category = 'first'").rows.size)
@@ -403,6 +423,16 @@ private suspend fun assertSqlMaturityConformance(store: IsDataStore) {
     assertEquals(listOf(SqlValue.Int64(1), SqlValue.Int64(2)), sql.query("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM SqlConformanceStructured ORDER BY id").rows.map { it[0] })
     assertEquals(listOf(SqlValue.Int64(1), SqlValue.Int64(0)), sql.query("SELECT (SELECT COUNT(*) FROM SqlConformanceItem p WHERE p.__key = s.parent) FROM SqlConformanceStructured s ORDER BY s.id").rows.map { it[0] })
     val indexed = MarykSql.create(store, options = SqlOptions(allowTableScan = false, pageSize = 1))
+    val claims = indexed.prepare("SELECT id FROM SqlConformanceStructured WHERE code IN (?, 'two', 'one', NULL, 'missing') ORDER BY __key DESC")
+    val claimed = claims.execute(listOf(SqlValue.Text("two"))).rows.toList()
+    assertEquals(listOf(SqlValue.UInt64(2uL), SqlValue.UInt64(1uL)), claimed.map { it[0] })
+    val stagedClaims = sql.beginTransaction()
+    try {
+        val batch = "INSERT INTO SqlConformanceStructured (id, code) VALUES (98, 'two'), (99, 'one') ON CONFLICT (code) "
+        val updated = stagedClaims.execute(batch + "DO UPDATE SET detail.label = excluded.code RETURNING id, detail.label")
+        assertEquals(listOf(SqlValue.UInt64(2uL), SqlValue.UInt64(1uL)), updated.returning.single().rows.map { it[0] })
+        assertEquals(0, stagedClaims.execute(batch + "DO NOTHING").affectedRows)
+    } finally { stagedClaims.rollback() }
     assertEquals(listOf(SqlValue.UInt64(1uL)), indexed.query("SELECT id FROM SqlConformanceStructured WHERE rankValue IS NOT NULL ORDER BY rankValue DESC LIMIT 1").rows.map { it[0] })
     assertEquals(2, sql.query("SELECT id FROM SqlConformanceStructured ORDER BY rankValue NULLS LAST").rows.size)
     val keys = sql.query("SELECT __key FROM SqlConformanceStructured ORDER BY __key").rows.map { it[0] }

@@ -14,6 +14,31 @@ class SqlExecutionRegressionTest {
         finally { store.close() }
     }
 
+    @Test fun invalidWindowConstantsFailEvenWhenNoRowsMatch() = sqlTest { withSql { sql ->
+        val expressions = listOf(
+            "NTILE(0) OVER ()",
+            "NTH_VALUE(column1, 0) OVER ()",
+            "LAG(column1, -2) OVER ()",
+            "LEAD(column1, NULL) OVER ()",
+            "SUM(column1) OVER (ORDER BY column1 ROWS 1.5 PRECEDING)",
+            "SUM(column1) OVER (ORDER BY column1 RANGE -1 PRECEDING)",
+        )
+        for ((predicate, count) in listOf("column1 > 0" to 2, "column1 > 2" to 0)) {
+            val source = "FROM (VALUES (1), (2)) v WHERE $predicate"
+            for (expression in expressions) {
+                val error = assertFailsWith<SqlException>("$expression $source") {
+                    sql.query("SELECT $expression $source")
+                }
+                assertEquals(SqlErrorCode.TYPE, error.code, expression)
+            }
+            val statement = "SELECT NTILE(?) OVER (PARTITION BY column1) $source"
+            val error = assertFailsWith<SqlException> { sql.query(statement, listOf(SqlValue.Int64(0))) }
+            assertEquals(SqlErrorCode.TYPE, error.code)
+            val result = sql.query(statement, listOf(SqlValue.Int64(1)))
+            assertEquals(count, result.rows.size)
+        }
+    } }
+
     @Test fun existsPreservesDistinctAcrossNestedOffsets() = sqlTest { withSql { sql ->
         val cases = mapOf(
             "(SELECT DISTINCT column1 FROM (VALUES (1), (1)) t) OFFSET 1" to false,

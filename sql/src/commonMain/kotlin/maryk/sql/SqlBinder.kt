@@ -46,12 +46,19 @@ internal class BoundQuery(
     val body: BoundQuery? = null,
 ) {
     val inputs: List<CatalogColumn> = references.values.distinct()
+    // Store only bound expressions. Their values depend on each execution
+    // and, for correlated queries, on each outer row.
+    val access = planNativeAccess(this)
     val children: List<BoundQuery> = ctes + sources.mapNotNull { it.relation } + subqueries.values + listOfNotNull(setOperands?.first, setOperands?.second, body)
     val depth: Int = 1 + (children.maxOfOrNull { it.depth } ?: 0)
+    // Correlation is a property of the bound graph, independent of rows and parameters.
+    val externalColumns: Set<CatalogColumn> by lazy { computeExternalColumns() }
     init { if (depth > 64) throw SqlException(SqlErrorCode.LIMIT, "SQL plan exceeds 64 relation levels") }
 }
 
 internal val aggregateNames = setOf("count", "sum", "avg", "min", "max")
+private val arithmeticOperators = setOf("+", "-", "*", "/", "%")
+private val numericFunctions = setOf("abs", "floor", "ceil", "ceiling", "round")
 
 internal class SqlBinder(
     private val catalog: SqlCatalog,
@@ -60,6 +67,7 @@ internal class SqlBinder(
     private val inheritedCtes: Map<String, BoundQuery> = emptyMap(),
     private val forbiddenCtes: Set<String> = emptySet(),
     private val outerScopes: List<List<BoundSource>> = emptyList(),
+    private val excludedColumns: List<CatalogColumn>? = null,
 ) {
     private var table: SqlTable? = null
     private val sources = mutableListOf<BoundSource>()
@@ -68,6 +76,7 @@ internal class SqlBinder(
     private val localCtes = mutableListOf<BoundQuery>()
     private val subqueries = mutableMapOf<SqlExpr, BoundQuery>()
     private val references = mutableMapOf<SqlExpr.Column, CatalogColumn>()
+    private var columnIndexes: MutableMap<BoundSource, Map<String, CatalogColumn>>? = null
     private val literals = mutableMapOf<SqlExpr.Literal, SqlValue>()
     private val types = mutableMapOf<SqlExpr, ExpressionInfo>()
     private val parameterTypes get() = state.parameterTypes
@@ -83,7 +92,7 @@ internal class SqlBinder(
                 window.copy(partitionBy = spec.partitionBy, orderBy = spec.orderBy, frame = spec.frame, windowName = null)
             }
         }
-        val parsed = input.copy(select = input.select.map { it.copy(expression = resolve(it.expression)) },
+        val parsed = if (definitions.isEmpty()) input else input.copy(select = input.select.map { it.copy(expression = resolve(it.expression)) },
             orderBy = input.orderBy.map { it.copy(expression = resolve(it.expression)) },
             where = input.where?.let(::resolve), having = input.having?.let(::resolve), groupBy = input.groupBy.map(::resolve))
         val localNames = parsed.ctes.map { it.name.normalized }
@@ -111,7 +120,7 @@ internal class SqlBinder(
             table = sources.singleOrNull()?.table
         }
         for (spec in definitions.values) bindExpr(SqlExpr.Window(SqlExpr.Call(SqlName("count"), listOf(SqlExpr.Star(null, 0)), false, null, 0), spec.partitionBy, spec.orderBy, spec.frame, 0), true)
-        val selections = parsed.select.flatMap { selection ->
+        val selections = if (parsed.select.none { it.expression is SqlExpr.Star }) parsed.select else parsed.select.flatMap { selection ->
             val expression = selection.expression
             if (expression !is SqlExpr.Star) listOf(selection) else {
                 if (selection.alias != null) fail("A wildcard cannot have an alias", expression)
@@ -120,12 +129,15 @@ internal class SqlBinder(
                 if (selectedSources.isEmpty()) fail("Unknown wildcard qualifier", expression)
                 selectedSources.flatMap { source -> source.columns.map {
                     if (it.column.type == SqlType.ANY && it.outputIndex == null) unsupported("Wildcard includes non-scalar column '${it.column.name}'; select scalar columns explicitly", expression)
-                    SqlSelect(SqlExpr.Column(listOf(source.qualifier, SqlName(it.column.name, true)), expression.position), null)
+                    // Keep the original quoting. A and "A" have different bindings
+                    // even though their output labels have the same spelling.
+                    val identifier = it.identifier ?: SqlName(it.column.name, true)
+                    SqlSelect(SqlExpr.Column(listOf(source.qualifier, identifier), expression.position), null)
                 } }
             }
         }
         if (selections.isEmpty()) fail("SELECT must produce at least one column")
-        val aliases = selections.filter { it.alias != null }.groupBy { it.alias!!.normalized }
+        val aliases = if (parsed.orderBy.isEmpty()) emptyMap() else selections.filter { it.alias != null }.groupBy { it.alias!!.normalized }
         fun projectionReference(expression: SqlExpr, allowAlias: Boolean): SqlExpr {
             if (expression is SqlExpr.Literal && expression.kind == LiteralKind.NUMBER && expression.text.all { it in '0'..'9' }) {
                 val ordinal = expression.text.toIntOrNull() ?: fail("Projection ordinal is too large", expression)
@@ -146,7 +158,7 @@ internal class SqlBinder(
         groupBy.forEach { bindExpr(it, false) }
         selections.forEach { bindExpr(it.expression, true) }
         query.having?.let { bindExpr(it, true, SqlType.BOOLEAN) }
-        orderBy.forEach { bindExpr(it.expression, true) }
+        orderBy.forEach { if (it.expression !in types) bindExpr(it.expression, true) }
         for (expression in listOfNotNull(query.limit, query.offset)) {
             if (containsColumn(expression) || containsSubquery(expression)) fail("LIMIT/OFFSET must be constant expressions", expression)
             val type = bindExpr(expression, false, SqlType.DECIMAL).type
@@ -193,7 +205,12 @@ internal class SqlBinder(
     }
 
     private fun uniqueOutputs(plan: BoundQuery) {
-        if (plan.outputBindings.groupBy { it.identifier?.normalized ?: asciiLower(it.column.name) }.any { it.value.size > 1 }) fail("Duplicate names in relation output; supply distinct aliases")
+        val names = mutableSetOf<String>()
+        for (binding in plan.outputBindings) {
+            if (!names.add(binding.identifier?.normalized ?: asciiLower(binding.column.name))) {
+                fail("Duplicate names in relation output; supply distinct aliases")
+            }
+        }
     }
 
     private fun bindSource(source: SqlTableSource, nullable: Boolean): BoundSource {
@@ -205,7 +222,7 @@ internal class SqlBinder(
             val prototype = when (expression) {
                 is SqlExpr.Column -> {
                     val column = resolveColumn(expression)
-                    val columns = collectionColumns(column.wrapper?.definition) ?: column.collectionElementColumns
+                    val columns = column.collectionElementColumns ?: collectionColumns(column.wrapper?.definition)
                         ?: if (column.column.type == SqlType.ANY && sources.any { it.id == column.sourceId && it.unnest != null }) listOf(CatalogColumn(SqlColumn("value", SqlType.ANY), emptyList(), null), CatalogColumn(SqlColumn("entry_key", SqlType.ANY), emptyList(), null)) else null
                     if (columns == null) unsupported("UNNEST requires a supported list, set or map", expression)
                     references[expression] = column
@@ -235,7 +252,7 @@ internal class SqlBinder(
                 ?: fail("Unknown table '${source.name.joinToString(".") { it.text }}'")
         }
         if (relation != null) {
-            if (source.derived != null && relation.externalColumns().isNotEmpty()) fail("Correlated derived tables require a supported lateral source")
+            if (source.derived != null && relation.externalColumns.isNotEmpty()) fail("Correlated derived tables require a supported lateral source")
             uniqueOutputs(relation)
         }
         val id = state.sourceId++
@@ -329,7 +346,8 @@ internal class SqlBinder(
                 if (column.column.type == SqlType.ANY && expected != null && expected != SqlType.ANY && expected != SqlType.NULL) {
                     column.parameterOrigins.forEach { inferParameter(it, expected, expression) }
                 }
-                val inferred = column.parameterOrigins.mapNotNull { parameterTypes[it] }.distinct().singleOrNull()
+                val inferred = if (column.column.type == SqlType.ANY && column.parameterOrigins.isNotEmpty())
+                    column.parameterOrigins.mapNotNull { parameterTypes[it] }.distinct().singleOrNull() else null
                 val domain = column.takeIf { it.domain != null } ?: column.parameterOrigins.firstNotNullOfOrNull { state.parameterDomains[it] }
                 ExpressionInfo(if (column.column.type == SqlType.ANY) inferred ?: SqlType.ANY else column.column.type, column.column.nullable, domain)
             }
@@ -366,6 +384,7 @@ internal class SqlBinder(
                 }
             }
             is SqlExpr.Window -> {
+                if (expression.windowName != null) fail("Unknown window '${expression.windowName.text}'", expression)
                 if (!allowAggregate) fail("Window functions are valid only in SELECT and ORDER BY", expression)
                 if (children(expression).any(::containsWindow)) fail("Window functions cannot be nested", expression)
                 expression.partitionBy.forEach { bindExpr(it, false) }
@@ -401,14 +420,11 @@ internal class SqlBinder(
                         if (call.arguments.size !in 1..3 || call.distinct || call.filter != null) fail("LAG/LEAD take one to three scalar arguments", expression)
                         val input = bindExpr(call.arguments[0], false)
                         call.arguments.getOrNull(1)?.let { if (containsColumn(it) || containsSubquery(it)) fail("Window offset must be constant", it); bindExpr(it, false, SqlType.DECIMAL) }
-                        val fallback = call.arguments.getOrNull(2)?.let {
-                            input.domain?.let { domain -> bindDomainOperand(it, domain) }
-                            bindExpr(it, false)
+                        val fallback = call.arguments.getOrNull(2)
+                        if (fallback == null) input.copy(nullable = true) else {
+                            val default = bindExpr(fallback, false)
+                            resultType(listOf(call.arguments.first(), fallback), expression, input.nullable || default.nullable)
                         }
-                        val output = fallback?.let { commonType(input.type, it.type, expression) } ?: input.type
-                        constrainUnknown(call.arguments[0], output)
-                        call.arguments.getOrNull(2)?.let { constrainUnknown(it, output) }
-                        ExpressionInfo(output, input.nullable || fallback?.nullable != false, input.domain ?: fallback?.domain)
                     }
                     else -> if (call.name.normalized in aggregateNames) bindCall(call, true) else unsupported("Unknown window function '${call.name.text}'", expression)
                 }
@@ -424,12 +440,15 @@ internal class SqlBinder(
                 ExpressionInfo(SqlType.BOOLEAN, false)
             }
             is SqlExpr.In -> {
-                expression.values.forEach { bindComparison(expression.operand, it, allowAggregate) }
+                var input = bindExpr(expression.operand, allowAggregate)
+                for (candidate in expression.values) {
+                    input = bindComparison(expression.operand, candidate, allowAggregate, input)
+                }
                 ExpressionInfo(SqlType.BOOLEAN)
             }
             is SqlExpr.Between -> {
-                bindComparison(expression.operand, expression.lower, allowAggregate)
-                bindComparison(expression.operand, expression.upper, allowAggregate)
+                val input = bindComparison(expression.operand, expression.lower, allowAggregate)
+                bindComparison(expression.operand, expression.upper, allowAggregate, input)
                 ExpressionInfo(SqlType.BOOLEAN)
             }
             is SqlExpr.Like -> {
@@ -451,30 +470,19 @@ internal class SqlBinder(
             }
             is SqlExpr.Case -> {
                 expression.operand?.let { bindExpr(it, allowAggregate) }
-                var result = SqlType.NULL
+                val values = mutableListOf<SqlExpr>()
                 var nullable = expression.otherwise == null
-                var domain: CatalogColumn? = null
                 expression.branches.forEach { (condition, value) ->
                     if (expression.operand == null) bindExpr(condition, allowAggregate, SqlType.BOOLEAN)
                     else bindComparison(expression.operand, condition, allowAggregate)
-                    val branch = bindExpr(value, allowAggregate)
-                    result = commonType(result, branch.type, expression)
-                    if (domain != null && branch.domain != null && domain.domain != branch.domain.domain) fail("CASE branches use different model/enum domains", expression)
-                    domain = domain ?: branch.domain
-                    nullable = nullable || branch.nullable
+                    values += value
+                    if (bindExpr(value, allowAggregate).nullable) nullable = true
                 }
                 expression.otherwise?.let {
-                    val branch = bindExpr(it, allowAggregate)
-                    result = commonType(result, branch.type, expression)
-                    if (domain != null && branch.domain != null && domain.domain != branch.domain.domain) fail("CASE branches use different model/enum domains", expression)
-                    domain = domain ?: branch.domain
-                    nullable = nullable || branch.nullable
+                    values += it
+                    if (bindExpr(it, allowAggregate).nullable) nullable = true
                 }
-                (expression.branches.map { it.second } + listOfNotNull(expression.otherwise)).forEach {
-                    constrainUnknown(it, result)
-                    domain?.let { domain -> bindDomainOperand(it, domain) }
-                }
-                ExpressionInfo(result, nullable, domain)
+                resultType(values, expression, nullable)
             }
         }
         if (expected != null && expected != SqlType.ANY && expected != SqlType.NULL && info.type == SqlType.ANY) {
@@ -490,7 +498,7 @@ internal class SqlBinder(
 
     private fun bindBinary(expression: SqlExpr.Binary, allowAggregate: Boolean): ExpressionInfo {
         val operator = expression.operator
-        if (operator in setOf("AND", "OR")) {
+        if (operator == "AND" || operator == "OR") {
             bindExpr(expression.left, allowAggregate, SqlType.BOOLEAN)
             bindExpr(expression.right, allowAggregate, SqlType.BOOLEAN)
             return ExpressionInfo(SqlType.BOOLEAN)
@@ -500,7 +508,7 @@ internal class SqlBinder(
             val right = bindExpr(expression.right, allowAggregate, SqlType.TEXT)
             return ExpressionInfo(SqlType.TEXT, left.nullable || right.nullable)
         }
-        if (operator in setOf("+", "-", "*", "/", "%")) {
+        if (operator in arithmeticOperators) {
             val left = bindNumeric(expression.left, allowAggregate)
             val right = bindNumeric(expression.right, allowAggregate)
             val type = commonType(left.type, right.type, expression)
@@ -512,8 +520,11 @@ internal class SqlBinder(
         return ExpressionInfo(SqlType.BOOLEAN, !operator.contains("DISTINCT"))
     }
 
-    private fun bindComparison(left: SqlExpr, right: SqlExpr, allowAggregate: Boolean) {
-        var l = bindExpr(left, allowAggregate)
+    private fun bindComparison(
+        left: SqlExpr, right: SqlExpr, allowAggregate: Boolean,
+        input: ExpressionInfo = bindExpr(left, allowAggregate),
+    ): ExpressionInfo {
+        var l = input
         var r = bindExpr(right, allowAggregate)
         if (l.domain != null) { bindDomainOperand(right, l.domain); r = types.getValue(right) }
         if (r.domain != null) { bindDomainOperand(left, r.domain); l = types.getValue(left) }
@@ -527,6 +538,22 @@ internal class SqlBinder(
         val leftDomain = l.domain?.domain
         val rightDomain = r.domain?.domain
         if (leftDomain != null && rightDomain != null && leftDomain != rightDomain) fail("Cannot compare different model/enum domains", left)
+        return l
+    }
+
+    /** Bind all alternatives first so a model or enum on either side can type a text literal or parameter. */
+    private fun resultType(values: List<SqlExpr>, owner: SqlExpr, nullable: Boolean): ExpressionInfo {
+        val domain = values.firstNotNullOfOrNull { types.getValue(it).domain }
+        if (domain != null) {
+            for (value in values) {
+                val other = types.getValue(value).domain
+                if (other != null && other.domain != domain.domain) fail("Result values use different model/enum domains", owner)
+                bindDomainOperand(value, domain)
+            }
+        }
+        val type = values.fold(SqlType.NULL) { type, value -> commonType(type, types.getValue(value).type, owner) }
+        values.forEach { constrainUnknown(it, type) }
+        return ExpressionInfo(type, nullable, domain)
     }
 
     private fun bindDomainOperand(expression: SqlExpr, domain: CatalogColumn) {
@@ -584,7 +611,7 @@ internal class SqlBinder(
         if (types[expression]?.type != SqlType.ANY) return
         when (expression) {
             is SqlExpr.Unary -> constrainNumeric(expression.operand, type)
-            is SqlExpr.Binary -> if (expression.operator in setOf("+", "-", "*", "/", "%")) {
+            is SqlExpr.Binary -> if (expression.operator in arithmeticOperators) {
                 constrainNumeric(expression.left, type)
                 constrainNumeric(expression.right, type)
             }
@@ -602,8 +629,8 @@ internal class SqlBinder(
         is SqlExpr.Parameter -> setOf(expression.index)
         is SqlExpr.Column -> references[expression]?.parameterOrigins.orEmpty()
         is SqlExpr.Subquery -> subqueries[expression]?.outputBindings?.singleOrNull()?.parameterOrigins.orEmpty()
-        is SqlExpr.Unary -> if (expression.operator in setOf("+", "-")) parameterOrigins(expression.operand) else emptySet()
-        is SqlExpr.Binary -> if (expression.operator in setOf("+", "-", "*", "/", "%")) parameterOrigins(expression.left) + parameterOrigins(expression.right) else emptySet()
+        is SqlExpr.Unary -> if (expression.operator == "+" || expression.operator == "-") parameterOrigins(expression.operand) else emptySet()
+        is SqlExpr.Binary -> if (expression.operator in arithmeticOperators) parameterOrigins(expression.left) + parameterOrigins(expression.right) else emptySet()
         is SqlExpr.Case -> (expression.branches.flatMap { parameterOrigins(it.second) } + expression.otherwise?.let(::parameterOrigins).orEmpty()).toSet()
         is SqlExpr.Call -> when (expression.name.normalized) {
             "coalesce", "nullif", "sum", "avg", "min", "max" -> expression.arguments.flatMap(::parameterOrigins).toSet()
@@ -622,7 +649,7 @@ internal class SqlBinder(
             val input = if (argument is SqlExpr.Star) {
                 if (name != "count" || call.distinct || argument.qualifier != null) fail("Only COUNT(*) accepts a wildcard", call)
                 ExpressionInfo(SqlType.ANY)
-            } else if (name in setOf("sum", "avg")) bindNumeric(argument, false) else bindExpr(argument, false)
+            } else if (name == "sum" || name == "avg") bindNumeric(argument, false) else bindExpr(argument, false)
             call.filter?.let { bindExpr(it, false, SqlType.BOOLEAN) }
             return ExpressionInfo(when (name) { "count" -> SqlType.INT64; "sum", "avg" -> numericResultType(input.type); else -> input.type }, name != "count", input.domain.takeIf { name == "min" || name == "max" })
         }
@@ -637,7 +664,7 @@ internal class SqlBinder(
         }
         if (call.arguments.size !in arity) fail("Wrong number of arguments for $name", call)
         val inputs = call.arguments.mapIndexed { index, argument ->
-            if (index == 0 && name in setOf("abs", "floor", "ceil", "ceiling", "round")) return@mapIndexed bindNumeric(argument, allowAggregate)
+            if (index == 0 && name in numericFunctions) return@mapIndexed bindNumeric(argument, allowAggregate)
             val expected = when (name) {
                 "abs", "floor", "ceil", "ceiling", "round" -> SqlType.DECIMAL
                 "lower", "upper", "length", "char_length", "trim", "ltrim", "rtrim", "concat" -> SqlType.TEXT
@@ -648,16 +675,7 @@ internal class SqlBinder(
             bindExpr(argument, allowAggregate, expected)
         }
         return when (name) {
-            "coalesce", "nullif" -> {
-                val domains = inputs.mapNotNull { it.domain }
-                if (domains.map { it.domain }.distinct().size > 1) fail("Function arguments use different model/enum domains", call)
-                val type = inputs.fold(SqlType.NULL) { type, input -> commonType(type, input.type, call) }
-                call.arguments.forEach {
-                    constrainUnknown(it, type)
-                    domains.firstOrNull()?.let { domain -> bindDomainOperand(it, domain) }
-                }
-                ExpressionInfo(type, name == "nullif" || inputs.all { it.nullable }, domains.firstOrNull())
-            }
+            "coalesce", "nullif" -> resultType(call.arguments, call, name == "nullif" || inputs.all { it.nullable })
             "length", "char_length", "date_part" -> ExpressionInfo(SqlType.INT64, inputs.any { it.nullable })
             "abs", "floor", "ceil", "ceiling", "round" -> ExpressionInfo(numericResultType(inputs.first().type), inputs.any { it.nullable })
             else -> ExpressionInfo(SqlType.TEXT, inputs.any { it.nullable })
@@ -665,52 +683,80 @@ internal class SqlBinder(
     }
 
     private fun resolveColumn(expression: SqlExpr.Column): CatalogColumn {
-        fun candidates(available: List<BoundSource>): List<CatalogColumn> {
-            val path = expression.path
-            val qualified = available.filter { path.size > 1 && path.first().normalized == it.qualifier.normalized }
-            val schemas = available.filter { source ->
+        if (excludedColumns != null && expression.isExcludedField) {
+            return excludedColumns[expression.excludedColumnIndex(excludedColumns)].copy(sourceId = EXCLUDED_SOURCE_ID)
+        }
+        val path = expression.path
+        fun candidates(available: List<BoundSource>, outer: Boolean): CatalogColumn? {
+            // A qualifier in a nearer scope hides the outer source, even
+            // when the requested column is absent. Aliases precede schemas.
+            val qualified = if (path.size > 1) available.firstOrNull { path[0].normalized == it.qualifier.normalized } else null
+            val schema = if (qualified == null && path.size > 2) available.firstOrNull { source ->
                 val table = source.table
-                path.size > 2 && source.schemaQualified && table != null && matches(path[0], table.schema) && matches(path[1], table.name)
+                source.schemaQualified && table != null && matches(path[0], table.schema) && matches(path[1], table.name)
+            } else null
+            val target = qualified ?: schema
+            val start = when { qualified != null -> 1; schema != null -> 2; else -> 0 }
+            var found: CatalogColumn? = null
+            fun accept(column: CatalogColumn) {
+                if (found != null) {
+                    if (outer) fail("Ambiguous outer column", expression)
+                    fail("Ambiguous column '${path.joinToString(".") { it.text }}'", expression)
+                }
+                found = column
             }
-            val sources = qualified.ifEmpty { schemas.ifEmpty { available } }
-            val remaining = path.drop(if (qualified.isNotEmpty()) 1 else if (schemas.isNotEmpty()) 2 else 0)
-            return sources.flatMap { it.columns }.filter { binding ->
-                if (remaining.size == 1) binding.identifier?.let { remaining.single().normalized == it.normalized } ?: matches(remaining.single(), binding.column.name)
-                else binding.column.name.split('.').let { parts -> parts.size == remaining.size && parts.zip(remaining).all { (part, name) -> matches(name, part) } }
+            for (source in available) {
+                if (target != null && target !== source) continue
+                val name = path[start]
+                // Only tables and checked relation outputs guarantee unique names.
+                // Keep synthetic ORDER BY and UNNEST columns on the ambiguity check.
+                if (path.size == start + 1 && source.columns.size >= 16 && (source.table != null || source.relation != null)) {
+                    val indexes = columnIndexes ?: mutableMapOf<BoundSource, Map<String, CatalogColumn>>().also { columnIndexes = it }
+                    val index = indexes.getOrPut(source) {
+                        source.columns.associateBy { it.identifier?.normalized ?: asciiLower(it.column.name) }
+                    }
+                    val key = if (source.table != null && name.quoted) asciiLower(name.text) else name.normalized
+                    val column = index[key] ?: continue
+                    if (column.identifier != null || matches(name, column.column.name)) accept(column)
+                    continue
+                }
+                for (column in source.columns) {
+                    if (path.size == start + 1) {
+                        val match = column.identifier?.let { name.normalized == it.normalized } ?: matches(name, column.column.name)
+                        if (match) accept(column)
+                    } else if ('.' in column.column.name) {
+                        val parts = column.column.name.split('.')
+                        if (parts.size == path.size - start && parts.indices.all { matches(path[start + it], parts[it]) }) accept(column)
+                    }
+                }
             }
+            if (found == null && target != null) {
+                fail(if (outer) "Unknown column in nearest outer source" else "Unknown column in local source", expression)
+            }
+            return found
         }
-        val matches = candidates(sources)
-        if (matches.size > 1) fail("Ambiguous column '${expression.path.joinToString(".") { it.text }}'", expression)
-        if (matches.isNotEmpty()) return matches.single()
-        fun shadows(available: List<BoundSource>): Boolean = expression.path.size > 1 && available.any { source ->
-            expression.path.first().normalized == source.qualifier.normalized || source.schemaQualified && source.table?.let { table ->
-                expression.path.size > 2 && matches(expression.path[0], table.schema) && matches(expression.path[1], table.name)
-            } == true
-        }
-        if (shadows(sources)) fail("Unknown column in local source", expression)
-        for (scope in outerScopes) {
-            val outer = candidates(scope)
-            if (outer.size > 1) fail("Ambiguous outer column", expression)
-            if (outer.isNotEmpty()) return outer.single()
-            if (shadows(scope)) fail("Unknown column in nearest outer source", expression)
-        }
-        fail("Unknown column '${expression.path.joinToString(".") { it.text }}'", expression)
+        candidates(sources, false)?.let { return it }
+        for (scope in outerScopes) candidates(scope, true)?.let { return it }
+        fail("Unknown column '${path.joinToString(".") { it.text }}'", expression)
     }
 
     private fun checkGrouped(expression: SqlExpr, keys: Set<String>) {
         if (boundKey(expression) in keys || expression is SqlExpr.Call && expression.name.normalized in aggregateNames) return
-        if (expression is SqlExpr.Column && references[expression]?.sourceId !in sources.map { it.id }) return
+        if (expression is SqlExpr.Column && sources.none { it.id == references[expression]?.sourceId }) return
         if (expression is SqlExpr.Column) fail("Column must appear in GROUP BY or an aggregate", expression)
-        subqueries[expression]?.externalColumns()?.forEach { column ->
-            if (sources.any { it.id == column.sourceId } && "column:${column.sourceId}:${column.column.name}" !in keys) {
+        subqueries[expression]?.externalColumns?.forEach { column ->
+            if (sources.any { it.id == column.sourceId } && column.groupKey() !in keys) {
                 fail("Correlated column must appear in GROUP BY or an aggregate", expression)
             }
         }
         children(expression).forEach { checkGrouped(it, keys) }
     }
 
+    // Derived outputs can share a display label despite distinct quoted identifiers.
+    private fun CatalogColumn.groupKey() = "column:$sourceId:$outputIndex:${column.name}"
+
     private fun boundKey(expression: SqlExpr): String = if (expression is SqlExpr.Column) {
-        references[expression]?.let { "column:${it.sourceId}:${it.column.name}" } ?: expressionKey(expression)
+        references.getValue(expression).groupKey()
     } else expressionHead(expression) + children(expression).joinToString(prefix = "[", postfix = "]") { boundKey(it).let { key -> "${key.length}:$key" } }
 
     private fun commonType(left: SqlType, right: SqlType, expression: SqlExpr? = null): SqlType = when {
@@ -786,10 +832,6 @@ internal fun containsColumn(expression: SqlExpr): Boolean = expression is SqlExp
 internal fun containsSubquery(expression: SqlExpr): Boolean = expression is SqlExpr.Subquery || expression is SqlExpr.Exists || expression is SqlExpr.InQuery || children(expression).any(::containsSubquery)
 
 /** Structural identity ignores source offsets but preserves quoted identifier semantics. */
-internal fun expressionKey(expression: SqlExpr): String {
-    return expressionHead(expression) + children(expression).joinToString(prefix = "[", postfix = "]") { child -> expressionKey(child).let { "${it.length}:$it" } }
-}
-
 private fun expressionHead(expression: SqlExpr): String = when (expression) {
         is SqlExpr.Literal -> "literal:${expression.kind}:${expression.text.length}:${expression.text}"
         is SqlExpr.Column -> "column:" + expression.path.joinToString(".") { it.normalized }
@@ -811,13 +853,13 @@ private fun expressionHead(expression: SqlExpr): String = when (expression) {
 }
 
 
-internal fun BoundQuery.externalColumns(): Set<CatalogColumn> {
+private fun BoundQuery.computeExternalColumns(): Set<CatalogColumn> {
     val visited = mutableSetOf<BoundQuery>()
     val columns = mutableSetOf<CatalogColumn>()
     val ownSources = mutableSetOf<Int>()
     fun visit(plan: BoundQuery) {
         if (!visited.add(plan)) return
-        ownSources += plan.sources.map { it.id }
+        plan.sources.mapTo(ownSources) { it.id }
         columns += plan.inputs
         plan.children.forEach(::visit)
     }

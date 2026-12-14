@@ -20,7 +20,7 @@ internal fun describeSqlPlan(plan: BoundQuery, weakCurrentReads: Boolean): SqlQu
             val table = source.table
             nodes += when {
                 source.unnest != null -> SqlPlanOperator("UNNEST", strategy = "bounded lateral collection expansion")
-                table != null -> SqlPlanOperator(if (nativeAccess(query, source).keyExpressions != null) "GET" else "SCAN",
+                table != null -> SqlPlanOperator(if (query.access.keyExpressions != null) "GET" else "SCAN",
                     "${table.schema}.${table.name}", query.inputs.filter { it.sourceId == source.id }.map { it.column.name },
                     if (nativeSqlOrder(query) != null) "native compatible key/index order" else "native exact predicates with SQL residual")
                 source.relation != null -> SqlPlanOperator("RELATION", children = describe(source.relation))
@@ -33,7 +33,7 @@ internal fun describeSqlPlan(plan: BoundQuery, weakCurrentReads: Boolean): SqlQu
         if (query.query.select.any { containsWindow(it.expression) } || query.query.orderBy.any { containsWindow(it.expression) }) nodes += SqlPlanOperator("WINDOW", strategy = "bounded partition state")
         if (query.query.distinct) nodes += SqlPlanOperator("DISTINCT")
         if (query.query.orderBy.isNotEmpty() && nativeSqlOrder(query) == null) nodes += SqlPlanOperator(if (query.query.limit != null && !query.query.distinct) "TOP_N" else "SORT", strategy = "stable SQL order and null placement")
-        query.subqueries.values.forEach { child -> nodes += SqlPlanOperator("SUBQUERY", strategy = if (child.externalColumns().isEmpty()) "cached uncorrelated relation" else "bounded correlated evaluation", children = describe(child)) }
+        query.subqueries.values.forEach { child -> nodes += SqlPlanOperator("SUBQUERY", strategy = if (child.externalColumns.isEmpty()) "cached uncorrelated relation" else "bounded correlated evaluation", children = describe(child)) }
         query.body?.let { nodes += SqlPlanOperator("QUERY", children = describe(it)) }
         query.setOperands?.let { (left, right) -> nodes += SqlPlanOperator(query.query.setOperation!!.operator.name, children = describe(left) + describe(right)) }
         nodes += SqlPlanOperator("PAGINATION", strategy = "SQL LIMIT/OFFSET, without truncation on budget exhaustion")

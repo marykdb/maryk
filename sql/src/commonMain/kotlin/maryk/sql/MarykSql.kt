@@ -9,7 +9,6 @@ import maryk.datastore.shared.Transaction
 import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.transactionCapabilities
 import maryk.datastore.shared.supportsSnapshotVersion
-import maryk.sql.syntax.SqlMutation
 import maryk.sql.syntax.SqlParseException
 import maryk.sql.syntax.SqlParser
 import maryk.sql.syntax.SqlQuery
@@ -84,8 +83,8 @@ class MarykSql private constructor(
         return prepare(parsed)
     }
 
-    internal fun prepare(parsed: SqlQuery): PreparedSqlQuery {
-        val bound = SqlBinder(catalog, options).bind(parsed)
+    internal fun prepare(parsed: SqlQuery, state: BindingState = BindingState()): PreparedSqlQuery {
+        val bound = SqlBinder(catalog, options, state).bind(parsed)
         val seen = mutableSetOf<BoundQuery>()
         fun checkTables(query: BoundQuery) {
             if (!seen.add(query)) return
@@ -126,7 +125,7 @@ class MarykSql private constructor(
     internal suspend fun executeWithOwnedParameters(
         statement: String,
         parameters: List<SqlValue>,
-        parsed: SqlMutation? = null,
+        parsed: BoundMutation? = null,
         onAutocommitStarted: ((Transaction) -> Unit)? = null,
     ): SqlAtomicWriteResult {
         if (dataStore.transactionCapabilities == null) throw SqlException(SqlErrorCode.UNSUPPORTED, "This datastore does not support transactional SQL writes")
@@ -137,7 +136,9 @@ class MarykSql private constructor(
         val outcome = transaction { tx ->
             onAutocommitStarted?.invoke(tx.transaction)
             val prepared = tx.prepareOwnedMutation(statement, parameters, parsed)
-            prepared.execute()
+            // The transaction validates the preview. Only the commit response
+            // supplies the durable versions exposed by autocommit RETURNING.
+            prepared.submit()
             prepared
         }
         return (outcome.value?.result(outcome.commit.asAtomicResponse()) ?: SqlAtomicWriteResult(outcome.commit.asAtomicResponse(), 0, emptyList()))
@@ -165,8 +166,9 @@ class MarykSql private constructor(
 }
 
 class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal val plan: BoundQuery, private val scope: Mutex? = null, private val validateScope: (suspend () -> Unit)? = null) {
-    internal fun inScope(lock: Mutex, validate: suspend () -> Unit) = PreparedSqlQuery(sql, plan, lock, validate)
-    val columns: List<SqlColumn> = if (plan.query.explain) listOf(SqlColumn("plan", SqlType.TEXT, false)) else plan.columns
+    internal fun inScope(lock: Mutex?, validate: suspend () -> Unit) = PreparedSqlQuery(sql, plan, lock, validate)
+    private val schema = SqlRowSchema(if (plan.query.explain) listOf(SqlColumn("plan", SqlType.TEXT, false)) else plan.columns)
+    val columns: List<SqlColumn> = schema.columns
     val parameters: List<SqlParameter> = List(plan.query.parameterCount) { SqlParameter(it, plan.bindingState.parameterTypes[it] ?: SqlType.ANY) }
 
     fun explainPlan(): SqlQueryPlan = describeSqlPlan(plan, sql.capabilities.currentReadsAreWeaklyConsistent)
@@ -185,7 +187,7 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
                 else -> query.sources.forEach { source ->
                     val table = source.table
                     if (table != null) {
-                        val access = nativeAccess(query, source)
+                        val access = query.access
                         append(prefix).append(if (access.keyExpressions != null) "Get" else "Scan").append(" ${table.schema}.${table.name} AS ${source.qualifier.text}")
                         if (access.filters.isNotEmpty()) append("; exact scalar pushdown when values round-trip; store chooses indexed/key path")
                         append("; table scans ${if (sql.options.allowTableScan) "allowed" else "disabled"}; projected inputs=${query.inputs.filter { it.sourceId == source.id }.joinToString { it.column.name }}\n")
@@ -214,7 +216,8 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
 
     /**
      * Read retained data at an explicit inclusive cutoff. A store without a snapshot provider
-     * applies the cutoff to each committed read without promising an authoritative snapshot.
+     * applies the cutoff without an authoritative upper boundary. Transaction-capable
+     * stores still check the opening revision on each fetch.
      */
     fun executeAtHistoricalCutoff(
         version: ULong,
@@ -226,7 +229,8 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
     internal fun bindParameters(parameters: List<SqlValue>): List<SqlValue> {
         if (parameters.size != this.parameters.size) throw SqlException(SqlErrorCode.PARAMETER, "Expected ${this.parameters.size} parameters, received ${parameters.size}")
         val converted = parameters.mapIndexed { index, value -> plan.bindingState.parameterDomains[index]?.let { domainValue(value, it, SqlErrorCode.PARAMETER) } ?: value }
-        this.parameters.zip(converted).forEach { (metadata, value) ->
+        this.parameters.forEachIndexed { index, metadata ->
+            val value = converted[index]
             if (metadata.index in plan.bindingState.numericParameters && value != SqlValue.Null && !value.type.isNumeric) {
                 throw SqlException(SqlErrorCode.PARAMETER, "Parameter ${metadata.index + 1} requires a numeric value")
             }
@@ -247,12 +251,12 @@ class PreparedSqlQuery internal constructor(private val sql: MarykSql, internal 
             validateScope?.invoke()
             if (plan.query.explain && !plan.query.analyze) {
                 budget.returned()
-                emit(SqlRow(columns, listOf(SqlValue.Text(explain(options)))))
+                emit(SqlRow(schema, listOf(SqlValue.Text(explain(options)))))
             } else {
                 SqlRuntime(sql, boundParameters, options, budget, allowCutoffWithoutSnapshot).execute(plan) { values ->
-                    if (!plan.query.explain) emit(SqlRow(columns, values))
+                    if (!plan.query.explain) emit(SqlRow(schema, values))
                 }
-                if (plan.query.explain) emit(SqlRow(columns, listOf(SqlValue.Text(explain(options) + "\nActual: requests=${budget.requests}, fetched=${budget.fetched}, rows=${budget.returned}; accesses=${budget.accesses.values}"))))
+                if (plan.query.explain) emit(SqlRow(schema, listOf(SqlValue.Text(explain(options) + "\nActual: requests=${budget.requests}, fetched=${budget.fetched}, rows=${budget.returned}; accesses=${budget.accesses.values}"))))
             }
             }
             if (scope == null) perform() else scope.withLock { perform() }

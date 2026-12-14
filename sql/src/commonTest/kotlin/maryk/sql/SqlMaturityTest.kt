@@ -39,6 +39,23 @@ private object CorrelatedOrder : RootDataModel<CorrelatedOrder>(indexes = { list
 
 class SqlMaturityTest {
     @Test
+    fun exactIntegerKeysAndBufferChargesMatchTheFullDecimalRepresentation() {
+        val budget = SqlBudget(SqlOptions())
+        for (text in listOf("0", "-1", "99", "-100", "123.00", "0.001",
+            "-9223372036854775808", "9223372036854775807", "-9223372036854775809",
+            "9223372036854775808", "18446744073709551615", "18446744073709551616")) {
+            val value = SqlValue.Exact(Decimal.parse(text))
+            assertEquals(32L + 2L * text.length, valueBytes(budget.checkValue(value)))
+            assertEquals(text.toLongOrNull(), value.value.compactInteger())
+            text.toLongOrNull()?.let { assertEquals(sqlKey(SqlValue.Int64(it)), sqlKey(value)) }
+            text.toULongOrNull()?.let { assertEquals(sqlKey(SqlValue.UInt64(it)), sqlKey(value)) }
+        }
+        assertEquals(sqlKey(SqlValue.Int64(123)), sqlKey(SqlValue.Exact(Decimal.parse("123.00"))))
+        val oversized = SqlValue.Exact(Decimal.parse("9".repeat(MAX_NUMERIC_DIGITS + 1)))
+        assertFailsWith<SqlLimitException> { budget.checkValue(oversized) }
+    }
+
+    @Test
     fun orderingByAnOuterColumnKeepsInnerRowsWithMissingIndexedValues() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to CorrelatedOrder))
         try {
@@ -71,6 +88,45 @@ class SqlMaturityTest {
             assertEquals("20101.00", sql.query("SELECT SUM(amount) + 1 FROM SqlTestModel").rows.single()[0].display())
             assertEquals(listOf(100L, 100L), sql.query("SELECT COUNT(*) FROM SqlTestModel GROUP BY category HAVING COUNT(*) >= 100").rows.map { (it[0] as SqlValue.Int64).value })
             assertEquals(listOf(100L, 100L), sql.query("SELECT category, COUNT(*) FROM SqlTestModel GROUP BY category ORDER BY category").rows.map { (it[1] as SqlValue.Int64).value })
+        } finally { store.close() }
+    }
+
+    @Test
+    fun sortKeepsTiesStableAndUsesAtMostOneScratchBuffer() = sqlTest {
+        for (size in listOf(0, 1, 2, 3, 7, 8, 9, 23, 36, 101, 256, 511)) {
+            val ordered = List(size) { it }
+            val descending = ordered.reversed()
+            val ties = descending.map { it / 3 }
+            val mixed = ordered.map { (it * 29 + it / 5) % 17 }
+            for (keys in listOf(ordered, descending, ties, mixed)) {
+                val monotone = keys === ordered || keys === descending
+                val budget = SqlBudget(SqlOptions(
+                    maxBufferedBytes = if (monotone) 1L else size * 8L + 1,
+                    maxExpressionSteps = if (monotone) size + 1L else 100_000L,
+                ))
+                val indices = keys.indices.toMutableList()
+                sqlStableSort(indices, budget) { a, b -> keys[a].compareTo(keys[b]) }
+                assertEquals(keys.indices.sortedBy { keys[it] }, indices)
+                assertEquals(0L, budget.retainedBytes)
+            }
+        }
+    }
+
+    @Test
+    fun scalarCallsKeepNullAndErrorEvaluationOrderAndDecimalPrecision() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val row = sql.query(
+                "SELECT NULLIF(1, NULL), SUBSTRING('abc', 1, NULL), ROUND(1, NULL), " +
+                    "CAST(-0.02 AS DECIMAL(2, 2)), CAST(CAST(42 AS UINT64) AS BIGINT), CONCAT('a', 'b', 'c', 'd')"
+            ).rows.single()
+            assertEquals(listOf("1", "NULL", "NULL", "-0.02", "42", "abcd"), row.values.map { it.display() })
+            for (expression in listOf("SUBSTRING(NULL, 1, 1 / 0)", "ROUND(NULL, 1 / 0)", "CONCAT(NULL, CAST(1 / 0 AS TEXT))")) {
+                assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> { sql.query("SELECT $expression") }.code)
+            }
+            assertFailsWith<SqlException> { sql.query("SELECT CAST(99.995 AS DECIMAL(4, 2))") }
+            assertFailsWith<SqlException> { sql.query("SELECT CAST(-1 AS UINT64)") }
         } finally { store.close() }
     }
 
@@ -147,6 +203,24 @@ class SqlMaturityTest {
             val prepared = sql.prepareMutation(statement).execute(listOf(SqlValue.UInt64(2u)))
             assertEquals(SqlValue.UInt64(10u), direct.returning.single().rows.single()[0])
             assertEquals(SqlValue.UInt64(10u), prepared.returning.single().rows.single()[0])
+        } finally { store.close() }
+    }
+
+    @Test
+    fun preparedUpsertReusesOnlyBindingsAndAcceptsExactNumericParameters() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to UpsertFieldModel))
+        try {
+            val sql = MarykSql.create(store)
+            val statement = sql.prepareMutation(
+                "INSERT INTO UpsertFieldModel (id, excluded) VALUES (?, ?) " +
+                    "ON CONFLICT (id) DO UPDATE SET excluded = ? RETURNING excluded, __version, __version AS copy"
+            )
+            for (i in 1L..4L) {
+                val result = statement.execute(listOf(SqlValue.Int64(1), SqlValue.Int64(10), SqlValue.Int64(i)))
+                val row = result.returning.single().rows.single()
+                assertEquals(SqlValue.UInt64(if (i == 1L) 10uL else i.toULong()), row[0])
+                assertEquals(row[1], row[2])
+            }
         } finally { store.close() }
     }
 
@@ -267,6 +341,51 @@ class SqlMaturityTest {
             assertFailsWith<SqlException> { sql.prepare("SELECT COUNT(*) OVER (ORDER BY column1 ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM $source") }
             assertFailsWith<SqlException> { sql.query("SELECT COUNT(*) OVER (ROWS -1 PRECEDING) FROM $source") }
             assertFailsWith<SqlException> { sql.query("SELECT NTILE(0) OVER () FROM $source") }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun wideIntegerWindowsAdvanceWithinALinearWorkBudget() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(maxExpressionSteps = 60_000))
+            val values = List(256) { i -> if (i % 7 == 0) null else i % 23 - 11 }
+            val source = values.mapIndexed { i, value -> "($i, CAST(${value ?: "NULL"} AS BIGINT))" }.joinToString()
+            val rows = sql.query(
+                "SELECT COUNT(column2) OVER w, SUM(column2) OVER w, AVG(column2) OVER w, " +
+                    "MIN(column2) OVER w, MAX(column2) OVER w FROM (VALUES $source) v " +
+                    "WINDOW w AS (ORDER BY column1 ROWS BETWEEN 80 PRECEDING AND 80 FOLLOWING) ORDER BY column1",
+            ).rows
+            assertEquals(values.size, rows.size)
+            for ((i, row) in rows.withIndex()) {
+                val frame = values.subList(maxOf(0, i - 80), minOf(values.size, i + 81)).filterNotNull()
+                val sum = Decimal.parse(frame.sum().toString())
+                assertEquals(listOf(
+                    SqlValue.Int64(frame.size.toLong()), SqlValue.Exact(sum),
+                    SqlValue.Exact(sum.divideRounded(Decimal.parse(frame.size.toString()), 6u)),
+                    SqlValue.Int64(frame.min().toLong()), SqlValue.Int64(frame.max().toLong()),
+                ), row.values)
+            }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun slidingDecimalWindowsKeepTheScaleOfTheCurrentFrame() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            suspend fun totals(source: String) = sql.query(
+                "SELECT SUM(column2) OVER w, AVG(column2) OVER w FROM (VALUES $source) v " +
+                    "WINDOW w AS (ORDER BY column1 ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY column1",
+            ).rows.map { row -> row.values.map { (it as? SqlValue.Exact)?.value?.toString() } }
+            assertEquals(listOf(
+                listOf("1.23456789", "1.23456789"), listOf("3.23456789", "1.61728394"),
+                listOf("2.00", "2.000000"), listOf(null, null), listOf("3.0", "3.000000"),
+            ), totals("(1, 1.23456789), (2, 2.00), (3, NULL), (4, NULL), (5, 3.0)"))
+            assertEquals(listOf(
+                listOf("1.20", "1.200000"), listOf("3.20", "1.600000"),
+                listOf("2.00", "2.000000"), listOf(null, null), listOf("3.00", "3.000000"),
+            ), totals("(1, 1.20), (2, 2.00), (3, NULL), (4, NULL), (5, 3.00)"))
         } finally { store.close() }
     }
 

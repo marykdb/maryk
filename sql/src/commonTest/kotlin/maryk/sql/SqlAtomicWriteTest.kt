@@ -19,6 +19,11 @@ private object AtomicSqlGeneratedKeyModel : RootDataModel<AtomicSqlGeneratedKeyM
     val value by string(1u)
 }
 
+private object SqlUniqueRecord : RootDataModel<SqlUniqueRecord>() {
+    val code by string(1u, unique = true, required = false)
+    val label by string(2u)
+}
+
 private object ReturningDetails : DataModel<ReturningDetails>() {
     val note by string(1u, required = false)
     val other by string(2u, required = false)
@@ -29,10 +34,160 @@ private object ReturningNestedRecord : RootDataModel<ReturningNestedRecord>() {
 }
 
 class SqlAtomicWriteTest {
+    @Test
+    fun returningSlotsKeepConvertedValuesAndUnchangedFieldsInProjectionOrder() = sqlTest {
+        withSql { sql, _ ->
+            sql.execute("INSERT INTO items (id, note, category, amount) VALUES (9, 'same', 'old', 2.00)")
+            val projection = "note, amount, __key, category, UPPER(category), note, __version"
+            val update = "UPDATE items SET category = 'new', amount = amount + 1 WHERE id = 9 RETURNING $projection"
+            val result = sql.prepareMutation(update).execute().returning.single().rows.single().values
+            assertEquals(sql.query("SELECT $projection FROM items").rows.single().values, result)
+            assertEquals(SqlValue.Text("NEW"), result[4])
+            assertEquals("3.00", result[1].display())
+        }
+    }
+
     private suspend fun withSql(options: SqlOptions = SqlOptions(allowTableScan = true), block: suspend (MarykSql, IsDataStore) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to AtomicSqlGeneratedKeyModel))
         try {
             block(MarykSql.create(store, SqlCatalog(listOf(SqlTable("items", SqlTestModel), SqlTable("generated", AtomicSqlGeneratedKeyModel))), options), store)
+        } finally { store.close() }
+    }
+
+    @Test
+    fun returningBindsKeyTextForDirectPreparedAndAtomicWrites() = sqlTest {
+        withSql { sql, _ ->
+            val key = sql.execute("INSERT INTO items (id) VALUES (1) RETURNING __key").returning.single().rows.single()[0] as SqlValue.Key
+            val parameters = listOf(SqlValue.Text(key.value.toString()), SqlValue.Text(key.value.toString()))
+            val update = "UPDATE items SET note = 'seen' WHERE id = 1 RETURNING __key = ?, __key IN (?, NULL)"
+            for (result in listOf(
+                sql.execute(update, parameters),
+                sql.prepareMutation(update).execute(parameters),
+                sql.executeAtomic("return-typed-key", update, parameters)
+            )) {
+                assertEquals(listOf(SqlValue.Bool(true), SqlValue.Bool(true)), result.returning.single().rows.single().values)
+            }
+            val miss = "UPDATE items SET note = 'ignored' WHERE id = 9 RETURNING __key = ?"
+            val wrong = listOf(SqlValue.Key("Other", key.value))
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> { sql.execute(miss, wrong) }.code)
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> { sql.prepareMutation(miss).execute(wrong) }.code)
+        }
+    }
+
+    @Test
+    fun primaryConflictReadsOnePageAtATimeAndPreservesOrder() = sqlTest {
+        withSql(SqlOptions(allowTableScan = true, pageSize = 2, maxRequests = 4)) { sql, _ ->
+            sql.execute("INSERT INTO items (id, category) VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+            val statement = "INSERT INTO items (id, category) VALUES (3, 'c'), (8, 'x'), (2, 'b'), (1, 'a'), (9, 'y') " +
+                "ON CONFLICT (id) DO UPDATE SET category = excluded.category, note = category " +
+                "RETURNING id, category, note, __version"
+            val rows = sql.prepareMutation(statement).execute().returning.single().rows
+            assertEquals(listOf(3uL, 8uL, 2uL, 1uL, 9uL), rows.map { (it[0] as SqlValue.UInt64).value })
+            assertEquals(listOf("c", "x", "b", "a", "y"), rows.map { (it[1] as SqlValue.Text).value })
+            assertEquals(listOf("three", "two", "one"), listOf(0, 2, 3).map { (rows[it][2] as SqlValue.Text).value })
+            val stored = sql.query("SELECT id, category, note, __version FROM items").rows.associateBy { it[0] }
+            for (row in rows) assertEquals(row.values, stored.getValue(row[0]).values)
+            val duplicate = "INSERT INTO items (id, category) VALUES (10, 'first'), (2, 'new'), (10, 'last') ON CONFLICT (__key) "
+            assertEquals(SqlErrorCode.TYPE, assertFailsWith<SqlException> { sql.execute(duplicate + "DO UPDATE SET category = excluded.category") }.code)
+            assertEquals(0, sql.query("SELECT id FROM items WHERE id = 10").rows.size)
+            assertEquals(SqlValue.Text("b"), sql.query("SELECT category FROM items WHERE id = 2").rows.single()[0])
+            val kept = sql.execute(duplicate + "DO NOTHING RETURNING category").returning.single()
+            assertEquals(SqlValue.Text("first"), kept.rows.single()[0])
+        }
+    }
+
+    @Test
+    fun preparedValueRowsKeepEveryParameterDomainAndIntegralBoundary() = sqlTest {
+        withSql { sql, _ ->
+            val insert = sql.prepareMutation("INSERT INTO items (id, note) VALUES (?, ?), (?, ?) RETURNING id")
+            assertEquals(listOf(SqlType.UINT64, SqlType.TEXT, SqlType.UINT64, SqlType.TEXT), insert.parameters.map { it.type })
+            val args = listOf(SqlValue.Int64(1), SqlValue.Text("one"), SqlValue.UInt64(ULong.MAX_VALUE), SqlValue.Text("last"))
+            assertEquals(SqlErrorCode.PARAMETER, assertFailsWith<SqlException> {
+                insert.execute(args.dropLast(1) + SqlValue.Int64(2))
+            }.code)
+            assertEquals(SqlErrorCode.TYPE, assertFailsWith<SqlException> {
+                insert.execute(args.take(2) + listOf(SqlValue.Int64(-1), SqlValue.Text("bad")))
+            }.code)
+            val inserted = insert.execute(args).returning.single().rows
+            assertEquals(listOf(SqlValue.UInt64(1uL), SqlValue.UInt64(ULong.MAX_VALUE)), inserted.map { it[0] })
+            assertEquals(SqlErrorCode.TYPE, assertFailsWith<SqlException> {
+                sql.execute("INSERT INTO items (id) VALUES (18446744073709551615 + 1)")
+            }.code)
+        }
+    }
+
+    @Test
+    fun nestedUpdatesFetchOriginalsByPageAndPreserveSiblings() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ReturningNestedRecord))
+        try {
+            val sql = MarykSql.create(store, SqlCatalog(listOf(SqlTable("records", ReturningNestedRecord))),
+                SqlOptions(allowTableScan = true, pageSize = 3, maxRequests = 7))
+            val rows = (1..7).joinToString { "('keep-$it')" }
+            sql.execute("""INSERT INTO records ("details.other") VALUES $rows""")
+            val update = """UPDATE records SET "details.note" = "details.other" WHERE "details.other" IS NOT NULL RETURNING "details.note", "details.other" """
+            val result = sql.execute(update)
+            assertEquals(7, result.affectedRows)
+            assertTrue(result.returning.single().rows.all { it[0] == it[1] })
+            val saved = sql.query("""SELECT "details.note", "details.other" FROM records""").rows
+            assertEquals((1..7).map { SqlValue.Text("keep-$it") }.toSet(), saved.map { it[1] }.toSet())
+            assertTrue(saved.all { it[0] == it[1] })
+        } finally { store.close() }
+    }
+
+    @Test
+    fun uniqueMembershipHandlesClusteredScatteredAndMissingClaims() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true, pageSize = 8))
+            val values = (1..48).joinToString { "('code-$it', 'label-$it')" }
+            sql.execute("INSERT INTO SqlUniqueRecord (code, label) VALUES $values")
+            val all = sql.query("SELECT code FROM SqlUniqueRecord ORDER BY __key").rows.map { it[0] }
+            val plan = sql.prepare("SELECT code FROM SqlUniqueRecord WHERE code IN (" +
+                List(20) { "?" }.joinToString() + ") ORDER BY __key DESC")
+            for (chosen in listOf(all.take(17), all.takeLast(17), all.filterIndexed { i, _ -> i % 2 == 0 }.take(17))) {
+                val args = chosen.reversed() + listOf(SqlValue.Null, chosen.first(), SqlValue.Text("missing"))
+                val result = mutableListOf<SqlValue>()
+                val run = plan.execute(args)
+                run.rows.collect { result.add(it[0]) }
+                assertEquals(chosen.reversed(), result)
+                assertTrue(run.awaitCompletion().fetchedRows < all.size)
+            }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun uniqueClaimsObserveStagedRowsAcrossPagesAndRollback() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true, pageSize = 2))
+            val tx = sql.beginTransaction()
+            try {
+                tx.execute("INSERT INTO SqlUniqueRecord (code, label) VALUES ('a','old A'), ('b','old B')")
+                val prefix = "INSERT INTO SqlUniqueRecord (code, label) VALUES " +
+                    "('b','B'), ('a','A'), ('c','C'), ('d','D') ON CONFLICT (code) "
+                val result = tx.execute(prefix + "DO UPDATE SET label = excluded.label RETURNING label")
+                assertEquals(listOf("B", "A", "C", "D"), result.returning.single().rows.map { (it[0] as SqlValue.Text).value })
+                assertEquals(0, tx.execute(prefix + "DO NOTHING").affectedRows)
+            } finally { tx.rollback() }
+            assertTrue(sql.query("SELECT code FROM SqlUniqueRecord").rows.isEmpty())
+        } finally { store.close() }
+    }
+
+    @Test
+    fun uniqueConflictUsesStoredKeysAndKeepsNullClaimsIndependent() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
+            val key = sql.execute("INSERT INTO SqlUniqueRecord (code, label) VALUES ('a', 'old') RETURNING __key").returning.single().rows.single()[0]
+            val insert = "INSERT INTO SqlUniqueRecord (code, label) VALUES " +
+                "(NULL, 'n1'), ('a', 'updated'), ('new', 'created'), (NULL, 'n2') ON CONFLICT (code) "
+            val result = sql.execute(insert + "DO UPDATE SET label = excluded.label RETURNING __key, label")
+            val rows = result.returning.single().rows
+            assertEquals(listOf("n1", "updated", "created", "n2"), rows.map { (it[1] as SqlValue.Text).value })
+            assertEquals(key, rows[1][0])
+            assertEquals(4, rows.map { it[0] }.distinct().size)
+            assertEquals(2, sql.execute(insert + "DO NOTHING").affectedRows)
+            assertEquals(6, sql.query("SELECT label FROM SqlUniqueRecord").rows.size)
         } finally { store.close() }
     }
 
@@ -120,6 +275,7 @@ class SqlAtomicWriteTest {
             assertEquals(2, first.affectedRows)
             assertEquals(listOf("__key", "__version", "name"), first.returning.single().columns.map { it.name })
             val rows = first.returning.single().rows
+            assertEquals(listOf(SqlValue.Text("a"), SqlValue.Text("b")), rows.map { it["name"] })
             assertNotEquals(rows[0][0], rows[1][0])
             assertEquals(rows[0][1], rows[1][1])
             val again = prepared.execute()

@@ -5,6 +5,7 @@ import maryk.core.models.IsValuesDataModel
 import maryk.core.models.emptyValues
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.values.Values
+import maryk.core.values.MutableValueItems
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.index.IsIndexable
@@ -15,6 +16,7 @@ import maryk.sql.syntax.SqlJoinType
 import maryk.sql.syntax.SqlConflict
 import maryk.core.properties.definitions.EnumDefinition
 import maryk.core.properties.definitions.IsValueDefinition
+import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.wrapper.IsValueDefinitionWrapper
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.Key
@@ -26,9 +28,12 @@ import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlName
 import maryk.sql.syntax.SqlQuery
 import maryk.sql.syntax.SqlSelect
-import maryk.sql.syntax.mapColumns
 
-internal data class SqlConflictTarget(val columns: List<CatalogColumn>, val primaryKey: Boolean)
+internal data class SqlConflictTarget(val column: CatalogColumn, val primaryKey: Boolean)
+
+// Bound source IDs are nonnegative. The incoming row is a separate image
+// of the target and is only addressable through the excluded qualifier.
+internal const val EXCLUDED_SOURCE_ID = -2
 
 internal val SqlExpr.Column.isExcludedField: Boolean
     get() = path.size > 1 && path.first().normalized == "excluded"
@@ -48,8 +53,8 @@ internal fun SqlExpr.Column.excludedColumnIndex(columns: List<CatalogColumn>): I
     return index
 }
 
-internal fun BindingState.bindWriteParameters(values: List<Pair<CatalogColumn, SqlExpr>>) {
-    for ((column, expression) in values) if (expression is SqlExpr.Parameter) {
+internal fun BindingState.bindWriteParameter(column: CatalogColumn, expression: SqlExpr) {
+    if (expression is SqlExpr.Parameter) {
         val previous = parameterTypes.put(expression.index, column.column.type)
         if (previous != null && previous != column.column.type) throw SqlException(SqlErrorCode.PARAMETER, "Parameter has conflicting write types", expression.position)
         if (column.domain != null) parameterDomains[expression.index] = column
@@ -70,8 +75,10 @@ private fun CatalogColumn.requireWriteType(source: SqlType, position: Int? = nul
 internal class SqlWriter(private val sql: MarykSql) {
     internal val budget = SqlBudget(sql.options)
 
-    internal suspend fun evaluate(query: SqlQuery, parameters: List<SqlValue>, readOptions: SqlReadOptions = SqlReadOptions()): List<List<SqlValue>> {
-        val prepared = sql.prepare(query)
+    internal suspend fun evaluate(query: SqlQuery, parameters: List<SqlValue>, readOptions: SqlReadOptions = SqlReadOptions()) =
+        evaluate(sql.prepare(query), parameters, readOptions)
+
+    internal suspend fun evaluate(prepared: PreparedSqlQuery, parameters: List<SqlValue>, readOptions: SqlReadOptions = SqlReadOptions()): List<List<SqlValue>> {
         val bound = prepared.bindParameters(parameters)
         val rows = mutableListOf<List<SqlValue>>()
         SqlRuntime(sql, bound, readOptions, budget).execute(prepared.plan) { values ->
@@ -111,28 +118,18 @@ internal class SqlWriter(private val sql: MarykSql) {
         val uniqueTarget = bindings.size == 1 && (bindings.single().wrapper?.definition as? IsComparableDefinition<*, *>)?.unique == true
         if (!keyTarget && !uniqueTarget) throw SqlException(SqlErrorCode.UNSUPPORTED, "Conflict target must be the record key, its complete untransformed property key, or one unique property")
         if (bindings.distinct().size != bindings.size || bindings.any { it.column.type == SqlType.ANY }) throw SqlException(SqlErrorCode.BINDING, "Invalid conflict target")
-        return SqlConflictTarget(if (keyTarget) listOf(table.bindings.single { it.isKey }) else bindings, keyTarget)
+        return SqlConflictTarget(if (keyTarget) table.bindings.single { it.isKey } else bindings.single(), keyTarget)
     }
 
     internal fun bindConflictAssignments(table: SqlTable, mutation: SqlMutation, state: BindingState? = null): BoundQuery? {
         val assignments = mutation.conflict?.assignments?.takeIf { it.isNotEmpty() } ?: return null
         val assignmentColumns = columns(table, assignments.map { it.first })
         val bindingState = state ?: BindingState()
-        bindingState.bindWriteParameters(assignmentColumns.zip(assignments.map { it.second }))
+        assignments.forEachIndexed { index, assignment -> bindingState.bindWriteParameter(assignmentColumns[index], assignment.second) }
         val source = mutationSource(table, mutation)
-        val qualifier = source.alias ?: source.name.last()
-        val excludedColumns = table.excludedColumns
-        // The two row images share a schema during binding. The update path supplies their distinct values.
-        val selections = assignments.map { (_, expression) ->
-            SqlSelect(expression.mapColumns { column ->
-                if (column.isExcludedField) {
-                    val binding = excludedColumns[column.excludedColumnIndex(excludedColumns)]
-                    column.copy(path = listOf(qualifier, SqlName(binding.column.name, true)))
-                } else column
-            }, null)
-        }
+        val selections = assignments.map { SqlSelect(it.second, null) }
         val query = SqlQuery(selections, source, null, emptyList(), null, emptyList(), null, null, false, mutation.parameterCount)
-        val plan = SqlBinder(sql.catalog, sql.options, bindingState).bind(query)
+        val plan = SqlBinder(sql.catalog, sql.options, bindingState, excludedColumns = table.excludedColumns).bind(query)
         if (plan.columns.size != assignmentColumns.size) throw SqlException(SqlErrorCode.UNSUPPORTED, "Mutation assignments require scalar expressions")
         for ((index, column) in assignmentColumns.withIndex()) {
             val sourceType = plan.columns[index].type
@@ -158,7 +155,7 @@ internal class SqlWriter(private val sql: MarykSql) {
         val assignments = mutation.assignments + mutation.conflict?.assignments.orEmpty()
         if (assignments.any { containsAggregate(it.second) || containsSubquery(it.second) || containsWindow(it.second) }) throw SqlException(SqlErrorCode.UNSUPPORTED, "Mutation assignments require scalar expressions")
         if (mutation.returning.any { containsAggregate(it.expression) || containsSubquery(it.expression) || containsWindow(it.expression) }) throw SqlException(SqlErrorCode.UNSUPPORTED, "RETURNING requires scalar expressions")
-        if (mutation.rows.flatten().any { containsColumn(it) || containsAggregate(it) || containsSubquery(it) || containsWindow(it) }) throw SqlException(SqlErrorCode.UNSUPPORTED, "INSERT VALUES requires scalar constant expressions")
+        if (mutation.rows.any { row -> row.any { containsColumn(it) || containsAggregate(it) || containsSubquery(it) || containsWindow(it) } }) throw SqlException(SqlErrorCode.UNSUPPORTED, "INSERT VALUES requires scalar constant expressions")
     }
 
     internal fun nativeValue(column: CatalogColumn, value: SqlValue): Any? {
@@ -173,8 +170,26 @@ internal class SqlWriter(private val sql: MarykSql) {
             (column.wrapper!!.definition as EnumDefinition<*>).enum.resolve(enum.index)
                 ?: throw SqlException(SqlErrorCode.TYPE, "Unknown enum value '${enum.name}'")
         }
+        val target = column.wrapper!!.definition
+        // Integer arithmetic produces an exact decimal. Avoid formatting and
+        // reparsing it, but never accept wrapping at a narrower model width.
+        if (target is NumberDefinition<*> && (type == SqlType.INT64 || type == SqlType.UINT64)) {
+            val integer = when (value) {
+                is SqlValue.Int64 -> value.value
+                is SqlValue.UInt64 -> if (value.value <= Long.MAX_VALUE.toULong()) value.value.toLong() else null
+                is SqlValue.Exact -> value.value.compactInteger()
+                else -> null
+            }
+            if (integer != null) {
+                try {
+                    target.fromNativeType(integer)?.let { return it }
+                } catch (error: ParseException) {
+                    throw SqlException(SqlErrorCode.TYPE, "Invalid value for column '${column.column.name}'", cause = error)
+                }
+            }
+        }
         @Suppress("UNCHECKED_CAST")
-        val definition = column.wrapper!!.definition as IsValueDefinition<Any, IsPropertyContext>
+        val definition = target as IsValueDefinition<Any, IsPropertyContext>
         val text = if (type == SqlType.INT64 || type == SqlType.UINT64) canonicalDecimal(value.decimal()) else value.display()
         val native = try { definition.fromString(text) }
         catch (error: IllegalArgumentException) { throw SqlException(SqlErrorCode.TYPE, "Invalid value for column '${column.column.name}'", cause = error) }
@@ -184,13 +199,20 @@ internal class SqlWriter(private val sql: MarykSql) {
     }
 
     internal fun insertRecord(table: SqlTable, columns: List<CatalogColumn>, row: List<SqlValue>): Values<IsRootDataModel> {
-        val supplied = columns.zip(row).mapNotNull { (column, value) -> nativeValue(column, value)?.let { column to it } }
+        if (columns.all { it.indices.size == 1 }) {
+            val items = MutableValueItems(ArrayList(columns.size))
+            columns.forEachIndexed { index, column ->
+                nativeValue(column, row[index])?.let { items[column.indices.single()] = it }
+            }
+            return table.model.emptyValues().copy(items)
+        }
+        val supplied = columns.mapIndexedNotNull { index, column -> nativeValue(column, row[index])?.let { column to it } }
         @Suppress("UNCHECKED_CAST")
         return nestedValues(table.model, 0, supplied) as Values<IsRootDataModel>
     }
 
     private fun nestedValues(model: IsValuesDataModel, depth: Int, values: List<Pair<CatalogColumn, Any>>): Values<IsValuesDataModel> {
-        var result = model.emptyValues()
+        val items = MutableValueItems()
         for ((index, entries) in values.groupBy { it.first.indices[depth] }) {
             val scalar = entries.singleOrNull()?.takeIf { it.first.indices.size == depth + 1 }
             val value = if (scalar != null) scalar.second else {
@@ -198,12 +220,13 @@ internal class SqlWriter(private val sql: MarykSql) {
                     ?: throw SqlException(SqlErrorCode.TYPE, "Expected an embedded scalar path")
                 nestedValues(embedded.dataModel, depth + 1, entries)
             }
-            result = result.copyWithValue(index, value)
+            items[index] = value
         }
-        return result
+        return model.emptyValues().copy(items)
     }
 
     internal fun mutationPairs(table: SqlTable, columns: List<CatalogColumn>, row: List<SqlValue>, original: Values<*>?): List<IsReferenceValueOrNullPair<Any>> {
+        if (columns.all { it.indices.size == 1 }) return columns.mapIndexed { i, column -> pair(column, row[i]) }
         val missing = linkedMapOf<List<UInt>, IsValuesDataModel>()
         for (column in columns) {
             var model: IsValuesDataModel = table.model

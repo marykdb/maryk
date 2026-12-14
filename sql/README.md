@@ -43,7 +43,10 @@ object Person : RootDataModel<Person>() {
 }
 
 suspend fun main() {
-    val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to Person))
+    val store = InMemoryDataStore.open(
+        dataModelsById = mapOf(1u to Person),
+        keepAllVersions = true,
+    )
     try {
         val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
         val inserted = sql.execute("INSERT INTO Person (name, age) VALUES ('Ada', 37)")
@@ -62,6 +65,8 @@ suspend fun main() {
 ```
 
 The example prints `Text(value=Ada)`. It uses a fresh in-memory store on each run.
+Version retention lets you continue with the [snapshot example](docs/execution.md#consistency-and-storage-engines).
+Ordinary current reads also work without retained history.
 
 Configure [execution budgets](docs/execution.md#resource-limits) for the workload.
 A selective query can still require a scan when the model has no suitable key or index.
@@ -74,10 +79,11 @@ or `prepareAtomic` for the appropriate write boundary. DDL, JDBC, recursive CTEs
 and live SQL subscriptions are not provided.
 
 Missing stored values become SQL `NULL`; reads do not synthesize model defaults.
-Current reads may observe changes between requests. Snapshot reads require
-retained history and a supporting snapshot provider; they are distinct from
-serializable write transactions. Resource limits fail explicitly rather than
-silently truncating results. Configure them for the workload.
+Current reads may observe changes between requests. Use
+[`readSnapshot`](docs/execution.md#consistency-and-storage-engines) for a
+report that must use one revision across pages and queries. Historical reads
+require retained history and a supporting snapshot provider. Resource limits
+fail explicitly. Configure them for the workload.
 
 | Task | Reference |
 | --- | --- |

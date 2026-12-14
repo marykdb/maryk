@@ -43,35 +43,36 @@ internal fun collectionColumns(definition: Any?, depth: Int = 0): List<CatalogCo
     return values.map { column -> if (collectionDefinition(column.wrapper?.definition)) column.copy(column = column.column.copy(type = SqlType.COLLECTION)) else column } + key
 }
 
-internal fun collectionValue(definition: Any?, value: Any): SqlValue.Collection? {
-    val columns = collectionColumns(definition) ?: return null
+internal fun collectionValue(definition: Any?, value: Any, shape: List<CatalogColumn>? = null): SqlValue.Collection? {
+    val columns = shape ?: collectionColumns(definition) ?: return null
     val element = elementDefinition(definition)
-    fun convert(item: Any?): SqlCollectionEntry {
-        if (item == null) return SqlCollectionEntry(value = SqlValue.Null)
+    val fields = if (element is IsEmbeddedValuesDefinition<*, *>) columns.dropLast(1) else emptyList()
+    fun convert(item: Any?, key: SqlValue = SqlValue.Null): SqlCollectionEntry {
+        if (item == null) return SqlCollectionEntry(key, SqlValue.Null)
         if (element is IsEmbeddedValuesDefinition<*, *>) {
-            val fields = columns.filter { it.column.name != "entry_key" }.associate { column ->
+            val values = fields.associate { column ->
                 var native: Any? = item
                 for (index in column.indices) native = (native as? Values<*>)?.original(index)
                 column.column.name to column.fromNative(native)
             }
-            return SqlCollectionEntry(value = SqlValue.Null, fields = fields)
+            return SqlCollectionEntry(key, SqlValue.Null, values)
         }
-        return SqlCollectionEntry(value = if (collectionDefinition(element)) collectionValue(element, item)
+        return SqlCollectionEntry(key, if (collectionDefinition(element)) collectionValue(element, item, columns.first().collectionElementColumns)
             ?: throw SqlException(SqlErrorCode.UNSUPPORTED, "Unsupported nested collection") else columns.first().fromNative(item))
     }
     val entries = when (value) {
-        is Map<*, *> -> value.map { (key, item) -> convert(item).copy(key = columns.last().fromNative(key)) }
-        is Collection<*> -> value.map(::convert)
+        is Map<*, *> -> value.map { (key, item) -> convert(item, columns.last().fromNative(key)) }
+        is Collection<*> -> value.map { convert(it) }
         else -> return null
     }
     return SqlValue.Collection(when (definition) { is IsListDefinition<*, *> -> SqlCollectionKind.LIST; is IsSetDefinition<*, *> -> SqlCollectionKind.SET; else -> SqlCollectionKind.MAP }, entries)
 }
 
-internal fun collectionRows(source: BoundSource, value: SqlValue): Iterable<InputRow> {
+internal fun collectionRows(columns: List<CatalogColumn>, value: SqlValue): Iterable<InputRow> {
     if (value == SqlValue.Null) return emptyList()
     val collection = value as? SqlValue.Collection ?: throw SqlException(SqlErrorCode.TYPE, "UNNEST requires a collection")
     return collection.entries.asSequence().mapIndexed { index, entry ->
-        source.columns.associateWith { column -> when (column.column.name) {
+        columns.inputRow { column -> when (column.column.name) {
             "value" -> entry.value
             "entry_key" -> entry.key
             "ordinality" -> SqlValue.Int64(index.toLong() + 1)

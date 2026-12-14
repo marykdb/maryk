@@ -1,6 +1,8 @@
 # SQL queries and values
 
-Start with the [SQL overview](../README.md) for installation and a first query.
+Map Maryk models to SQL tables and columns, filter records and combine results
+with joins, window functions or collection expansion. For installation and
+a first query, see the [SQL overview](../README.md).
 
 ## Models, tables, and values
 
@@ -127,6 +129,10 @@ PARTITION BY and ORDER BY with ordinary SQL null placement. Named definitions us
 Window inheritance and frame exclusion are not supported.
 
 LAG/LEAD accept a constant nonnegative integer offset and a scalar default.
+The value and default must use the same key model or enum definition. For
+example, `LAG(status, 1, 'Pending') OVER (ORDER BY id)` resolves `'Pending'`
+against the enum of `status`. CASE, COALESCE and NULLIF apply the same rule to
+text literals and parameters in either argument order.
 NTILE requires a positive constant integer bucket count; larger buckets come first.
 NTH_VALUE uses a positive one-based constant integer index. Value functions respect
 the frame and include NULL values; an empty frame or missing nth element returns NULL.
@@ -140,11 +146,22 @@ offsets outside the floating numeric range report a structured arithmetic error;
 temporal INTERVAL offsets are not supported. Descending order reverses offset direction.
 Invalid boundary categories are rejected; a valid frame outside the partition is empty.
 Parameters are allowed for constant offsets and bucket counts.
+When a window executes, Maryk checks its constant arguments once, even if
+`WHERE` filtered out every row. For example, `NTILE(0)` reports a type error
+on both empty and populated inputs.
 
-Full and cumulative aggregate frames use incremental state. Other frames evaluate
-only their member rows and charge each visit to the expression work budget, so wide
-sliding frames can reach that budget. Partition count uses the normal group budget;
-row, expression, memory and time budgets apply throughout execution.
+Full and cumulative aggregate frames use incremental state. For a moving
+frame, Maryk can update `COUNT`, `MIN`, `MAX`, `SUM` and `AVG` as rows
+enter and leave it. This applies to a single typed column without `DISTINCT`
+or `FILTER`. Plain `COUNT(*)` uses the size of the frame.
+
+Moving sums and averages can reuse an integer total or a fixed-scale decimal
+total with enough room for intermediate sums. Floating-point inputs, a
+change of decimal scale within a partition, and expressions such as
+`SUM(price * quantity)` use a fresh calculation for each frame. This keeps
+rounding and precision checks consistent. Wide frames on that path can
+reach the expression work limit. Partition count uses the normal group
+budget. Row, expression, memory and time budgets apply throughout execution.
 
 ```sql
 SELECT customer, amount,

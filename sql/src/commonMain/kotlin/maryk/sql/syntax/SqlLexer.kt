@@ -41,14 +41,18 @@ internal class SqlLexer(
 ) {
     private var index = 0
     private val tokens = mutableListOf<SqlToken>()
+    private var count = 0
+    private var retain = true
 
-    fun tokenize(): List<SqlToken> {
+    /** Classification still validates the full statement and all token limits. */
+    fun tokenize(retainAfterFirst: ((SqlToken) -> Boolean)? = null): List<SqlToken> {
         if (text.length > MAX_SQL_LENGTH) {
             fail("SQL text exceeds the $MAX_SQL_LENGTH character limit", MAX_SQL_LENGTH)
         }
         if (maxTokens < 1) fail("Token limit must be positive", 0)
         validateSurrogates()
 
+        var decide = retainAfterFirst
         while (index < text.length) {
             when {
                 text[index].isWhitespace() -> index++
@@ -60,6 +64,10 @@ internal class SqlLexer(
                 text[index].isDigit() || text[index] == '.' && peekChar(1)?.isDigit() == true -> readNumber()
                 text[index].isIdentifierStart() -> readIdentifier()
                 else -> readSymbol()
+            }
+            if (decide != null && count > 0) {
+                retain = decide(tokens.first())
+                decide = null
             }
         }
         tokens += SqlToken(SqlTokenKind.EOF, "", text.length)
@@ -98,16 +106,21 @@ internal class SqlLexer(
 
     private fun readDelimited(kind: SqlTokenKind, delimiter: Char) {
         val position = index++
-        val value = StringBuilder()
+        var start = index
+        var value: StringBuilder? = null
         while (index < text.length) {
             val character = text[index++]
-            if (character != delimiter) {
-                value.append(character)
-            } else if (index < text.length && text[index] == delimiter) {
-                value.append(delimiter)
-                index++
+            if (character != delimiter) continue
+            if (index < text.length && text[index] == delimiter) {
+                if (retain) {
+                    if (value == null) value = StringBuilder()
+                    value.append(text, start, index)
+                }
+                start = ++index
             } else {
-                addToken(kind, value.toString(), position)
+                val decoded = if (!retain) "" else value?.append(text, start, index - 1)?.toString()
+                    ?: text.substring(start, index - 1)
+                addToken(kind, decoded, position)
                 return
             }
         }
@@ -132,30 +145,37 @@ internal class SqlLexer(
         if (peekChar()?.isIdentifierStart() == true) {
             fail("Invalid character after numeric literal", index)
         }
-        addToken(SqlTokenKind.NUMBER, text.substring(position, index), position)
+        addToken(SqlTokenKind.NUMBER, if (retain) text.substring(position, index) else "", position)
     }
 
     private fun readIdentifier() {
         val position = index++
         while (peekChar()?.isIdentifierPart() == true) index++
-        addToken(SqlTokenKind.IDENTIFIER, text.substring(position, index), position)
+        addToken(SqlTokenKind.IDENTIFIER, if (retain) text.substring(position, index) else "", position)
     }
 
     private fun readSymbol() {
         val position = index
-        val twoCharacters = if (index + 1 < text.length) text.substring(index, index + 2) else ""
-        val symbol = if (twoCharacters in DOUBLE_SYMBOLS) {
-            index += 2
-            twoCharacters
-        } else {
-            text[index++].toString()
+        val symbol = when (val first = text[index++]) {
+            '<' -> when (peekChar()) { '=' -> "<="; '>' -> "<>"; else -> "<" }
+            '>' -> if (peekChar() == '=') ">=" else ">"
+            '!' -> if (peekChar() == '=') "!=" else "!"
+            '|' -> if (peekChar() == '|') "||" else "|"
+            '(' -> "("
+            ')' -> ")"
+            ',' -> ","
+            '.' -> "."
+            '=' -> "="
+            else -> if (retain) first.toString() else ""
         }
+        if (symbol.length == 2) index++
         addToken(SqlTokenKind.SYMBOL, symbol, position)
     }
 
     private fun addToken(kind: SqlTokenKind, value: String, position: Int) {
-        if (tokens.size >= maxTokens) fail("Token limit of $maxTokens exceeded", position)
-        tokens += SqlToken(kind, value, position)
+        if (count >= maxTokens) fail("Token limit of $maxTokens exceeded", position)
+        count++
+        if (retain) tokens += SqlToken(kind, value, position)
     }
 
     private fun startsWith(value: String): Boolean = text.startsWith(value, index)
@@ -166,7 +186,6 @@ internal class SqlLexer(
         throw SqlParseException("$message at position $position", position)
 
     private companion object {
-        val DOUBLE_SYMBOLS = setOf("<=", ">=", "<>", "!=", "||")
         val HIGH_SURROGATE_RANGE = 0xD800..0xDBFF
         val LOW_SURROGATE_RANGE = 0xDC00..0xDFFF
     }

@@ -6,17 +6,22 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import maryk.core.models.key
 import maryk.core.query.changes.Change
 import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.TransactionCapabilities
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.UpdateResponse
+import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.SnapshotVersionProvider
@@ -34,6 +39,21 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class SqlTransactionTest {
+    @Test
+    fun readSnapshotCanStillQueryTheLastAdmittedVersion() = sqlTest {
+        withSql { sql ->
+            val model = SqlTestModel
+            val values = model.create { id with 1uL; category with "last" }
+            val version = ULong.MAX_VALUE - 2uL
+            sql.dataStore.processUpdate(UpdateResponse(model, AdditionUpdate(model.key(values), version, version, 0, false, values)))
+            sql.readSnapshot { view ->
+                repeat(2) {
+                    assertEquals(SqlValue.Text("last"), view.query("SELECT category FROM items").rows.single()[0])
+                }
+            }
+        }
+    }
+
     private suspend fun withSql(block: suspend (MarykSql) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
         try { block(MarykSql.create(store, SqlCatalog(listOf(SqlTable("items", SqlTestModel))), SqlOptions(allowTableScan = true))) }
@@ -56,7 +76,7 @@ class SqlTransactionTest {
             }
             val sql = MarykSql.create(transport, SqlCatalog(listOf(SqlTable("items", SqlTestModel))),
                 SqlOptions(allowTableScan = true, pageSize = 1))
-            sql.execute("INSERT INTO items (id, category) VALUES (1, 'one'), (2, 'two')")
+            MarykSql.create(store, sql.catalog).execute("INSERT INTO items (id, category) VALUES (1, 'one'), (2, 'two')")
             block(sql)
         } finally {
             store.close()
@@ -273,6 +293,33 @@ class SqlTransactionTest {
     }
 
     @Test
+    fun classificationValidatesDiscardedTokensAndRetainsEscapedDelimiters() = sqlTest {
+        withSql { sql ->
+            val session = sql.session()
+            try {
+                assertEquals(SqlStatementKind.MUTATION, sqlStatementKind("/* SELECT */ INSERT INTO items (id) VALUES (1)"))
+                for ((statement, code) in listOf(
+                    "SELECT 12e+" to SqlErrorCode.SYNTAX,
+                    "UPDATE items SET category = 'a''b" to SqlErrorCode.SYNTAX,
+                    "SELECT 1 /*" to SqlErrorCode.SYNTAX,
+                    "SELECT 1 " + "+1".repeat(8192) to SqlErrorCode.LIMIT,
+                )) {
+                    val classified = assertFailsWith<SqlException> { sqlStatementKind(statement) }
+                    val executed = assertFailsWith<SqlException> { session.execute(statement) }
+                    assertEquals(code, classified.code)
+                    assertEquals(code, executed.code)
+                    assertEquals(classified.position, executed.position)
+                }
+                val query = "SELECT 'a''b''''😃' AS \"x\"\"y\", 1 <= 2, 1 <> 2, 2 != 3, 5 >= 4, 'x' || 'y'"
+                val row = (session.execute(query) as SqlSessionResult.Query).result.rows.single()
+                assertEquals(SqlValue.Text("a'b''😃"), row["x\"y"])
+                assertEquals(List(4) { SqlValue.Bool(true) }, row.values.subList(1, 5))
+                assertEquals(SqlValue.Text("xy"), row[5])
+            } finally { session.close() }
+        }
+    }
+
+    @Test
     fun statementTerminatorsAreDistinctFromQuotedSemicolons() = sqlTest {
         withSql { sql ->
             val session = sql.session()
@@ -331,6 +378,110 @@ class SqlTransactionTest {
     }
 
     @Test
+    fun snapshotSessionPinsOneRevisionWithoutHoldingAWriterLockOrReplayingEarlierPages() = sqlTest {
+        val requests = mutableListOf<TransactionRequest>()
+        withLimitedHistory(limits = { it }, afterPreview = { _, request -> requests += request }) { sql ->
+            requests.clear()
+            val failure = assertFailsWith<SqlException> {
+                sql.readSnapshot { view ->
+                    val rows = view.query("SELECT id FROM items").rows
+                    assertEquals(2, rows.size)
+                    assertEquals(1, view.query("SELECT id FROM items WHERE id = 1").rows.size)
+                    val key = SqlTestModel.key(SqlTestModel.create { id with 1uL })
+                    sql.dataStore.execute(SqlTestModel.delete(key, hardDelete = true))
+                    view.query("SELECT id FROM items")
+                }
+            }
+            assertEquals(SqlErrorCode.CONSISTENCY, failure.code)
+            assertTrue(requests.all { it.readOnly && !it.commit && it.requests.size <= 1 })
+            assertEquals(1, requests.map { it.transactionId }.distinct().size)
+            assertTrue(requests.drop(1).all { it.expectedRevision != null })
+            assertEquals(1, sql.readSnapshot { it.query("SELECT id FROM items").rows.size })
+        }
+    }
+
+    @Test
+    fun snapshotSessionSupportsStoresWithoutHistoryAndClosesEscapedQueries() = sqlTest {
+        withSql { sql ->
+            sql.execute("INSERT INTO items (id, category) VALUES (1, 'one'), (2, 'two')")
+            val escaped = sql.readSnapshot { view ->
+                val prepared = view.prepare("SELECT id FROM items")
+                val execution = prepared.execute()
+                assertEquals(1, execution.rows.take(1).toList().size)
+                assertEquals(SqlExecutionStatus.CANCELLED, execution.awaitCompletion().status)
+                prepared.execute().rows.collect {
+                    assertEquals(SqlValue.Int64(2), view.query("SELECT COUNT(*) FROM items").rows.single()[0])
+                }
+                assertEquals(2, prepared.execute().rows.toList().size)
+                prepared
+            }
+            val closed = assertFailsWith<SqlException> { escaped.execute().rows.toList() }
+            assertEquals(SqlErrorCode.EXECUTION_STATE, closed.code)
+            assertEquals(2, sql.query("SELECT id FROM items").rows.size)
+        }
+    }
+
+    @Test
+    fun snapshotBudgetsAndCancellationLeaveFreshExecutionsAvailable() = sqlTest {
+        withLimitedHistory(limits = { it.copy(maxOperations = 1u) }) { sql ->
+            val prepared = sql.prepare("SELECT id FROM items")
+            val options = SqlReadOptions(SqlConsistency.Snapshot)
+            val cancelled = prepared.execute(options = options)
+            assertEquals(1, cancelled.rows.take(1).toList().size)
+            assertEquals(SqlExecutionStatus.CANCELLED, cancelled.awaitCompletion().status)
+            assertEquals(SqlErrorCode.LIMIT, assertFailsWith<SqlException> {
+                prepared.execute(options = options).rows.toList()
+            }.code)
+            assertEquals(2, prepared.execute().rows.toList().size)
+        }
+    }
+
+    @Test
+    fun snapshotStoreBudgetCountsTheRevisionCutoffAndFetchOnlyWhenNeeded() = sqlTest {
+        withLimitedHistory(limits = { it }) { sql ->
+            val options = SqlReadOptions(SqlConsistency.Snapshot)
+            val zero = sql.prepare("SELECT id FROM items LIMIT 0").execute(options = options)
+            assertTrue(zero.rows.toList().isEmpty())
+            assertEquals(0, zero.awaitCompletion().storeRequests)
+            val single = sql.prepare("SELECT id FROM items LIMIT 1").execute(options = options)
+            assertEquals(1, single.rows.toList().size)
+            assertEquals(3, single.awaitCompletion().storeRequests)
+            val limited = MarykSql.create(sql.dataStore, sql.catalog, sql.options.copy(maxRequests = 2))
+            val failure = assertFailsWith<SqlException> {
+                limited.query("SELECT id FROM items LIMIT 1", readOptions = options)
+            }
+            assertEquals(SqlErrorCode.LIMIT, failure.code)
+        }
+    }
+
+    @Test
+    fun historicalPagesCannotSilentlyCrossAHardDelete() = sqlTest {
+        for (mode in listOf("snapshot", "atVersion", "cutoff")) {
+            withLimitedHistory(limits = { it }) { sql ->
+                val prepared = sql.prepare("SELECT id FROM items")
+                val version = sql.dataStore.captureSnapshotVersion() - 1uL
+                val execution = when (mode) {
+                    "snapshot" -> prepared.execute(options = SqlReadOptions(SqlConsistency.Snapshot))
+                    "atVersion" -> prepared.execute(options = SqlReadOptions(SqlConsistency.AtVersion(version)))
+                    else -> prepared.executeAtHistoricalCutoff(version)
+                }
+                val observed = mutableListOf<SqlValue>()
+                val failure = assertFailsWith<SqlException> {
+                    execution.rows.collect { row ->
+                        observed += row[0]
+                        val key = SqlTestModel.key(SqlTestModel.create { id with 2uL })
+                        sql.dataStore.execute(SqlTestModel.delete(key, hardDelete = true))
+                    }
+                }
+                assertEquals(SqlErrorCode.CONSISTENCY, failure.code)
+                assertEquals(listOf<SqlValue>(SqlValue.UInt64(1uL)), observed)
+                assertEquals(SqlExecutionStatus.FAILED, execution.awaitCompletion().status)
+                assertEquals(1, sql.query("SELECT id FROM items").rows.size)
+            }
+        }
+    }
+
+    @Test
     fun snapshotReadExcludesWritesAtTheCapturedBoundary() = sqlTest {
         val model = SqlTestModel
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to model), keepAllVersions = true)
@@ -351,6 +502,8 @@ class SqlTransactionTest {
             val sql = MarykSql.create(transport, SqlCatalog(listOf(SqlTable("items", model))), SqlOptions(allowTableScan = true))
             val snapshot = sql.query("SELECT category FROM items", readOptions = SqlReadOptions(SqlConsistency.Snapshot))
             assertEquals(SqlValue.Text("original"), snapshot.rows.single()[0])
+            val unsupported = assertFailsWith<SqlException> { sql.readSnapshot { it.query("SELECT 1") } }
+            assertEquals(SqlErrorCode.CONSISTENCY, unsupported.code)
             assertEquals(SqlValue.Text("after capture"), sql.query("SELECT category FROM items").rows.single()[0])
         } finally {
             store.close()

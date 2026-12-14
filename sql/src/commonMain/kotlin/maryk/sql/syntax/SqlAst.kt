@@ -125,28 +125,41 @@ internal sealed interface SqlExpr {
         val operator: String,
         val operand: SqlExpr,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        // Bound expression maps are read per row. Hash only local metadata,
+        // leaving structural equality to distinguish collisions.
+        override fun hashCode() = 31 * position + operator.hashCode()
+    }
 
     data class Binary(
         val operator: String,
         val left: SqlExpr,
         val right: SqlExpr,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        // A left-associative chain shares the first operand's position.
+        override fun hashCode() = 31 * position + right.position
+    }
 
     data class Is(
         val operand: SqlExpr,
         val test: String,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + test.hashCode()
+    }
 
     data class In(
         val operand: SqlExpr,
         val values: List<SqlExpr>,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        // Expression maps are read per row. Keep the hash independent of list
+        // length and subquery depth, while retaining structural equality.
+        override fun hashCode() = 31 * position + values.size
+    }
 
     data class Between(
         val operand: SqlExpr,
@@ -154,7 +167,9 @@ internal sealed interface SqlExpr {
         val upper: SqlExpr,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + lower.position
+    }
 
     data class Like(
         val operand: SqlExpr,
@@ -162,7 +177,9 @@ internal sealed interface SqlExpr {
         val escape: SqlExpr?,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + pattern.position
+    }
 
     data class Call(
         val name: SqlName,
@@ -170,7 +187,9 @@ internal sealed interface SqlExpr {
         val distinct: Boolean,
         val filter: SqlExpr?,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + arguments.size
+    }
 
     data class Window(
         val call: Call,
@@ -179,38 +198,50 @@ internal sealed interface SqlExpr {
         val frame: SqlWindowFrame = SqlWindowFrame.DEFAULT,
         override val position: Int,
         val windowName: SqlName? = null,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + orderBy.size
+    }
 
     data class Cast(
         val operand: SqlExpr,
         val type: SqlCastType,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + type.name.hashCode()
+    }
 
     data class Case(
         val operand: SqlExpr?,
         val branches: List<Pair<SqlExpr, SqlExpr>>,
         val otherwise: SqlExpr?,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + branches.size
+    }
 
     data class Subquery(
         val query: SqlQuery,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = position
+    }
 
     data class Exists(
         val query: SqlQuery,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + negated.hashCode()
+    }
 
     data class InQuery(
         val operand: SqlExpr,
         val query: SqlQuery,
         val negated: Boolean,
         override val position: Int,
-    ) : SqlExpr
+    ) : SqlExpr {
+        override fun hashCode() = 31 * position + negated.hashCode()
+    }
 }
 
 internal enum class LiteralKind {
@@ -231,22 +262,6 @@ internal data class SqlCastType(
 
 internal data class SqlConflict(val columns: List<SqlName>, val assignments: List<Pair<SqlName, SqlExpr>> = emptyList())
 
-/** Preserve immutable syntax while rewriting column references within one scalar expression. */
-internal fun SqlExpr.mapColumns(transform: (SqlExpr.Column) -> SqlExpr): SqlExpr = when (this) {
-    is SqlExpr.Column -> transform(this)
-    is SqlExpr.Unary -> copy(operand = operand.mapColumns(transform))
-    is SqlExpr.Binary -> copy(left = left.mapColumns(transform), right = right.mapColumns(transform))
-    is SqlExpr.Is -> copy(operand = operand.mapColumns(transform))
-    is SqlExpr.In -> copy(operand = operand.mapColumns(transform), values = values.map { it.mapColumns(transform) })
-    is SqlExpr.Between -> copy(operand = operand.mapColumns(transform), lower = lower.mapColumns(transform), upper = upper.mapColumns(transform))
-    is SqlExpr.Like -> copy(operand = operand.mapColumns(transform), pattern = pattern.mapColumns(transform), escape = escape?.mapColumns(transform))
-    is SqlExpr.Call -> copy(arguments = arguments.map { it.mapColumns(transform) }, filter = filter?.mapColumns(transform))
-    is SqlExpr.Window -> copy(call = call.mapColumns(transform) as SqlExpr.Call, partitionBy = partitionBy.map { it.mapColumns(transform) }, orderBy = orderBy.map { it.copy(expression = it.expression.mapColumns(transform)) })
-    is SqlExpr.Cast -> copy(operand = operand.mapColumns(transform))
-    is SqlExpr.Case -> copy(operand = operand?.mapColumns(transform), branches = branches.map { it.first.mapColumns(transform) to it.second.mapColumns(transform) }, otherwise = otherwise?.mapColumns(transform))
-    is SqlExpr.InQuery -> copy(operand = operand.mapColumns(transform))
-    else -> this
-}
 
 internal enum class SqlFrameUnit { ROWS, RANGE }
 internal enum class SqlBoundKind { UNBOUNDED_PRECEDING, PRECEDING, CURRENT, FOLLOWING, UNBOUNDED_FOLLOWING }

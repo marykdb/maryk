@@ -61,6 +61,7 @@ class SqlExecution internal constructor(
             failure = error
             throw error
         } finally {
+            budget.clearPredicates()
             job.value = null
             completion.complete(summary(failure))
         }

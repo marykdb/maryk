@@ -1222,7 +1222,7 @@
     "theorem": "candidate_filter_preserves_observations",
     "kotlin": [
       "sql/src/commonMain/kotlin/maryk/sql/SqlNativeAccess.kt",
-      "nativeAccess"
+      "planNativeAccess"
     ],
     "test": [
       "sql/src/commonTest/kotlin/maryk/sql/SqlExecutionRegressionTest.kt",

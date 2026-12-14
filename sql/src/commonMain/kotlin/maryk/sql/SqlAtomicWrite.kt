@@ -3,6 +3,7 @@ package maryk.sql
 import kotlinx.coroutines.withTimeoutOrNull
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
@@ -15,6 +16,7 @@ import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.MAX_ATOMIC_OPERATIONS
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
@@ -34,7 +36,6 @@ import maryk.datastore.shared.currentTransaction
 import maryk.datastore.shared.executeAtomic
 import maryk.datastore.shared.executeTransaction
 import maryk.datastore.shared.supportsAtomicRequests
-import maryk.sql.syntax.mapColumns
 import maryk.sql.syntax.LiteralKind
 import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlMutation
@@ -78,12 +79,14 @@ class PreparedSqlAtomicWrite internal constructor(
     private val transactionRequest: TransactionRequest? = null,
     private val executionMillis: Long = 30_000,
 ) {
-    suspend fun execute(): SqlAtomicWriteResult {
+    suspend fun execute(): SqlAtomicWriteResult = result(submit())
+
+    internal suspend fun submit(): AtomicResponse {
         val ambient = currentTransaction(store)
         if (ambient?.readOnly == true || (store as? SqlTransactionStore)?.readOnly == true) {
             throw SqlException(SqlErrorCode.EXECUTION_STATE, "Read-only transactions cannot execute SQL mutations")
         }
-        val response = if (transactionRequest != null) {
+        return if (transactionRequest != null) {
             val staged = withTimeoutOrNull(executionMillis) { store.executeTransaction(transactionRequest) }
                 ?: throw SqlLimitException("executionMillis", executionMillis.toULong())
             staged.asAtomicResponse()
@@ -92,7 +95,6 @@ class PreparedSqlAtomicWrite internal constructor(
         else if (ambient != null) ambient.executeBatch(emptyList()).asAtomicResponse()
         else if (store is SqlTransactionStore) store.executeTransaction(TransactionRequest("sql-noop")).asAtomicResponse()
         else AtomicResponse(if (store.supportsAtomicRequests) AtomicStatus.Committed else AtomicStatus.Unsupported)
-        return result(response)
     }
 
     internal fun result(response: AtomicResponse): SqlAtomicWriteResult {
@@ -107,10 +109,11 @@ class PreparedSqlAtomicWrite internal constructor(
                     is DeleteResponse<*> -> (member.statuses.single() as DeleteSuccess<*>).version
                     else -> throw SqlException(SqlErrorCode.EXECUTION_STATE, "Unexpected atomic member response")
                 }
-                val values = row.values.mapIndexed { column, value ->
-                    if (projection.bindings[column]?.isVersion == true) SqlValue.UInt64(version) else value
+                val values = if (projection.versionColumns.isEmpty()) row.values else row.values.toMutableList().also { values ->
+                    val durable = SqlValue.UInt64(version)
+                    for (column in projection.versionColumns) values[column] = durable
                 }
-                resultRows[row.statement] += SqlRow(projection.columns, values)
+                resultRows[row.statement] += SqlRow(projection.schema, values)
             }
         }
         return SqlAtomicWriteResult(response, if (committed) rows.size else 0,
@@ -118,8 +121,19 @@ class PreparedSqlAtomicWrite internal constructor(
     }
 }
 
-internal data class AtomicReturning(val columns: List<SqlColumn>, val bindings: List<CatalogColumn?>, val selections: List<SqlSelect>, val plan: BoundQuery? = null, val inputs: List<CatalogColumn> = emptyList())
+internal class AtomicReturning(
+    columns: List<SqlColumn>,
+    bindings: List<CatalogColumn?>,
+    val plan: BoundQuery? = null,
+    val inputs: List<CatalogColumn> = emptyList(),
+) {
+    val schema = SqlRowSchema(columns)
+    val versionColumns = bindings.indices.filter { bindings[it]?.isVersion == true }
+    val columns get() = schema.columns
+}
 internal data class AtomicReturningRow(val statement: Int, val values: List<SqlValue>)
+
+private typealias SqlRecord = ValuesWithMetaData<IsRootDataModel>
 
 internal class SqlAtomicWriter(private val sql: MarykSql) {
     private val writer = SqlWriter(sql)
@@ -130,14 +144,14 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
     suspend fun prepareAtomic(changeSetId: String, statements: List<SqlWriteStatement>): PreparedSqlAtomicWrite =
         prepare(changeSetId, statements, transactional = false)
 
-    suspend fun prepareTransaction(changeSetId: String, statement: String, ownedParameters: List<SqlValue>, syntax: SqlMutation?): PreparedSqlAtomicWrite =
-        prepare(changeSetId, listOf(SqlWriteStatement(statement, ownedParameters)), transactional = true, syntax = syntax)
+    suspend fun prepareTransaction(changeSetId: String, statement: String, ownedParameters: List<SqlValue>, plan: BoundMutation?): PreparedSqlAtomicWrite =
+        prepare(changeSetId, listOf(SqlWriteStatement(statement, ownedParameters)), transactional = true, plan = plan)
 
     private suspend fun prepare(
         changeSetId: String,
         statements: List<SqlWriteStatement>,
         transactional: Boolean,
-        syntax: SqlMutation? = null,
+        plan: BoundMutation? = null,
     ): PreparedSqlAtomicWrite {
         if ((sql.dataStore as? SqlTransactionStore)?.readOnly == true || currentTransaction(sql.dataStore)?.readOnly == true) {
             throw SqlException(SqlErrorCode.EXECUTION_STATE, "Read-only transactions cannot execute SQL mutations")
@@ -150,9 +164,9 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         val submitted = if (transactional) statements else statements.map { it.copy(parameters = snapshotSqlParameters(it.parameters)) }
         return withTimeoutOrNull(sql.options.maxExecutionMillis) {
             val parsed = submitted.map { statement ->
-                val mutation = syntax ?: try { SqlParser(statement.statement).parseMutation() }
+                val mutation = plan?.syntax ?: try { SqlParser(statement.statement).parseMutation() }
                 catch (error: SqlParseException) { throw error.toSqlException() }
-                writer.validateExpressions(mutation)
+                if (plan == null) writer.validateExpressions(mutation)
                 if (!transactional && mutation.conflict != null) throw SqlException(SqlErrorCode.UNSUPPORTED, "ON CONFLICT requires serializable SQL execution")
                 if (!transactional && mutation.joinedSource != null) throw SqlException(SqlErrorCode.UNSUPPORTED, "Joined mutations require serializable SQL execution")
                 if (!transactional && mutation.kind == SqlMutationKind.HARD_DELETE) throw SqlException(SqlErrorCode.UNSUPPORTED, "Atomic SQL does not support hard deletion")
@@ -161,13 +175,17 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
             val projections = parsed.mapIndexed { index, mutation ->
                 budget.checkpoint()
                 val table = writer.table(mutation.table)
-                val projection = bindReturning(table, mutation)
-                val parameters = submitted[index].parameters
+                val projection = plan?.returning ?: bindReturning(table, mutation)
+                val supplied = submitted[index].parameters
+                // Standalone RETURNING has its own bound expression domains.
+                // Validate them even when the write will match no rows.
+                val parameters = if (plan == null && projection.plan != null) {
+                    PreparedSqlQuery(sql, projection.plan).bindParameters(supplied)
+                } else supplied
                 if (mutation.kind == SqlMutationKind.INSERT) {
-                    // Prepared mutations have already checked both branches and their parameters.
-                    val conflict = if (syntax == null) writer.bindConflictAssignments(table, mutation) else null
-                    val bound = conflict?.let { PreparedSqlQuery(sql, it).bindParameters(parameters) } ?: parameters
-                    insert(index, table, mutation, bound, projection)
+                    val conflict = if (plan == null) writer.bindConflictAssignments(table, mutation) else plan.conflict
+                    val bound = if (plan == null && conflict != null) PreparedSqlQuery(sql, conflict).bindParameters(parameters) else parameters
+                    insert(index, table, mutation, bound, projection, conflict, plan?.literals)
                 } else mutate(index, table, mutation, parameters, projection)
                 projection
             }
@@ -181,78 +199,224 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         } ?: budget.exceeded("planningMillis", sql.options.maxExecutionMillis)
     }
 
-    internal fun bindReturning(table: SqlTable, mutation: SqlMutation): AtomicReturning {
-        if (mutation.returning.isEmpty()) return AtomicReturning(emptyList(), emptyList(), emptyList())
-        val plan = sql.prepare(query(mutation.returning, mutation.parameterCount).copy(from = writer.mutationSource(table, mutation, joined = false))).plan
+    internal fun bindReturning(table: SqlTable, mutation: SqlMutation, state: BindingState = BindingState()): AtomicReturning {
+        if (mutation.returning.isEmpty()) return AtomicReturning(emptyList(), emptyList())
+        val plan = sql.prepare(query(mutation.returning, mutation.parameterCount).copy(from = writer.mutationSource(table, mutation, joined = false)), state).plan
         val bindings = plan.query.select.map { selection -> (selection.expression as? SqlExpr.Column)?.let { plan.references[it] } }
         for (selection in plan.query.select) {
             fun usesVersion(expression: SqlExpr): Boolean = expression is SqlExpr.Column && plan.references[expression]?.isVersion == true || children(expression).any(::usesVersion)
             if (selection.expression !is SqlExpr.Column && usesVersion(selection.expression)) throw SqlException(SqlErrorCode.UNSUPPORTED, "RETURNING __version must be a direct column because its durable value is assigned at commit")
         }
-        val inputs = plan.inputs
-        val selections = inputs.map { binding -> SqlSelect(plan.references.entries.first { it.value == binding }.key, null) }
-        return AtomicReturning(plan.columns, bindings, selections, plan, inputs)
+        return AtomicReturning(plan.columns, bindings, plan, plan.inputs)
     }
 
-    private suspend fun insert(index: Int, table: SqlTable, mutation: SqlMutation, parameters: List<SqlValue>, projection: AtomicReturning) {
+    private suspend fun insertValues(
+        mutation: SqlMutation, parameters: List<SqlValue>, literals: Map<SqlExpr.Literal, SqlValue>?,
+    ): List<List<SqlValue>> {
+        if (parameters.size != mutation.parameterCount) {
+            throw SqlException(SqlErrorCode.PARAMETER, "Expected ${mutation.parameterCount} parameters, received ${parameters.size}")
+        }
+        val rows = mutation.rows
+        if (rows.any { row -> row.any { it !is SqlExpr.Literal && it !is SqlExpr.Parameter } }) {
+            val expressions = rows.flatMap { row -> row.map { SqlSelect(it, null) } }
+            val evaluated = writer.evaluate(query(expressions, mutation.parameterCount), parameters).single()
+            val width = mutation.columns.size
+            return rows.indices.map { row -> evaluated.subList(row * width, (row + 1) * width) }
+        }
+        // Plain VALUES needs no synthetic SELECT with a bound output per cell.
+        // Preserve the single projection's steps, result count and byte charge.
+        budget.step()
+        var bytes = 64L
+        val result = rows.map { row ->
+            row.map { expression ->
+                budget.step()
+                val value = when (expression) {
+                    is SqlExpr.Parameter -> parameters[expression.index]
+                    is SqlExpr.Literal -> literals?.get(expression) ?: literalValue(expression)
+                    else -> error("Expected a literal or parameter")
+                }
+                if (value is SqlValue.Collection) throw SqlException(SqlErrorCode.UNSUPPORTED, "Collections must be expanded with UNNEST", expression.position)
+                budget.checkValue(value)
+                bytes += valueBytes(value)
+                value
+            }
+        }
+        budget.step()
+        budget.returned()
+        budget.retain(bytes)
+        return result
+    }
+
+    private suspend fun insert(
+        index: Int, table: SqlTable, mutation: SqlMutation, parameters: List<SqlValue>,
+        projection: AtomicReturning, update: BoundQuery?, literals: Map<SqlExpr.Literal, SqlValue>?,
+    ) {
         val columns = writer.columns(table, mutation.columns)
-        val conflict = mutation.conflict
-        val conflictTarget = conflict?.let { writer.conflictTarget(table, it) }
-        val conflicts = mutableSetOf<List<Any>>()
+        val target = mutation.conflict?.let { writer.conflictTarget(table, it) }
         val values = if (mutation.sourceQuery != null) {
             val source = sql.prepare(mutation.sourceQuery)
             if (source.columns.size != columns.size) throw SqlException(SqlErrorCode.SYNTAX, "INSERT query width does not match column list")
-            writer.evaluate(mutation.sourceQuery, parameters)
+            writer.evaluate(source, parameters)
         } else {
             if (mutation.rows.any { it.size != columns.size }) throw SqlException(SqlErrorCode.SYNTAX, "INSERT VALUES width does not match column list")
             ensureCount(mutation.rows.size)
-            val evaluated = writer.evaluate(query(mutation.rows.flatten().map { SqlSelect(it, null) }, mutation.parameterCount), parameters).single()
-            mutation.rows.indices.map { row -> evaluated.subList(row * columns.size, (row + 1) * columns.size) }
+            insertValues(mutation, parameters, literals)
         }
         ensureCount(values.size)
-        for (row in values) {
+        val returning = projection.plan?.let { SqlEvaluator(it, parameters, budget) }
+        suspend fun incoming(row: List<SqlValue>): SqlRecord {
             budget.step()
             val record = writer.insertRecord(table, columns, row)
-            val key = table.model.key(record)
-            if (conflict != null && conflictTarget != null) {
-                val conflictColumns = conflictTarget.columns
-                val conflictValues = conflictColumns.map { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
-                if (conflictValues.none { it == SqlValue.Null }) {
-                    val identity = conflictValues.map(::sqlKey)
-                    if (!conflicts.add(identity)) {
-                        if (conflict.assignments.isEmpty()) continue
-                        throw SqlException(SqlErrorCode.TYPE, "ON CONFLICT DO UPDATE cannot target one record twice within a statement")
-                    }
-                    val extra = parameters + conflictValues
-                    val predicates = conflictColumns.mapIndexed { i, binding -> SqlExpr.Binary("=", SqlExpr.Column(listOf(SqlName(binding.column.name, true)), 0), SqlExpr.Parameter(parameters.size + i, 0), 0) }
-                    val predicate = predicates.reduce { a, b -> SqlExpr.Binary("AND", a, b, 0) }
-                    val match = writer.evaluate(
-                        query(listOf(system("__key")), extra.size).copy(from = source(table), where = predicate, limit = SqlExpr.Literal("2", LiteralKind.NUMBER, 0)),
-                        extra,
-                        SqlReadOptions(filterSoftDeleted = !conflictTarget.primaryKey),
-                    )
-                    if (match.size > 1) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
-                    if (match.isNotEmpty()) {
-                        if (conflict.assignments.isEmpty()) continue
-                        val excludedColumns = table.excludedColumns
-                        val excludedValues = excludedColumns.map { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
-                        val boundValues = parameters + excludedValues + match.single().single()
-                        val assignments = conflict.assignments.map { (name, expression) -> name to expression.mapColumns { column ->
-                            if (!column.isExcludedField) column else {
-                                val input = column.excludedColumnIndex(excludedColumns)
-                                SqlExpr.Parameter(parameters.size + input, column.position)
-                            }
-                        } }
-                        val target = SqlExpr.Binary("=", SqlExpr.Column(listOf(SqlName("__key")), 0), SqlExpr.Parameter(boundValues.lastIndex, 0), 0)
-                        mutate(index, table, mutation.copy(kind = SqlMutationKind.UPDATE, assignments = assignments, where = target, parameterCount = boundValues.size),
-                            boundValues, projection, includeDeleted = conflictTarget.primaryKey)
-                        continue
+            return ValuesWithMetaData(table.model.key(record), record, 0uL, 0uL, false)
+        }
+        suspend fun insertRow(row: SqlRecord) {
+            val input = projection.inputs.inputRow { it.read(row) }
+            add(index, table.model.add(row.key to row.values), returned(projection, returning, input))
+        }
+        if (target == null) {
+            for (row in values) insertRow(incoming(row))
+            return
+        }
+
+        val assignments = writer.columns(table, requireNotNull(mutation.conflict).assignments.map { it.first })
+        val flat = assignments.all { it.indices.size == 1 }
+        val returningAssignments = projection.inputs.map { input -> assignments.indexOfFirst { it.indices == input.indices } }
+        val evaluator = update?.let { SqlEvaluator(it, parameters, budget) }
+        matchConflicts(table, target, update != null, values.size, { incoming(values[it]) }) { row, stored ->
+            if (stored == null) {
+                insertRow(row)
+                return@matchConflicts
+            }
+            if (update == null || evaluator == null) return@matchConflicts
+            val input = update.inputs.inputRow { binding ->
+                budget.checkValue(binding.read(if (binding.sourceId == EXCLUDED_SOURCE_ID) row else stored))
+            }
+            val changed = update.query.select.map {
+                val expression = it.expression
+                if (expression is SqlExpr.Parameter) {
+                    // The write converter checks exact signed/unsigned range and precision.
+                    budget.step()
+                    budget.checkValue(parameters[expression.index])
+                } else evaluator.eval(expression, input)
+            }
+            val pairs = writer.mutationPairs(table, assignments, changed, stored.values)
+            val member = table.model.change(stored.key.change(Change(*pairs.toTypedArray()), lastVersion = stored.lastVersion))
+            var column = 0
+            val output = projection.inputs.inputRow { binding ->
+                val assignment = returningAssignments[column++]
+                if (assignment < 0) budget.checkValue(binding.read(stored))
+                else if (flat) binding.fromNative(pairs[assignment].value)
+                else binding.fromNative(writer.nativeValue(assignments[assignment], changed[assignment]))
+            }
+            add(index, member, returned(projection, returning, output))
+        }
+    }
+
+    private class PendingInsert(val row: SqlRecord, var lookupKey: Key<IsRootDataModel>?, val claim: SqlValue)
+
+    // One transaction preview per page prevents replaying the growing journal
+    // for every claim. Keep the ordinary evaluator for non-native comparisons.
+    private suspend fun resolveClaims(
+        table: SqlTable, column: CatalogColumn, lookup: PreparedSqlQuery, page: List<PendingInsert>,
+    ) {
+        val claims = page.filter { it.claim != SqlValue.Null }
+        if (claims.isEmpty()) return
+        val store = sql.dataStore
+        if (store is SqlTransactionStore && claims.size > 1 && column.column.type == SqlType.TEXT && column.indices.size == 1) {
+            val select = table.model.graph { listOf(this[column.indices.single()]!!) }
+            val requests = claims.mapNotNull { candidate ->
+                val evaluator = SqlEvaluator(lookup.plan, listOf(candidate.claim), budget)
+                val where = lookup.plan.access.filter(evaluator) ?: return@mapNotNull null
+                table.model.scan(select = select, where = where, limit = 2u, allowTableScan = sql.options.allowTableScan)
+            }
+            if (requests.size == claims.size) {
+                budget.checkpoint()
+                repeat(requests.size) { budget.request() }
+                val responses = store.scanBatch(requests)
+                for ((i, candidate) in claims.withIndex()) {
+                    val records = responses[i].values
+                    budget.fetched(records.size)
+                    for (record in records) {
+                        budget.step()
+                        if (budget.checkValue(column.read(record)) != candidate.claim) continue
+                        if (candidate.lookupKey != null) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
+                        budget.returned()
+                        candidate.lookupKey = record.key
                     }
                 }
+                return
             }
-            val input = projection.inputs.associateWith { it.read(ValuesWithMetaData(key, record, 0uL, 0uL, false)) }
-            add(index, table.model.add(key to record), returned(projection, parameters, input))
         }
+        for (candidate in claims) {
+            val match = writer.evaluate(lookup, listOf(candidate.claim))
+            if (match.size > 1) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
+            candidate.lookupKey = match.singleOrNull()?.let { Key((it.single() as SqlValue.Key).value.bytes) }
+        }
+    }
+
+    private suspend fun matchConflicts(
+        table: SqlTable, target: SqlConflictTarget, updating: Boolean, count: Int,
+        incoming: suspend (Int) -> SqlRecord,
+        consume: suspend (SqlRecord, SqlRecord?) -> Unit,
+    ) {
+        // A conflict target is either the complete model key or one unique property.
+        // Keep duplicate detection across pages and preserve input order in RETURNING.
+        val column = target.column
+        val conflicts = mutableSetOf<Any>()
+        val uniqueLookup = if (target.primaryKey) null else {
+            val predicate = SqlExpr.Binary("=", SqlExpr.Column(listOf(SqlName(column.column.name, true)), 0), SqlExpr.Parameter(0, 0), 0)
+            sql.prepare(query(listOf(system("__key")), 1).copy(from = source(table), where = predicate, limit = SqlExpr.Literal("2", LiteralKind.NUMBER, 0)))
+        }
+        val select = if (!updating) table.model.graph { emptyList() } else null
+        val memory = SqlMemory(budget)
+        try {
+            var offset = 0
+            while (offset < count) {
+                val end = minOf(count, offset + sql.options.pageSize)
+                val page = ArrayList<PendingInsert>(end - offset)
+                val keys = ArrayList<Key<IsRootDataModel>>(end - offset)
+                val pageMemory = SqlMemory(budget)
+                try {
+                    while (offset < end) {
+                        val row = incoming(offset++)
+                        val value = budget.checkValue(column.read(row))
+                        if (value != SqlValue.Null) {
+                            if (!conflicts.add(sqlKey(value))) {
+                                if (!updating) continue
+                                throw SqlException(SqlErrorCode.TYPE, "ON CONFLICT DO UPDATE cannot target one record twice within a statement")
+                            }
+                            memory.retain(64L + valueBytes(value))
+                        }
+                        pageMemory.retain(128L + row.key.size)
+                        page += PendingInsert(row, if (target.primaryKey) row.key else null, value)
+                    }
+                    if (uniqueLookup != null) resolveClaims(table, column, uniqueLookup, page)
+                    if (target.primaryKey || updating) {
+                        page.mapNotNullTo(keys) { it.lookupKey }
+                    }
+                    val found = if (keys.isEmpty()) emptyMap() else {
+                        budget.checkpoint()
+                        budget.request()
+                        // The serializable transaction guards both present and absent keys.
+                        // Updates fetch full records for version guards and embedded changes.
+                        val records = sql.dataStore.execute(table.model.get(*keys.toTypedArray(), select = select, filterSoftDeleted = !target.primaryKey)).values
+                        budget.fetched(records.size)
+                        pageMemory.retain(records.size * 96L)
+                        records.associateBy { it.key }
+                    }
+                    for (candidate in page) {
+                        budget.step()
+                        if (!target.primaryKey && !updating && candidate.lookupKey != null) continue
+                        val stored = candidate.lookupKey?.let(found::get)
+                        if (stored != null) budget.returned()
+                        else if (!target.primaryKey && candidate.lookupKey != null) {
+                            throw SqlException(SqlErrorCode.CONSISTENCY, "Conflict target disappeared")
+                        }
+                        consume(candidate.row, stored)
+                    }
+                } finally { pageMemory.close() }
+            }
+        } finally { memory.close() }
     }
 
     private suspend fun mutate(
@@ -266,7 +430,24 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         val assignments = writer.columns(table, mutation.assignments.map { it.first })
         val qualifier = mutation.alias ?: mutation.table.last()
         fun target(name: String) = SqlSelect(SqlExpr.Column(listOf(qualifier, SqlName(name, true)), 0), null)
-        val selection = listOf(target("__key"), target("__version")) + mutation.assignments.map { SqlSelect(it.second, null) } + projection.inputs.map { target(it.column.name) }
+        // Reuse the version guard, key and converted assignments for RETURNING.
+        // Only unchanged columns need another preimage expression.
+        val selection = mutableListOf(target("__key"), target("__version"))
+        mutation.assignments.mapTo(selection) { SqlSelect(it.second, null) }
+        val returningSlots = IntArray(projection.inputs.size) { i ->
+            val input = projection.inputs[i]
+            when {
+                input.isKey -> 0
+                input.isVersion -> 1
+                else -> {
+                    val assignment = assignments.indexOfFirst { it.indices == input.indices }
+                    if (assignment >= 0) assignment + 2 else {
+                        selection += target(input.column.name)
+                        selection.lastIndex
+                    }
+                }
+            }
+        }
         val query = query(selection, mutation.parameterCount).copy(from = writer.mutationSource(table, mutation), where = mutation.where,
             limit = SqlExpr.Literal((remainingMutations() + 1).toString(), LiteralKind.NUMBER, 0))
         val rows = writer.evaluate(query, parameters, SqlReadOptions(filterSoftDeleted = !includeDeleted))
@@ -274,35 +455,63 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         if (mutation.joinedSource != null && rows.map { it[0] }.distinct().size != rows.size) {
             throw SqlException(SqlErrorCode.BINDING, "Joined mutation matches a target more than once")
         }
-        for (row in rows) {
-            budget.step()
-            val key = Key<IsRootDataModel>((row[0] as SqlValue.Key).value.bytes)
-            val version = (row[1] as SqlValue.UInt64).value
-            val original = if (assignments.any { it.indices.size > 1 }) {
-                budget.checkpoint(); budget.request()
-                val fetched = sql.dataStore.execute(table.model.get(key, filterSoftDeleted = !includeDeleted))
-                budget.fetched(fetched.values.size)
-                fetched.values.singleOrNull()?.values ?: throw SqlException(SqlErrorCode.CONSISTENCY, "Mutation target disappeared")
-            } else null
-            val pairs = writer.mutationPairs(table, assignments, row.subList(2, 2 + assignments.size), original)
-            val member = if (mutation.kind == SqlMutationKind.DELETE || mutation.kind == SqlMutationKind.HARD_DELETE) table.model.delete(key, hardDelete = mutation.kind == SqlMutationKind.HARD_DELETE, lastVersion = version)
-            else table.model.change(key.change(
-                if (mutation.kind == SqlMutationKind.UNDELETE) ObjectSoftDeleteChange(false) else Change(*pairs.toTypedArray()),
-                lastVersion = version,
-            ))
-            val input = projection.inputs.mapIndexed { column, definition ->
-                val assignment = assignments.indexOfFirst { it.indices == definition.indices }
-                if (mutation.kind == SqlMutationKind.UPDATE && assignment >= 0) definition.fromNative(writer.nativeValue(assignments[assignment], row[assignment + 2]))
-                else row[2 + assignments.size + column]
+        val returning = projection.plan?.let { SqlEvaluator(it, parameters, budget) }
+        val nested = assignments.any { it.indices.size > 1 }
+        // Embedded updates need the original parent, including unselected siblings.
+        // Fetch one page at a time and correlate by key, never by response order.
+        fun keyOf(row: List<SqlValue>) = Key<IsRootDataModel>((row[0] as SqlValue.Key).value.bytes)
+        var originals = emptyMap<Key<IsRootDataModel>, SqlRecord>()
+        val originalMemory = SqlMemory(budget)
+        try {
+            for ((position, row) in rows.withIndex()) {
+                budget.step()
+                val key = keyOf(row)
+                val version = (row[1] as SqlValue.UInt64).value
+                val original = if (nested) {
+                    if (position % sql.options.pageSize == 0) {
+                        originalMemory.close()
+                        budget.checkpoint()
+                        budget.request()
+                        val keys = Array(minOf(sql.options.pageSize, rows.size - position)) { keyOf(rows[position + it]) }
+                        val fetched = sql.dataStore.execute(table.model.get(*keys, filterSoftDeleted = !includeDeleted))
+                        budget.fetched(fetched.values.size)
+                        originalMemory.retain(fetched.values.size * 96L)
+                        originals = fetched.values.associateBy { it.key }
+                    }
+                    originals[key]?.values ?: throw SqlException(SqlErrorCode.CONSISTENCY, "Mutation target disappeared")
+                } else null
+                val pairs = when {
+                    assignments.isEmpty() -> emptyList()
+                    assignments.size == 1 && !nested -> listOf(writer.pair(assignments[0], row[2]))
+                    else -> writer.mutationPairs(table, assignments, row.subList(2, 2 + assignments.size), original)
+                }
+                val member = when (mutation.kind) {
+                    SqlMutationKind.DELETE, SqlMutationKind.HARD_DELETE ->
+                        table.model.delete(key, hardDelete = mutation.kind == SqlMutationKind.HARD_DELETE, lastVersion = version)
+                    SqlMutationKind.UNDELETE -> table.model.change(key.change(ObjectSoftDeleteChange(false), lastVersion = version))
+                    else -> {
+                        val change = if (pairs.size == 1) Change(pairs[0]) else Change(*pairs.toTypedArray())
+                        table.model.change(key.change(change, lastVersion = version))
+                    }
+                }
+                var column = 0
+                val input = projection.inputs.inputRow { definition ->
+                    val slot = returningSlots[column++]
+                    val assignment = slot - 2
+                    when {
+                        assignment !in assignments.indices -> row[slot]
+                        !nested -> definition.fromNative(pairs[assignment].value)
+                        else -> definition.fromNative(writer.nativeValue(assignments[assignment], row[slot]))
+                    }
+                }
+                add(index, member, returned(projection, returning, input))
             }
-            add(index, member, returned(projection, parameters.take(projection.plan?.query?.parameterCount ?: parameters.size), projection.inputs.zip(input).toMap()))
-        }
+        } finally { originalMemory.close() }
     }
 
-    private suspend fun returned(projection: AtomicReturning, parameters: List<SqlValue>, row: InputRow): List<SqlValue> {
-        val plan = projection.plan ?: return emptyList()
-        val evaluator = SqlEvaluator(plan, parameters, budget)
-        return plan.query.select.map { evaluator.eval(it.expression, row) }
+    private suspend fun returned(projection: AtomicReturning, evaluator: SqlEvaluator?, row: InputRow): List<SqlValue> {
+        if (evaluator == null) return emptyList()
+        return projection.plan!!.query.select.map { evaluator.eval(it.expression, row) }
     }
 
     private fun remainingMutations(): Long = minOf(MAX_ATOMIC_OPERATIONS.toLong(), sql.dataStore.atomicCapabilities!!.maxMutations.toLong(), sql.options.maxResultRows) - members.size

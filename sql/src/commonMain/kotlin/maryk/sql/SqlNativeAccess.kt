@@ -72,11 +72,15 @@ private fun EnumDefinition<*>.matchesSqlEnum(value: SqlValue.Enum): Boolean {
 internal data class NativeAccess(val keyExpressions: List<SqlExpr>?, val filters: List<NativePredicate>)
 internal data class NativePredicate(val column: CatalogColumn, val operator: String, val expression: SqlExpr)
 
+private val noNativePredicates = NativeAccess(null, emptyList())
+private val reorderableBinary = setOf("AND", "OR", "=", "!=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")
+internal val nativeComparisonOperators = setOf("=", "<", "<=", ">", ">=")
+
 // Optimized filters and joins must not discard rows before an earlier computed
 // predicate can report its error. Bound scalar comparisons and boolean tests are safe.
 internal fun isSafeToReorder(expression: SqlExpr): Boolean = when (expression) {
     is SqlExpr.Literal, is SqlExpr.Parameter, is SqlExpr.Column -> true
-    is SqlExpr.Binary -> expression.operator in setOf("AND", "OR", "=", "!=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM") &&
+    is SqlExpr.Binary -> expression.operator in reorderableBinary &&
         isSafeToReorder(expression.left) && isSafeToReorder(expression.right)
     is SqlExpr.Unary -> expression.operator == "NOT" && isSafeToReorder(expression.operand)
     is SqlExpr.Is -> isSafeToReorder(expression.operand)
@@ -112,7 +116,11 @@ internal fun hasDynamicOperand(expression: SqlExpr, plan: BoundQuery): Boolean {
 }
 
 /** Only conjunctions imply individual predicates. OR, NOT and nullable tests remain local. */
-internal fun nativeAccess(plan: BoundQuery, source: BoundSource): NativeAccess {
+internal fun planNativeAccess(plan: BoundQuery): NativeAccess {
+    // A WHERE predicate on a LEFT JOIN cannot be moved to its nullable input.
+    val source = plan.sources.singleOrNull() ?: return noNativePredicates
+    if (source.table == null || plan.joins.isNotEmpty()) return noNativePredicates
+    val where = plan.query.where ?: return noNativePredicates
     var keys: List<SqlExpr>? = null
     val filters = mutableListOf<NativePredicate>()
     // A row-independent expression may still fail. Candidate construction runs even with no rows.
@@ -131,7 +139,7 @@ internal fun nativeAccess(plan: BoundQuery, source: BoundSource): NativeAccess {
                 expression.values.all { candidateOperand(it) && (!preserveUnknown || nonNullLiteral(it)) }
             ) keys = expression.values
         }
-        if (expression !is SqlExpr.Binary || expression.operator !in setOf("=", "<", "<=", ">", ">=")) return
+        if (expression !is SqlExpr.Binary || expression.operator !in nativeComparisonOperators) return
         val left = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
         val right = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
         val predicate = when {
@@ -155,19 +163,16 @@ internal fun nativeAccess(plan: BoundQuery, source: BoundSource): NativeAccess {
             if (operator == "=") keys = listOf(value)
         } else filters += predicate
     }
-    // Filtering a nullable right input using WHERE can turn an unmatched LEFT row into a match.
-    // Keep such predicates entirely after joins. Single-table access remains maximally useful.
-    if (plan.joins.isEmpty()) plan.query.where?.let {
-        visitPrunableConjuncts(it, canReorder = { expression ->
-            isSafeToReorder(expression) && !hasDynamicOperand(expression, plan)
-        }, visit = ::visit)
-    }
+    visitPrunableConjuncts(where, canReorder = { expression ->
+        isSafeToReorder(expression) && !hasDynamicOperand(expression, plan)
+    }, visit = ::visit)
     return NativeAccess(keys, filters)
 }
 
 /** A candidate is pushed only when the model's representation round-trips with SQL equality. */
 @Suppress("UNCHECKED_CAST")
-internal suspend fun NativeAccess.filter(table: SqlTable, evaluator: SqlEvaluator): IsFilter? {
+internal suspend fun NativeAccess.filter(evaluator: SqlEvaluator): IsFilter? {
+    if (filters.isEmpty()) return null
     val pushed = mutableListOf<IsFilter>()
     for (predicate in filters) {
         // Keep text ranges local until the SQL adapter supports native text-range planning
@@ -187,7 +192,7 @@ internal suspend fun NativeAccess.filter(table: SqlTable, evaluator: SqlEvaluato
             }
         } catch (_: IllegalArgumentException) { null } catch (_: ParseException) { null } ?: continue
         if (!predicate.column.roundTrips(value, native)) continue
-        val reference = table.model.getPropertyReferenceByName(predicate.column.column.name) as IsPropertyReference<Any, IsValueDefinitionWrapper<Any, *, IsPropertyContext, *>, *>
+        val reference = predicate.column.reference as? IsPropertyReference<Any, IsValueDefinitionWrapper<Any, *, IsPropertyContext, *>, *> ?: continue
         val pair = reference with native
         pushed += when (predicate.operator) {
             "=" -> Equals(pair)

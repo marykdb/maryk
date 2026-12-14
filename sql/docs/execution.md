@@ -1,27 +1,39 @@
 # SQL execution and limits
 
-Start with the [SQL overview](../README.md) for installation and a first query.
+Prepare a statement, bind parameters and read rows as a stream. Inspect
+the logical plan before running a query and check the store requests it actually
+made afterwards. For setup, see the [SQL overview](../README.md).
 
 ## Prepare and stream
 
-Preparation parses and binds the whole statement without reading records. Parameter positions are zero-based in metadata and supplied in textual `?` order. Reuse a prepared query with different values; each execution is independent.
+Continue inside the `try` block in the [SQL example](../README.md#set-up),
+after inserting Ada. This example uses the SQL guide's `Person(name, age)` model.
+Preparation checks the statement against the catalog without reading records.
+Supply values in the order the `?` markers appear. Parameter metadata starts at
+position zero. You can reuse the same prepared query with different values.
 
 Numeric context infers floating-point or exact parameters where possible. Expressions such as `ABS(?)` accept either numeric category and expose `ANY` output metadata; individual result cells carry their actual numeric type. Numeric constraints also propagate through unary arithmetic and numeric functions in compound and derived outputs. Conflicting nonnumeric constraints fail during preparation; nonnumeric parameter values are rejected before reads. Key and enum parameters retain their domain checks through `CASE`, `COALESCE`, and `NULLIF`.
 
 ```kotlin
 import kotlinx.coroutines.flow.collect
 import maryk.sql.SqlExecutionStatus
+import maryk.sql.SqlValue
 
 val prepared = sql.prepare(
-    "SELECT category, SUM(amount) AS total FROM Invoice " +
-        "WHERE amount >= ? GROUP BY category ORDER BY total DESC",
+    "SELECT name, age FROM Person WHERE age >= ? ORDER BY name LIMIT 20",
 )
-val execution = prepared.execute(listOf(SqlValue.Int64(100)))
+val plan = prepared.explainPlan()
+println(plan.operators.map { it.operation })
 
+val execution = prepared.execute(listOf(SqlValue.Int64(18)))
 execution.rows.collect { row ->
-    println(row["category"] to row["total"])
+    println(row["name"])
 }
-check(execution.awaitCompletion().status == SqlExecutionStatus.SUCCEEDED)
+val summary = execution.awaitCompletion()
+check(summary.status == SqlExecutionStatus.SUCCEEDED)
+for (access in summary.accesses) {
+    println(listOf(access.table, access.path, access.index, access.fetchedRows))
+}
 ```
 
 An execution's flow has one collector. Call `execute()` again to rerun it. `cancel()` before collection performs no reads. Cancellation during collection cancels its work and leaves the datastore open. Calling `awaitCompletion()` before collecting or cancelling is an execution-state error.
@@ -30,21 +42,78 @@ SQL `LIMIT` is successful completion. Stopping consumption early, for example wi
 
 `query()` collects a bounded result for convenience. Use the flow API when the caller can process rows incrementally. Sorting, grouping, joins, and duplicate elimination may still need bounded intermediate storage.
 
+## Compare the plan with actual reads
+
+`explainPlan()` describes logical operators such as a scan, filter and sort.
+`explain()` gives a text description of the same prepared query. Neither needs
+parameter values. The store chooses its actual access path when you run the query.
+
+After collection, `summary.accesses` groups requests by table, path and index.
+A `GET` looks up keys. A scan can report `TABLE_SCAN`, `INDEX_SCAN` or
+`UNKNOWN_SCAN` when the store does not identify the path. The index name can be
+absent. Compare `fetchedRows` with `returnedRows` to see how many records
+reached the SQL layer and how many rows the caller got. For example, a filter
+can return one row after a whole page of records has been fetched.
+
+In the example above, the plan includes a scan, filter and sort with a limit.
+The Memory store reports `[public.Person, TABLE_SCAN, null, 1]`. It fetched Ada
+using a table scan. The null in this output means there is no index name.
+
+In the [Data Browser](../../app/docs/README.md#sql-queries-and-writes), choose
+**Explain** for the logical plan. After **Run query**, choose **Store access**
+to inspect reported reads. A constant query such as `SELECT 1` needs no store access.
+
 ## Consistency and storage engines
 
-The default `SqlConsistency.Current` reads the current store as each request runs. Multi-request queries can observe concurrent changes, including different states across pages and joined sources. It is not a transactional snapshot.
+The default `SqlConsistency.Current` reads the current store as each request runs.
+Multi-request queries can observe concurrent changes across pages and joined sources.
+To apply one version boundary, run the prepared query again with `Snapshot`.
+The SQL setup enables `keepAllVersions` for this example.
 
 ```kotlin
 import maryk.sql.SqlConsistency
 import maryk.sql.SqlReadOptions
 
-val execution = prepared.execute(
-    parameters = listOf(SqlValue.Int64(100)),
+val snapshot = prepared.execute(
+    parameters = listOf(SqlValue.Int64(18)),
     options = SqlReadOptions(consistency = SqlConsistency.Snapshot),
 )
+snapshot.rows.collect { row -> println(row["name"]) }
 ```
 
 Snapshot reads require `keepAllVersions` and a store that implements `SnapshotVersionProvider`. The execution captures one exclusive version boundary for all its reads. `AtVersion(version)` requires the same support and rejects versions at or above that boundary. Both modes select committed data from retained history.
+
+On transaction-capable stores, standalone `Snapshot` and `AtVersion` queries
+also check the datastore revision on every fetch. This catches hard deletes
+and imports that could change history below the cutoff. Opening the revision
+and capturing the boundary each count as one store request. A custom store
+that only implements `SnapshotVersionProvider` supplies the cutoff alone.
+
+`prepared.executeAtHistoricalCutoff(version)` can also read retained versions
+without a snapshot provider. In that case the store cannot confirm whether
+the requested version has already been reached. Transaction-capable stores
+still check that the revision stays unchanged across fetches.
+
+Use `readSnapshot` to run a report across several queries at one revision.
+It requires transaction support. The default `Current` mode works even when
+the store keeps no history, including on FoundationDB.
+
+```kotlin
+import maryk.sql.readSnapshot
+
+val report = sql.readSnapshot { view ->
+    val count = view.query("SELECT COUNT(*) FROM Person")
+    val names = view.query("SELECT name FROM Person ORDER BY name")
+    count.rows.single()[0] to names.rows
+}
+```
+
+Writers can continue while the report runs. Any intervening write, even to a
+different table, can make the next fetch fail with `SqlErrorCode.CONSISTENCY`.
+Discard partial output and retry the whole report from a fresh revision.
+Collect prepared queries inside the block. The scope shares transaction
+limits across queries and closes without writing a commit receipt. For a long
+report on a busy store, consider querying an isolated restored copy.
 
 Inside a SQL transaction, `Current` sees staged writes. `Snapshot` and `AtVersion` read committed history under the transaction's opening revision. Historical reads count toward cumulative operation, read-key, and returned-row limits. Each submitted request and response has its own payload limit. Rolling back to a savepoint restores the cumulative allowance. Commit checks the opening revision again and reports durable mutation results.
 
@@ -79,12 +148,46 @@ Inspect `SqlExecutionSummary` for completion status, fetched/result rows, store 
 
 ## Execution strategies and diagnostics
 
+For an unfiltered `COUNT(*)` window, Maryk can count a bounded frame from
+its endpoints. Moving frames with simple filters update counts and
+fixed-scale exact totals as rows enter and leave. For `DISTINCT`, the
+last occurrence of a value must leave before the value stops contributing.
+Simple filtered minima and maxima track only candidates still in the frame.
+Subquery filters and floating-point sums use ordinary frame evaluation.
+
+Consecutive functions over the same named window or matching inline column
+orders share partitioning and stable sorting. Each function still evaluates
+its own frame and arguments. Constant `RANGE` offsets let the frame boundaries
+advance through each sorted partition in one pass.
+
+During one execution Maryk can reuse up to eight compiled `LIKE` patterns
+and eight lookups for repeated `IN` or `NOT IN` predicates with at least
+16 terms or uncorrelated result rows. Lookups cover scalar values including
+typed keys and enums. Exact numbers qualify when equal to a signed or
+unsigned 64-bit integer. Lookups remember nulls and only index the compatible prefix
+reached in normal evaluation order. Computed list terms and correlated
+subqueries still use ordinary comparisons. Re-executing a
+prepared statement starts with fresh bindings and lookups. The optional
+buffers count toward the reported peak and are discarded when other
+operations need the space.
+
+`LIKE` walks the input by Unicode code point. `SUBSTRING` locates the requested boundaries directly in the
+input. For example, `SUBSTRING('a😀b', 2, 1)` returns `'😀'`, and
+`'a😀b' LIKE 'a_b'` is true. Both operations still consume expression
+steps as they scan text.
+
 Eligible aggregates, including eager arithmetic around aggregate calls, retain
 incremental state per group rather than every source row. HAVING queries can use
 this path for safe COUNT/MIN/MAX calls. Lazy branches, unsafe argument expressions
 and HAVING queries involving SUM/AVG keep bounded retained groups so execution
 preserves lazy errors and NULL semantics. DISTINCT aggregate state remains bounded
 by the buffer budget; the fallback never relaxes limits.
+
+An `ORDER BY` alias or ordinal reuses its selected value. For example, sorting
+by the alias of a correlated subquery does not issue a second read for each
+row. Local sorts check the input order first. Already ordered rows need no
+scratch buffer, and strictly descending rows can be reversed without changing
+the order of ties. Other inputs use a stable merge with one temporary buffer.
 
 Ordered queries with finite LIMIT and OFFSET, without DISTINCT, retain only the
 best LIMIT + OFFSET rows in a stable heap. All candidate expressions still run, so
@@ -95,6 +198,16 @@ excludes missing values and its type has compatible byte ordering. Text, floatin
 point, decimal, reversed-storage and transformed index ordering stays local. An indexed path can
 scan the index without scanning the table; normal fetch/work budgets still apply.
 Sparse indexes and incompatible encodings never define SQL row membership.
+
+For a single table with a standalone `WHERE code IN (...)` on a unique
+top-level text property, SQL can resolve up to 128 literal or parameter
+values through the live unique index. When scans are allowed and the list
+contains at least 16 terms, one projected page checks for clustered matches
+before probing the remaining claims. The executor fetches the matching keys
+in order and rechecks the predicate. NULL terms and duplicate claims do not
+add lookups. The executor keeps the ordinary scan path for staged transactions,
+reads including deleted records, incompatible ordering or insufficient
+budget for the additional lookups. That path still requires scan permission.
 
 A single reference-to-record-key equijoin uses page-sized batched Get requests.
 Other joins use bounded local hash or nested-loop execution. Conditions with

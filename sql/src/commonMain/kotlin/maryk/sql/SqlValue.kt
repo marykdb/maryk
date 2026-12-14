@@ -97,15 +97,33 @@ class SqlLimitException(
 data class SqlColumn(val name: String, val type: SqlType, val nullable: Boolean = true)
 data class SqlParameter(val index: Int, val type: SqlType, val nullable: Boolean = true)
 
+/** Shared by the projection's rows. Positional readers never need the name index. */
+internal class SqlRowSchema(columns: List<SqlColumn>) {
+    val columns = buildList(columns.size) { addAll(columns) }
+    private val byName by lazy {
+        buildMap<String, Int> {
+            this@SqlRowSchema.columns.forEachIndexed { index, column ->
+                put(column.name, if (containsKey(column.name)) -1 else index)
+            }
+        }
+    }
+
+    fun indexOf(name: String): Int {
+        val index = byName[name]
+        if (index != null && index >= 0) return index
+        val count = if (index == null) 0 else columns.count { it.name == name }
+        throw SqlException(SqlErrorCode.BINDING, "Expected one output column named '$name', found $count")
+    }
+}
+
 /** Ordered cells; duplicate output labels must be addressed by index. */
-class SqlRow internal constructor(val columns: List<SqlColumn>, values: List<SqlValue>) {
+class SqlRow internal constructor(private val schema: SqlRowSchema, values: List<SqlValue>) {
+    internal constructor(columns: List<SqlColumn>, values: List<SqlValue>) : this(SqlRowSchema(columns), values)
+
+    val columns: List<SqlColumn> get() = schema.columns
     val values: List<SqlValue> = values.toList()
     operator fun get(index: Int): SqlValue = values[index]
-    operator fun get(name: String): SqlValue {
-        val matches = columns.indices.filter { columns[it].name == name }
-        if (matches.size != 1) throw SqlException(SqlErrorCode.BINDING, "Expected one output column named '$name', found ${matches.size}")
-        return values[matches.single()]
-    }
+    operator fun get(name: String): SqlValue = values[schema.indexOf(name)]
     override fun toString(): String = values.toString()
 }
 

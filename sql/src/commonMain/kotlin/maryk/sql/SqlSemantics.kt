@@ -1,13 +1,14 @@
 package maryk.sql
 
 import maryk.core.properties.types.Decimal
+import maryk.core.properties.types.toDecimal
 
 internal val SqlType.isNumeric: Boolean
     get() = this == SqlType.INT64 || this == SqlType.UINT64 || this == SqlType.DECIMAL || this == SqlType.FLOAT64
 
 internal fun SqlValue.decimal(): Decimal = when (this) {
-    is SqlValue.Int64 -> Decimal.parse(value.toString())
-    is SqlValue.UInt64 -> Decimal.parse(value.toString())
+    is SqlValue.Int64 -> value.toDecimal()
+    is SqlValue.UInt64 -> value.toDecimal()
     is SqlValue.Exact -> value
     else -> throw SqlException(SqlErrorCode.TYPE, "Expected an exact number, found $type")
 }
@@ -44,6 +45,15 @@ internal fun sqlNot(value: SqlValue): SqlValue = truthValue(value.truth()?.not()
 internal fun sqlCompare(left: SqlValue, right: SqlValue): Int? {
     if (left == SqlValue.Null || right == SqlValue.Null) return null
     if (left.type.isNumeric && right.type.isNumeric) {
+        // Sorting and joins compare the same operands many times. Keep all
+        // 64 bits and check the sign before crossing the unsigned boundary.
+        if (left is SqlValue.Int64) {
+            if (right is SqlValue.Int64) return left.value.compareTo(right.value)
+            if (right is SqlValue.UInt64) return if (left.value < 0) -1 else left.value.toULong().compareTo(right.value)
+        } else if (left is SqlValue.UInt64) {
+            if (right is SqlValue.UInt64) return left.value.compareTo(right.value)
+            if (right is SqlValue.Int64) return if (right.value < 0) 1 else left.value.compareTo(right.value.toULong())
+        }
         if (left is SqlValue.Float64 || right is SqlValue.Float64) {
             if (left !is SqlValue.Float64 || right !is SqlValue.Float64) {
                 throw SqlException(SqlErrorCode.TYPE, "Mixing floating and exact numbers requires an explicit CAST")
@@ -66,16 +76,49 @@ internal fun sqlCompare(left: SqlValue, right: SqlValue): Int? {
     }
 }
 
+private val minimumLong = Decimal.fromUnscaled(Long.MIN_VALUE, 0u)
+private val maximumLong = Decimal.fromUnscaled(Long.MAX_VALUE, 0u)
+
+/** Scale-zero totals are common in groups and updates. Never narrow a wider exact value. */
+internal fun Decimal.compactInteger(): Long? =
+    if (scale == 0u && this >= minimumLong && this <= maximumLong) unscaledValue else null
+
+internal fun signedLength(number: Long): Int {
+    var remaining = number
+    var length = if (remaining < 0L) 2 else 1
+    while (remaining <= -10L || remaining >= 10L) {
+        remaining /= 10L
+        length++
+    }
+    return length
+}
+
 /** Hashing for grouping, DISTINCT and joins must agree with SQL numeric equality. */
 internal fun sqlKey(value: SqlValue): Any = when (value) {
     is SqlValue.Collection -> throw SqlException(SqlErrorCode.UNSUPPORTED, "Collections must be expanded before grouping or duplicate elimination")
-    is SqlValue.Int64, is SqlValue.UInt64, is SqlValue.Exact -> SqlNumericKey(canonicalDecimal(value.decimal()))
+    is SqlValue.Int64 -> value
+    is SqlValue.UInt64 -> if (value.value <= Long.MAX_VALUE.toULong()) SqlValue.Int64(value.value.toLong()) else value
+    is SqlValue.Exact -> {
+        // Use the same key as integral inputs whenever the exact value fits.
+        // Keep arbitrary precision and fractional values out of the 64-bit path.
+        value.value.compactInteger()?.let(SqlValue::Int64) ?: run {
+            val text = canonicalDecimal(value.value)
+            text.toLongOrNull()?.let(SqlValue::Int64) ?: text.toULongOrNull()?.let(SqlValue::UInt64) ?: SqlNumericKey(text)
+        }
+    }
     is SqlValue.Float64 -> if (value.value == 0.0) SqlValue.Float64(0.0) else value
     is SqlValue.Enum -> value.domain to value.index
     else -> value
 }
 
 private data class SqlNumericKey(val text: String)
+
+/** A relation has a fixed key width. Only composite keys need a list. */
+internal fun List<SqlValue>.sqlRowKey(): Any = when (size) {
+    0 -> Unit
+    1 -> sqlKey(first())
+    else -> map(::sqlKey)
+}
 
 internal fun canonicalDecimal(value: Decimal): String {
     val text = value.toString()

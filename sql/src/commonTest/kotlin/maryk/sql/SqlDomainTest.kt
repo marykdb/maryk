@@ -39,6 +39,40 @@ private object SqlDomainModel : RootDataModel<SqlDomainModel>(
 }
 
 class SqlDomainTest {
+    @Test fun windowDefaultsAndConditionalResultsPreserveDomainsInEitherOrder() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
+            val target = SqlTestModel.key(SqlTestModel.create { id with 2uL })
+            sql.execute(
+                "INSERT INTO SqlDomainModel (id, at, kind, target, approximate, payload) VALUES (1, TIME '12:00:00', 'V1', ?, 2.5e0, CAST('AQI' AS BINARY))",
+                listOf(SqlValue.Key("SqlTestModel", target)),
+            )
+            val v2 = SqlValue.Enum("Option", 2u, "V2")
+            for (expression in listOf(
+                "LEAD(kind, 1, 'VERSION2') OVER (ORDER BY id)",
+                "LAG('VERSION2', 0, kind) OVER (ORDER BY id)",
+                "CASE WHEN TRUE THEN 'V2' ELSE kind END",
+                "COALESCE('V2', kind)",
+            )) {
+                assertEquals(v2, sql.query("SELECT $expression FROM SqlDomainModel").rows.single()[0], expression)
+            }
+            assertEquals(SqlValue.Null, sql.query("SELECT NULLIF(kind, 'V1') FROM SqlDomainModel").rows.single()[0])
+            val prepared = sql.prepare("SELECT LAG(?, 0, kind) OVER (ORDER BY id) FROM SqlDomainModel")
+            assertEquals(v2, prepared.execute(listOf(SqlValue.Text("VERSION2"))).rows.toList().single()[0])
+            for (expression in listOf(
+                "LAG(__key, 1, target) OVER (ORDER BY id)",
+                "LEAD(kind, 1, 'V2(1)') OVER (ORDER BY id)",
+                "COALESCE(__key, target)",
+                "CASE WHEN TRUE THEN target ELSE __key END",
+            )) {
+                assertEquals(SqlErrorCode.BINDING, assertFailsWith<SqlException> {
+                    sql.prepare("SELECT $expression FROM SqlDomainModel")
+                }.code, expression)
+            }
+        } finally { store.close() }
+    }
+
     @Test fun indexedOrderIncludesDeletedRowsWhenRequested() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel, 2u to SqlDomainModel))
         try {

@@ -2,6 +2,7 @@ package maryk.sql
 
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import maryk.core.properties.types.Decimal
 import maryk.core.query.requests.add
@@ -9,8 +10,32 @@ import maryk.datastore.memory.InMemoryDataStore
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class SqlQueryTest {
+    @Test
+    fun wideCountWindowsDoNotRevisitEveryRowInEachFrame() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
+        try {
+            val sql = MarykSql.create(store)
+            val source = (1..512).joinToString { "($it)" }
+            val execution = sql.prepare(
+                "SELECT column1, COUNT(*) OVER (ORDER BY column1 ROWS BETWEEN 255 PRECEDING AND 255 FOLLOWING), " +
+                    "COUNT(*) OVER (ORDER BY column1 RANGE BETWEEN CURRENT ROW AND 300 FOLLOWING) " +
+                    "FROM (VALUES $source) t ORDER BY column1"
+            ).execute()
+            val rows = execution.rows.toList()
+            assertEquals(512, rows.size)
+            for ((i, row) in rows.withIndex()) {
+                assertEquals(SqlValue.Int64(i + 1L), row[0])
+                assertEquals(SqlValue.Int64(1L + minOf(255, i) + minOf(255, rows.lastIndex - i)), row[1])
+                assertEquals(SqlValue.Int64(minOf(301L, rows.size.toLong() - i)), row[2])
+            }
+            val steps = execution.awaitCompletion().expressionSteps
+            assertTrue(steps < 50_000, "Used $steps steps for two wide COUNT(*) windows")
+        } finally { store.close() }
+    }
+
     @Test
     fun floatingCastsToIntegerPreserveTheStoredBinaryNumber() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))

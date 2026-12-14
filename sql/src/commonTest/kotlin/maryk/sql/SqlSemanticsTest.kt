@@ -9,6 +9,23 @@ import kotlin.test.assertTrue
 
 class SqlSemanticsTest {
     @Test
+    fun signedAndUnsignedComparisonsAndGroupingAgreeWithExactDecimals() {
+        val numbers = listOf(
+            SqlValue.Int64(Long.MIN_VALUE), SqlValue.Int64(-1), SqlValue.Int64(0), SqlValue.UInt64(0u),
+            SqlValue.UInt64(1u), SqlValue.Int64(Long.MAX_VALUE), SqlValue.UInt64(Long.MAX_VALUE.toULong()),
+            SqlValue.UInt64(Long.MAX_VALUE.toULong() + 1u), SqlValue.UInt64(ULong.MAX_VALUE),
+        )
+        for (left in numbers) for (right in numbers) {
+            val exactLeft = SqlValue.Exact(Decimal.parse(left.display() + ".00"))
+            val exactRight = SqlValue.Exact(Decimal.parse(right.display() + ".0"))
+            val comparison = sqlCompare(exactLeft, exactRight)!!
+            assertEquals(comparison, sqlCompare(left, right), "$left vs $right")
+            assertEquals(sqlKey(exactLeft), sqlKey(left))
+            assertEquals(comparison == 0, sqlKey(left) == sqlKey(right))
+        }
+    }
+
+    @Test
     fun nullUsesThreeValuedTruthTables() {
         val t = SqlValue.Bool(true)
         val f = SqlValue.Bool(false)

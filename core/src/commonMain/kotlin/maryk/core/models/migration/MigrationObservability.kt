@@ -1,6 +1,7 @@
 package maryk.core.models.migration
 
 import maryk.core.base64.Base64Maryk
+import kotlin.text.CharacterCodingException
 
 data class MigrationRetryPolicy(
     val maxAttempts: UInt? = null,
@@ -34,11 +35,11 @@ data class MigrationAuditEvent(
         append("v=1;")
         append("ts=").append(timestampMs).append(';')
         append("model=").append(modelId).append(';')
-        append("migration=").append(Base64Maryk.encode(migrationId.encodeToByteArray())).append(';')
+        append("migration=").append(Base64Maryk.encode(migrationId.encodeMigrationText())).append(';')
         append("type=").append(type.name).append(';')
         append("phase=").append(phase?.name.orEmpty()).append(';')
         append("attempt=").append(attempt?.toString().orEmpty()).append(';')
-        append("message=").append(message?.encodeToByteArray()?.let(Base64Maryk::encode).orEmpty())
+        append("message=").append(message?.encodeMigrationText()?.let(Base64Maryk::encode).orEmpty())
     }
 
     fun toLogLine(): String = buildString {
@@ -53,31 +54,32 @@ data class MigrationAuditEvent(
     }
 
     companion object {
+        private val auditFields = setOf("v", "ts", "model", "migration", "type", "phase", "attempt", "message")
+
         fun fromPersistedLine(line: String): MigrationAuditEvent? {
-            val entries = line.split(';')
-                .mapNotNull { entry ->
-                    val split = entry.indexOf('=')
-                    if (split <= 0) null else entry.substring(0, split) to entry.substring(split + 1)
-                }
-                .toMap()
-            if (entries["v"] != "1") return null
+            val entries = mutableMapOf<String, String>()
+            for (entry in line.splitToSequence(';')) {
+                val split = entry.indexOf('=')
+                if (split <= 0 || entries.put(entry.substring(0, split), entry.substring(split + 1)) != null) return null
+            }
+            if (entries.keys != auditFields || entries["v"] != "1") return null
             val timestampMs = entries["ts"]?.toLongOrNull() ?: return null
             val modelId = entries["model"]?.toUIntOrNull() ?: return null
             val migrationId = entries["migration"]?.decodeBase64StringOrNull() ?: return null
             val type = entries["type"]?.let { enumValueOrNull<MigrationAuditEventType>(it) } ?: return null
-            val phaseEntry = entries["phase"]?.ifBlank { null }
+            val phaseEntry = entries["phase"]?.ifEmpty { null }
             val phase = if (phaseEntry == null) {
                 null
             } else {
                 enumValueOrNull<MigrationPhase>(phaseEntry) ?: return null
             }
-            val attemptEntry = entries["attempt"]?.ifBlank { null }
+            val attemptEntry = entries["attempt"]?.ifEmpty { null }
             val attempt = if (attemptEntry == null) {
                 null
             } else {
                 attemptEntry.toUIntOrNull() ?: return null
             }
-            val messageEntry = entries["message"]?.ifBlank { null }
+            val messageEntry = entries["message"]?.ifEmpty { null }
             val message = if (messageEntry == null) {
                 null
             } else {
@@ -103,8 +105,10 @@ data class MigrationAuditEvent(
 
         private fun String.decodeBase64StringOrNull(): String? =
             try {
-                Base64Maryk.decode(this).decodeToString()
+                Base64Maryk.decode(this).decodeToString(throwOnInvalidSequence = true)
             } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: CharacterCodingException) {
                 null
             }
     }

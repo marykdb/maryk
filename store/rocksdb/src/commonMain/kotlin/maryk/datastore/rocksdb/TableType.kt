@@ -1,5 +1,7 @@
 package maryk.datastore.rocksdb
 
+import maryk.core.exceptions.StorageException
+import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.rocksdb.ColumnFamilyDescriptor
 import maryk.rocksdb.ColumnFamilyOptions
@@ -25,6 +27,15 @@ internal enum class TableType(
         var index = 1
         tableIndex.writeVarBytes { name[index++] = it }
         return name.copyOf(index)
+    }
+
+    /** Distinct physical column families must never resolve to the same table and model. */
+    fun readModelId(name: ByteArray): UInt {
+        val id = name.decodeVarUInt(startIndex = 1)
+        if (id == null || id == 0u || !getName(id).contentEquals(name)) {
+            throw StorageException("Invalid RocksDB $this column family identity")
+        }
+        return id
     }
 
     fun getDescriptor(tableIndex: UInt, nameSize: Int, options: ColumnFamilyOptions? = null): ColumnFamilyDescriptor {

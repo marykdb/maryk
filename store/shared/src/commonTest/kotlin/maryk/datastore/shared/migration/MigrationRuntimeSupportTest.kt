@@ -1,5 +1,7 @@
 package maryk.datastore.shared.migration
 
+import maryk.core.exceptions.StorageException
+import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
 import maryk.core.models.migration.MigrationMetrics
 import maryk.core.models.migration.MigrationPhase
@@ -7,9 +9,27 @@ import maryk.core.models.migration.MigrationState
 import maryk.core.models.migration.MigrationStateStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class MigrationRuntimeSupportTest {
+    @Test
+    fun auditLimitsKeepNewestEventsWithoutHidingIncompleteRows() {
+        val event = MigrationAuditEvent(1L, 1u, "upgrade", MigrationAuditEventType.Partial)
+        val newer = event.copy(timestampMs = 2L)
+        val first = event.toPersistedLine()
+        val second = newer.toPersistedLine()
+        val log = "$first\r\n$second\r\n".encodeToByteArray()
+        assertEquals(listOf(newer), log.readMigrationAuditEvents(1u, 1))
+        assertEquals(listOf(event, newer), log.readMigrationAuditEvents(1u, Int.MAX_VALUE))
+        assertEquals(emptyList(), log.readMigrationAuditEvents(1u, 0))
+        for (text in listOf("", " ", "$first\n\n$second", "broken\n$second")) {
+            val damaged = text.encodeToByteArray()
+            assertFailsWith<StorageException> { damaged.readMigrationAuditEvents(1u, 0) }
+            assertFailsWith<StorageException> { damaged.migrationAuditLines(1u).toList() }
+        }
+    }
+
     @Test
     fun migrationCountersSaturateAtMaxValue() {
         val metrics = mapOf(

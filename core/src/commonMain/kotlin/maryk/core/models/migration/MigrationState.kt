@@ -1,6 +1,7 @@
 package maryk.core.models.migration
 
 import maryk.core.base64.Base64Maryk
+import kotlin.text.CharacterCodingException
 
 /**
  * Internal migration phases.
@@ -97,7 +98,7 @@ data class MigrationState(
             add("from=${fromVersion.orEmpty()}")
             add("to=${toVersion}")
             add("cursor=${cursor?.let(Base64Maryk::encode) ?: ""}")
-            add("message=${message?.encodeToByteArray()?.let(Base64Maryk::encode) ?: ""}")
+            add("message=${message?.encodeMigrationText()?.let(Base64Maryk::encode) ?: ""}")
         }
         return encodePersistedState(stateLines)
     }
@@ -161,19 +162,18 @@ data class MigrationState(
         }
 
         fun fromPersistedBytes(bytes: ByteArray): MigrationState? {
-            val entries = bytes.decodeToString()
-                .lineSequence()
-                .mapNotNull { line ->
-                    val separatorIndex = line.indexOf('=')
-                    if (separatorIndex <= 0) {
-                        null
-                    } else {
-                        line.substring(0, separatorIndex) to line.substring(separatorIndex + 1)
-                    }
-                }
-                .toMap()
-
-            return fromPersistedEntries(entries)
+            // Legacy callers may omit optional fields. Never guess which duplicate to trust.
+            if (bytes.size > maximumPersistedStateSize) return null
+            val text = bytes.decodeUtf8OrNull() ?: return null
+            val entries = mutableMapOf<String, String>()
+            for (line in text.lineSequence()) {
+                if (line.isEmpty()) continue
+                val separator = line.indexOf('=')
+                if (separator <= 0) return null
+                val value = line.substring(separator + 1)
+                if (value.length > maximumPersistedFieldLength || entries.put(line.substring(0, separator), value) != null) return null
+            }
+            return fromPersistedEntries(entries)?.takeIf { it.migrationId.isNotEmpty() && it.toVersion.isNotEmpty() }
         }
 
         private fun fromPersistedEntries(entries: Map<String, String>): MigrationState? {
@@ -233,10 +233,13 @@ data class MigrationState(
             }
 
         private fun encodePersistedState(lines: List<String>): ByteArray {
+            if (lines.any { '\n' in it || '\r' in it }) {
+                throw MigrationException("Migration state fields cannot contain line breaks")
+            }
             if (lines.any { line -> line.substringAfter('=').length > maximumPersistedFieldLength }) {
                 throw MigrationException("Migration state contains a field too large to persist")
             }
-            return lines.joinToString("\n").encodeToByteArray().also { bytes ->
+            return lines.joinToString("\n").encodeMigrationText().also { bytes ->
                 if (bytes.size > maximumPersistedStateSize) {
                     throw MigrationException("Migration state is too large to persist")
                 }
@@ -261,4 +264,10 @@ data class MigrationState(
         private fun malformedPersistedState() =
             MigrationException("Persisted migration state is malformed or uses an unsupported format")
     }
+}
+
+internal fun String.encodeMigrationText(): ByteArray = try {
+    encodeToByteArray(throwOnInvalidSequence = true)
+} catch (_: CharacterCodingException) {
+    throw MigrationException("Migration text contains an unpaired surrogate")
 }

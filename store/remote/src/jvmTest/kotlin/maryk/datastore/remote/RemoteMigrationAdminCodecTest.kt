@@ -35,28 +35,45 @@ class RemoteMigrationAdminCodecTest {
     }
 
     @Test
+    fun rejectsUnpairedSurrogatesBeforeSendingMigrationText() {
+        assertFailsWith<IllegalArgumentException> {
+            RemoteMigrationAdminCodec.encodeRequest(RemoteMigrationRequest(RemoteMigrationOperation.Cancel, 3u, "\uD800"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            val status = MigrationRuntimeStatus(state = MigrationRuntimeState.Paused, message = "\uDC00")
+            RemoteMigrationAdminCodec.encodeResponse(RemoteMigrationResponse(statuses = mapOf(3u to status)))
+        }
+    }
+
+    @Test
     fun rejectsMalformedAdministrativePayloads() {
         assertFailsWith<IllegalArgumentException> {
-            RemoteMigrationAdminCodec.decodeRequest("v=1\\nop=Pause\\nmodel=invalid".encodeToByteArray())
+            RemoteMigrationAdminCodec.decodeRequest("v=1\nop=Cancel\nmodel=3\nreason=_w".encodeToByteArray())
         }
         assertFailsWith<IllegalArgumentException> {
-            RemoteMigrationAdminCodec.decodeRequest("v=1\\nop=Status\\nmodel=3".encodeToByteArray())
+            RemoteMigrationAdminCodec.decodeResponse("v=1\ns|3|Paused|||||_w|".encodeToByteArray())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RemoteMigrationAdminCodec.decodeRequest("v=1\nop=Pause\nmodel=invalid".encodeToByteArray())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            RemoteMigrationAdminCodec.decodeRequest("v=1\nop=Status\nmodel=3".encodeToByteArray())
         }
         listOf(
-            "v=1\\nop=Status\\nmalformed",
-            "v=1\\nop=Status\\nunknown=value",
-            "v=1\\nop=Status\\nop=Pause",
-            "v=1\\nop=Status\\nv=1",
+            "v=1\nop=Status\nmalformed",
+            "v=1\nop=Status\nunknown=value",
+            "v=1\nop=Status\nop=Pause",
+            "v=1\nop=Status\nv=1",
         ).forEach { payload ->
             assertFailsWith<IllegalArgumentException> {
                 RemoteMigrationAdminCodec.decodeRequest(payload.encodeToByteArray())
             }
         }
         assertFailsWith<IllegalArgumentException> {
-            RemoteMigrationAdminCodec.decodeResponse("v=1\\naccepted=unknown".encodeToByteArray())
+            RemoteMigrationAdminCodec.decodeResponse("v=1\naccepted=unknown".encodeToByteArray())
         }
         assertFailsWith<IllegalArgumentException> {
-            RemoteMigrationAdminCodec.decodeResponse("v=1\\ns|3|unknown||||||".encodeToByteArray())
+            RemoteMigrationAdminCodec.decodeResponse("v=1\ns|3|unknown||||||".encodeToByteArray())
         }
         assertFailsWith<IllegalArgumentException> {
             RemoteMigrationAdminCodec.decodeResponse(
@@ -66,7 +83,7 @@ class RemoteMigrationAdminCodecTest {
         }
         assertFailsWith<IllegalArgumentException> {
             RemoteMigrationAdminCodec.decodeResponse(
-                "v=1\\naccepted=true".encodeToByteArray(),
+                "v=1\naccepted=true".encodeToByteArray(),
                 RemoteMigrationOperation.Status,
             )
         }

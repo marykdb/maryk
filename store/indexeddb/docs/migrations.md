@@ -13,6 +13,11 @@ before it can write. Resume an interrupted initialization with the original
 schema and callback. Existing rows without a published schema or an initialization
 identity require recovery with the original writing definition or a known backup.
 
+Opening checks the legacy model summary before storage conversion or migration
+callbacks. Duplicate numeric IDs and invalid UTF-8 stop opening and leave the
+summary intact. Recover the original metadata from a verified copy before
+retrying. The order of duplicate entries cannot establish which one is correct.
+
 ## Opening an older store
 
 Read the [storage upgrade guide](../../shared/docs/storage-format-upgrades.md)

@@ -37,6 +37,9 @@ internal class FoundationDBMigrationLease(
     override suspend fun tryAcquire(modelId: UInt, migrationId: String): Boolean {
         val key = modelPrefixesById[modelId]?.let { packKey(it, modelMigrationLeaseKey) } ?: return false
 
+        if (migrationId.isBlank() || '\r' in migrationId || '\n' in migrationId) {
+            throw StorageException("Invalid FoundationDB migration lease ID")
+        }
         val acquired = tc.run { tr ->
             val existing = tr.get(key).awaitResult()?.let(LeaseRecord::fromPersistedBytes)
             val nowMs = clockMillis()
@@ -237,7 +240,7 @@ internal class FoundationDBMigrationLease(
             append("migration=").append(migrationId).append('\n')
             append("expires=").append(expiresAtMs).append('\n')
             append("fence=").append(fencingToken).append('\n')
-        }.encodeToByteArray()
+        }.encodeToByteArray(throwOnInvalidSequence = true)
 
         companion object {
             fun fromPersistedBytes(bytes: ByteArray): LeaseRecord {
@@ -256,8 +259,8 @@ internal class FoundationDBMigrationLease(
                 if (version != "1" && version != "2") {
                     throw StorageException("Unsupported persisted FoundationDB migration lease version")
                 }
-                val owner = entries["owner"]?.takeIf(String::isNotEmpty) ?: malformed()
-                val migration = entries["migration"] ?: malformed()
+                val owner = entries["owner"]?.takeIf(String::isNotBlank) ?: malformed()
+                val migration = entries["migration"]?.takeIf(String::isNotBlank) ?: malformed()
                 val expires = entries["expires"]?.toLongOrNull() ?: malformed()
                 val fence = entries["fence"]
                 // A v1 row without a fence predates fencing. An explicitly invalid fence

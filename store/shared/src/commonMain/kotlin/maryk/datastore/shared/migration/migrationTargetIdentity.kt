@@ -7,6 +7,7 @@ import maryk.core.definitions.MarykPrimitive
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.migration.MigrationException
+import maryk.core.properties.enum.IsIndexedEnumDefinition
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.MigrationDefinitionsConversionContext
 
@@ -14,14 +15,29 @@ import maryk.core.query.MigrationDefinitionsConversionContext
 suspend fun migrationTargetIdentity(dataModel: IsRootDataModel): ByteArray =
     migrationTargetIdentity(dataModel, MigrationDefinitionsConversionContext())
 
-/** Match record exports written before the derived Normalize index layout changed. */
-suspend fun matchesDataExportSchemaIdentity(dataModel: IsRootDataModel, identity: ByteArray): Boolean =
-    identity.contentEquals(migrationTargetIdentity(dataModel)) ||
-        identity.contentEquals(migrationTargetIdentity(dataModel, MigrationDefinitionsConversionContext(usePreviousNormalizeDescriptor = true)))
+/** Older exports can use the previous Normalize descriptor or omit a second enum with equal cases. */
+suspend fun matchesDataExportSchemaIdentity(dataModel: IsRootDataModel, identity: ByteArray): Boolean {
+    if (identity.contentEquals(migrationTargetIdentity(dataModel))) return true
+    val dependencies = mutableListOf<MarykPrimitive>().also(dataModel::getAllDependencies)
+    if (identity.contentEquals(migrationTargetIdentity(dataModel,
+            MigrationDefinitionsConversionContext(usePreviousNormalizeDescriptor = true), dependencies))) return true
+
+    // Reproduce the old list membership check only for record import. New archives and
+    // pending migration markers must continue to require the complete schema identity.
+    val legacy = mutableListOf<MarykPrimitive>()
+    for (dependency in dependencies) {
+        if (dependency !is IsIndexedEnumDefinition<*> || dependency !in legacy) legacy += dependency
+    }
+    if (legacy.size == dependencies.size) return false
+    return identity.contentEquals(migrationTargetIdentity(dataModel, MigrationDefinitionsConversionContext(), legacy)) ||
+        identity.contentEquals(migrationTargetIdentity(dataModel,
+            MigrationDefinitionsConversionContext(usePreviousNormalizeDescriptor = true), legacy))
+}
 
 private suspend fun migrationTargetIdentity(
     dataModel: IsRootDataModel,
     context: MigrationDefinitionsConversionContext,
+    dependencies: List<MarykPrimitive> = mutableListOf<MarykPrimitive>().also(dataModel::getAllDependencies),
 ): ByteArray {
     val root = dataModel as RootDataModel<*>
     val rootCache = WriteCache()
@@ -29,8 +45,6 @@ private suspend fun migrationTargetIdentity(
     val rootBytes = ByteArray(rootSize)
     var offset = 0
     RootDataModel.Model.Serializer.writeObjectProtoBuf(root, rootCache, { rootBytes[offset++] = it }, context)
-    val dependencies = mutableListOf<MarykPrimitive>()
-    dataModel.getAllDependencies(dependencies)
     val dependencyBytes = if (dependencies.isEmpty()) byteArrayOf() else {
         val definitions = Definitions(dependencies.sortedWith(compareBy({ it.Meta.primitiveType.index }, { it.Meta.name })))
         val cache = WriteCache()

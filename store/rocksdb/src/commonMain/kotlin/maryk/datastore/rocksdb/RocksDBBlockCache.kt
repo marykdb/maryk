@@ -1,6 +1,5 @@
 package maryk.datastore.rocksdb
 
-import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.datastore.rocksdb.metadata.ModelMeta
 import maryk.rocksdb.AbstractComparator
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
@@ -46,7 +45,7 @@ internal class RocksDBBlockCache(
 
     fun retainedDescriptor(name: ByteArray, models: Map<UInt, ModelMeta>): ColumnFamilyDescriptor {
         val type = TableType.entries.firstOrNull { it.byte == name.firstOrNull() }
-        val modelId = name.decodeVarUInt(startIndex = 1)
+        val modelId = type?.readModelId(name)
         val keySize = modelId?.let { models[it]?.keySize } ?: 0
         val options = when (type) {
             TableType.HistoricTable -> createVersionedColumnFamilyOptions(keySize)

@@ -14,6 +14,7 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.hasSameIndexEncodingAs
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.enum.MultiTypeEnum
+import maryk.lib.bytes.calculateUTF8ByteLength
 
 internal data class DataModelRegistry(
     val dataModelsById: Map<UInt, IsRootDataModel>,
@@ -30,18 +31,28 @@ internal fun DataModelRegistry.getDataModelId(dataModel: IsRootDataModel): UInt 
     return dataModelId
 }
 
+/** Root names must survive both UTF-8 encoding and line-oriented store metadata. */
+fun String.isPersistableModelName(): Boolean {
+    if (isBlank() || '\r' in this || '\n' in this) return false
+    return try {
+        calculateUTF8ByteLength() > 0
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+}
+
 internal fun validatedDataModelRegistry(
     suppliedDataModelsById: Map<UInt, IsRootDataModel>,
 ): DataModelRegistry {
-    val dataModelsById = suppliedDataModelsById.entries.associate { (id, model) -> id to model }
+    val dataModelsById = buildMap { putAll(suppliedDataModelsById) }
 
     if (0u in dataModelsById) {
         throw StorageException("Model ID 0 is reserved for metadata and cannot be used")
     }
 
     dataModelsById.forEach { (id, model) ->
-        if (model.Meta.name.isBlank()) {
-            throw StorageException("Data model with ID $id has a blank name")
+        if (!model.Meta.name.isPersistableModelName()) {
+            throw StorageException("Data model with ID $id has an invalid or blank name")
         }
         model.checkModel()
         model.requireCurrentIndexFormats()
@@ -62,7 +73,9 @@ internal fun validatedDataModelRegistry(
 
     return DataModelRegistry(
         dataModelsById = dataModelsById,
-        dataModelIdsByString = dataModelsById.entries.associate { (id, model) -> model.Meta.name to id },
+        dataModelIdsByString = buildMap {
+            for ((id, model) in dataModelsById) put(model.Meta.name, id)
+        },
     )
 }
 

@@ -74,8 +74,8 @@ internal fun beginModelSchemaRebuild(
                 FoundationDBSchemaFence(current.nextEpoch, transitionId, owner, target)
             }
             is FoundationDBSchemaState.Ready ->
-                FoundationDBSchemaFence(Random.nextBytes(16), transitionId, owner, target)
-            null -> FoundationDBSchemaFence(Random.nextBytes(16), transitionId, owner, target)
+                FoundationDBSchemaFence(Random.nextBytes(epochSize), transitionId, owner, target)
+            null -> FoundationDBSchemaFence(Random.nextBytes(epochSize), transitionId, owner, target)
         }
         transaction.set(
             packKey(modelPrefix, modelSchemaStateKey),
@@ -136,7 +136,7 @@ internal fun validateModelSchemaReady(bytes: ByteArray?, expectedEpoch: ByteArra
 
 /** Only canonical, exact matches bypass the full parser; every other state retains its validation. */
 internal fun matchesReadySchemaFence(bytes: ByteArray, epoch: ByteArray): Boolean {
-    if (bytes.size != readySchemaPrefix.size + epoch.size * 2 + 1 || bytes.last() != '\n'.code.toByte()) return false
+    if (epoch.size != epochSize || bytes.size != readySchemaPrefix.size + epoch.size * 2 + 1 || bytes.last() != '\n'.code.toByte()) return false
     for (index in readySchemaPrefix.indices) if (bytes[index] != readySchemaPrefix[index]) return false
     for (index in epoch.indices) {
         val value = epoch[index].toInt() and 0xff
@@ -146,6 +146,7 @@ internal fun matchesReadySchemaFence(bytes: ByteArray, epoch: ByteArray): Boolea
     return true
 }
 
+private const val epochSize = 16
 private val readySchemaPrefix = "v=1\nstate=ready\nepoch=".encodeToByteArray()
 private const val hexDigits = "0123456789abcdef"
 
@@ -176,20 +177,33 @@ private fun FoundationDBSchemaState.encode(): ByteArray = buildString {
 }.encodeToByteArray()
 
 internal fun decodeSchemaState(bytes: ByteArray): FoundationDBSchemaState {
-    val values = bytes.decodeToString()
-        .lineSequence()
-        .mapNotNull { line -> line.indexOf('=').takeIf { it > 0 }?.let { index -> line.substring(0, index) to line.substring(index + 1) } }
-        .toMap()
+    val values = mutableMapOf<String, String>()
+    for (line in bytes.decodeToString(throwOnInvalidSequence = true).lineSequence()) {
+        if (line.isEmpty()) continue
+        val index = line.indexOf('=')
+        if (index <= 0 || values.put(line.substring(0, index), line.substring(index + 1)) != null) {
+            throw StorageException("Invalid model schema fence field")
+        }
+    }
+    fun required(key: String) = values[key]?.takeIf { it.isNotBlank() }
+        ?: throw StorageException("Missing model schema fence field $key")
+
     if (values["v"] != "1") throw StorageException("Invalid model schema fence")
     return when (values["state"]) {
-        "ready" -> FoundationDBSchemaState.Ready(values["epoch"]?.fromHex() ?: throw StorageException("Invalid ready schema fence"))
-        "rebuilding" -> FoundationDBSchemaState.Rebuilding(
-            previousEpoch = values["previous"]?.takeIf { it.isNotEmpty() }?.fromHex(),
-            nextEpoch = values["next"]?.fromHex() ?: throw StorageException("Invalid rebuilding schema fence"),
-            transitionId = values["transition"] ?: throw StorageException("Invalid rebuilding schema fence"),
-            owner = values["owner"] ?: throw StorageException("Invalid rebuilding schema fence"),
-            target = values["target"] ?: throw StorageException("Invalid rebuilding schema fence"),
-        )
+        "ready" -> {
+            if (values.size != 3) throw StorageException("Invalid ready schema fence")
+            FoundationDBSchemaState.Ready(required("epoch").fromHex())
+        }
+        "rebuilding" -> {
+            if (values.size != 7 || "previous" !in values) throw StorageException("Invalid rebuilding schema fence")
+            FoundationDBSchemaState.Rebuilding(
+                previousEpoch = values.getValue("previous").takeIf { it.isNotEmpty() }?.fromHex(),
+                nextEpoch = required("next").fromHex(),
+                transitionId = required("transition"),
+                owner = required("owner"),
+                target = required("target"),
+            )
+        }
         else -> throw StorageException("Invalid model schema fence")
     }
 }
@@ -199,7 +213,7 @@ private fun ByteArray.toHex() = joinToString(separator = "") { byte ->
 }
 
 private fun String.fromHex(): ByteArray {
-    if (length % 2 != 0) throw StorageException("Invalid model schema fence epoch")
+    if (length != epochSize * 2 || any { it !in hexDigits && it !in 'A'..'F' }) throw StorageException("Invalid model schema fence epoch")
     return ByteArray(length / 2) { index ->
         substring(index * 2, index * 2 + 2).toIntOrNull(16)?.toByte()
             ?: throw StorageException("Invalid model schema fence epoch")

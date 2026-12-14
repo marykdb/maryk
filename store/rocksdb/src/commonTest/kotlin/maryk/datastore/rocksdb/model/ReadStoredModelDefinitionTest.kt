@@ -8,8 +8,10 @@ import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.DefinitionsConversionContext
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.TableType
 import maryk.datastore.rocksdb.metadata.ModelMeta
 import maryk.datastore.rocksdb.metadata.readMetaFile
+import maryk.datastore.rocksdb.metadata.writeMetaFile
 import maryk.deleteFolder
 import maryk.rocksdb.WriteBatch
 import maryk.rocksdb.WriteOptions
@@ -113,6 +115,29 @@ class ReadStoredModelDefinitionTest {
     }
 
     @Test
+    fun columnFamilyNamesMustEncodeExactlyOneNonzeroModelId() {
+        for (type in TableType.entries) {
+            for (id in listOf(1u, 127u, 128u, UInt.MAX_VALUE)) {
+                val name = type.getName(id)
+                assertEquals(id, type.readModelId(name))
+                assertFailsWith<StorageException> { type.readModelId(name + byteArrayOf(0)) }
+            }
+            assertFailsWith<StorageException> { type.readModelId(type.getName(0u)) }
+            assertFailsWith<StorageException> { type.readModelId(byteArrayOf(type.byte, 0x81.toByte(), 0)) }
+        }
+    }
+
+    @Test
+    fun catalogueInspectionRejectsMetadataForAnotherModel() = runTest {
+        RocksDBDataStore.open(relativePath = dbPath, dataModelsById = mapOf(1u to SimpleMarykModel)).close()
+        val actual = readMetaFile(dbPath).getValue(1u)
+        for (wrong in listOf(actual.copy(name = "Other"), actual.copy(keySize = actual.keySize + 1))) {
+            writeMetaFile(dbPath, mapOf(1u to wrong))
+            assertFailsWith<StorageException> { readStoredModelDefinitionsFromPath(dbPath) }
+        }
+    }
+
+    @Test
     fun readsStoredModelDefinitionsFromPath() = runTest {
         val dataStore = RocksDBDataStore.open(
             keepAllVersions = true,
@@ -143,6 +168,27 @@ class ReadStoredModelDefinitionTest {
         assertEquals(setOf(1u, 2u), storedModels.keys)
         assertEquals(ModelWithDependents.Meta.name, storedModels[1u]?.Meta?.name)
         assertEquals(SimpleMarykModel.Meta.name, storedModels[2u]?.Meta?.name)
+    }
+
+    @Test
+    fun rejectsVersionWithTrailingBytesOrWrongSchemaVersion() = runTest {
+        val models = mapOf(1u to SimpleMarykModel)
+        val version = SimpleMarykModel.Meta.version.toByteArray()
+        for (invalid in listOf(version + byteArrayOf(0), version.copyOf().also { it[0] = (it[0] + 1).toByte() })) {
+            val path = createTestDBFolder("inconsistent-version")
+            suspend fun open() = RocksDBDataStore.open(relativePath = path, dataModelsById = models)
+            try {
+                val store = open()
+                try {
+                    store.db.put(store.getColumnFamilies(1u).model, modelVersionKey, invalid)
+                } finally {
+                    store.close()
+                }
+                assertFailsWith<StorageException> { open().close() }
+            } finally {
+                deleteFolder(path)
+            }
+        }
     }
 
     @Test

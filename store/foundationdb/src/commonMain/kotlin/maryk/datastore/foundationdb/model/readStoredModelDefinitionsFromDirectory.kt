@@ -3,6 +3,7 @@ package maryk.datastore.foundationdb.model
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
 import maryk.datastore.foundationdb.openFoundationDatabase
 import maryk.datastore.shared.StoredModelDefinitionsContext
@@ -93,7 +94,9 @@ suspend fun readStoredModelDefinitionsFromDirectory(
                     }
                 }
 
-                storedDefinition?.decode(conversionContext, storeFormat)
+                storedDefinition?.decode(conversionContext, storeFormat)?.also { model ->
+                    if (model.Meta.name != modelName) throw StorageException("Stored definition does not match directory $modelName")
+                }
             }
             storedModelsByEntry.mapKeys { (entry, _) -> entry.key }
         }

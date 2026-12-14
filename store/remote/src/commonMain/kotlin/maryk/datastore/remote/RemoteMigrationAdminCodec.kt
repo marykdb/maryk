@@ -5,6 +5,7 @@ import maryk.core.models.migration.MigrationMetrics
 import maryk.core.models.migration.MigrationPhase
 import maryk.core.models.migration.MigrationRuntimeState
 import maryk.core.models.migration.MigrationRuntimeStatus
+import kotlin.text.CharacterCodingException
 
 internal enum class RemoteMigrationOperation {
     Status,
@@ -105,7 +106,7 @@ internal object RemoteMigrationAdminCodec {
     }
 
     fun decodeResponse(bytes: ByteArray): RemoteMigrationResponse {
-        val lines = bytes.decodeToString().lineSequence().toList()
+        val lines = bytes.decodeMigrationText().lineSequence().toList()
         require(lines.firstOrNull() == "v=$version") {
             "Unsupported migration administration response format"
         }
@@ -202,7 +203,7 @@ internal object RemoteMigrationAdminCodec {
         bytes: ByteArray,
         allowedNames: Set<String>,
     ): Map<String, String> = buildMap {
-        bytes.decodeToString().lineSequence().forEach { line ->
+        bytes.decodeMigrationText().lineSequence().forEach { line ->
             val separator = line.indexOf('=')
             require(separator > 0) { "Invalid migration administration request field" }
             val name = line.substring(0, separator)
@@ -213,9 +214,19 @@ internal object RemoteMigrationAdminCodec {
         }
     }
 
-    private fun encodeString(value: String): String = Base64Maryk.encode(value.encodeToByteArray())
+    private fun encodeString(value: String): String = try {
+        Base64Maryk.encode(value.encodeToByteArray(throwOnInvalidSequence = true))
+    } catch (error: CharacterCodingException) {
+        throw IllegalArgumentException("Invalid Unicode in migration administration text", error)
+    }
 
-    private fun decodeString(value: String): String = Base64Maryk.decode(value).decodeToString()
+    private fun decodeString(value: String): String = Base64Maryk.decode(value).decodeMigrationText()
+
+    private fun ByteArray.decodeMigrationText(): String = try {
+        decodeToString(throwOnInvalidSequence = true)
+    } catch (error: CharacterCodingException) {
+        throw IllegalArgumentException("Invalid UTF-8 in migration administration text", error)
+    }
 
     private inline fun <reified T : Enum<T>> enumValueOrNull(value: String): T? =
         try {

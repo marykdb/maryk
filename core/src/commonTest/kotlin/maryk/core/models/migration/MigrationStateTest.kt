@@ -10,6 +10,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MigrationStateTest {
+    private val unpairedSurrogate = charArrayOf(Char.MIN_HIGH_SURROGATE).concatToString()
+
     @Test
     fun migrationStateEqualityUsesCursorContent() {
         val left = MigrationState(
@@ -93,6 +95,27 @@ class MigrationStateTest {
         assertNull(MigrationState.fromPersistedBytes(stateWith("attempt=invalid")))
         assertNull(MigrationState.fromPersistedBytes(stateWith("cursor=!")))
         assertNull(MigrationState.fromPersistedBytes(stateWith("message=!")))
+    }
+
+    @Test
+    fun nullableStateDecoderRejectsAmbiguousAndDamagedFields() {
+        val state = MigrationState("Person", MigrationPhase.Backfill, MigrationStateStatus.Running, 3u, null, "2")
+        val text = state.toPersistedBytes().decodeToString()
+        assertNull(MigrationState.fromPersistedBytes("$text\nattempt=4".encodeToByteArray()))
+        assertNull(MigrationState.fromPersistedBytes("$text\ntruncated".encodeToByteArray()))
+        val damaged = text.encodeToByteArray().also { it[text.indexOf("Person")] = 0xff.toByte() }
+        assertNull(MigrationState.fromPersistedBytes(damaged))
+        assertEquals(state, MigrationState.fromPersistedBytes(text.substringBefore("\ncursor=").encodeToByteArray()))
+    }
+
+    @Test
+    fun stateWriterRejectsUnrepresentableTextBeforePersistence() {
+        val state = MigrationState("Person", MigrationPhase.Backfill, MigrationStateStatus.Running, 3u, null, "2")
+        assertFailsWith<MigrationException> { state.copy(migrationId = "Person\nother").toPersistedBytes() }
+        assertFailsWith<MigrationException> { state.copy(toVersion = "2\r3").toPersistedBytes() }
+        assertFailsWith<MigrationException> { state.copy(message = unpairedSurrogate).toPersistedBytes() }
+        val multiline = state.copy(message = "first\nsecond")
+        assertEquals(multiline, MigrationState.requireFromPersistedBytes(multiline.toPersistedBytes()))
     }
 
     @Test
@@ -244,11 +267,18 @@ class MigrationStateTest {
         val line = event.toPersistedLine()
 
         assertEquals(event, MigrationAuditEvent.fromPersistedLine(line))
+        assertNull(MigrationAuditEvent.fromPersistedLine("$line;model=2"))
+        assertNull(MigrationAuditEvent.fromPersistedLine(line.substringBefore(";message=")))
+        assertNull(MigrationAuditEvent.fromPersistedLine("$line;extra=value"))
+        assertNull(MigrationAuditEvent.fromPersistedLine("$line;truncated"))
+        assertFailsWith<MigrationException> { event.copy(message = unpairedSurrogate).toPersistedLine() }
         assertNull(MigrationAuditEvent.fromPersistedLine(line.replace("type=PhaseStarted", "type=Unknown")))
         assertNull(MigrationAuditEvent.fromPersistedLine(line.replace("phase=Backfill", "phase=Unknown")))
         assertNull(MigrationAuditEvent.fromPersistedLine(line.replace("attempt=2", "attempt=invalid")))
         assertNull(MigrationAuditEvent.fromPersistedLine(line.replace(Regex("migration=[^;]+"), "migration=!")))
         assertNull(MigrationAuditEvent.fromPersistedLine(line.replace(Regex("message=[^;]+"), "message=!")))
+        assertNull(MigrationAuditEvent.fromPersistedLine(line.replace(Regex("migration=[^;]+"), "migration=_w")))
+        assertNull(MigrationAuditEvent.fromPersistedLine(line.replace(Regex("message=[^;]+"), "message=_w")))
     }
 
     @Test

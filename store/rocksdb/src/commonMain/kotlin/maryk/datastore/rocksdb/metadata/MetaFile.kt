@@ -1,8 +1,10 @@
 package maryk.datastore.rocksdb.metadata
 
+import maryk.datastore.shared.isPersistableModelName
 import maryk.file.File
 import maryk.file.writeTextViaTemporaryFile
 import maryk.json.JsonToken
+import maryk.lib.bytes.calculateUTF8ByteLength
 import maryk.yaml.InvalidYamlContent
 import maryk.yaml.YamlReader
 import maryk.yaml.YamlWriter
@@ -67,7 +69,11 @@ fun writeStoreMetaFile(storePath: String, storeMeta: StoreMeta) {
     writer.writeFieldName("models")
     writer.writeStartObject(isCompact = false)
 
+    val names = mutableSetOf<String>()
     storeMeta.models.entries.sortedBy { it.key }.forEach { (id, meta) ->
+        require(id != 0u && meta.name.isPersistableModelName() && names.add(meta.name)) {
+            "Invalid or duplicate model identity for ID $id"
+        }
         writer.writeFieldName(id.toString())
         writer.writeStartObject(isCompact = false)
 
@@ -83,7 +89,9 @@ fun writeStoreMetaFile(storePath: String, storeMeta: StoreMeta) {
     writer.writeEndObject() // models
     writer.writeEndObject() // root
 
-    File.writeTextViaTemporaryFile("$storePath/$META_FILE_NAME", builder.toString())
+    val text = builder.toString()
+    require(text.calculateUTF8ByteLength() <= MAX_META_FILE_BYTES) { "Store metadata exceeds $MAX_META_FILE_BYTES bytes" }
+    File.writeTextViaTemporaryFile("$storePath/$META_FILE_NAME", text)
 }
 
 fun readModelNames(storePath: String): Map<UInt, String> =
@@ -143,7 +151,7 @@ private fun parseMeta(text: String): StoreMeta {
                         require(innerToken !is JsonToken.EndDocument) { "Incomplete models metadata" }
                         val idField = innerToken as? JsonToken.FieldName
                         val modelId = idField?.value?.toUIntOrNull()
-                        require(modelId != null && modelId !in models) { "Invalid or duplicate model metadata id" }
+                        require(modelId != null && modelId != 0u && modelId !in models) { "Invalid or duplicate model metadata id" }
                         var modelToken = reader.nextToken()
                         require(modelToken is JsonToken.StartObject) { "Model metadata must be an object" }
                         var name: String? = null
@@ -174,6 +182,7 @@ private fun parseMeta(text: String): StoreMeta {
                         }
 
                         require(name != null && keySize != null) { "Incomplete model metadata" }
+                        require(name.isPersistableModelName()) { "Invalid stored model name for ID $modelId" }
                         require(modelNames.add(name)) { "Duplicate store model name: $name" }
                         models[modelId] = ModelMeta(name, keySize)
 

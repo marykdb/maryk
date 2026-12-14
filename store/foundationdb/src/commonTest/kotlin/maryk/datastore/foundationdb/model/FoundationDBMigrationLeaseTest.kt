@@ -225,6 +225,8 @@ class FoundationDBMigrationLeaseTest {
         try {
             val valid = "v=1\nowner=peer\nmigration=upgrade\nexpires=0\nfence=42\n"
             val damaged = listOf(
+                valid.replace("migration=upgrade", "migration="),
+                valid.replace("owner=peer", "owner= "),
                 valid.replace("expires=0", "expires=invalid"),
                 valid.replace("fence=42", "fence=invalid"),
                 valid + "fence=0\n",
@@ -236,6 +238,10 @@ class FoundationDBMigrationLeaseTest {
                 assertContentEquals(bytes, dataStore.tc.run { it.get(key).awaitResult() })
             }
             dataStore.tc.run { it.set(key, valid.encodeToByteArray()) }
+            for (id in listOf("", "one\ntwo", "one\rtwo")) {
+                assertFailsWith<StorageException> { lease.tryAcquire(1u, id) }
+            }
+            assertContentEquals(valid.encodeToByteArray(), dataStore.tc.run { it.get(key).awaitResult() })
             assertTrue(lease.tryAcquire(1u, "upgrade"))
             val renewed = dataStore.tc.run { it.get(key).awaitResult()?.decodeToString() }
             assertTrue(renewed.orEmpty().lineSequence().any { it == "fence=43" })

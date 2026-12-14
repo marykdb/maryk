@@ -2,6 +2,8 @@ package maryk.datastore.foundationdb.model
 
 import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditLogStore
+import maryk.datastore.shared.migration.migrationAuditLines
+import maryk.datastore.shared.migration.readMigrationAuditEvents
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.foundationdb.Range
@@ -30,7 +32,8 @@ internal class FoundationDBMigrationAuditLogStore(
     }
 
     suspend fun append(modelId: UInt, event: MigrationAuditEvent, guard: ((Transaction) -> Unit)?) {
-        val modelPrefix = modelPrefixesById[modelId] ?: return
+        require(event.modelId == modelId) { "Migration audit event belongs to a different model" }
+        if (modelId !in modelPrefixesById) return
         tc.run { tr ->
             guard?.invoke(tr)
             append(tr, modelId, event)
@@ -38,12 +41,11 @@ internal class FoundationDBMigrationAuditLogStore(
     }
 
     internal fun append(transaction: Transaction, modelId: UInt, event: MigrationAuditEvent) {
+        require(event.modelId == modelId) { "Migration audit event belongs to a different model" }
         val modelPrefix = modelPrefixesById[modelId] ?: return
         val key = packKey(modelPrefix, modelMigrationAuditLogKey)
         val current = readStoredBytes(transaction, modelPrefix, transaction.get(key).awaitResult())
-            ?.decodeToString()
-            ?.lineSequence()
-            ?.filter { it.isNotBlank() }
+            ?.migrationAuditLines(modelId)
             ?.toMutableList()
             ?: mutableListOf()
         if (current.size >= maxEntries) {
@@ -58,12 +60,7 @@ internal class FoundationDBMigrationAuditLogStore(
         val key = packKey(modelPrefix, modelMigrationAuditLogKey)
         return tc.run { tr ->
             readStoredBytes(tr, modelPrefix, tr.get(key).awaitResult())
-        }?.decodeToString()
-            ?.lineSequence()
-            ?.filter { it.isNotBlank() }
-            ?.mapNotNull(MigrationAuditEvent::fromPersistedLine)
-            ?.toList()
-            ?.takeLast(limit.coerceAtLeast(0))
+        }?.readMigrationAuditEvents(modelId, limit)
             .orEmpty()
     }
 

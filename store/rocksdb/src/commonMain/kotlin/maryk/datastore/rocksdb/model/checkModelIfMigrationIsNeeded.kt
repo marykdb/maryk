@@ -6,11 +6,9 @@ import maryk.core.models.migration.MigrationStatus
 import maryk.core.models.migration.MigrationStatus.NewModel
 import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.properties.definitions.contextual.DataModelReference
-import maryk.core.properties.types.Version
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.rocksdb.metadata.ModelMeta
 import maryk.datastore.shared.canUseVersionOnlySchemaCheck
-import maryk.datastore.shared.rethrowIfFatal
 import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.RocksDB
 
@@ -24,16 +22,8 @@ fun checkModelIfMigrationIsNeeded(
     conversionContext: DefinitionsConversionContext,
 ): MigrationStatus {
     val storedDefinition = rocksDB.get(modelColumnFamily, modelDefinitionKey)
-    val storedNameFromModel = rocksDB.get(modelColumnFamily, modelNameKey)?.decodeToString()
-    val storedVersion = rocksDB.get(modelColumnFamily, modelVersionKey)?.let {
-        var readIndex = 0
-        try {
-            Version.Serializer.readFromBytes { it[readIndex++] }
-        } catch (cause: Throwable) {
-            cause.rethrowIfFatal()
-            throw StorageException("Invalid stored version metadata for model id $modelId: ${cause.message}")
-        }
-    }
+    val storedNameFromModel = rocksDB.get(modelColumnFamily, modelNameKey)?.decodeToString(throwOnInvalidSequence = true)
+    val storedVersion = rocksDB.get(modelColumnFamily, modelVersionKey)
 
     val storedNameFromMeta = modelMeta?.name
     val storedKeySizeFromMeta = modelMeta?.keySize
@@ -72,7 +62,12 @@ fun checkModelIfMigrationIsNeeded(
     val storedDataModel = readStoredModelDefinition(rocksDB, modelColumnFamily, conversionContext)
         ?: throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
 
-    if (onlyCheckVersion && dataModel.Meta.version == storedVersion && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) return UpToDate
+    if (storedDataModel.Meta.name != effectiveName ||
+        !storedDataModel.Meta.version.toByteArray().contentEquals(storedVersion)) {
+        throw StorageException("Stored definition disagrees with name or version metadata for model id $modelId")
+    }
+
+    if (onlyCheckVersion && dataModel.Meta.version == storedDataModel.Meta.version && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) return UpToDate
 
     conversionContext.dataModels[dataModel.Meta.name] =
         conversionContext.dataModels[dataModel.Meta.name] ?: DataModelReference(storedDataModel)

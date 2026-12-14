@@ -117,6 +117,27 @@ class ReadStoredModelDefinitionTest {
     }
 
     @Test
+    fun catalogueInspectionRejectsDefinitionUnderAnotherName(): Unit = runBoundedIntegrationTest {
+        val path = listOf("maryk", "test", "mismatched-definition", Uuid.random().toString())
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "fdb.cluster",
+            directoryPath = path,
+            dataModelsById = mapOf(1u to SimpleMarykModel),
+        )
+        try {
+            val prefix = store.getTableDirs(1u).modelPrefix
+            val other = encodeModelDefinition(ModelWithDependents)
+            store.tc.run { tr ->
+                tr.set(packKey(prefix, modelDefinitionKey), other.model)
+                tr.set(packKey(prefix, modelDependentsDefinitionKey), requireNotNull(other.dependents))
+            }
+        } finally {
+            store.close()
+        }
+        assertFailsWith<StorageException> { readStoredModelDefinitionsFromDirectory("fdb.cluster", path) }
+    }
+
+    @Test
     fun readsStoredModelDefinitionsFromDirectoryWithoutConfiguredMap() = runTest {
         val dirPath = listOf("maryk", "test", "fdb-read-model-from-directory", Uuid.random().toString())
         val dataStore = FoundationDBDataStore.open(
@@ -166,6 +187,26 @@ class ReadStoredModelDefinitionTest {
         val missing = listOf("maryk", "test", "missing-history", Uuid.random().toString())
         assertNull(detectStoredKeepAllVersions("fdb.cluster", missing, emptyList()))
         assertNull(detectStoredKeepAllVersions("fdb.cluster", missing, listOf(SimpleMarykModel.Meta.name)))
+    }
+
+    @Test
+    fun rejectsVersionWithTrailingBytesOrWrongSchemaVersion() = runTest {
+        val models = mapOf(1u to SimpleMarykModel)
+        val version = SimpleMarykModel.Meta.version.toByteArray()
+        for (invalid in listOf(version + byteArrayOf(0), version.copyOf().also { it[0] = (it[0] + 1).toByte() })) {
+            val path = listOf("maryk", "test", "inconsistent-version", Uuid.random().toString())
+            suspend fun open() = FoundationDBDataStore.open(
+                fdbClusterFilePath = "fdb.cluster", directoryPath = path, dataModelsById = models,
+            )
+            val store = open()
+            try {
+                val prefix = store.getTableDirs(1u).modelPrefix
+                store.tc.run { it.set(packKey(prefix, modelVersionKey), invalid) }
+            } finally {
+                store.close()
+            }
+            assertFailsWith<StorageException> { open().close() }
+        }
     }
 
     @Test

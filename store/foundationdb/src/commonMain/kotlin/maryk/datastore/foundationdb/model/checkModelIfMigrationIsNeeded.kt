@@ -7,14 +7,12 @@ import maryk.core.models.migration.MigrationStatus
 import maryk.core.models.migration.MigrationStatus.NewModel
 import maryk.core.models.migration.MigrationStatus.UpToDate
 import maryk.core.properties.definitions.contextual.DataModelReference
-import maryk.core.properties.types.Version
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.foundationdb.metadata.toMetadataBytes
 import maryk.datastore.foundationdb.metadata.ensureModelNameMapping
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.shared.canUseVersionOnlySchemaCheck
-import maryk.datastore.shared.rethrowIfFatal
 import maryk.foundationdb.Transaction
 import maryk.foundationdb.TransactionContext
 
@@ -58,8 +56,8 @@ internal fun <T> checkModelIfMigrationIsNeeded(
             generationFuture?.awaitResult()?.contentEquals(record.generation) == true
         }
 
-        val metadataName = metadataFuture.awaitResult()?.decodeToString()
-        val modelStoredName = nameFuture.awaitResult()?.decodeToString()
+        val metadataName = metadataFuture.awaitResult()?.decodeToString(throwOnInvalidSequence = true)
+        val modelStoredName = nameFuture.awaitResult()?.decodeToString(throwOnInvalidSequence = true)
 
         val resolvedName = when {
             metadataName == null && modelStoredName == null -> null
@@ -76,20 +74,13 @@ internal fun <T> checkModelIfMigrationIsNeeded(
 
         val versionBytes = versionFuture.awaitResult()
         val rebuilding = schemaFuture.awaitResult()?.let(::decodeSchemaState) as? FoundationDBSchemaState.Rebuilding
-        val readVersion = versionBytes?.let { bytes ->
-            var i = 0
-            try {
-                Version.Serializer.readFromBytes { bytes[i++] }
-            } catch (cause: Throwable) {
-                cause.rethrowIfFatal()
-                throw StorageException("Invalid stored version metadata for model id $modelId: ${cause.message}")
-            }
+        val definition = reused ?: tr.prepareStoredModelDefinition(model, includeGeneration = true).read()
+        if (versionBytes == null && definition != null) {
+            throw StorageException("Missing stored version metadata for model id $modelId")
         }
-
-        val definition = reused ?: readVersion?.let { tr.prepareStoredModelDefinition(model, includeGeneration = true).read() }
         ModelMigrationSnapshot(
             name = resolvedName,
-            version = readVersion,
+            version = versionBytes,
             extra = extra,
             definition = definition,
             rebuilding = rebuilding,
@@ -107,14 +98,20 @@ internal fun <T> checkModelIfMigrationIsNeeded(
     if (name != null && name != dataModel.Meta.name) {
         throw StorageException("Model id $modelId is mapped to stored model \"$name\" but configured as \"${dataModel.Meta.name}\"")
     }
-    if (name == null || version == null) {
+    if (name == null && version != null) throw StorageException("Missing model name for ID $modelId")
+    if (version == null) {
         requireMatchingTarget()
         return Triple(NewModel, extra, null)
     }
     if (definition == null) throw StorageException("Model is unexpectedly missing in metadata for ${dataModel.Meta.name}")
     val storedDataModel = definition.decode(conversionContext, StorageFormat.CURRENT)
 
-    if (rebuilding == null && onlyCheckModelVersion && dataModel.Meta.version == version && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) {
+    if (storedDataModel.Meta.name != name ||
+        !storedDataModel.Meta.version.toByteArray().contentEquals(version)) {
+        throw StorageException("Stored definition disagrees with name or version metadata for model id $modelId")
+    }
+
+    if (rebuilding == null && onlyCheckModelVersion && dataModel.Meta.version == storedDataModel.Meta.version && dataModel.canUseVersionOnlySchemaCheck(storedDataModel)) {
         return Triple(UpToDate, extra, definition)
     }
 
@@ -130,7 +127,7 @@ internal fun <T> checkModelIfMigrationIsNeeded(
 
 private class ModelMigrationSnapshot<T>(
     val name: String?,
-    val version: Version?,
+    val version: ByteArray?,
     val extra: T,
     val definition: StoredModelDefinitionRecord?,
     val rebuilding: FoundationDBSchemaState.Rebuilding?,

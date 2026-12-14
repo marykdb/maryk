@@ -24,6 +24,9 @@ import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.StorageDefinitionsConversionContext
+import maryk.datastore.shared.StoredModelDefinitionsContext
+import maryk.datastore.shared.encodeStoredModelDefinition
+import maryk.test.models.ModelWithDependents
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFalse
@@ -84,6 +87,18 @@ private object PreviousNormalizeIdentity : RootDataModel<PreviousNormalizeIdenti
 }
 
 class MigrationTargetIdentityTest {
+    @Test
+    fun decodedEnumsPreserveTargetIdentityAndRecognizeOldRecordExports() = runTest {
+        val decoded = encodeStoredModelDefinition(ModelWithDependents)
+            .decode(StoredModelDefinitionsContext(), CurrentStorageFormatStamp)
+        val previous = "1732542534f5b46f2ec49611376094c5286ac756715046f8457ce06d136dd70e".hexToByteArray()
+        val current = migrationTargetIdentity(decoded)
+        assertContentEquals(migrationTargetIdentity(ModelWithDependents), current)
+        assertFalse(current.contentEquals(previous))
+        assertTrue(matchesDataExportSchemaIdentity(decoded, previous))
+        assertFalse(matchesDataExportSchemaIdentity(decoded, previous.copyOf().also { it[0] = 0 }))
+    }
+
     @Test
     fun recordExportsAcceptTheReleasedNormalizeSchemaIdentity() = runTest {
         val released = "6b41a1f066e2cd4c4ca49377a55dc0880a08546a5c44213c4babac36621b0e60".hexToByteArray()

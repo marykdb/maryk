@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.metadata
 
+import kotlin.text.CharacterCodingException
 import maryk.createTestDBFolder
 import maryk.deleteFolder
 import maryk.file.File
@@ -55,12 +56,44 @@ class MetaFileTest {
     }
 
     @Test
+    fun invalidCataloguesCannotReplaceReadableMetadata() {
+        val original = mapOf(1u to ModelMeta("Original", 16))
+        writeMetaFile(path, original)
+        for (invalid in listOf(
+            mapOf(1u to ModelMeta("Same", 8), 2u to ModelMeta("Same", 16)),
+            mapOf(0u to ModelMeta("Reserved", 8)),
+            mapOf(1u to ModelMeta(" ", 8)),
+            mapOf(1u to ModelMeta("one\ntwo", 8)),
+            mapOf(1u to ModelMeta("é".repeat(2 * 1024 * 1024), 8)),
+        )) {
+            assertFailsWith<IllegalArgumentException> { writeMetaFile(path, invalid) }
+            assertEquals(original, readMetaFile(path))
+        }
+    }
+
+    @Test
+    fun rejectsInvalidStoredIdentities() {
+        for (row in listOf("0: {name: Reserved, keySize: 8}", "1: {name: ' ', keySize: 8}")) {
+            assertFailsWith<IllegalArgumentException> { parseStoreMeta("models: {$row}") }
+        }
+    }
+
+    @Test
     fun replacesExistingCompleteMetaFile() {
         writeMetaFile(path, mapOf(1u to ModelMeta("Old", 8)))
 
         writeMetaFile(path, mapOf(2u to ModelMeta("New", 16)))
 
         assertEquals(mapOf(2u to ModelMeta("New", 16)), readMetaFile(path))
+    }
+
+    @Test
+    fun rejectsMalformedUtf8InStoredModelName() {
+        val prefix = "version: 3\nindexKeyFormatVersion: 2\nmodels:\n  1:\n    name: ".encodeToByteArray()
+        val suffix = "\n    keySize: 16\n".encodeToByteArray()
+        File.writeBytes("$path/MARYK_META.yml", prefix + byteArrayOf(0xc3.toByte(), 0x28) + suffix)
+
+        assertFailsWith<CharacterCodingException> { readStoreMetaFile(path) }
     }
 
     @Test

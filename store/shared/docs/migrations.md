@@ -59,8 +59,15 @@ Pending application migrations are bound to the complete target schema, includin
 dependent definitions and reference widths. The checkpoint and its target digest
 are persisted together. Reopening with the source schema or a different target,
 even one using the same version number, fails before opening callbacks run. Resume
-with the original target; changing a version string cannot authorize skipping
+with the original target. Changing a version string cannot authorize skipping
 completed phases.
+
+Before upgrading a store with a pending migration, check whether its target
+uses two differently named enums with equal cases. Older builds could omit
+one of those definitions from the digest, especially for dynamically loaded
+models. Finish that migration with the build and target that started it, then
+upgrade. Record imports can recognize the older digest. A pending migration
+still requires an exact match, so never replace its digest to force a resume.
 
 Older unfinished checkpoints without a target digest cannot establish which schema
 already rewrote their rows. They require authoritative recovery of the intended
@@ -207,6 +214,18 @@ monitor progress and retries. Durable audit history is opt-in through
 `persistMigrationAuditEvents`; inspect it with `migrationAuditEvents`.
 Engine-specific guides describe lease ownership, transaction fences, dependency
 publication and background continuation.
+
+RocksDB and FoundationDB report a storage error if a persisted audit entry
+is malformed or belongs to a different model. A failed read does not mean
+the migration had no events. Both stores validate the entire log before
+appending, including entries about to expire under the retention limit.
+Preserve the original log for recovery before retrying.
+
+Migration IDs and version strings occupy one line each in a checkpoint.
+They cannot contain carriage returns or line feeds. Messages can span lines.
+The nullable legacy state reader accepts omitted optional fields but rejects
+duplicate fields and malformed text. Store startup uses the stricter reader
+that also requires a complete checkpoint.
 
 ## Engine guides
 

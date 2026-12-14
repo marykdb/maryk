@@ -1,6 +1,6 @@
 package maryk.datastore.rocksdb.model
 
-import maryk.core.extensions.bytes.decodeVarUInt
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
 import maryk.core.query.DefinitionsConversionContext
 import maryk.datastore.rocksdb.RocksDBBlockCache
@@ -10,6 +10,7 @@ import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.StoredModelDefinitionsContext
 import maryk.datastore.shared.StoredModelDefinitionBytes
 import maryk.datastore.shared.loadStoredModelDefinitions
+import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
@@ -59,16 +60,21 @@ fun inspectStoredRocksDbCatalog(
             listedNames.forEach { if (!it.contentEquals(defaultName)) add(it) }
         }
 
+        // Validate the full physical name before allocating native descriptors.
+        for (name in cfNames) {
+            val type = TableType.entries.firstOrNull { it.byte == name.firstOrNull() } ?: continue
+            val _ = type.readModelId(name)
+        }
         val keySizesById = metas.mapValues { it.value.keySize }
         val blockCache = RocksDBBlockCache()
 
         val descriptors = cfNames.map { name ->
-            val type = name.firstOrNull()?.toInt()
-            val options = when (type?.toByte()) {
-                TableType.HistoricTable.byte,
-                TableType.HistoricIndex.byte,
-                TableType.HistoricUnique.byte -> {
-                    val id = name.decodeVarUInt(startIndex = 1) ?: 0u
+            val type = TableType.entries.firstOrNull { it.byte == name.firstOrNull() }
+            val options = when (type) {
+                TableType.HistoricTable,
+                TableType.HistoricIndex,
+                TableType.HistoricUnique -> {
+                    val id = type.readModelId(name)
                     val keySize = keySizesById[id] ?: 0
                     blockCache.createVersionedColumnFamilyOptions(keySize)
                 }
@@ -91,13 +97,24 @@ fun inspectStoredRocksDbCatalog(
             val conversionContext = StoredModelDefinitionsContext()
             val modelHandles = cfNames.mapIndexedNotNull { index, name ->
                 if (name.isEmpty() || name[0] != TableType.Model.byte) return@mapIndexedNotNull null
-                val id = name.decodeVarUInt(startIndex = 1) ?: return@mapIndexedNotNull null
+                val id = TableType.Model.readModelId(name)
                 id to handles[index]
             }
             val storedModelsByHandle = loadStoredModelDefinitions(modelHandles) { (_, handle) ->
                 readStoredModelDefinition(db, handle, conversionContext)
             }
             val storedModelsById = storedModelsByHandle.mapKeys { (identity, _) -> identity.first }
+
+            val discoveredNames = mutableSetOf<String>()
+            for ((id, model) in storedModelsById) {
+                if (!model.Meta.name.isPersistableModelName() || !discoveredNames.add(model.Meta.name)) {
+                    throw StorageException("Invalid or duplicate stored model name for ID $id")
+                }
+                val meta = metas[id] ?: continue
+                if (meta.name != model.Meta.name || meta.keySize != model.Meta.keyByteSize) {
+                    throw StorageException("Stored definition disagrees with RocksDB metadata for model id $id")
+                }
+            }
 
             // If metadata exists, keep only ids present there (for consistency) but fall back to discovered ones otherwise
             val models = if (storedNamesById.isNotEmpty()) {
@@ -127,7 +144,7 @@ fun inspectStoredRocksDbCatalog(
 }
 
 private fun List<ByteArray>.modelIdsFor(type: TableType): Set<UInt> = mapNotNullTo(mutableSetOf()) { name ->
-    if (name.firstOrNull() == type.byte) name.decodeVarUInt(startIndex = 1) else null
+    if (name.firstOrNull() == type.byte) type.readModelId(name) else null
 }
 
 fun readStoredModelDefinition(

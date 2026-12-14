@@ -11,7 +11,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,12 +21,16 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -34,10 +38,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Storage
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,6 +65,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -69,12 +75,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -83,10 +93,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.maryk.app.config.StoreDefinition
 import io.maryk.app.config.StoreKind
-import io.maryk.app.config.remoteStoreEndpoint
+import io.maryk.app.data.QuerySearchField
 import io.maryk.app.data.pickDirectory
 import io.maryk.app.data.pickFile
 import io.maryk.app.state.BrowserState
+import io.maryk.app.state.StoreEditorState
+import io.maryk.app.state.StoreFieldIssue
 import io.maryk.app.state.StoresState
 import io.maryk.app.ui.DesktopCheckboxOption
 import io.maryk.app.ui.DesktopLazyList
@@ -98,11 +110,10 @@ import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.browser.Browser
 import io.maryk.app.ui.dismissEditorOnEscape
 import io.maryk.app.ui.handPointer
+import io.maryk.app.ui.windowShortcuts
 import maryk.datastore.shared.runCatchingNonFatal
-import kotlin.random.Random
 
-private val denseFieldHeight = 28.dp
-private val denseButtonPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+private val denseFieldHeight = 34.dp
 private val denseIconSize = 14.dp
 private val denseIconButtonSize = 26.dp
 
@@ -113,17 +124,25 @@ fun StoresWindowContent(
     openStoreIds: Set<String>,
     onOpenBrowser: (StoreDefinition) -> Unit,
 ) {
+    val showSearch = storesState.stores.size > 5
+    val searchFocus = remember { FocusRequester() }
     Scaffold(
+        modifier = Modifier.windowShortcuts { key ->
+            if (showSearch && key == Key.F) {
+                searchFocus.requestFocus()
+                true
+            } else false
+        },
         topBar = {
             TopAppBar(
                 title = { Text("Stores", style = MaterialTheme.typography.titleLarge) },
                 expandedHeight = 54.dp,
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 actions = {
-                    SmallOutlinedButton(
+                    ModalPrimaryButton(
                         label = "Add store",
                         icon = Icons.Default.Add,
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        enabled = storesState.loadError == null,
                         modifier = Modifier.padding(end = 14.dp),
                         onClick = { storesState.openStoreEditor(null) },
                     )
@@ -144,17 +163,36 @@ fun StoresWindowContent(
                     OutlinedButton(onClick = storesState::loadStores) { Text("Retry loading stores") }
                 }
                 if (storesState.stores.isEmpty() && storesState.loadError == null) {
-                    EmptyState(
-                        title = "No stores yet",
-                        message = "Add a local store or connect to a remote store to get started.",
-                    )
+                    StoreChoices(storesState::addStore)
                 } else if (storesState.stores.isNotEmpty()) {
+                    val search = key(storesState.stores) { rememberTextFieldState() }
+                    val query = search.text.toString().trim()
+                    val matches = remember(storesState.stores, query) {
+                        storesState.stores.matchingStores(query)
+                    }
+                    if (showSearch) {
+                        QuerySearchField(
+                            state = search,
+                            placeholder = "Find a store by name, type or location",
+                            modifier = Modifier.focusRequester(searchFocus),
+                            onSubmit = matches.singleOrNull()?.takeIf { query.isNotBlank() }?.let { store ->
+                                { onOpenBrowser(store) }
+                            },
+                        )
+                    }
+                    if (matches.isEmpty()) {
+                        Text(
+                            "No matching stores",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
                     DesktopLazyList(
                         scrollDescription = "Scroll saved stores",
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(storesState.stores, key = { it.id }) { store ->
+                        items(matches, key = { it.id }) { store ->
                             StoreRow(
                                 store = store,
                                 isOpen = openStoreIds.contains(store.id),
@@ -170,7 +208,7 @@ fun StoresWindowContent(
     }
 
     if (storesState.showStoreEditor) {
-        StoreEditorDialog(storesState)
+        StoreEditorDialog(storesState, onOpenBrowser)
     }
     storesState.pendingRemovalStore?.let { store ->
         var error by remember(store.id) { mutableStateOf<String?>(null) }
@@ -210,6 +248,13 @@ fun StoresWindowContent(
 fun BrowserWindowContent(
     state: BrowserState,
     onClose: () -> Unit,
+) = BrowserWindowContent(state, onClose, onEditStore = null)
+
+@Composable
+internal fun BrowserWindowContent(
+    state: BrowserState,
+    onClose: () -> Unit,
+    onEditStore: (() -> Unit)?,
 ) {
     if (state.isClosing) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -219,6 +264,7 @@ fun BrowserWindowContent(
         Browser(
             state = state,
             onClose = onClose,
+            onEditStore = onEditStore,
         )
     }
 }
@@ -259,21 +305,21 @@ private fun StoreRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = MaterialTheme.shapes.extraSmall,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = MaterialTheme.shapes.medium,
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Storage,
+                            imageVector = store.type.icon(),
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(6.dp).size(18.dp),
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(8.dp).size(20.dp),
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(store.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                         Text(
                             "${store.type.label} • ${store.displayLocation()}",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -323,67 +369,105 @@ private fun StoreRow(
     }
 }
 
+internal fun List<StoreDefinition>.matchingStores(query: String): List<StoreDefinition> {
+    if (query.isBlank()) return this
+    return filter { store ->
+        store.name.contains(query, ignoreCase = true) ||
+            store.type.label.contains(query, ignoreCase = true) ||
+            store.displayLocation().contains(query, ignoreCase = true)
+    }
+}
+
+private fun StoreKind.icon() = when (this) {
+    StoreKind.ROCKS_DB -> Icons.Default.Storage
+    StoreKind.FOUNDATION_DB -> Icons.Default.Dns
+    StoreKind.REMOTE -> Icons.Default.CloudQueue
+}
+
+private fun StoreKind.description() = when (this) {
+    StoreKind.ROCKS_DB -> "Open a local directory after closing other connections to it."
+    StoreKind.FOUNDATION_DB -> "Connect to a directory in a FoundationDB cluster."
+    StoreKind.REMOTE -> "Reach a running Maryk server over HTTP, HTTPS or an SSH tunnel."
+}
+
 @Composable
-private fun EmptyState(title: String, message: String) {
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(title, style = MaterialTheme.typography.titleSmall)
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun StoreChoices(onChoose: (StoreKind) -> Unit) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        DesktopScrollColumn(
+            scrollDescription = "Scroll connection types",
+            modifier = Modifier.widthIn(max = 480.dp),
+            contentModifier = Modifier.padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Connect to your first store", style = MaterialTheme.typography.titleLarge)
+            Text(
+                "Choose where your data lives. You can save the connection and open it again later.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(2.dp))
+            for (kind in StoreKind.entries) {
+                Surface(
+                    onClick = { onChoose(kind) },
+                    modifier = Modifier.fillMaxWidth().handPointer(),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Icon(kind.icon(), contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(kind.label, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                kind.description(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun StoreEditorDialog(storesState: StoresState) {
+private fun StoreEditorDialog(storesState: StoresState, onOpenBrowser: (StoreDefinition) -> Unit) {
     val editing = storesState.editingStore
-    val name = remember(editing) { TextFieldState(editing?.name.orEmpty()) }
-    var type by remember(editing) { mutableStateOf(editing?.type ?: StoreKind.ROCKS_DB) }
-    val locations = remember(editing) {
-        StoreKind.entries.associateWith { kind -> TextFieldState(editing?.takeIf { it.type == kind }?.directory.orEmpty()) }
-    }
-    val directory = locations.getValue(type)
-    val clusterFile = remember(editing) { TextFieldState(editing?.clusterFile.orEmpty()) }
-    val sshHost = remember(editing) { TextFieldState(editing?.sshHost.orEmpty()) }
-    val sshUser = remember(editing) { TextFieldState(editing?.sshUser.orEmpty()) }
-    val sshPort = remember(editing) { TextFieldState(editing?.sshPort?.toString().orEmpty()) }
-    val sshLocalPort = remember(editing) { TextFieldState(editing?.sshLocalPort?.toString().orEmpty()) }
-    val sshIdentityFile = remember(editing) { TextFieldState(editing?.sshIdentityFile.orEmpty()) }
-    val bearerTokenFile = remember(editing) { TextFieldState(editing?.bearerTokenFile.orEmpty()) }
-    val initialUseSsh = editing?.let {
-        it.sshHost?.isNotBlank() == true ||
-            it.sshUser?.isNotBlank() == true ||
-            it.sshPort != null ||
-            it.sshLocalPort != null ||
-            it.sshIdentityFile?.isNotBlank() == true
-    } == true
-    var useSsh by remember(editing) { mutableStateOf(initialUseSsh) }
-    var error by remember(editing) { mutableStateOf<String?>(null) }
-    var discardChanges by remember(editing) { mutableStateOf<(() -> Unit)?>(null) }
+    val initialKind = storesState.initialStoreKind
+    val form = remember(editing, initialKind) { StoreEditorState(editing, initialKind) }
+    val type = form.type
+    var saveError by remember(form) { mutableStateOf<String?>(null) }
+    var discardChanges by remember(form) { mutableStateOf<(() -> Unit)?>(null) }
     val nameFocusRequester = remember { FocusRequester() }
 
+    fun save(open: Boolean) {
+        saveError = null
+        val definition = form.validatedStore() ?: return
+        runCatchingNonFatal { storesState.upsertStore(definition) }
+            .onSuccess {
+                storesState.closeStoreEditor()
+                if (open) onOpenBrowser(definition)
+            }
+            .onFailure { saveError = "Could not save store. ${it.message ?: it::class.simpleName}" }
+    }
+
     fun confirmDismiss(proceed: () -> Unit): Boolean {
-        val credentialsChanged = useSsh != initialUseSsh || useSsh && (
-            sshHost.text.toString() != editing?.sshHost.orEmpty() ||
-                sshUser.text.toString() != editing?.sshUser.orEmpty() ||
-                sshPort.text.toString() != editing?.sshPort?.toString().orEmpty() ||
-                sshLocalPort.text.toString() != editing?.sshLocalPort?.toString().orEmpty() ||
-                sshIdentityFile.text.toString() != editing?.sshIdentityFile.orEmpty()
-            )
-        val changed = name.text.toString() != editing?.name.orEmpty() ||
-            type != (editing?.type ?: StoreKind.ROCKS_DB) ||
-            locations.any { (kind, field) ->
-                field.text.toString() != editing?.takeIf { it.type == kind }?.directory.orEmpty()
-            } ||
-            clusterFile.text.toString() != editing?.clusterFile.orEmpty() ||
-            bearerTokenFile.text.toString() != editing?.bearerTokenFile.orEmpty() ||
-            credentialsChanged
-        if (!changed) return false
+        if (!form.hasChanges()) return false
         discardChanges = proceed
         return true
     }
+
     fun dismissEditor() {
         if (!confirmDismiss(storesState::closeStoreEditor)) storesState.closeStoreEditor()
     }
@@ -420,182 +504,117 @@ private fun StoreEditorDialog(storesState: StoresState) {
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 SmallOutlinedTextField(
-                    state = name,
-                    label = "Name",
+                    state = form.name,
+                    issue = form.issue,
+                    label = "Connection name",
+                    placeholder = "For example, Project catalog",
                     modifier = Modifier.fillMaxWidth().focusRequester(nameFocusRequester),
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Store type", style = MaterialTheme.typography.labelMedium)
                     StoreTypeTabs(
                         selected = type,
-                        onSelected = { selected ->
-                            if (type != selected) {
-                                type = selected
-                                error = null
-                            }
-                        },
+                        onSelected = form::selectType,
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        type.description(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 val locationLabel = when (type) {
                     StoreKind.ROCKS_DB -> "RocksDB directory"
-                    StoreKind.FOUNDATION_DB -> "FDB directory path (slash-separated)"
-                    StoreKind.REMOTE -> "Remote URL (HTTP or HTTPS)"
+                    StoreKind.FOUNDATION_DB -> "FoundationDB directory path"
+                    StoreKind.REMOTE -> if (form.useSsh) "HTTP URL on the SSH host" else "Remote URL (HTTP or HTTPS)"
                 }
                 SmallOutlinedTextField(
-                    state = directory,
+                    state = form.directory,
+                    issue = form.issue,
                     label = locationLabel,
+                    placeholder = when (type) {
+                        StoreKind.ROCKS_DB -> "Choose an existing Maryk store directory"
+                        StoreKind.FOUNDATION_DB -> "For example, maryk/app/store"
+                        StoreKind.REMOTE -> "For example, http://127.0.0.1:8210"
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     onBrowse = if (type == StoreKind.ROCKS_DB) {
-                        { pickDirectory("Choose RocksDB directory")?.let(directory::setTextAndPlaceCursorAtEnd) }
+                        { pickDirectory("Choose RocksDB directory")?.let(form.directory::setTextAndPlaceCursorAtEnd) }
                     } else null,
                 )
                 if (type == StoreKind.FOUNDATION_DB) {
                     SmallOutlinedTextField(
-                        state = clusterFile,
+                        state = form.clusterFile,
                         label = "Cluster file (optional)",
                         modifier = Modifier.fillMaxWidth(),
-                        onBrowse = { pickFile("Choose FoundationDB cluster file")?.let(clusterFile::setTextAndPlaceCursorAtEnd) },
+                        onBrowse = { pickFile("Choose FoundationDB cluster file")?.let(form.clusterFile::setTextAndPlaceCursorAtEnd) },
                     )
                 }
                 if (type == StoreKind.REMOTE) {
                     SmallOutlinedTextField(
-                        state = bearerTokenFile,
+                        state = form.bearerTokenFile,
                         label = "Bearer token file (optional)",
                         modifier = Modifier.fillMaxWidth(),
-                        onBrowse = { pickFile("Choose bearer token file")?.let(bearerTokenFile::setTextAndPlaceCursorAtEnd) },
+                        onBrowse = { pickFile("Choose bearer token file")?.let(form.bearerTokenFile::setTextAndPlaceCursorAtEnd) },
                     )
                     DesktopCheckboxOption(
                         label = "Use SSH tunnel",
-                        checked = useSsh,
-                        onCheckedChange = { enabled ->
-                            useSsh = enabled
-                            if (enabled) {
-                                if (sshHost.text.isBlank()) {
-                                    runCatchingNonFatal { remoteStoreEndpoint(directory.text.toString(), useSsh = true) }
-                                        .getOrNull()?.suggestedSshHost?.let { sshHost.setTextAndPlaceCursorAtEnd(it) }
-                                }
-                                if (sshPort.text.isBlank()) {
-                                    sshPort.setTextAndPlaceCursorAtEnd("22")
-                                }
-                            }
-                        },
+                        checked = form.useSsh,
+                        onCheckedChange = form::enableSsh,
                     )
-                    if (useSsh) {
+                    if (form.useSsh) {
+                        Text(
+                            "Use the server URL as seen from the SSH host. The tunnel uses a private Unix socket.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         SmallOutlinedTextField(
-                            state = sshHost,
+                            state = form.sshHost,
+                            issue = form.issue,
                             label = "SSH host",
                             modifier = Modifier.fillMaxWidth(),
                         )
                         SmallOutlinedTextField(
-                            state = sshUser,
+                            state = form.sshUser,
                             label = "SSH user (optional)",
                             modifier = Modifier.fillMaxWidth(),
                         )
                         SmallOutlinedTextField(
-                            state = sshPort,
+                            state = form.sshPort,
+                            issue = form.issue,
                             label = "SSH port (default 22)",
                             modifier = Modifier.fillMaxWidth(),
                         )
                         SmallOutlinedTextField(
-                            state = sshLocalPort,
-                            label = "Local port (optional)",
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        SmallOutlinedTextField(
-                            state = sshIdentityFile,
+                            state = form.sshIdentityFile,
                             label = "Identity file (optional)",
                             modifier = Modifier.fillMaxWidth(),
-                            onBrowse = { pickFile("Choose SSH identity file")?.let(sshIdentityFile::setTextAndPlaceCursorAtEnd) },
+                            onBrowse = { pickFile("Choose SSH identity file")?.let(form.sshIdentityFile::setTextAndPlaceCursorAtEnd) },
                         )
                     }
                 }
             }
-            error?.let { message ->
-                Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            saveError?.let { message ->
+                Text(
+                    message,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ModalSecondaryButton(
                     label = "Cancel",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     onClick = ::dismissEditor,
                 )
-                ModalPrimaryButton(
-                    label = "Save",
-                    onClick = {
-                        val trimmedName = name.text.toString().trim()
-                        val location = directory.text.toString().let { if (type == StoreKind.ROCKS_DB) it else it.trim() }
-                        val trimmedSshHost = sshHost.text.toString().trim()
-                        val trimmedSshUser = sshUser.text.toString().trim()
-                        val trimmedSshPort = sshPort.text.toString().trim()
-                        val trimmedSshLocalPort = sshLocalPort.text.toString().trim()
-                        val identityPath = sshIdentityFile.text.toString()
-                        val tokenPath = bearerTokenFile.text.toString()
-                        if (trimmedName.isBlank()) {
-                            error = "Name is required."
-                            return@ModalPrimaryButton
-                        }
-                        if (location.isBlank()) {
-                            error = if (type == StoreKind.REMOTE) "Remote URL is required." else "Directory is required."
-                            return@ModalPrimaryButton
-                        }
-                        val sshEnabled = type == StoreKind.REMOTE && useSsh
-                        if (type == StoreKind.REMOTE) {
-                            val endpoint = runCatchingNonFatal { remoteStoreEndpoint(location, sshEnabled) }
-                            if (endpoint.isFailure) {
-                                error = endpoint.exceptionOrNull()?.message
-                                return@ModalPrimaryButton
-                            }
-                        }
-                        val resolvedSshPort = if (sshEnabled) trimmedSshPort.toIntOrNull() else null
-                        if (sshEnabled && trimmedSshHost.isBlank()) {
-                            error = "SSH host is required."
-                            return@ModalPrimaryButton
-                        }
-                        if (sshEnabled && trimmedSshPort.isNotBlank() && resolvedSshPort == null) {
-                            error = "SSH port must be a number."
-                            return@ModalPrimaryButton
-                        }
-                        if (resolvedSshPort != null && resolvedSshPort !in 1..65535) {
-                            error = "SSH port must be between 1 and 65535."
-                            return@ModalPrimaryButton
-                        }
-                        val resolvedSshLocalPort = if (sshEnabled) trimmedSshLocalPort.toIntOrNull() else null
-                        if (sshEnabled && trimmedSshLocalPort.isNotBlank() && resolvedSshLocalPort == null) {
-                            error = "Local port must be a number."
-                            return@ModalPrimaryButton
-                        }
-                        if (resolvedSshLocalPort != null && resolvedSshLocalPort !in 1..65535) {
-                            error = "Local port must be between 1 and 65535."
-                            return@ModalPrimaryButton
-                        }
-                        val cluster = if (type == StoreKind.FOUNDATION_DB) clusterFile.text.toString().ifBlank { null } else null
-                        val sshHostValue = if (sshEnabled) trimmedSshHost.ifBlank { null } else null
-                        val sshUserValue = if (sshEnabled) trimmedSshUser.ifBlank { null } else null
-                        val sshIdentityValue = if (sshEnabled) identityPath.ifBlank { null } else null
-                        val newStore = StoreDefinition(
-                            id = editing?.id ?: generateStoreId(),
-                            name = trimmedName,
-                            type = type,
-                            directory = location,
-                            clusterFile = cluster,
-                            sshHost = sshHostValue,
-                            sshUser = sshUserValue,
-                            sshPort = if (sshEnabled) resolvedSshPort else null,
-                            sshLocalPort = if (sshEnabled) resolvedSshLocalPort else null,
-                            sshIdentityFile = sshIdentityValue,
-                            bearerTokenFile = if (type == StoreKind.REMOTE) tokenPath.ifBlank { null } else null,
-                        )
-                        runCatchingNonFatal { storesState.upsertStore(newStore) }
-                            .onSuccess { storesState.closeStoreEditor() }
-                            .onFailure { error = "Could not save store. ${it.message ?: it::class.simpleName}" }
-                    },
-                )
+                ModalSecondaryButton("Save", { save(open = false) })
+                ModalPrimaryButton("Save and open", { save(open = true) })
             }
         }
     }
@@ -661,39 +680,13 @@ private fun StoreTypeTab(
     val textColor = if (selected) colors.onPrimaryContainer else colors.onSurface
     Box(
         modifier = modifier
-            .height(26.dp)
+            .heightIn(min = 32.dp)
             .background(background, shape)
             .handPointer().selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = textColor)
-    }
-}
-
-@Composable
-private fun SmallOutlinedButton(
-    label: String,
-    icon: ImageVector? = null,
-    enabled: Boolean = true,
-    tint: Color = MaterialTheme.colorScheme.primary,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.handPointer(enabled),
-        shape = MaterialTheme.shapes.small,
-        contentPadding = denseButtonPadding,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = tint),
-    ) {
-        if (icon != null) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(denseIconSize))
-            Spacer(modifier = Modifier.width(4.dp))
-        }
-        Text(label, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -723,13 +716,24 @@ private fun SmallOutlinedTextField(
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
     onBrowse: (() -> Unit)? = null,
+    issue: StoreFieldIssue? = null,
 ) {
     val shape = MaterialTheme.shapes.small
     val colors = MaterialTheme.colorScheme
-    val textStyle = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp)
+    val textStyle = MaterialTheme.typography.bodySmall
     var focused by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    val problem = issue?.takeIf { it.appliesTo(state) }
+    val focus = remember { FocusRequester() }
+    val position = remember { BringIntoViewRequester() }
+    LaunchedEffect(problem) {
+        if (problem != null) {
+            focus.requestFocus()
+            position.bringIntoView()
+        }
+    }
+
+    Column(modifier = modifier.bringIntoViewRequester(position), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (label != null) {
             Text(label, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
         }
@@ -742,7 +746,11 @@ private fun SmallOutlinedTextField(
                 .height(denseFieldHeight)
                 .border(
                     if (focused) 2.dp else 1.dp,
-                    if (focused) colors.primary else colors.outline.copy(alpha = 0.85f),
+                    when {
+                        problem != null -> colors.error
+                        focused -> colors.primary
+                        else -> colors.outline.copy(alpha = 0.85f)
+                    },
                     shape,
                 ),
         ) {
@@ -762,9 +770,12 @@ private fun SmallOutlinedTextField(
                         state = state,
                         lineLimits = TextFieldLineLimits.SingleLine,
                         textStyle = textStyle.copy(color = colors.onSurface),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus)
                             .onFocusChanged { focused = it.isFocused }
-                            .semantics { label?.let { contentDescription = it } },
+                            .semantics {
+                                label?.let { contentDescription = it }
+                                problem?.let { error(it.message) }
+                            },
                     )
                     if (state.text.isBlank() && placeholder != null) {
                         Text(
@@ -784,16 +795,14 @@ private fun SmallOutlinedTextField(
                 }
             }
         }
-    }
-}
-
-private fun generateStoreId(): String {
-    val bytes = ByteArray(8)
-    repeat(bytes.size) { idx ->
-        bytes[idx] = Random.nextInt(0, 256).toByte()
-    }
-    return bytes.joinToString(separator = "") { byte ->
-        (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+        if (problem != null) {
+            Text(
+                problem.message,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.error,
+            )
+        }
     }
 }
 

@@ -4,6 +4,7 @@ import io.maryk.app.config.StoreDefinition
 import io.maryk.app.config.StoreKind
 import io.maryk.app.config.StoreRepository
 import io.maryk.app.config.withStoreConfigLock
+import io.maryk.app.matchingStores
 import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.Test
@@ -14,6 +15,64 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class StoresStateTest {
+    @Test
+    fun failedConnectionOffersOnlyCurrentSettingsAndPreservesOpenDrafts() {
+        val directory = Files.createTempDirectory("app-connection-recovery")
+        try {
+            val state = StoresState(StoreRepository(directory.resolve("stores.conf").toString()))
+            assertNull(state.editableStore(store.id))
+            state.upsertStore(store)
+            val changed = store.copy(name = "Renamed")
+            state.upsertStore(changed)
+            assertEquals(changed, state.editableStore(store.id))
+            state.openStoreEditor()
+            assertNull(state.editableStore(store.id))
+            state.closeStoreEditor()
+            state.requestStoreRemoval(changed)
+            assertNull(state.editableStore(store.id))
+            state.confirmStoreRemoval()
+            assertNull(state.editableStore(store.id))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun connectionChoiceOnlyAppliesToTheEditorItOpens() {
+        val state = StoresState(StoreRepository())
+        val existing = store.copy(type = StoreKind.FOUNDATION_DB)
+        state.openStoreEditor(existing)
+        assertEquals(StoreKind.FOUNDATION_DB, state.initialStoreKind)
+        state.closeStoreEditor()
+        state.addStore(StoreKind.REMOTE)
+        assertTrue(state.showStoreEditor)
+        assertEquals(StoreKind.REMOTE, state.initialStoreKind)
+        assertNull(state.editingStore)
+        state.closeStoreEditor()
+        state.openStoreEditor()
+        assertEquals(StoreKind.ROCKS_DB, state.initialStoreKind)
+    }
+
+    @Test
+    fun searchMatchesTheVisibleConnectionDetailsAndPreservesOrder() {
+        val remote = StoreDefinition(
+            id = "remote",
+            name = "Books",
+            type = StoreKind.REMOTE,
+            directory = "http://127.0.0.1:8210",
+            sshHost = "catalog.example",
+            bearerTokenFile = "/config/credentials",
+        )
+        val local = store.copy(name = "Book shop", directory = "library.db")
+        val stores = listOf(remote, local)
+        assertEquals(stores, stores.matchingStores("  "))
+        assertEquals(stores, stores.matchingStores("book"))
+        assertEquals(listOf(local), stores.matchingStores("rocksdb"))
+        assertEquals(listOf(local), stores.matchingStores("LIBRARY"))
+        assertEquals(listOf(remote), stores.matchingStores("catalog"))
+        assertTrue(stores.matchingStores("credentials").isEmpty())
+    }
+
     @Test
     fun unreadableConfigurationIsPreservedUntilASuccessfulReload() {
         val path = Files.createTempFile("maryk-store-config-", ".tsv")

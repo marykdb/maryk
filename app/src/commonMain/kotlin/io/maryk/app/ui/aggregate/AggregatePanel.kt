@@ -115,6 +115,7 @@ import maryk.core.aggregations.metric.MinResponse
 import maryk.core.aggregations.metric.StatsResponse
 import maryk.core.aggregations.metric.SumResponse
 import maryk.core.aggregations.metric.ValueCountResponse
+import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.DateUnit
@@ -203,48 +204,47 @@ fun AggregateTabPanel(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(rowSpacing)) {
-                    Text("Configured aggregations", style = MaterialTheme.typography.titleSmall)
-                    if (config.definitions.isEmpty()) {
-                        Text("Add an aggregation to get started.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        config.definitions.forEach { definition ->
-                            AggregationDefinitionRow(
-                                definition = definition,
-                                onEdit = {
-                                    editingId = definition.id
-                                    draft = draftFromDefinition(definition, fields)
-                                    showBuilder = true
-                                },
-                                onRemove = { state.removeAggregationDefinition(definition.id) },
-                            )
+                val addAggregation = {
+                    editingId = null
+                    draft = defaultDraft(fields)
+                    showBuilder = true
+                }
+                if (config.definitions.isEmpty()) {
+                    AggregationStart(
+                        modelName = dataModel.Meta.name,
+                        fields = fields,
+                        onAdd = addAggregation,
+                        onCount = state::addAggregationDefinition,
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(rowSpacing)) {
+                        Text("Aggregations", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = addAggregation,
+                            contentPadding = tightButtonPadding,
+                            shape = squaredButtonShape,
+                            modifier = Modifier.height(28.dp).handPointer(),
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add aggregation", style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Start,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            editingId = null
-                            draft = defaultDraft(fields)
-                            showBuilder = true
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        shape = squaredButtonShape,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-                        modifier = Modifier.height(28.dp).handPointer(),
-                    ) {
-                        Icon(Icons.Filled.Add, contentDescription = "Add aggregation", modifier = Modifier.size(12.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add aggregation", style = MaterialTheme.typography.labelSmall)
+                    config.definitions.forEach { definition ->
+                        AggregationDefinitionRow(
+                            definition = definition,
+                            onEdit = {
+                                editingId = definition.id
+                                draft = draftFromDefinition(definition, fields)
+                                showBuilder = true
+                            },
+                            onRemove = { state.removeAggregationDefinition(definition.id) },
+                        )
                     }
                 }
             }
 
+            if (config.definitions.isEmpty()) return@DesktopScrollColumn
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -276,7 +276,7 @@ fun AggregateTabPanel(
                                 }
                                 state.runAggregations()
                             },
-                            enabled = config.definitions.isNotEmpty() && !state.isAggregating &&
+                            enabled = !state.isAggregating &&
                                 limit != null && state.timeTravelInputError == null,
                             contentPadding = compactButtonPadding,
                             shape = squaredButtonShape,
@@ -304,7 +304,7 @@ fun AggregateTabPanel(
             AggregationResults(
                 results = results,
                 status = state.aggregationStatus,
-                showEmptyPrompt = state.aggregationResult == null && config.definitions.isNotEmpty(),
+                showEmptyPrompt = state.aggregationResult == null && state.aggregationStatus == null && limit != null,
                 showCharts = showCharts,
                 onToggleCharts = { showCharts = !showCharts },
                 modifier = resultsModifier,
@@ -343,6 +343,61 @@ fun AggregateTabPanel(
                 editingId = null
             },
         )
+    }
+}
+
+@Composable
+private fun AggregationStart(
+    modelName: String,
+    fields: List<AggregationField>,
+    onAdd: () -> Unit,
+    onCount: (AggregationDefinition) -> Unit,
+) {
+    // A required field on the root counts every record, even when optional fields are absent.
+    val countField = fields.firstOrNull {
+        it.definition is IsComparableDefinition<*, *> && it.definition.required && '.' !in it.path
+    }
+    Column(
+        modifier = Modifier.padding(vertical = 14.dp, horizontal = 8.dp).widthIn(max = 480.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("Summarize $modelName", style = MaterialTheme.typography.titleMedium)
+        Text(
+            if (fields.isEmpty()) "This model has no fields available for aggregation."
+            else "Choose a field and a metric, then run the calculation. Only matching records up to the limit are included. This tab has its own filter.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (fields.isEmpty()) return@Column
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onAdd,
+                contentPadding = compactButtonPadding,
+                shape = squaredButtonShape,
+                modifier = Modifier.height(resultToolbarButtonHeight).handPointer(),
+            ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add aggregation", style = MaterialTheme.typography.labelMedium)
+            }
+            if (countField != null) {
+                OutlinedButton(
+                    onClick = {
+                        onCount(AggregationDefinition(
+                            id = newAggregationId(),
+                            label = "Record count",
+                            bucket = AggregationBucket.NONE,
+                            bucketField = countField.path,
+                            metric = AggregationMetric.VALUE_COUNT,
+                            metricField = countField.path,
+                        ))
+                    },
+                    contentPadding = compactButtonPadding,
+                    shape = squaredButtonShape,
+                    modifier = Modifier.height(resultToolbarButtonHeight).handPointer(),
+                ) { Text("Count records", style = MaterialTheme.typography.labelMedium) }
+            }
+        }
     }
 }
 
@@ -784,10 +839,10 @@ private fun AggregationDefinitionRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val label = definition.label.ifBlank { "Aggregation" }
-                Text(label, style = MaterialTheme.typography.bodySmall)
-                Text(
-                    formatDefinitionDetail(definition),
+                val detail = formatDefinitionDetail(definition)
+                Text(definition.label.ifBlank { detail }, style = MaterialTheme.typography.labelMedium)
+                if (definition.label.isNotBlank()) Text(
+                    detail,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -837,12 +892,13 @@ private fun AggregationResults(
     val singleResult = results.entries.singleOrNull()
     Column(modifier.fillMaxWidth()) {
         Column(Modifier.padding(panelPadding), verticalArrangement = Arrangement.spacedBy(sectionSpacing)) {
-            status?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(rowSpacing)) {
-                Text("Results", style = MaterialTheme.typography.titleSmall)
-                Spacer(modifier = Modifier.weight(1f))
+                Text(
+                    status ?: "Results",
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (results.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                )
                 if (hasCharts) {
                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides resultToolbarButtonHeight) {
                         OutlinedButton(
@@ -962,16 +1018,23 @@ private fun AggregationMetrics(
         if (metrics.isEmpty()) {
             Text("Unsupported aggregation type.", style = MaterialTheme.typography.bodySmall)
         } else {
-            metrics.forEach { MetricRow(it.label, it.value) }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                metrics.forEach { metric ->
+                    Column(
+                        modifier = Modifier.widthIn(min = 80.dp).semantics(mergeDescendants = true) {},
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(metric.label, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(metric.value.ifBlank { "—" }, style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
         }
-    }
-}
-
-@Composable
-private fun MetricRow(label: String, value: String) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value.ifBlank { "-" }, style = MaterialTheme.typography.bodySmall)
     }
 }
 

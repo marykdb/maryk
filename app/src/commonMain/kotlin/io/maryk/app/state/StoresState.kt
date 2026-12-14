@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import io.maryk.app.config.StoreConfigConflict
 import io.maryk.app.config.StoreConfigLoad
 import io.maryk.app.config.StoreDefinition
+import io.maryk.app.config.StoreKind
 import io.maryk.app.config.StoreRepository
 import maryk.datastore.shared.runCatchingNonFatal
 
@@ -24,6 +25,9 @@ class StoresState(
         private set
 
     var editingStore by mutableStateOf<StoreDefinition?>(null)
+        private set
+
+    internal var initialStoreKind by mutableStateOf(StoreKind.ROCKS_DB)
         private set
 
     var pendingRemovalStore by mutableStateOf<StoreDefinition?>(null)
@@ -50,7 +54,20 @@ class StoresState(
 
     fun openStoreEditor(store: StoreDefinition? = null) {
         editingStore = store
+        initialStoreKind = store?.type ?: StoreKind.ROCKS_DB
         showStoreEditor = true
+    }
+
+    internal fun addStore(kind: StoreKind) {
+        openStoreEditor()
+        initialStoreKind = kind
+    }
+
+    // The failed window may refer to a connection that has since been
+    // reloaded or removed. Never replace a draft open in the Stores window.
+    internal fun editableStore(id: String): StoreDefinition? {
+        if (showStoreEditor || pendingRemovalStore != null || loadError != null) return null
+        return stores.firstOrNull { it.id == id }
     }
 
     fun closeStoreEditor() {

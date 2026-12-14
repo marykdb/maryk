@@ -51,6 +51,43 @@ import kotlin.test.assertTrue
 
 class ManagedDataExportTest {
     @Test
+    fun validLookingEditsToManagedDataAreRejectedBeforeTheFirstWrite() = runBlocking {
+        val folder = Files.createTempDirectory("maryk-import-managed-")
+        val model = ManagedExportOne
+        val source = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val destination = InMemoryDataStore.open(dataModelsById = mapOf(1u to model))
+        val format = DataExportFormat.JSON
+        val scope = DataImportScope.MULTIPLE
+        try {
+            val row = model.create { id with 1u; label with "original" }
+            val key = model.key(row)
+            source.execute(model.add(row))
+            exportAllDataToManagedRevision(source, listOf(model), format, folder.toString())
+            val root = folder.resolve(".maryk-export")
+            val revision = Files.readString(root.resolve("current")).trim()
+            val file = root.resolve("revisions/$revision").resolve(dataExportFileName(model, format, false))
+            val path = file.toString()
+            val snapshot = ImportSnapshot.read(path)
+            assertEquals(revision, snapshot.preview(model, format, scope).verifiedRevision)
+            val original = Files.readString(file)
+            assertTrue(original.contains("original"))
+            Files.writeString(file, original.replace("original", "modified"))
+
+            val error = assertFailsWith<IllegalArgumentException> {
+                importDataFromFile(destination, model, format, scope, path)
+            }
+            assertTrue(error.message.orEmpty().contains("checksum", ignoreCase = true))
+            assertTrue(destination.execute(model.get(key)).values.isEmpty())
+            assertEquals(ImportResult(1, 0), importDataFromSnapshot(destination, model, format, scope, snapshot))
+            assertEquals("original", destination.execute(model.get(key)).values.single().values { label })
+        } finally {
+            source.close()
+            destination.close()
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun looseExportsPreserveLiteralTrailingBackslashesOnPosix() = runBlocking {
         if (FileSystems.getDefault().separator != "/") return@runBlocking
         val model = ManagedExportOne

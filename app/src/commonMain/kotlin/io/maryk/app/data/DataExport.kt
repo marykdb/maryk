@@ -91,8 +91,8 @@ internal suspend fun exportRowDataToFolder(
             val change = loadFullChangesForKey(dataStore, model, key, snapshotVersion)
                 ?: throw RequestException("No history found for the requested ${model.Meta.name} record")
             when (format) {
-                DataExportFormat.JSON -> serializeVersionedToJson(change, requestContext).encodeToByteArray()
-                DataExportFormat.YAML -> serializeVersionedToYaml(change, requestContext).encodeToByteArray()
+                DataExportFormat.JSON -> serializeVersionedToJson(change, requestContext).encodeToByteArray(throwOnInvalidSequence = true)
+                DataExportFormat.YAML -> serializeVersionedToYaml(change, requestContext).encodeToByteArray(throwOnInvalidSequence = true)
                 DataExportFormat.PROTO -> protoDataHeader(model, DataImportScope.SINGLE, true) +
                     serializeVersionedToProto(change, requestContext)
             }
@@ -296,12 +296,12 @@ private suspend fun RecordInventoryCapture.writeModelData(
                     DataExportFormat.JSON -> {
                         val json = if (change == null) serializeRecordToJson(record, requestContext)
                             else serializeVersionedToJson(change, requestContext)
-                        json.encodeToByteArray()
+                        json.encodeToByteArray(throwOnInvalidSequence = true)
                     }
                     DataExportFormat.YAML -> {
                         val yaml = if (change == null) serializeRecordToYaml(record, requestContext)
                             else serializeVersionedToYaml(change, requestContext)
-                        yaml.encodeToByteArray()
+                        yaml.encodeToByteArray(throwOnInvalidSequence = true)
                     }
                     DataExportFormat.PROTO -> {
                         if (change == null) serializeRecordToProto(record, requestContext)
@@ -339,8 +339,10 @@ private suspend fun exportToTemporaryPath(
     try {
         write(temporaryPath)
         requireImportableExportSize(checkNotNull(File.size(temporaryPath)))
+        check(File.syncFile(temporaryPath)) { "Could not sync temporary export: $temporaryPath" }
         currentCoroutineContext().ensureActive()
         File.moveReplace(temporaryPath, path)
+        File.syncParentDirectory(path)
     } finally {
         File.delete(temporaryPath)
     }

@@ -53,6 +53,16 @@ internal class RecordEditState(
     val hasErrors: Boolean
         get() = errors.isNotEmpty() || assignmentErrors.isNotEmpty()
 
+    /** Group nested problems under the fields the user can navigate to, in form order. */
+    val invalidFields: List<String>
+        get() = if (!hasErrors) emptyList() else buildList {
+            dataModel.forEach { field ->
+                if (errors.keys.any { it.isAtOrUnder(field.name) } ||
+                    assignmentErrors.keys.any { it.isAtOrUnder(field.name) }
+                ) add(field.name)
+            }
+        }
+
     val hasChanges: Boolean
         get() = currentValues != originalValues || pendingIncMapAdds.isNotEmpty()
 

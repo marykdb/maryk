@@ -23,6 +23,24 @@ import kotlin.test.assertTrue
 
 class StoreConnectorTest {
     @Test
+    fun openingAMissingOrEmptyDirectoryDoesNotCreateADatabase() {
+        val folder = Files.createTempDirectory("app-no-store")
+        try {
+            val missing = folder.resolve("moved.db")
+            for (path in listOf(missing, folder)) {
+                val target = StoreDefinition("people", "People", StoreKind.ROCKS_DB, path.toString())
+                val result = StoreConnector().connect(target)
+                if (result is ConnectResult.Success) result.connection.close()
+                assertTrue(assertIs<ConnectResult.Error>(result).message.contains("No Maryk models"))
+                assertFalse(Files.exists(missing))
+                Files.list(folder).use { assertEquals(0L, it.count()) }
+            }
+        } finally {
+            folder.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun opensCurrentOnlyRocksDbAndKeepsItsUpdateHistoryIndex() = runBlocking {
         val folder = Files.createTempDirectory("app-current-only-rocksdb")
         val path = folder.toString()

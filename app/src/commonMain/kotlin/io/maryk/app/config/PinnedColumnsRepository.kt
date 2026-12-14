@@ -54,10 +54,16 @@ internal class PinnedColumnsRepository(
     private fun load(path: String): Map<String, Set<String>> {
         val bytes = File.readBytes(path, MAX_COLUMN_PINS_BYTES) ?: run {
             require(!storeConfigPathExists(path)) { "The column pins file is unavailable or too large." }
-            return legacyPins().split(';').mapNotNull { entry ->
-                val parts = entry.split('=')
-                if (parts.size == 2) parts[0] to parts[1].split(',').filter { it.isNotBlank() }.toSet() else null
-            }.toMap()
+            return buildMap {
+                for (entry in legacyPins().split(';')) {
+                    if (entry.isEmpty()) continue
+                    val parts = entry.split('=')
+                    require(parts.size == 2 && parts[0].isNotBlank() && parts[0] !in this) {
+                        "Invalid or duplicate legacy column pin group."
+                    }
+                    put(parts[0], parts[1].split(',').filter { it.isNotBlank() }.toSet())
+                }
+            }
         }
         val reader = JsonReader(bytes.decodeToString(throwOnInvalidSequence = true))
         require(reader.nextToken() is JsonToken.StartObject) { "Expected a column pins object." }

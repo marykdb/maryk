@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -24,9 +26,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ViewSidebar
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +59,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.maryk.app.data.formatHlcTimestamp
 import io.maryk.app.data.parseTimeTravelDate
 import io.maryk.app.data.parseTimeTravelTime
 import io.maryk.app.data.travelLabel
@@ -86,65 +90,12 @@ fun AppScaffold(
             color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Column {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(topBarHeight).padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    IconButton(onClick = onToggleCatalog, modifier = Modifier.size(32.dp).handPointer()) {
-                        val icon = if (uiState.showCatalog) {
-                            Icons.AutoMirrored.Filled.ViewSidebar
-                        } else {
-                            Icons.AutoMirrored.Outlined.ViewSidebar
-                        }
-                        Icon(
-                            icon,
-                            contentDescription = "Toggle catalog",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.scale(scaleX = -1f, scaleY = 1f),
-                        )
-                    }
-                    StoreChrome(state = state, modifier = Modifier.weight(1f))
-                    OutlinedButton(
-                        onClick = onOpenSql,
-                        enabled = state.activeConnection != null,
-                        modifier = Modifier.height(30.dp).handPointer(),
-                        shape = MaterialTheme.shapes.small,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
-                    ) {
-                        Text("SQL", style = MaterialTheme.typography.labelMedium)
-                    }
-                    IconButton(
-                        onClick = state::toggleTimeTravel,
-                        enabled = state.hasRetainedHistory,
-                        modifier = Modifier.size(32.dp).handPointer(state.hasRetainedHistory),
-                    ) {
-                        Icon(
-                            Icons.Default.History,
-                            contentDescription = "Toggle time travel",
-                            tint = when {
-                                !state.hasRetainedHistory -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
-                                state.timeTravelEnabled -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                    IconButton(onClick = onToggleInspector, modifier = Modifier.size(32.dp).handPointer()) {
-                        val icon = if (uiState.showInspector) {
-                            Icons.AutoMirrored.Filled.ViewSidebar
-                        } else {
-                            Icons.AutoMirrored.Outlined.ViewSidebar
-                        }
-                        Icon(
-                            icon,
-                            contentDescription = "Toggle inspector",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                BrowserToolbar(state, uiState, onToggleCatalog, onToggleInspector, onOpenSql)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                if (state.timeTravelEnabled) {
+                val revision = state.timeTravelRevision
+                if (revision != null) {
+                    RevisionBar(revision, state.timeTravelInputError) { state.updateTimeTravelEnabled(false) }
+                } else if (state.timeTravelEnabled) {
                     TimeTravelBar(
                         dateValue = state.timeTravelDate,
                         timeValue = state.timeTravelTime,
@@ -191,7 +142,117 @@ fun AppScaffold(
 }
 
 @Composable
-private fun StoreChrome(
+private fun BrowserToolbar(
+    state: BrowserState,
+    uiState: BrowserUiState,
+    onToggleCatalog: () -> Unit,
+    onToggleInspector: () -> Unit,
+    onOpenSql: () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compact = maxWidth < 720.dp
+        val pending = state.sqlConsole.pendingCommit != null
+        val inTransaction = state.sqlConsole.transactionActive
+        val catalogAction = if (uiState.showCatalog) "Hide catalog" else "Show catalog"
+        val inspectorAction = if (uiState.showInspector) "Hide inspector" else "Show inspector"
+        val timeTravelAction = when {
+            !state.hasRetainedHistory -> "Time travel requires retained versions"
+            state.timeTravelEnabled -> "Exit time travel"
+            else -> "Browse an earlier version of this store"
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().height(topBarHeight).padding(horizontal = if (compact) 6.dp else 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 10.dp),
+        ) {
+            DesktopTooltip("$catalogAction  ·  Cmd/Ctrl+B") {
+                IconButton(onClick = onToggleCatalog, modifier = Modifier.size(32.dp).handPointer()) {
+                    val icon = if (uiState.showCatalog) {
+                        Icons.AutoMirrored.Filled.ViewSidebar
+                    } else {
+                        Icons.AutoMirrored.Outlined.ViewSidebar
+                    }
+                    Icon(
+                        icon,
+                        contentDescription = catalogAction,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.scale(scaleX = -1f, scaleY = 1f),
+                    )
+                }
+            }
+            StoreChrome(state = state, modifier = Modifier.weight(1f))
+            DesktopTooltip("Refresh records and model counts  ·  Cmd/Ctrl+R") {
+                IconButton(
+                    onClick = state::refreshBrowser,
+                    enabled = state.activeConnection != null && !state.isScanning && state.timeTravelInputError == null,
+                    modifier = Modifier.size(32.dp).handPointer(),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh browser", modifier = Modifier.size(20.dp))
+                }
+            }
+            OutlinedButton(
+                onClick = onOpenSql,
+                enabled = state.activeConnection != null,
+                modifier = Modifier.height(32.dp).handPointer(),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                shape = MaterialTheme.shapes.small,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = when {
+                    pending -> MaterialTheme.colorScheme.error
+                    inTransaction -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
+                }),
+            ) {
+                val label = when {
+                    pending -> if (compact) "SQL · Resolve" else "SQL · Resolve commit"
+                    inTransaction -> if (compact) "SQL · Active" else "SQL · In transaction"
+                    else -> "SQL"
+                }
+                Text(label, style = MaterialTheme.typography.labelLarge)
+            }
+            DesktopTooltip(timeTravelAction) {
+                OutlinedButton(
+                    onClick = state::toggleTimeTravel,
+                    enabled = state.hasRetainedHistory,
+                    modifier = (if (compact) Modifier.size(32.dp) else Modifier.height(32.dp)).handPointer(state.hasRetainedHistory),
+                    contentPadding = PaddingValues(horizontal = if (compact) 0.dp else 10.dp),
+                    shape = MaterialTheme.shapes.small,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = if (state.timeTravelEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    ),
+                ) {
+                    Icon(
+                        Icons.Default.History,
+                        contentDescription = if (compact) timeTravelAction else null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    if (!compact) {
+                        Spacer(Modifier.width(6.dp))
+                        Text("Time travel", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            DesktopTooltip("$inspectorAction  ·  Cmd/Ctrl+I") {
+                IconButton(onClick = onToggleInspector, modifier = Modifier.size(32.dp).handPointer()) {
+                    val icon = if (uiState.showInspector) {
+                        Icons.AutoMirrored.Filled.ViewSidebar
+                    } else {
+                        Icons.AutoMirrored.Outlined.ViewSidebar
+                    }
+                    Icon(
+                        icon,
+                        contentDescription = inspectorAction,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun StoreChrome(
     state: BrowserState,
     modifier: Modifier = Modifier,
 ) {
@@ -204,12 +265,30 @@ private fun StoreChrome(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Text(
-            storeName,
-            style = MaterialTheme.typography.titleLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val modelName = state.currentDataModel()?.Meta?.name
+            val storeWidth = if (modelName == null) maxWidth else maxWidth * 0.48f
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    storeName,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = storeWidth),
+                )
+                if (modelName != null) {
+                    Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        modelName,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -231,16 +310,41 @@ private fun StoreChrome(
                 fontFamily = FontFamily.SansSerif,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            IconButton(
-                onClick = { copyToClipboard(location) },
-                enabled = definition != null,
-                modifier = Modifier.size(20.dp).handPointer(),
+            if (definition != null) CopyButton("Copy store location", location)
+        }
+    }
+}
+
+@Composable
+private fun RevisionBar(version: ULong, notice: String?, onClose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = colors.secondaryContainer.copy(alpha = 0.55f),
+        contentColor = colors.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(18.dp))
+            Column(Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("Time travel · Read only", style = MaterialTheme.typography.labelLarge)
+                    Text(formatHlcTimestamp(version, includeOffset = true), style = MaterialTheme.typography.labelMedium)
+                    SelectionContainer {
+                        Text("v$version", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                    }
+                }
+                if (notice != null) Text(notice, style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(
+                onClick = onClose,
+                modifier = Modifier.height(32.dp).handPointer(),
+                contentPadding = PaddingValues(horizontal = 8.dp),
             ) {
-                Icon(
-                    Icons.Default.ContentCopy,
-                    contentDescription = "Copy store location",
-                    modifier = Modifier.size(14.dp),
-                )
+                Text("Return to live", style = MaterialTheme.typography.labelLarge)
             }
         }
     }
@@ -263,7 +367,7 @@ private fun TimeTravelBar(
         modifier = Modifier.fillMaxWidth(),
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            val compact = maxWidth < 420.dp
+            val compact = maxWidth < 620.dp
             val dateAndTime: @Composable () -> Unit = {
                 TimeTravelDateField(
                     value = dateValue,
@@ -275,6 +379,13 @@ private fun TimeTravelBar(
                     onValueChange = onTimeChange,
                     modifier = Modifier.width(90.dp),
                 )
+                if (selectedOffset != null && offsets.isEmpty() && maxWidth >= 340.dp) {
+                    Text(
+                        selectedOffset.travelLabel(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
@@ -289,7 +400,7 @@ private fun TimeTravelBar(
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        "Time travel",
+                        "Time travel · Read only",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = (if (compact) Modifier.weight(1f) else Modifier).offset(y = (-1.5).dp),

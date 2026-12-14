@@ -43,6 +43,7 @@ import maryk.sql.SqlErrorCode
 import maryk.sql.SqlException
 import maryk.sql.SqlExecutionSummary
 import maryk.sql.SqlOptions
+import maryk.sql.SqlQueryPlan
 import maryk.sql.SqlReadOptions
 import maryk.sql.SqlRow
 import maryk.sql.SqlType
@@ -75,6 +76,8 @@ class SqlConsoleState(private val scope: CoroutineScope) {
 
     var editor by mutableStateOf(TextFieldValue("SELECT 1"))
         private set
+    internal var editRejected by mutableStateOf(false)
+        private set
     private var editorRevision = 0L
     internal var parameters by mutableStateOf<List<SqlParameterInput>>(emptyList())
         private set
@@ -94,11 +97,17 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         private set
     var summary by mutableStateOf<SqlExecutionSummary?>(null)
         private set
+    internal var queryPlan by mutableStateOf<SqlQueryPlan?>(null)
+        private set
     var message by mutableStateOf("Run a query against the connected store.")
         private set
     private var executedDraft by mutableStateOf<SqlDraft?>(null)
+    internal val hasExecution get() = executedDraft != null
     internal val showingEarlierExecution: Boolean
-        get() = executedDraft?.let { it != snapshotDraft() } == true
+        get() = executedDraft?.let { previous ->
+            // Explain prepares the SQL without binding parameter values or executing a read.
+            if (queryPlan != null) previous.statement != editor.text else previous != snapshotDraft()
+        } == true
     var error by mutableStateOf<String?>(null)
         private set
     var errorPosition by mutableStateOf<Int?>(null)
@@ -157,12 +166,14 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         columns = emptyList()
         rows = emptyList()
         summary = null
+        queryPlan = null
         executedDraft = null
         error = null
         errorPosition = null
         parameters = emptyList()
         suppliedParameters = emptySet()
         writeMode = false
+        editRejected = false
         snapshot = false
         includeDeleted = false
         supportsSnapshot = false
@@ -209,7 +220,12 @@ class SqlConsoleState(private val scope: CoroutineScope) {
     }
 
     internal fun updateEditor(value: TextFieldValue) {
+        if (value.text.length > 65_536) {
+            editRejected = true
+            return
+        }
         if (value.text != editor.text) {
+            editRejected = false
             editorRevision++
             parameters = emptyList()
             suppliedParameters = emptySet()
@@ -217,6 +233,10 @@ class SqlConsoleState(private val scope: CoroutineScope) {
             errorPosition = null
         }
         editor = value
+    }
+
+    internal fun keepCurrentStatement() {
+        editRejected = false
     }
 
     internal fun initializeParameters(count: Int) {
@@ -256,6 +276,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         columns = emptyList()
         rows = emptyList()
         summary = null
+        queryPlan = null
         executedDraft = null
         error = null
         errorPosition = null
@@ -310,7 +331,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         runStatement(parameterCount, explain, version, allowCutoffWithoutSnapshot = true)
 
     private fun runStatement(parameterCount: Int, explain: Boolean, atVersion: ULong?, allowCutoffWithoutSnapshot: Boolean) {
-        if (running) return
+        if (running || editRejected) return
         val facade = sql ?: return
         val currentSession = session
         val draft = snapshotDraft()
@@ -356,12 +377,14 @@ class SqlConsoleState(private val scope: CoroutineScope) {
         rows = emptyList()
         columns = emptyList()
         summary = null
+        queryPlan = null
         executedDraft = draft
         message = if (writing) "Writing…" else "Running…"
         job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val collected = mutableListOf<SqlRow>()
             var resultColumns = emptyList<SqlColumn>()
             var resultSummary: SqlExecutionSummary? = null
+            var resultPlan: SqlQueryPlan? = null
             var resultMessage = "Completed"
             var resultError: String? = null
             var position: Int? = null
@@ -397,6 +420,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                         val prepared = currentSession?.activeTransaction?.prepare(statement) ?: facade.prepare(statement)
                         if (explain) {
                             resultMessage = prepared.explain()
+                            resultPlan = prepared.explainPlan()
                         } else {
                             resultColumns = prepared.columns
                             val execution = if (allowCutoffWithoutSnapshot && atVersion != null) {
@@ -411,7 +435,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                                     collected += row
                                 }
                             } finally { resultSummary = execution.awaitCompletion() }
-                            resultMessage = "${collected.size} rows"
+                            resultMessage = if (collected.size == 1) "1 row" else "${collected.size} rows"
                         }
                     }
                     writeCompleted = writing
@@ -446,6 +470,7 @@ class SqlConsoleState(private val scope: CoroutineScope) {
                         rows = collected.toList()
                         columns = resultColumns
                         summary = resultSummary
+                        queryPlan = resultPlan
                         message = if (unresolvedTransaction != null) UNCERTAIN_COMMIT else resultMessage
                         if (editorRevision == submittedEditorRevision) {
                             error = resultError

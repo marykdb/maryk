@@ -42,6 +42,7 @@ import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.definitions.ValueObjectDefinition
 import maryk.core.properties.enum.TypeEnum
+import maryk.core.properties.exceptions.RequiredException
 import maryk.core.properties.exceptions.ValidationException
 import maryk.core.properties.exceptions.ValidationUmbrellaException
 import maryk.core.properties.references.AnyPropertyReference
@@ -122,6 +123,7 @@ internal fun validateValue(definition: IsPropertyDefinition<*>, value: Any?, req
 
 internal fun formatValidationMessage(error: Throwable): String {
     return when (error) {
+        is RequiredException -> "Required."
         is ValidationUmbrellaException -> {
             val messages = error.exceptions.mapNotNull { it.message }.map(::stripPropertyPrefix)
             messages.firstOrNull() ?: "Invalid value."

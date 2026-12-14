@@ -87,14 +87,18 @@ import io.maryk.app.state.SqlConsoleState
 import io.maryk.app.state.SqlParameterInput
 import io.maryk.app.state.SqlParameterKind
 import io.maryk.app.state.sqlCellText
+import io.maryk.app.ui.DesktopAlertDialog
 import io.maryk.app.ui.DesktopCheckboxOption
 import io.maryk.app.ui.DesktopSelectButton
 import io.maryk.app.ui.DesktopTextField
+import io.maryk.app.ui.ModalPrimaryButton
+import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.TableColumnResizeHandle
-import io.maryk.app.ui.copyToClipboard
 import io.maryk.app.ui.handPointer
 import io.maryk.app.ui.tableColumnResizeWidth
 import io.maryk.app.ui.tableHeaderBand
+import maryk.sql.SqlExecutionStatus
+import maryk.sql.SqlExecutionSummary
 import maryk.sql.SqlRow
 import maryk.sql.SqlType
 
@@ -103,7 +107,6 @@ private val sqlToolbarButtonPadding = PaddingValues(horizontal = 10.dp)
 private val sqlColumnHeaderHeight = 42.dp
 private val parameterNumberWidth = 68.dp
 private val parameterTypeWidth = 106.dp
-private const val sqlEditorCharacterLimit = 65_536
 
 @Composable
 fun SqlConsoleDialog(browser: BrowserState, onDismiss: () -> Unit) {
@@ -138,7 +141,29 @@ internal fun SqlConsoleModalContent(browser: BrowserState, onDismiss: () -> Unit
                 Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow).padding(start = 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("SQL · ${browser.activeConnection?.definition?.name ?: "Store"}", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                val console = browser.sqlConsole
+                val mode = when {
+                    console.pendingCommit != null -> "Commit unresolved"
+                    console.transactionActive -> "In transaction"
+                    browser.timeTravelEnabled -> "Time travel · Read only"
+                    console.writeMode -> "Writes enabled"
+                    else -> "Read only"
+                }
+                val colors = MaterialTheme.colorScheme
+                val caution = console.pendingCommit != null || console.writeMode
+                Text(
+                    "SQL · ${browser.activeConnection?.definition?.name ?: "Store"}",
+                    Modifier.weight(1f).padding(end = 8.dp),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Surface(
+                    color = if (caution) colors.errorContainer else colors.primaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(mode, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium)
+                }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close SQL") }
             }
             HorizontalDivider()
@@ -172,6 +197,31 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
         if (suggestions.isNotEmpty()) suggestionScroll.animateScrollToItem(selectedCompletion.coerceAtMost(suggestions.lastIndex))
     }
     val focus = remember { FocusRequester() }
+    val selectedModel = browser.activeConnection?.dataStore?.dataModelsById?.get(browser.selectedModelId)
+    val selectedTable = state.catalog?.tables?.firstOrNull { it.model === selectedModel }
+    var confirmReplacement by remember(selectedTable, text) { mutableStateOf(false) }
+    fun useModel() {
+        val query = selectedTable?.let(::selectedModelQuery) ?: return
+        state.updateEditor(query)
+        if (!state.editRejected) state.writeMode = false
+        confirmReplacement = false
+    }
+    if (confirmReplacement && selectedTable != null) {
+        DesktopAlertDialog(
+            onDismissRequest = { confirmReplacement = false },
+            title = { Text("Replace this statement?", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Text(
+                    "Load a read query for ${selectedTable.name}, limited to 100 rows. " +
+                        "This replaces the SQL and clears its parameters." +
+                        if (state.writeMode) " Write mode will turn off." else "",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = { ModalPrimaryButton("Replace SQL", ::useModel) },
+            dismissButton = { ModalSecondaryButton("Keep draft", { confirmReplacement = false }) },
+        )
+    }
     val colors = MaterialTheme.colorScheme
     // The value callback invalidates write bindings synchronously with accepted text edits.
     @Suppress("DEPRECATION")
@@ -204,15 +254,16 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
             focus.requestFocus()
         }
     }
-    val canRun = !state.running && !browser.isClosing && state.catalog != null && editor.text.isNotBlank() &&
+    val canRun = !state.running && !state.editRejected && !browser.isClosing && state.catalog != null && editor.text.isNotBlank() &&
         (!state.writeMode || state.pendingCommit == null) &&
         (!browser.timeTravelEnabled || browser.timeTravelInputError == null)
-    fun runStatement() {
-        if (!state.hasParameterValues(parameterCount)) {
+    fun runStatement(explain: Boolean = false) {
+        dismissedCompletion = completionLocation
+        if (!explain && !state.hasParameterValues(parameterCount)) {
             state.initializeParameters(parameterCount)
             showParameters = true
         }
-        browser.runSql(parameterCount)
+        browser.runSql(parameterCount, explain)
     }
     SqlConsolePane(modifier.onPreviewKeyEvent { event ->
         if (event.type != KeyEventType.KeyDown || event.isShiftPressed || event.isAltPressed ||
@@ -230,7 +281,7 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
             ) {
                 val control = Modifier.height(sqlToolbarButtonHeight)
                 Button(
-                    onClick = ::runStatement,
+                    onClick = { runStatement() },
                     enabled = canRun,
                     modifier = control,
                     contentPadding = sqlToolbarButtonPadding,
@@ -253,7 +304,7 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
                 }
                 if (!state.writeMode) {
                     OutlinedButton(
-                        onClick = { browser.runSql(parameterCount, explain = true) },
+                        onClick = { runStatement(explain = true) },
                         enabled = canRun,
                         modifier = control,
                         contentPadding = sqlToolbarButtonPadding,
@@ -261,25 +312,21 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) { Text("Explain") }
                 }
+                if (parameterCount > 0) {
+                    TextButton(
+                        onClick = {
+                            dismissedCompletion = completionLocation
+                            if (!showParameters) state.initializeParameters(parameterCount)
+                            showParameters = !showParameters
+                        },
+                        modifier = control,
+                        contentPadding = sqlToolbarButtonPadding,
+                    ) { Text("Parameters ($parameterCount)") }
+                }
                 TextButton(
                     onClick = {
-                        if (!showParameters) state.initializeParameters(parameterCount)
-                        showParameters = !showParameters
-                    },
-                    enabled = parameterCount > 0,
-                    modifier = control,
-                    contentPadding = sqlToolbarButtonPadding,
-                ) { Text("Parameters ($parameterCount)") }
-                val selectedModel = browser.activeConnection?.dataStore?.dataModelsById?.get(browser.selectedModelId)
-                val selectedTable = state.catalog?.tables?.firstOrNull { it.model === selectedModel }
-                TextButton(
-                    onClick = {
-                        selectedTable?.let { table ->
-                            val columns = table.columns.filter { it.type != SqlType.ANY }.joinToString(", ") { column ->
-                                column.name.split('.').joinToString(".", transform = ::sqlIdentifier)
-                            }
-                            state.updateEditor("SELECT $columns\nFROM ${sqlTableName(table)}\nLIMIT 100")
-                        }
+                        if (state.writeMode || (text.isNotBlank() && text != "SELECT 1")) confirmReplacement = true
+                        else useModel()
                     },
                     enabled = !state.running && selectedTable != null,
                     modifier = control,
@@ -316,7 +363,7 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
                 enabled = !state.running && !browser.timeTravelEnabled,
             )
             Text(
-                "Ctrl/⌘+Enter: run · Ctrl+Space: complete",
+                "Run  ⌘/Ctrl+Enter    ·    Complete  Ctrl+Space",
                 modifier = Modifier.padding(horizontal = 8.dp),
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant,
@@ -335,12 +382,10 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             val hasSuggestions = suggestions.isNotEmpty()
-            val editorHeight = if (compact) Modifier.height(132.dp) else Modifier.weight(if (hasSuggestions) 0.65f else 1f)
+            val editorHeight = if (compact) Modifier.height(152.dp) else Modifier.weight(if (hasSuggestions) 0.65f else 1f)
             OutlinedTextField(
                 value = editor,
-                onValueChange = { value ->
-                    if (value.text.length <= sqlEditorCharacterLimit) state.updateEditor(value)
-                },
+                onValueChange = { value -> state.updateEditor(value) },
                 shape = MaterialTheme.shapes.small,
                 readOnly = state.running,
                 modifier = Modifier.fillMaxWidth().then(editorHeight).focusRequester(focus).onPreviewKeyEvent { event ->
@@ -360,7 +405,7 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
                 label = { Text("SQL") },
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                 visualTransformation = highlighting,
-                isError = state.errorPosition != null,
+                isError = state.errorPosition != null || state.editRejected,
             )
             if (hasSuggestions) {
                 val completionHeight = if (compact) Modifier else Modifier.weight(0.35f, fill = false)
@@ -378,6 +423,15 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
             }
         }
         if (state.running) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.editRejected) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "The last edit exceeded 65,536 characters. Shorten it or keep the current SQL before running.",
+                    Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall,
+                )
+                TextButton(onClick = state::keepCurrentStatement) { Text("Keep current SQL") }
+            }
+        }
         state.error?.let { error ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SelectionContainer(Modifier.weight(1f)) { Text(error, color = colors.error, maxLines = 3, overflow = TextOverflow.Ellipsis) }
@@ -392,35 +446,8 @@ fun SqlConsole(browser: BrowserState, modifier: Modifier = Modifier) {
         if (compact && showParameters && parameterCount > 0) {
             SqlParameters(state, parameterCount)
         }
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SelectionContainer(Modifier.weight(1f).heightIn(max = 100.dp).verticalScroll(rememberScrollState())) {
-                val context = buildString {
-                    if (state.transactionActive) append("Transaction active. ")
-                    if (state.showingEarlierExecution) append("Previous execution. ")
-                    append(state.message)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(context, style = MaterialTheme.typography.labelMedium)
-                    state.summary?.let { summary ->
-                        val execution = buildString {
-                            append("${summary.status} · ${summary.storeRequests} requests · ${summary.fetchedRows} fetched")
-                            append(" · ${summary.expressionSteps} steps · ${summary.peakBufferedBytes / 1024} KiB buffer")
-                            summary.snapshotVersion?.let { append(" · version $it") }
-                        }
-                        Text(execution, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                    }
-                }
-            }
-            TextButton(
-                onClick = { copyToClipboard(sqlResultsTsv(state.columns.map { it.name }, state.rows)) },
-                enabled = state.columns.isNotEmpty(),
-                modifier = Modifier.height(sqlToolbarButtonHeight),
-                shape = MaterialTheme.shapes.small,
-                contentPadding = sqlToolbarButtonPadding,
-            ) { Text("Copy TSV", style = MaterialTheme.typography.labelMedium) }
-        }
         val resultsHeight = if (compact) Modifier.height(216.dp) else Modifier.weight(0.55f)
-        SqlResults(state, resultsHeight.fillMaxWidth())
+        SqlOutput(state, resultsHeight.fillMaxWidth()) { SqlResults(state, it) }
     }
 }
 
@@ -590,7 +617,16 @@ private fun SqlResults(state: SqlConsoleState, modifier: Modifier) {
     val columns = state.columns
     val rows = state.rows
     if (columns.isEmpty()) {
-        Box(modifier, contentAlignment = Alignment.Center) { Text("Results appear here", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        val hint = when {
+            state.running -> ""
+            state.error != null -> "No results to display"
+            state.hasExecution -> "This statement returned no result table."
+            state.writeMode -> "Run a write to see its outcome."
+            else -> "Run a query to see rows or choose Explain to inspect the plan."
+        }
+        Box(modifier, contentAlignment = Alignment.Center) {
+            Text(hint, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
         return
     }
     val horizontalScroll = rememberScrollState()
@@ -639,29 +675,42 @@ private fun SqlResults(state: SqlConsoleState, modifier: Modifier) {
                         }
                     }
                     LazyColumn(Modifier.fillMaxSize(), state = listState) {
-                        itemsIndexed(rows) { _, row ->
+                        itemsIndexed(rows) { rowIndex, row ->
                             SelectionContainer {
                                 Row {
                                     columns.forEachIndexed { index, column ->
                                         val displayText = remember(row, index) {
                                             row.values.getOrNull(index)?.let(::sqlCellText).orEmpty()
                                         }
-                                        Text(
-                                            displayText,
+                                        Column(
                                             Modifier.width(columnWidths[index] + tableColumnResizeWidth)
                                                 .padding(start = 10.dp, end = 10.dp + tableColumnResizeWidth, top = 6.dp, bottom = 6.dp),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontFamily = FontFamily.Monospace,
-                                            textAlign = if (column.type.alignsSqlValueToEnd()) TextAlign.End else TextAlign.Start,
-                                        )
+                                        ) {
+                                            var clipped by remember { mutableStateOf(false) }
+                                            Text(
+                                                displayText,
+                                                Modifier.fillMaxWidth(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis,
+                                                fontFamily = FontFamily.Monospace,
+                                                textAlign = if (column.type.alignsSqlValueToEnd()) TextAlign.End else TextAlign.Start,
+                                                onTextLayout = { clipped = it.hasVisualOverflow },
+                                            )
+                                            if (clipped) InspectValueButton(column.name, rowIndex + 1, displayText)
+                                        }
                                     }
                                 }
                             }
                             HorizontalDivider(color = rowDivider)
                         }
                     }
+                }
+            }
+            if (rows.isEmpty()) {
+                Box(Modifier.fillMaxSize().padding(top = sqlColumnHeaderHeight), contentAlignment = Alignment.Center) {
+                    val message = if (state.summary?.status == SqlExecutionStatus.SUCCEEDED) "No matching rows" else "No rows returned"
+                    Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             VerticalScrollbar(
@@ -681,6 +730,17 @@ private fun SqlResults(state: SqlConsoleState, modifier: Modifier) {
 private fun SqlType.alignsSqlValueToEnd(): Boolean = when (this) {
     SqlType.INT64, SqlType.UINT64, SqlType.DECIMAL, SqlType.FLOAT64 -> true
     else -> false
+}
+
+internal fun sqlExecutionDetails(summary: SqlExecutionSummary): String = with(summary) {
+    buildString {
+        append(status.name.lowercase().replaceFirstChar { it.uppercase() })
+        append(if (storeRequests == 1) " · 1 request" else " · $storeRequests requests")
+        append(" · $fetchedRows fetched")
+        append(if (expressionSteps == 1L) " · 1 step" else " · $expressionSteps steps")
+        append(" · $peakBufferedBytes B peak buffer")
+        snapshotVersion?.let { append(" · version $it") }
+    }
 }
 
 internal fun sqlResultsTsv(columns: List<String>, rows: List<SqlRow>): String {

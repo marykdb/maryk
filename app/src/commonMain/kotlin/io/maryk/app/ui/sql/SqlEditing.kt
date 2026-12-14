@@ -72,6 +72,14 @@ internal fun sqlEditorTokens(text: String): List<SqlEditorToken> = buildList {
 
 internal fun sqlIdentifier(name: String): String = "\"${name.replace("\"", "\"\"")}\""
 internal fun sqlTableName(table: SqlTable): String = "${sqlIdentifier(table.schema)}.${sqlIdentifier(table.name)}"
+
+internal fun selectedModelQuery(table: SqlTable): String {
+    val columns = table.columns.filter { it.type != SqlType.ANY }.joinToString(", ") { column ->
+        column.name.split('.').joinToString(".", transform = ::sqlIdentifier)
+    }
+    return "SELECT $columns\nFROM ${sqlTableName(table)}\nLIMIT 100"
+}
+
 private fun SqlEditorToken.name(): String = if (style == SqlTokenStyle.IDENTIFIER) text.removeSurrounding("\"").replace("\"\"", "\"") else text
 
 /** Suggestions are catalog-based; table aliases are recognized even in unfinished statements. */

@@ -1,8 +1,11 @@
 package io.maryk.app.data
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.query.createRequestContext
 import maryk.core.models.IsRootDataModel
+import maryk.core.models.validateRecordIdentity
 import maryk.core.properties.types.Key
 import maryk.core.query.RequestContext
 import maryk.core.query.ValuesWithMetaData
@@ -26,6 +29,7 @@ import maryk.datastore.shared.requireMatchingAddAcknowledgements
 import maryk.datastore.shared.migration.migrationTargetIdentity
 import maryk.datastore.shared.migration.matchesDataExportSchemaIdentity
 import maryk.file.File
+import maryk.file.verifyManagedExportFile
 import maryk.json.JsonReader
 import maryk.json.JsonToken
 import maryk.json.IsJsonLikeReader
@@ -70,7 +74,11 @@ internal class ImportPartialFailure(
     cause,
 )
 
-internal class ImportSnapshot private constructor(private val bytes: ByteArray, val legacyProtoSource: IsRootDataModel?) {
+internal class ImportSnapshot private constructor(
+    private val bytes: ByteArray,
+    val legacyProtoSource: IsRootDataModel?,
+    val verifiedRevision: String?,
+) {
     private val utf8Start = if (bytes.size >= 3 && bytes[0] == 0xef.toByte() &&
         bytes[1] == 0xbb.toByte() && bytes[2] == 0xbf.toByte()) 3 else 0
 
@@ -104,7 +112,99 @@ internal class ImportSnapshot private constructor(private val bytes: ByteArray, 
                 }
                 throw IllegalArgumentException("File not found: $path")
             }
-            return ImportSnapshot(bytes, legacyProtoSource)
+            return ImportSnapshot(bytes, legacyProtoSource, verifyManagedExportFile(path, bytes))
+        }
+    }
+}
+
+internal data class ImportPreview(val records: Int, val revisions: Int? = null, val verifiedRevision: String? = null)
+
+/** Check the selected file against the chosen model without writing or retaining parsed records. */
+internal suspend fun ImportSnapshot.preview(
+    model: IsRootDataModel,
+    format: DataExportFormat,
+    scope: DataImportScope,
+): ImportPreview {
+    val history = detectVersionedImport(this, format, model.createRequestContext())
+    val reader = openRecords(model, format, scope, history)
+    if (!history) return ImportPreview(reader.validateCurrent(), verifiedRevision = verifiedRevision)
+
+    var records = 0
+    var revisions = 0
+    reader.validateHistory { count, _, _ ->
+        records++
+        revisions += count
+    }
+    return ImportPreview(records, revisions, verifiedRevision)
+}
+
+private suspend fun ImportSnapshot.openRecords(
+    model: IsRootDataModel,
+    format: DataExportFormat,
+    scope: DataImportScope,
+    history: Boolean,
+) = ImportRecords(
+    this, model, model.createImportRequestContext(), format, scope,
+    if (format == DataExportFormat.PROTO) requireProtoSchema(model, scope, history) else null,
+)
+
+private class ImportRecords(
+    private val snapshot: ImportSnapshot,
+    private val model: IsRootDataModel,
+    private val requestContext: RequestContext,
+    private val format: DataExportFormat,
+    private val scope: DataImportScope,
+    private val protoEnvelope: ProtoDataEnvelope?,
+) {
+    suspend fun readCurrent(
+        onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
+    ) {
+        when (format) {
+            DataExportFormat.JSON -> readJsonRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.YAML -> readYamlRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.PROTO -> readProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
+        }
+    }
+
+    suspend fun readHistory(
+        onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
+    ) {
+        when (format) {
+            DataExportFormat.JSON -> readVersionedJsonRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.YAML -> readVersionedYamlRecords(snapshot, requestContext, scope, onRecord)
+            DataExportFormat.PROTO -> readVersionedProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
+        }
+    }
+
+    suspend fun validateCurrent(): Int {
+        var count = 0
+        readCurrent { values ->
+            currentCoroutineContext().ensureActive()
+            val record = ValuesWithMetaData(values)
+            require(!record.isDeleted) {
+                "Current-row import would reactivate a soft-deleted record. Import its version history to retain its deletion state."
+            }
+            record.values.validate()
+            model.validateRecordIdentity(record.key, record.values)
+            count++
+        }
+        return count
+    }
+
+    suspend fun validateHistory(onRecord: (revisions: Int, creation: ULong, boundary: ULong) -> Unit) {
+        readHistory { values ->
+            currentCoroutineContext().ensureActive()
+            val record = DataObjectVersionedChange(values)
+            require(record.changes.isNotEmpty()) { "Import record has no version history" }
+            var creation = record.changes.first()
+            var latest = creation.version
+            for (change in record.changes) {
+                if (change.version < creation.version) creation = change
+                if (change.version > latest) latest = change.version
+            }
+            if (ObjectCreate !in creation.changes) throw RequestException("Import record is missing its creation history")
+            val afterLastVersion = latest.also(::requireSafeUpdateVersion) + 1uL
+            onRecord(record.changes.size, creation.version, afterLastVersion)
         }
     }
 }
@@ -126,8 +226,7 @@ internal suspend fun importDataFromSnapshot(
     snapshot: ImportSnapshot,
     beforeWrite: () -> Unit = {},
 ): ImportResult {
-    val requestContext = model.createImportRequestContext()
-    val protoEnvelope = if (format == DataExportFormat.PROTO) snapshot.requireProtoSchema(model, scope, false) else null
+    val reader = snapshot.openRecords(model, format, scope, history = false)
     var imported = 0
     var failed = 0
     var writeUnconfirmed = false
@@ -139,14 +238,14 @@ internal suspend fun importDataFromSnapshot(
         val request = model.add(*batch.toTypedArray())
         val response = dataStore.execute(request)
         response.requireMatchingAddAcknowledgements(model.Meta.name, request.objects.size, request.keysForObjects)
+        var serverFailure: ServerFail<*>? = null
         for (status in response.statuses) {
             when (status) {
                 is AddSuccess -> imported++
-                is ServerFail -> Unit
+                is ServerFail -> if (serverFailure == null) serverFailure = status
                 else -> failed++
             }
         }
-        val serverFailure = response.statuses.filterIsInstance<ServerFail<*>>().firstOrNull()
         if (serverFailure != null) throw RequestException(serverFailure.reason)
         writeUnconfirmed = false
     }
@@ -160,23 +259,9 @@ internal suspend fun importDataFromSnapshot(
         }
     }
 
-    suspend fun readRecords(
-        onRecord: suspend (ObjectValues<ValuesWithMetaData<*>, ValuesWithMetaData.Companion>) -> Unit,
-    ) {
-        when (format) {
-            DataExportFormat.JSON -> readJsonRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.YAML -> readYamlRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.PROTO -> readProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
-        }
-    }
-
-    readRecords { values ->
-        require(!ValuesWithMetaData(values).isDeleted) {
-            "Current-row import would reactivate a soft-deleted record. Import its version history to retain its deletion state."
-        }
-    }
+    reader.validateCurrent()
     try {
-        readRecords(::handleRecord)
+        reader.readCurrent(::handleRecord)
         if (records.isNotEmpty()) importBatch(records)
     } catch (e: Throwable) {
         e.rethrowIfFatal()
@@ -206,31 +291,14 @@ internal suspend fun importVersionedDataFromSnapshot(
     snapshot: ImportSnapshot,
     beforeWrite: () -> Unit = {},
 ): ImportResult {
-    val requestContext = model.createImportRequestContext()
-    val protoEnvelope = if (format == DataExportFormat.PROTO) snapshot.requireProtoSchema(model, scope, true) else null
+    val reader = snapshot.openRecords(model, format, scope, history = true)
     var imported = 0
     var writeUnconfirmed = false
 
-    suspend fun readRecords(
-        onRecord: suspend (ObjectValues<DataObjectVersionedChange<*>, DataObjectVersionedChange.Companion>) -> Unit,
-    ) {
-        when (format) {
-            DataExportFormat.JSON -> readVersionedJsonRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.YAML -> readVersionedYamlRecords(snapshot, requestContext, scope, onRecord)
-            DataExportFormat.PROTO -> readVersionedProtoRecords(snapshot, requestContext, scope, protoEnvelope, onRecord)
-        }
-    }
-
     val recordsByCreationVersion = mutableMapOf<ULong, Int>()
     var boundary = 0uL
-    readRecords { values ->
-        val record = DataObjectVersionedChange(values)
-        require(record.changes.isNotEmpty()) { "Import record has no version history" }
-        val creation = record.changes.minBy { it.version }
-        if (ObjectCreate !in creation.changes) throw RequestException("Import record is missing its creation history")
-        val afterLastVersion = record.changes.maxOf { it.version }.also(::requireSafeUpdateVersion) + 1uL
+    reader.validateHistory { _, creationVersion, afterLastVersion ->
         boundary = maxOf(boundary, afterLastVersion)
-        val creationVersion = creation.version
         recordsByCreationVersion[creationVersion] = recordsByCreationVersion.getOrElse(creationVersion) { 0 } + 1
     }
     if (recordsByCreationVersion.isEmpty()) return ImportResult(0, 0)
@@ -247,7 +315,7 @@ internal suspend fun importVersionedDataFromSnapshot(
         }
     }
     val modelName = model.Meta.name
-    val reader = object : DataStoreBackupReader {
+    val backupReader = object : DataStoreBackupReader {
         override val manifest = DataStoreBackupManifest(
             formatVersion = 3u,
             snapshotVersion = boundary,
@@ -257,10 +325,13 @@ internal suspend fun importVersionedDataFromSnapshot(
 
         override suspend fun read(consumer: suspend (DataStoreBackupChunk) -> Unit) {
             val batch = mutableListOf<DataObjectVersionedChange<IsRootDataModel>>()
-            readRecords { values ->
+            reader.readHistory { values ->
                 val record = DataObjectVersionedChange(values)
                 // Shared restore applies the original creation changes in order.
-                batch += record.copy(changes = record.changes.sortedBy { it.version })
+                val changes = record.changes
+                batch += if ((1 until changes.size).all { changes[it - 1].version <= changes[it].version }) {
+                    record
+                } else record.copy(changes = changes.sortedBy { it.version })
                 if (batch.size == IMPORT_BATCH_SIZE) {
                     consumer(DataStoreBackupChunk(modelName, batch))
                     batch.clear()
@@ -270,7 +341,7 @@ internal suspend fun importVersionedDataFromSnapshot(
         }
     }
     try {
-        guardedStore.restore(reader)
+        guardedStore.restore(backupReader)
     } catch (e: Throwable) {
         e.rethrowIfFatal()
         if (writeUnconfirmed || imported > 0) throw ImportPartialFailure(ImportResult(imported, 0), e, writeUnconfirmed)
@@ -441,10 +512,17 @@ internal fun splitYamlDocuments(content: String): Sequence<String> =
     if (content.isEmptyYamlModelCorpus()) emptySequence() else splitMarykYamlDocuments(content)
 
 private suspend fun forEachYamlDocument(content: String, scope: DataImportScope, onDocument: suspend (IsJsonLikeReader) -> Unit) {
+    if (content.isEmptyYamlModelCorpus()) {
+        require(scope == DataImportScope.MULTIPLE) { "An empty YAML model export requires multiple-record scope." }
+        return
+    }
+    var documents = 0
     for ((index, document) in splitYamlDocuments(content).withIndex()) {
         require(scope == DataImportScope.MULTIPLE || index == 0) { "Expected a single YAML record" }
         onDocument(MarykYamlReader(marykYamlDocumentBody(document)))
+        documents++
     }
+    require(documents > 0) { "YAML import contains no record. Use [] for an empty model export." }
 }
 
 internal const val MAX_IMPORT_FILE_BYTES = 64L * 1024L * 1024L

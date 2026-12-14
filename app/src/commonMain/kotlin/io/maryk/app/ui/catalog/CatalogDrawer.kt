@@ -3,10 +3,9 @@ package io.maryk.app.ui.catalog
 import androidx.compose.foundation.ContextMenuArea
 import androidx.compose.foundation.ContextMenuItem
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,16 +13,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.maryk.app.data.QuerySearchField
@@ -39,58 +44,75 @@ fun CatalogDrawer(
 ) {
     val search = rememberTextFieldState()
     val models = state.models
-    val query = search.text.toString()
+    val query = search.text.toString().trim()
     val filtered = remember(models, query) { models.filter { model -> fuzzyMatch(model.name, query) } }
+    val colors = MaterialTheme.colorScheme
 
     Column(
-        modifier = modifier.fillMaxHeight().background(MaterialTheme.colorScheme.background),
+        modifier = modifier.fillMaxHeight().background(colors.surfaceContainerLow),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text("Catalog", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 16.dp, top = 10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Catalog", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f).semantics { heading() })
+            Text(
+                if (query.isBlank()) models.size.toString() else "${filtered.size} of ${models.size}",
+                modifier = Modifier.clearAndSetSemantics {
+                    val total = if (models.size == 1) "1 model" else "${models.size} models"
+                    contentDescription = if (query.isBlank()) total else "${filtered.size} of $total"
+                    liveRegion = LiveRegionMode.Polite
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+            )
+        }
         QuerySearchField(
             state = search,
             placeholder = "Search models",
-            modifier = Modifier.padding(horizontal = 12.dp),
+            modifier = Modifier.padding(horizontal = 10.dp),
+            onSubmit = filtered.singleOrNull()?.takeIf { query.isNotBlank() }?.let { model ->
+                { if (state.selectedModelId != model.id) state.selectModel(model.id) }
+            },
         )
         if (filtered.isEmpty()) {
             Text(
                 if (query.isBlank()) "No models" else "No matching models",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         } else {
-            DesktopLazyList(
-                scrollDescription = "Scroll models",
-                modifier = Modifier.weight(1f).selectableGroup(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(filtered, key = { it.id }) { model -> CatalogRow(state, model) }
+            key(query) {
+                DesktopLazyList(
+                    scrollDescription = "Scroll models",
+                    modifier = Modifier.weight(1f).selectableGroup(),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(filtered, key = { it.id }) { model -> CatalogRow(state, model) }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun CatalogRow(
-    state: BrowserState,
-    model: ModelEntry,
-) {
+private fun CatalogRow(state: BrowserState, model: ModelEntry) {
     val selected = state.selectedModelId == model.id
     val version = state.activeConnection?.dataStore?.dataModelsById?.get(model.id)?.Meta?.version
     val count = state.modelRowCount(model.id)
+    val colors = MaterialTheme.colorScheme
     val countLabel = when {
         count == null -> "…"
-        count.capped -> "100+"
+        count.capped -> "${count.count}+"
         else -> count.count.toString()
     }
     Surface(
-        modifier = Modifier
-            .padding(horizontal = 12.dp)
-            .fillMaxWidth(),
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(8.dp),
-        tonalElevation = if (selected) 1.dp else 0.dp,
+        modifier = Modifier.fillMaxWidth(),
+        color = if (selected) colors.primaryContainer else colors.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium,
     ) {
         ContextMenuArea(
             items = {
@@ -101,53 +123,48 @@ private fun CatalogRow(
             },
         ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .handPointer().selectable(selected = selected, onClick = {
-                        if (!selected) state.selectModel(model.id)
-                    })
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                modifier = Modifier.fillMaxWidth().handPointer()
+                    .selectable(selected = selected, onClick = { if (!selected) state.selectModel(model.id) })
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(model.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                        itemVerticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "ID ${model.id}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                        )
-                        version?.let { Badge("v$it") }
-                        Badge(countLabel)
-                    }
+                    Text(
+                        model.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (selected) colors.primary else colors.onSurface,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        if (version == null) "ID ${model.id}" else "ID ${model.id}  ·  v$version",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
+                Text(
+                    countLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected) colors.onPrimary else colors.onSurfaceVariant,
+                    modifier = Modifier
+                        .background(if (selected) colors.primary else colors.surfaceContainerHigh, MaterialTheme.shapes.small)
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                        .clearAndSetSemantics {
+                            contentDescription = when {
+                                count == null -> "Record count unavailable"
+                                count.capped -> "More than ${count.count} active records"
+                                count.count == 1 -> "1 active record"
+                                else -> "${count.count} active records"
+                            }
+                        },
+                )
             }
         }
     }
-}
-
-@Composable
-private fun Badge(
-    label: String,
-) {
-    Text(
-        label,
-        style = MaterialTheme.typography.labelSmall,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
-            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(6.dp))
-            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f), RoundedCornerShape(6.dp))
-            .padding(horizontal = 6.dp, vertical = 1.dp),
-    )
 }
 
 private fun fuzzyMatch(text: String, query: String): Boolean {

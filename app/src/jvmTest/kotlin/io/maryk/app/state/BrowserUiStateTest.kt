@@ -7,11 +7,52 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class BrowserUiStateTest {
+    @Test
+    fun rowHeightIsRestoredWhenReopeningTheBrowser() {
+        val state = BrowserUiState()
+        val original = state.gridDensity
+        try {
+            for (density in GridDensity.entries) {
+                state.updateGridDensity(density)
+                assertEquals(density, state.gridDensity)
+                assertEquals(density, BrowserUiState().gridDensity)
+            }
+        } finally {
+            state.updateGridDensity(original)
+        }
+    }
+
+    @Test
+    fun narrowWindowsShareOneSidePaneWithoutOverwritingDesktopPreferences() {
+        val state = BrowserUiState()
+        val catalog = state.showCatalog
+        val inspector = state.showInspector
+        state.setNarrowLayout(narrow = true, inspectingRecord = false)
+        state.setInspectorOpen(true)
+        assertTrue(state.showInspector)
+        assertFalse(state.showCatalog)
+        state.toggleCatalog()
+        assertTrue(state.showCatalog)
+        assertFalse(state.showInspector)
+        state.setNarrowLayout(narrow = true, inspectingRecord = true)
+        assertTrue(state.showCatalog)
+        state.toggleInspector()
+        assertFalse(state.showCatalog)
+        assertTrue(state.showInspector)
+        val anotherWindow = BrowserUiState()
+        assertEquals(catalog, anotherWindow.showCatalog)
+        assertEquals(inspector, anotherWindow.showInspector)
+        state.setNarrowLayout(narrow = false, inspectingRecord = true)
+        assertEquals(catalog, state.showCatalog)
+        assertEquals(inspector, state.showInspector)
+    }
+
     @Test
     fun setLastModelNullClearsPersistedSelectionForScope() {
         val scope = "scope-a"
@@ -82,6 +123,15 @@ class BrowserUiStateTest {
         assertFalse(secondWindow.isPinned("second", 7u, "alpha"))
         val restarted = BrowserUiState(PinnedColumnsRepository(file.toString()) { "" })
         assertEquals(setOf("alpha"), restarted.pinnedPaths("first", 7u))
+    }
+
+    @Test
+    fun ambiguousLegacyPinsCannotBeReplacedByAPartialMigration() = withPins { file ->
+        for (legacy in listOf("9=first;9=second", "9=first;broken", "9=first;10=second=third")) {
+            val repository = PinnedColumnsRepository(file.toString()) { legacy }
+            assertFailsWith<IllegalArgumentException> { repository.update { it["10"] = setOf("new") } }
+            assertTrue(Files.notExists(file))
+        }
     }
 
     @Test

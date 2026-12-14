@@ -8,8 +8,11 @@ import io.maryk.app.data.AggregationDefinition
 import io.maryk.app.data.AggregationMetric
 import io.maryk.app.data.ApplyResult
 import io.maryk.app.data.DataExportFormat
+import io.maryk.app.data.DataImportScope
+import io.maryk.app.data.ImportPreview
 import io.maryk.app.data.aggregationLimitHint
 import io.maryk.app.data.dataExportFileName
+import io.maryk.app.data.exportModelDataToFolder
 import io.maryk.app.data.parseValuesFromYaml
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -29,8 +32,10 @@ import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.json.JsonWriter
+import maryk.sql.SqlValue
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
@@ -41,6 +46,19 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BrowserWorkflowTest {
+    @Test
+    fun invalidYamlRecordEditReportsFailureWithoutWriting() = withBrowser { browser, _ ->
+        val first = browser.scanResults.first()
+        browser.openRecord(first)
+        waitFor { browser.recordDetails?.key == first.key }
+        browser.updateRecordEditor("@\n")
+        browser.applyRecordChanges()
+        waitFor { browser.lastActionMessage.orEmpty().contains("Update failed:") }
+        val store = assertNotNull(browser.activeConnection).dataStore
+        val model = store.dataModelsById.getValue(1u)
+        assertEquals("first", store.execute(model.get(first.key)).values.single().values.original(2u))
+    }
+
     @Test
     fun editingAProjectedRowUsesTheFullRecordAndItsOwnKeyAndVersion() = withBrowser { browser, _ ->
         val first = browser.scanResults[0]
@@ -91,6 +109,7 @@ class BrowserWorkflowTest {
         assertEquals(path.toString(), browser.dataImportModelDialog?.path)
         assertFalse(browser.canOpenImportDialog)
         Files.writeString(path, importRecord(3u, "replacement"))
+        assertEquals(ImportReview(ImportPreview(1), null), browser.reviewPreparedImport(1u).getOrThrow())
 
         browser.importPreparedData(1u)
         var closedDuringImport = false
@@ -98,7 +117,7 @@ class BrowserWorkflowTest {
         assertFalse(closedDuringImport)
         assertTrue(browser.lastActionMessage.orEmpty().contains("A write is in progress"))
         browser.startImportFromPath(anotherPath.toString())
-        waitFor { browser.exportToastMessage == "Imported 1 records." }
+        waitFor { browser.exportToastMessage == "Imported 1 record." }
         waitFor { browser.modelRowCount(1u)?.count == 3 }
         val store = assertNotNull(browser.activeConnection).dataStore
         val model = store.dataModelsById.getValue(1u)
@@ -108,6 +127,96 @@ class BrowserWorkflowTest {
         assertTrue(store.execute(model.get(anotherKey)).values.isEmpty())
         assertNull(browser.dataImportModelDialog)
         assertTrue(browser.canOpenImportDialog)
+    }
+
+    @Test
+    fun importReviewCountsRecordsAndRejectsHistoryForAPopulatedModel() = withBrowser { browser, folder ->
+        val store = assertNotNull(browser.activeConnection).dataStore
+        val model = store.dataModelsById.getValue(1u)
+        val first = browser.scanResults.first()
+        val changes = parseValuesFromYaml(model, "label: edited").toChanges()
+        store.execute(model.change(first.key.change(*changes)))
+        for (format in DataExportFormat.entries) {
+            for (history in listOf(false, true)) {
+                exportModelDataToFolder(store, model, format, folder.toString(), history)
+                val file = folder.resolve(dataExportFileName(model, format, history))
+                browser.startImportFromPath(file.toString())
+                waitFor { browser.dataImportModelDialog != null }
+                val review = browser.reviewPreparedImport(1u).getOrThrow()
+                assertEquals(ImportPreview(2, if (history) 3 else null), review.preview, format.label)
+                if (history) assertTrue(review.problem.orEmpty().contains("empty"), review.problem)
+                else assertNull(review.problem)
+                browser.clearDataImportModelDialog()
+            }
+        }
+        assertEquals("edited", store.execute(model.get(first.key)).values.single().values.original(2u))
+    }
+
+    @Test
+    fun historyReviewAllowsRestoringIntoAnEmptyModel() = withBrowser { browser, folder ->
+        val source = assertNotNull(browser.activeConnection).dataStore
+        val model = source.dataModelsById.getValue(1u)
+        val first = browser.scanResults.first()
+        val edits = parseValuesFromYaml(model, "label: edited").toChanges()
+        source.execute(model.change(first.key.change(*edits)))
+        exportModelDataToFolder(source, model, DataExportFormat.JSON, folder.toString(), includeVersionHistory = true)
+        val path = folder.resolve(dataExportFileName(model, DataExportFormat.JSON, true))
+        val database = folder.resolve("target").toString()
+        RocksDBDataStore.open(relativePath = database, dataModelsById = mapOf(1u to WorkflowRecord)).close()
+        browser.disconnect()
+        browser.connect(StoreDefinition("copy", "Copy", StoreKind.ROCKS_DB, database))
+        waitFor { browser.activeConnection?.definition?.id == "copy" }
+        val target = assertNotNull(browser.activeConnection).dataStore
+
+        browser.startImportFromPath(path.toString())
+        waitFor { browser.dataImportModelDialog != null }
+        val review = browser.reviewPreparedImport(1u).getOrThrow()
+        assertEquals(ImportReview(ImportPreview(2, 3), null), review)
+        assertTrue(target.execute(target.dataModelsById.getValue(1u).get(first.key)).values.isEmpty())
+        browser.importPreparedData(1u)
+        waitFor { browser.exportToastMessage == "Imported 2 records." }
+        val copied = target.dataModelsById.getValue(1u)
+        assertEquals("edited", target.execute(copied.get(first.key)).values.single().values.original(2u))
+        assertEquals(2, loadAllChanges(target, copied, first.key).size)
+    }
+
+    @Test
+    fun reviewReadsTheEntireFileWithoutAddingAnyRecords() = withBrowser { browser, folder ->
+        val file = folder.resolve("invalid.json")
+        val valid = importRecord(3u, "valid")
+        Files.writeString(file, "[$valid, {\"unknownProperty\": true}]")
+        browser.startImportFromPath(file.toString())
+        waitFor { browser.dataImportModelDialog != null }
+        assertTrue(browser.reviewPreparedImport(1u).isFailure)
+        assertNotNull(browser.dataImportModelDialog)
+        val store = assertNotNull(browser.activeConnection).dataStore
+        val model = store.dataModelsById.getValue(1u)
+        assertTrue(store.execute(model.get(WorkflowRecord.key(record(3u, "valid")))).values.isEmpty())
+    }
+
+    @Test
+    fun invalidDocumentImportReviewReportsTheParseFailure() = withBrowser { browser, folder ->
+        for ((extension, contents) in listOf("yaml" to "@\n", "json" to "{")) {
+            val file = folder.resolve("invalid.$extension")
+            Files.writeString(file, contents)
+            browser.startImportFromPath(file.toString())
+            waitFor { browser.dataImportModelDialog != null }
+            val review = browser.reviewPreparedImport(1u)
+            assertTrue(review.isFailure, extension)
+            assertNotNull(browser.dataImportModelDialog)
+            browser.clearDataImportModelDialog()
+        }
+    }
+
+    @Test
+    fun directImportRejectsMalformedYamlBeforeWriting() = withBrowser { browser, folder ->
+        val file = folder.resolve("invalid-direct.yaml")
+        Files.writeString(file, "@\n")
+        browser.importData(1u, DataExportFormat.YAML, DataImportScope.SINGLE, path = file.toString())
+        waitFor { browser.lastActionMessage.orEmpty().startsWith("Import failed:") }
+        val store = assertNotNull(browser.activeConnection).dataStore
+        val model = store.dataModelsById.getValue(1u)
+        assertEquals(2, store.execute(model.scan(allowTableScan = true)).values.size)
     }
 
     @Test
@@ -129,7 +238,7 @@ class BrowserWorkflowTest {
         browser.startImportFromPath(path.toString())
         waitFor { browser.dataImportModelDialog != null }
         browser.importPreparedData(1u)
-        waitFor { browser.exportToastMessage == "Imported 1 records." }
+        waitFor { browser.exportToastMessage == "Imported 1 record." }
         assertEquals("new", connection.dataStore.execute(model.get(key)).values.single().values.original(2u))
     }
 
@@ -182,7 +291,7 @@ class BrowserWorkflowTest {
             browser.connect(definition)
             waitFor { !browser.isConnecting }
             assertNull(browser.activeConnection)
-            assertNotNull(browser.connectionError)
+            assertTrue(assertNotNull(browser.connectionError).contains("RocksDB is in use"))
             assertEquals(definition, browser.requestedStore)
 
             database.close()
@@ -223,12 +332,38 @@ class BrowserWorkflowTest {
         browser.updateFilterText("!Equals {unknownField: 1}")
         waitFor { !browser.isScanning }
         assertTrue(assertNotNull(browser.scanError).startsWith("Filter error:"))
+        assertEquals(ScanRecovery.EDIT_FILTER, browser.scanRecovery)
         assertFalse(browser.canLoadMoreScanResults())
 
         browser.updateFilterText("")
         waitFor { !browser.isScanning }
         assertNull(browser.scanError)
+        assertNull(browser.scanRecovery)
         assertEquals(2, browser.scanResults.size)
+    }
+
+    @Test
+    fun malformedYamlFilterReportsAnErrorAndRecovers() = withBrowser { browser, _ ->
+        browser.updateFilterText("@")
+        waitFor { !browser.isScanning }
+        assertTrue(assertNotNull(browser.scanError).startsWith("Filter error:"))
+        assertEquals(ScanRecovery.EDIT_FILTER, browser.scanRecovery)
+        browser.updateFilterText("")
+        waitFor { !browser.isScanning }
+        assertNull(browser.scanError)
+        assertEquals(2, browser.scanResults.size)
+    }
+
+    @Test
+    fun invalidSortCanReturnToKeyOrderWithoutLosingTheFilter() = withBrowser { browser, _ ->
+        browser.updateFilterText("!Equals {id: 2}")
+        browser.updateOrderFields("unknownField")
+        waitFor { !browser.isScanning }
+        assertEquals(ScanRecovery.RESET_ORDER, browser.scanRecovery)
+        browser.updateOrderFields("")
+        waitFor { !browser.isScanning }
+        assertNull(browser.scanRecovery)
+        assertEquals("second", browser.scanResults.single().values.original(2u))
     }
 
     @Test
@@ -263,6 +398,70 @@ class BrowserWorkflowTest {
         browser.updateTimeTravelDate("2026-01-01")
         assertNull(browser.timeTravelInputError)
         assertNotNull(browser.currentTimeTravelVersion())
+    }
+
+    @Test
+    fun historyOpensTheExactRevisionInTheGridInspectorAndSqlUntilReturningToLiveData() = withBrowser { browser, _ ->
+        val store = assertNotNull(browser.activeConnection).dataStore
+        val model = store.dataModelsById.getValue(1u)
+        val row = browser.scanResults.first()
+        val changes = parseValuesFromYaml(model, "label: edited").toChanges()
+        store.execute(model.change(row.key.change(*changes)))
+        browser.openRecord(row)
+        waitFor { browser.historyChanges.size == 2 }
+        val firstVersion = browser.historyChanges.minOf { it.version }
+        browser.viewRevision(firstVersion - 1uL)
+        assertFalse(browser.timeTravelEnabled)
+
+        browser.sqlConsole.writeMode = true
+        browser.viewRevision(firstVersion)
+        assertFalse(browser.sqlConsole.writeMode)
+        assertFalse(browser.canViewRevision)
+        waitFor { !browser.isWorking && browser.historyChanges.size == 1 }
+        assertEquals(firstVersion, browser.currentTimeTravelVersion())
+        assertEquals(firstVersion, browser.timeTravelRevision)
+        assertEquals(firstVersion.toString(), browser.scanConfig.toVersion)
+        assertEquals("first", browser.scanResults.first().values.original(2u))
+        assertEquals("first", browser.recordDetails?.values?.original(2u))
+        browser.sqlConsole.updateEditor("SELECT label FROM WorkflowRecord WHERE id = 1")
+        browser.runSql(0)
+        waitFor { !browser.sqlConsole.running }
+        assertNull(browser.sqlConsole.error)
+        assertEquals(SqlValue.Text("first"), browser.sqlConsole.rows.single()[0])
+
+        browser.updateTimeTravelEnabled(false)
+        waitFor { !browser.isWorking && browser.historyChanges.size == 2 }
+        assertNull(browser.timeTravelRevision)
+        assertNull(browser.currentTimeTravelVersion())
+        assertTrue(browser.sqlConsole.rows.isEmpty())
+        assertEquals("edited", browser.scanResults.first().values.original(2u))
+        assertEquals("edited", browser.recordDetails?.values?.original(2u))
+    }
+
+    @Test
+    fun exactRevisionsStayWithTheConnectionAndKeepTheDatePickerIndependent() = withBrowser { browser, _ ->
+        browser.updateTimeTravelDate("2000-01-01")
+        browser.updateTimeTravelTime("14:30")
+        browser.openRecord(browser.scanResults.first())
+        waitFor { browser.historyChanges.isNotEmpty() }
+        val revision = browser.historyChanges.single().version
+        browser.viewRevision(revision)
+        waitFor { browser.timeTravelVersion == revision && !browser.isWorking }
+        browser.updateTimeTravelEnabled(false)
+        browser.updateTimeTravelEnabled(true)
+        waitFor { !browser.isWorking }
+        assertNull(browser.timeTravelRevision)
+        assertEquals("2000-01-01", browser.timeTravelDate)
+        assertEquals("14:30", browser.timeTravelTime)
+        assertTrue(assertNotNull(browser.currentTimeTravelVersion()) < revision)
+        assertTrue(browser.scanResults.isEmpty())
+        browser.updateTimeTravelEnabled(false)
+        waitFor { !browser.isWorking && browser.historyChanges.isNotEmpty() }
+        browser.viewRevision(revision)
+        browser.disconnect()
+        assertNull(browser.timeTravelRevision)
+        assertFalse(browser.timeTravelEnabled)
+        assertNull(browser.currentTimeTravelVersion())
     }
 
     @Test

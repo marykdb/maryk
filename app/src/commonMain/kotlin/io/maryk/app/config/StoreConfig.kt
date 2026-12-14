@@ -150,22 +150,32 @@ open class StoreRepository(
     private fun formatStoreFile(stores: List<StoreDefinition>): String = buildString {
         appendLine("# Maryk app store connections")
         appendLine("# id\tname\ttype\tpath_or_url\tcluster\tssh_host\tssh_user\tssh_port\tssh_local_port\tssh_identity_file\tbearer_token_file")
-        stores.forEach { appendLine(encodeStore(it)) }
+        val ids = mutableSetOf<String>()
+        for (store in stores) {
+            require(ids.add(store.id)) { "Duplicate store ID in configuration" }
+            appendLine(encodeStore(store))
+        }
     }
 
-    private fun encodeStore(store: StoreDefinition): String = listOf(
-        store.id,
-        store.name,
-        store.type.name,
-        store.directory,
-        store.clusterFile.orEmpty(),
-        store.sshHost.orEmpty(),
-        store.sshUser.orEmpty(),
-        store.sshPort?.toString().orEmpty(),
-        store.sshLocalPort?.toString().orEmpty(),
-        store.sshIdentityFile.orEmpty(),
-        store.bearerTokenFile.orEmpty(),
-    ).joinToString("\t", transform = ::encode)
+    private fun encodeStore(store: StoreDefinition): String {
+        require(store.id.isNotBlank()) { "Store ID cannot be blank" }
+        val line = listOf(
+            store.id,
+            store.name,
+            store.type.name,
+            store.directory,
+            store.clusterFile.orEmpty(),
+            store.sshHost.orEmpty(),
+            store.sshUser.orEmpty(),
+            store.sshPort?.toString().orEmpty(),
+            store.sshLocalPort?.toString().orEmpty(),
+            store.sshIdentityFile.orEmpty(),
+            store.bearerTokenFile.orEmpty(),
+        ).joinToString("\t", transform = ::encode)
+        require(parseLine(splitFields(line)) != null) { "Invalid store name, directory or port" }
+        // The reader treats a leading # as a comment and a first-line BOM as a file marker.
+        return if (line.trimStart().startsWith('#') || line.startsWith('\uFEFF')) "\\$line" else line
+    }
 
     private fun writeConfig(configPath: String, content: String) {
         require(content.encodeToByteArray().size <= MAX_STORE_CONFIG_BYTES) {

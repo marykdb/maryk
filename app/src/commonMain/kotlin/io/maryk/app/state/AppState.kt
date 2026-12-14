@@ -15,6 +15,7 @@ import io.maryk.app.data.AggregationDefinition
 import io.maryk.app.data.ApplyResult
 import io.maryk.app.data.DataExportFormat
 import io.maryk.app.data.DataImportScope
+import io.maryk.app.data.ImportPreview
 import io.maryk.app.data.ImportSnapshot
 import io.maryk.app.data.ImportPartialFailure
 import io.maryk.app.data.ModelExportFormat
@@ -45,8 +46,11 @@ import io.maryk.app.data.loadCompleteChangesForKey
 import io.maryk.app.data.parseValuesFromYaml
 import io.maryk.app.data.pickDirectory
 import io.maryk.app.data.pickFile
+import io.maryk.app.data.preview
+import io.maryk.app.data.rethrowIfFatalUnlessDocumentParse
 import io.maryk.app.data.resolveDisplayFields
 import io.maryk.app.data.resolveTimeTravel
+import io.maryk.app.data.runCatchingDocumentInput
 import io.maryk.app.data.rowExportModelFileParts
 import io.maryk.app.data.serializeRecordToYaml
 import kotlinx.coroutines.CoroutineScope
@@ -89,6 +93,8 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.VersionedRestoreDataStore
+import maryk.datastore.shared.migration.hasLegacyIncrementingMapStorage
 import maryk.datastore.shared.migration.MigrationAdmin
 import maryk.datastore.shared.migration.MigrationAdminSnapshot
 import maryk.datastore.shared.rethrowIfFatal
@@ -139,8 +145,9 @@ class BrowserState(
     var scanStatus by mutableStateOf<String?>(null)
         private set
 
-    var scanError by mutableStateOf<String?>(null)
-        private set
+    private var scanFailure by mutableStateOf<ScanPageResult.Error?>(null)
+    val scanError: String? get() = scanFailure?.message
+    internal val scanRecovery: ScanRecovery? get() = scanFailure?.recovery
 
     var scanGeneration by mutableStateOf(0)
         private set
@@ -191,6 +198,13 @@ class BrowserState(
 
     internal var timeTravelVersion by mutableStateOf<ULong?>(null)
         private set
+
+    internal var timeTravelRevision by mutableStateOf<ULong?>(null)
+        private set
+
+    internal val canViewRevision: Boolean
+        get() = !isClosing && !timeTravelEnabled && hasRetainedHistory && !isLoadingRecord &&
+            !sqlConsole.running && !sqlConsole.transactionActive && sqlConsole.pendingCommit == null
 
     internal var timeTravelOffsets by mutableStateOf<List<UtcOffset>>(emptyList())
         private set
@@ -639,7 +653,7 @@ class BrowserState(
             try {
                 ScanQueryParser.parseFilter(dataModel, raw)
             } catch (e: Throwable) {
-                e.rethrowIfFatal()
+                e.rethrowIfFatalUnlessDocumentParse()
                 aggregationStatus = "Filter error: ${e.message ?: e::class.simpleName}"
                 return
             }
@@ -764,6 +778,16 @@ class BrowserState(
         updateTimeTravelEnabled(!timeTravelEnabled)
     }
 
+    internal fun viewRevision(version: ULong) {
+        if (!canViewRevision || historyChanges.none { it.version == version }) return
+        // Keep the full logical timestamp. A round trip through local time would
+        // include later edits made in the same second as this revision.
+        sqlConsole.writeMode = false
+        timeTravelRevision = version
+        timeTravelEnabled = true
+        updateTimeTravelVersion()
+    }
+
     fun updateTimeTravelEnabled(enabled: Boolean) {
         if (timeTravelEnabled == enabled) return
         if (enabled && activeConnection?.dataStore?.keepAllVersions == false) {
@@ -777,7 +801,8 @@ class BrowserState(
     }
 
     fun updateTimeTravelDate(value: String) {
-        if (timeTravelDate == value) return
+        if (timeTravelDate == value && timeTravelRevision == null) return
+        timeTravelRevision = null
         timeTravelUsesDefault = false
         timeTravelDate = value
         preferredTimeTravelOffset = null
@@ -785,7 +810,8 @@ class BrowserState(
     }
 
     fun updateTimeTravelTime(value: String) {
-        if (timeTravelTime == value) return
+        if (timeTravelTime == value && timeTravelRevision == null) return
+        timeTravelRevision = null
         timeTravelUsesDefault = false
         timeTravelTime = value
         updateTimeTravelVersion()
@@ -802,6 +828,12 @@ class BrowserState(
         timeTravelLookup?.cancel()
         timeTravelLookup = null
         timeTravelSnapshotBoundary = null
+        // A selected revision belongs to one connection. Keep the date/time
+        // inputs separate so switching stores cannot reuse its version.
+        if (timeTravelRevision != null) {
+            timeTravelRevision = null
+            timeTravelEnabled = false
+        }
     }
 
     private fun setDefaultTimeTravelFields(version: ULong) {
@@ -838,6 +870,17 @@ class BrowserState(
             return
         }
 
+        val requested = timeTravelRevision ?: resolveTimeTravelInput() ?: return
+        val boundary = timeTravelSnapshotBoundary
+        if (store?.supportsSnapshotVersion == true) {
+            if (boundary != null && requested < boundary) applyTimeTravelVersion(requested, null)
+            else checkTimeTravelBoundary(connection, requested)
+        } else if (requested > latestWallClockVersion) {
+            applyTimeTravelVersion(null, "Choose a time that has already elapsed.")
+        } else applyTimeTravelVersion(requested, null)
+    }
+
+    private fun resolveTimeTravelInput(): ULong? {
         val resolution = resolveTimeTravel(timeTravelDate, timeTravelTime, TimeZone.currentSystemDefault())
         val choices = resolution.choices
         timeTravelOffsets = if (choices.size > 1) choices.map { it.offset } else emptyList()
@@ -846,16 +889,8 @@ class BrowserState(
         if (choices.size < 2) preferredTimeTravelOffset = null
         if (chosen == null) {
             applyTimeTravelVersion(null, resolution.error ?: ambiguousTimeTravelInput)
-            return
         }
-
-        val boundary = timeTravelSnapshotBoundary
-        if (store?.supportsSnapshotVersion == true) {
-            if (boundary != null && chosen.version < boundary) applyTimeTravelVersion(chosen.version, null)
-            else checkTimeTravelBoundary(connection, requested = chosen.version)
-        } else if (chosen.version > latestWallClockVersion) {
-            applyTimeTravelVersion(null, "Choose a time that has already elapsed.")
-        } else applyTimeTravelVersion(chosen.version, null)
+        return chosen?.version
     }
 
     private fun checkTimeTravelBoundary(connection: StoreConnection, requested: ULong?) {
@@ -1058,7 +1093,7 @@ class BrowserState(
                         action = "Updated",
                     )
                 } catch (e: Throwable) {
-                    e.rethrowIfFatal()
+                    e.rethrowIfFatalUnlessDocumentParse()
                     ApplyResult("Update failed: ${e.message ?: e::class.simpleName}", success = false)
                 }
             }
@@ -1312,7 +1347,7 @@ class BrowserState(
         val cursor = scanCursor
         val requestGeneration = scanGeneration
         val scanRequest = scanBusyState.start()
-        scanError = null
+        scanFailure = null
         scanJob = scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -1322,7 +1357,7 @@ class BrowserState(
                 when (result) {
                     is ScanPageResult.Error -> {
                         scanStatus = result.message
-                        scanError = result.message
+                        scanFailure = result
                     }
                     is ScanPageResult.Success -> {
                         scanStatus = result.message
@@ -1359,8 +1394,8 @@ class BrowserState(
             try {
                 ScanQueryParser.parseFilter(dataModel, raw)
             } catch (e: Throwable) {
-                e.rethrowIfFatal()
-                return ScanPageResult.Error("Filter error: ${e.message ?: e::class.simpleName}")
+                e.rethrowIfFatalUnlessDocumentParse()
+                return ScanPageResult.Error("Filter error: ${e.message ?: e::class.simpleName}", ScanRecovery.EDIT_FILTER)
             }
         }
 
@@ -1369,7 +1404,7 @@ class BrowserState(
                 ScanQueryParser.parseOrder(dataModel, listOf(raw))
             } catch (e: Throwable) {
                 e.rethrowIfFatal()
-                return ScanPageResult.Error("Order error: ${e.message ?: e::class.simpleName}")
+                return ScanPageResult.Error("Order error: ${e.message ?: e::class.simpleName}", ScanRecovery.RESET_ORDER)
             }
         }
 
@@ -1641,12 +1676,21 @@ class BrowserState(
         keyText: String,
         format: DataExportFormat,
         includeVersionHistory: Boolean = false,
+    ) = exportRowDataByKey(modelId, key, keyText, format, includeVersionHistory, destination = null)
+
+    internal fun exportRowDataByKey(
+        modelId: UInt,
+        key: Key<IsRootDataModel>,
+        keyText: String,
+        format: DataExportFormat,
+        includeVersionHistory: Boolean,
+        destination: String?,
     ) {
         if (hasInvalidExportTimeTravelInput()) return
         val connection = activeConnection ?: return
         val model = connection.dataStore.dataModelsById[modelId] ?: return
         val version = currentTimeTravelVersion()
-        val folder = pickDirectory("Export ${model.Meta.name} row") ?: return
+        val folder = destination ?: pickDirectory("Export ${model.Meta.name} row") ?: return
         launchExport(connection, "Exported ${model.Meta.name} row as ${format.label}.") {
             exportRowDataToFolder(
                 dataStore = connection.dataStore,
@@ -1750,6 +1794,32 @@ class BrowserState(
         executeImport(connection, model, ImportModelDialogRequest(filePath, format, importScope), null, allowRetryOnModelMismatch)
     }
 
+    internal suspend fun reviewPreparedImport(modelId: UInt): Result<ImportReview> = runCatchingDocumentInput {
+        val prepared = checkNotNull(preparedImport) { "Choose an import file." }
+        val store = prepared.connection.dataStore
+        val model = store.dataModelsById.getValue(modelId)
+        val request = prepared.request
+        val preview = withContext(Dispatchers.Default) {
+            prepared.snapshot.preview(model, request.format, request.scope)
+        }
+        check(preparedImport === prepared && activeConnection === prepared.connection) { "The import changed." }
+        // This is an early explanation only. Restore rechecks the target at write time.
+        val problem = when {
+            preview.records == 0 -> "This file contains no records."
+            preview.revisions == null -> null
+            model.hasLegacyIncrementingMapStorage() ->
+                "Use a portable history backup for models with incrementing maps."
+            !store.keepAllVersions || (store as? VersionedRestoreDataStore)?.restoreCapabilities == null ->
+                "Choose a store that retains history and supports atomic version restore."
+            else -> withContext(Dispatchers.IO) {
+                runCatchingNonFatal { store.verifyEmptyRestoreTarget(model) }.exceptionOrNull()?.let { error ->
+                    error.message?.replace("`", "") ?: "Could not verify that ${model.Meta.name} is empty."
+                }
+            }
+        }
+        ImportReview(preview, problem)
+    }
+
     internal fun importPreparedData(modelId: UInt) {
         val prepared = preparedImport ?: return
         if (isClosing || isWritingImport) return
@@ -1773,17 +1843,20 @@ class BrowserState(
                 val loadedSnapshot = if (snapshot != null) {
                     Result.success(snapshot)
                 } else {
-                    withContext(Dispatchers.IO) { runCatchingNonFatal { ImportSnapshot.read(request.path) } }
+                    withContext(Dispatchers.IO) { runCatchingDocumentInput { ImportSnapshot.read(request.path) } }
                 }
                 if (activeConnection !== connection) return@launchStoreWrite
+                // A parser failure after a write starts cannot be reported as a clean input rejection.
+                var writeStarted = false
                 val result = withContext(Dispatchers.IO) {
-                    runCatchingNonFatal {
+                    runCatchingDocumentInput(parseFailureIsInput = { !writeStarted }) {
                         val context = model.createRequestContext()
                         val input = loadedSnapshot.getOrThrow()
                         val versioned = detectVersionedImport(input, request.format, context)
                         val beforeWrite = {
                             check(activeConnection === connection) { "Store changed during import." }
                             check(!timeTravelEnabled) { "Time travel mode active." }
+                            writeStarted = true
                         }
                         if (versioned) {
                             importVersionedDataFromSnapshot(
@@ -1809,7 +1882,7 @@ class BrowserState(
                 if (activeConnection !== connection) return@launchStoreWrite
                 if (result.isSuccess) {
                     val summary = result.getOrNull()
-                    exportToastMessage = "Imported ${summary?.imported ?: 0} records."
+                    exportToastMessage = if (summary?.imported == 1) "Imported 1 record." else "Imported ${summary?.imported ?: 0} records."
                     if (summary != null && summary.failed > 0) {
                         reportAction("Import finished with ${summary.failed} failures.")
                     }
@@ -1861,7 +1934,7 @@ class BrowserState(
         importPreparationJob = scope.launch {
             try {
                 val detection = withContext(Dispatchers.IO) {
-                    runCatchingNonFatal {
+                    runCatchingDocumentInput {
                         val snapshot = ImportSnapshot.read(path)
                         val format = detectImportFormat(path, snapshot)
                         val scopeDetected = format?.let { detectImportScope(snapshot, it) }
@@ -2045,7 +2118,7 @@ class BrowserState(
 
     private fun invalidateScanRequests() {
         scanGeneration += 1
-        scanError = null
+        scanFailure = null
         scanBusyState.cancel()
         scanJob?.cancel()
         scanJob = null
@@ -2275,6 +2348,8 @@ data class ImportModelDialogRequest(
     val scope: DataImportScope,
 )
 
+internal data class ImportReview(val preview: ImportPreview, val problem: String?)
+
 private data class PreparedImport(
     val connection: StoreConnection,
     val request: ImportModelDialogRequest,
@@ -2344,6 +2419,8 @@ internal class DeleteSubmissionGuard {
     }
 }
 
+internal enum class ScanRecovery { EDIT_FILTER, RESET_ORDER, RETRY }
+
 private sealed class ScanPageResult {
     data class Success(
         val rows: List<ScanRow>,
@@ -2353,5 +2430,6 @@ private sealed class ScanPageResult {
 
     data class Error(
         val message: String,
+        val recovery: ScanRecovery = ScanRecovery.RETRY,
     ) : ScanPageResult()
 }

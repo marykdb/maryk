@@ -22,18 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -41,19 +30,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
@@ -61,45 +50,42 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.maryk.app.data.DataExportFormat
-import io.maryk.app.data.DataImportScope
-import io.maryk.app.data.ModelExportFormat
-import io.maryk.app.data.pickDirectory
-import io.maryk.app.data.pickFile
-import io.maryk.app.data.travelLabel
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
 import io.maryk.app.config.sharedPinnedColumns
-import io.maryk.app.state.DataExportFormatDialogRequest
-import io.maryk.app.state.DataExportScope
-import io.maryk.app.state.ExportDataDialogRequest
-import io.maryk.app.state.ExportDialogRequest
-import io.maryk.app.state.ImportModelDialogRequest
 import io.maryk.app.state.ModelEntry
 import io.maryk.app.ui.AppScaffold
 import io.maryk.app.ui.DesktopAlertDialog
-import io.maryk.app.ui.DesktopCheckboxOption
-import io.maryk.app.ui.DesktopRadioOption
-import io.maryk.app.ui.DesktopSelectButton
-import io.maryk.app.ui.DesktopTextField
 import io.maryk.app.ui.ModalPrimaryButton
 import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.catalog.CatalogDrawer
 import io.maryk.app.ui.handPointer
 import io.maryk.app.ui.horizontalResize
 import io.maryk.app.ui.sql.SqlConsoleDialog
+import io.maryk.app.ui.windowShortcuts
 import maryk.core.models.migration.MigrationRuntimeState
 
 @Composable
 fun Browser(
     state: BrowserState,
     onClose: () -> Unit,
+) = Browser(state, onClose, onEditStore = null)
+
+@Composable
+internal fun Browser(
+    state: BrowserState,
+    onClose: () -> Unit,
+    onEditStore: (() -> Unit)?,
 ) {
+    if (state.activeConnection == null) {
+        BrowserConnectionStatus(state, onClose, onEditStore)
+        return
+    }
     val uiState = remember(state) { BrowserUiState(sharedPinnedColumns, state::reportColumnPinError) }
     val scopeKey = state.activeConnection?.definition?.id
     var appliedLastModel by remember(scopeKey) { mutableStateOf(false) }
     var leftPanelWidth by remember { mutableStateOf(226.dp) }
-    var rightPanelWidth by remember { mutableStateOf(288.dp) }
+    var rightPanelWidth by remember { mutableStateOf(316.dp) }
     var showSql by remember(scopeKey) { mutableStateOf(false) }
     DisposableEffect(state) {
         state.setRecordHistoryVisible(false)
@@ -114,7 +100,7 @@ fun Browser(
         if (appliedLastModel) return@LaunchedEffect
         val last = uiState.lastSelectedModelId(scopeKey)
         when {
-            last == null -> appliedLastModel = true
+            last == null || last == state.selectedModelId -> appliedLastModel = true
             shouldRestoreLastModel(last, state.models) -> {
                 state.selectModel(last)
                 appliedLastModel = true
@@ -129,77 +115,66 @@ fun Browser(
         }
     }
 
-    LaunchedEffect(scopeKey, state.selectedModelId) {
-        uiState.ensureAutoPins(scopeKey, state.selectedModelId, emptySet())
-    }
-
     LaunchedEffect(state.recordOpenRequest) {
         if (state.recordOpenRequest != 0 && !uiState.showInspector) {
             uiState.setInspectorOpen(true)
         }
     }
 
-    AppScaffold(
-        state = state,
-        uiState = uiState,
-        onToggleCatalog = { uiState.toggleCatalog() },
-        onToggleInspector = { uiState.toggleInspector() },
-        onOpenSql = { showSql = true },
-        content = {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        val meta = event.isMetaPressed || event.isCtrlPressed
-                        when {
-                            meta && event.key == Key.R -> {
-                                state.refreshBrowser()
-                                uiState.markRefreshed("Just now")
-                                true
-                            }
-                            meta && event.key == Key.B -> {
-                                uiState.toggleCatalog()
-                                true
-                            }
-                            meta && event.key == Key.I -> {
-                                uiState.toggleInspector()
-                                true
-                            }
-                            meta && event.key == Key.One -> {
-                                if (!uiState.showCatalog) {
-                                    uiState.toggleCatalog()
-                                }
-                                true
-                            }
-                            meta && event.key == Key.O -> {
-                                if (!uiState.showInspector) {
-                                    uiState.toggleInspector()
-                                }
-                                true
-                            }
-                            else -> false
-                        }
+    var focusSearch by remember { mutableStateOf(false) }
+
+    Box(
+        Modifier.fillMaxSize()
+            .windowShortcuts { key ->
+                when (key) {
+                    Key.R -> {
+                        state.refreshBrowser()
+                        uiState.markRefreshed("Just now")
                     }
-                    .onKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown || event.key != Key.Escape) return@onKeyEvent false
-                        when {
-                            uiState.showCatalog -> uiState.toggleCatalog()
-                            uiState.showInspector -> uiState.toggleInspector()
-                            else -> return@onKeyEvent false
-                        }
-                        true
-                    },
-            ) {
-                if (state.activeConnection == null) {
-                    BrowserConnectionStatus(state, Modifier.align(Alignment.Center))
-                } else BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    Key.B -> uiState.toggleCatalog()
+                    Key.I -> uiState.toggleInspector()
+                    Key.F, Key.One -> {
+                        if (!uiState.showCatalog) uiState.toggleCatalog()
+                        focusSearch = true
+                    }
+                    Key.O -> if (!uiState.showInspector) uiState.toggleInspector()
+                    else -> return@windowShortcuts false
+                }
+                true
+            }
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown || event.key != Key.Escape) return@onKeyEvent false
+                when {
+                    uiState.showCatalog -> uiState.toggleCatalog()
+                    uiState.showInspector -> uiState.toggleInspector()
+                    else -> return@onKeyEvent false
+                }
+                true
+            },
+    ) {
+        AppScaffold(
+            state = state,
+            uiState = uiState,
+            onToggleCatalog = { uiState.toggleCatalog() },
+            onToggleInspector = { uiState.toggleInspector() },
+            onOpenSql = { showSql = true },
+            content = {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val narrow = maxWidth < 700.dp
+                    SideEffect { uiState.setNarrowLayout(narrow, state.recordDetails != null) }
                     val limits = browserPaneLimits(maxWidth, uiState.showCatalog, uiState.showInspector)
                     val catalogWidth = leftPanelWidth.coerceAtMost(limits.catalog)
                     val inspectorWidth = rightPanelWidth.coerceAtMost(limits.inspector)
                     Row(modifier = Modifier.fillMaxSize()) {
                         if (uiState.showCatalog) {
-                            CatalogDrawer(state, modifier = Modifier.width(catalogWidth))
+                            val catalogSearch = remember { FocusRequester() }
+                            CatalogDrawer(state, modifier = Modifier.width(catalogWidth).focusRequester(catalogSearch))
+                            if (focusSearch) {
+                                LaunchedEffect(Unit) {
+                                    catalogSearch.requestFocus()
+                                    focusSearch = false
+                                }
+                            }
                         }
                         Column(
                             modifier = Modifier
@@ -245,53 +220,16 @@ fun Browser(
                         )
                     }
                 }
-            }
-        },
-        bottomBar = {},
-    )
+            },
+            bottomBar = {},
+        )
+    }
 
     if (showSql) {
         SqlConsoleDialog(state, onDismiss = { state.sqlConsole.cancel(); showSql = false })
     }
 
-    state.exportDialog?.let { request ->
-        ExportFormatDialog(
-            state = state,
-            request = request,
-            onDismiss = { state.clearExportDialog() },
-        )
-    }
-
-    state.dataExportFormatDialog?.let { request ->
-        DataExportFormatDialog(
-            state = state,
-            request = request,
-            onDismiss = { state.clearDataExportFormatDialog() },
-        )
-    }
-
-    state.dataExportDialog?.let { request ->
-        ExportDataDialog(
-            state = state,
-            request = request,
-            onDismiss = { state.clearDataExportDialog() },
-        )
-    }
-
-    if (state.dataImportDialog != null) {
-        ImportDataDialog(
-            state = state,
-            onDismiss = { state.clearDataImportDialog() },
-        )
-    }
-
-    state.dataImportModelDialog?.let { request ->
-        ImportModelDialog(
-            state = state,
-            request = request,
-            onDismiss = { state.clearDataImportModelDialog() },
-        )
-    }
+    DataTransferDialogs(state)
 
     if (state.showDeleteDialog) {
         DeleteDialog(state)
@@ -302,414 +240,11 @@ fun Browser(
     }
 }
 
-@Composable
-private fun BrowserConnectionStatus(state: BrowserState, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier.width(420.dp).padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        when {
-            state.isConnecting -> {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                Text("Connecting to store…", style = MaterialTheme.typography.bodyMedium)
-            }
-            state.connectionError != null -> {
-                Text("Could not connect to store", style = MaterialTheme.typography.titleMedium)
-                SelectionContainer {
-                    Text(state.connectionError.orEmpty(), color = MaterialTheme.colorScheme.error)
-                }
-                OutlinedButton(onClick = state::retryConnection, modifier = Modifier.handPointer()) { Text("Retry connection") }
-            }
-            else -> Text("No store connected", style = MaterialTheme.typography.bodyMedium)
-        }
-    }
-}
-
 internal fun shouldRestoreLastModel(
     lastSelectedModelId: UInt,
     models: List<ModelEntry>,
 ): Boolean {
     return models.any { it.id == lastSelectedModelId }
-}
-
-@Composable
-private fun ExportFormatDialog(
-    state: BrowserState,
-    request: ExportDialogRequest,
-    onDismiss: () -> Unit,
-) {
-    val modelName = request.modelId?.let { id ->
-        state.models.firstOrNull { it.id == id }?.name
-    }
-    var selected by remember(request.modelId) { mutableStateOf(ModelExportFormat.JSON) }
-    DesktopAlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                if (modelName == null) "Export all models" else "Export $modelName",
-                style = MaterialTheme.typography.titleMedium,
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Format", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Column(Modifier.selectableGroup()) {
-                    ModelExportFormat.entries.forEach { format ->
-                        DesktopRadioOption(format.label, selected = selected == format) { selected = format }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            ModalPrimaryButton(
-                label = "Export",
-                onClick = {
-                    onDismiss()
-                    val modelId = request.modelId
-                    if (modelId == null) {
-                        state.exportAllModels(selected)
-                    } else {
-                        state.exportModelById(modelId, selected)
-                    }
-                },
-            )
-        },
-        dismissButton = {
-            ModalSecondaryButton(label = "Cancel", onClick = onDismiss)
-        },
-    )
-}
-
-@Composable
-private fun DataExportFormatDialog(
-    state: BrowserState,
-    request: DataExportFormatDialogRequest,
-    onDismiss: () -> Unit,
-) {
-    val modelName = state.models.firstOrNull { it.id == request.modelId }?.name
-    var selected by remember(request.modelId, request.scope) { mutableStateOf(DataExportFormat.JSON) }
-    var includeVersionHistory by remember(request.modelId, request.scope) { mutableStateOf(false) }
-    val title = when (request.scope) {
-        DataExportScope.ROW -> "Export ${modelName ?: "row"}"
-        DataExportScope.MODEL -> "Export ${modelName ?: "model"} data"
-    }
-    DesktopAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ExportTimeContext(state)
-                Text("Format", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Column(Modifier.selectableGroup()) {
-                    DataExportFormat.entries.forEach { format ->
-                        DesktopRadioOption(format.label, selected = selected == format) { selected = format }
-                    }
-                }
-                if (state.canExportHistory) {
-                    IncludeHistoryOption(includeVersionHistory) { includeVersionHistory = it }
-                }
-            }
-        },
-        confirmButton = {
-            ModalPrimaryButton(
-                label = "Export",
-                enabled = state.timeTravelInputError == null,
-                onClick = {
-                    onDismiss()
-                    val includeHistory = state.canExportHistory && includeVersionHistory
-                    when (request.scope) {
-                        DataExportScope.ROW -> {
-                            val key = request.rowKey ?: return@ModalPrimaryButton
-                            val keyText = request.rowKeyText ?: return@ModalPrimaryButton
-                            state.exportRowDataByKey(request.modelId, key, keyText, selected, includeHistory)
-                        }
-                        DataExportScope.MODEL -> {
-                            state.exportModelData(request.modelId, selected, includeVersionHistory = includeHistory)
-                        }
-                    }
-                },
-            )
-        },
-        dismissButton = {
-            ModalSecondaryButton(label = "Cancel", onClick = onDismiss)
-        },
-    )
-}
-
-@Composable
-private fun ExportDataDialog(
-    state: BrowserState,
-    request: ExportDataDialogRequest,
-    onDismiss: () -> Unit,
-) {
-    val models = state.models
-    var exportAll by remember(request.defaultModelId) { mutableStateOf(request.defaultModelId == null) }
-    var selectedModelId by remember(request.defaultModelId, models) {
-        mutableStateOf(request.defaultModelId ?: models.firstOrNull()?.id)
-    }
-    var format by remember { mutableStateOf(DataExportFormat.JSON) }
-    var includeVersionHistory by remember { mutableStateOf(false) }
-    var folderPath by remember { mutableStateOf("") }
-    var modelMenuExpanded by remember { mutableStateOf(false) }
-    val selectedModel = models.firstOrNull { it.id == selectedModelId }
-
-    DesktopAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Export data", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Scope", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Column(Modifier.selectableGroup()) {
-                        DesktopRadioOption("All data", exportAll) { exportAll = true }
-                        DesktopRadioOption("Specific model", !exportAll, enabled = models.isNotEmpty()) { exportAll = false }
-                    }
-                    if (!exportAll) {
-                        Box {
-                            DesktopSelectButton(
-                                text = selectedModel?.name ?: "Select model",
-                                description = "Model to export",
-                                expanded = modelMenuExpanded,
-                                onClick = { modelMenuExpanded = true },
-                                enabled = models.isNotEmpty(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            DropdownMenu(
-                                expanded = modelMenuExpanded,
-                                onDismissRequest = { modelMenuExpanded = false },
-                            ) {
-                                models.forEach { model ->
-                                    DropdownMenuItem(
-                                        text = { Text(model.name, style = MaterialTheme.typography.bodySmall) },
-                                        onClick = {
-                                            selectedModelId = model.id
-                                            modelMenuExpanded = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Format", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Column(Modifier.selectableGroup()) {
-                        DataExportFormat.entries.forEach { option ->
-                            DesktopRadioOption(option.label, format == option) { format = option }
-                        }
-                    }
-                    if (state.canExportHistory) {
-                        IncludeHistoryOption(includeVersionHistory) { includeVersionHistory = it }
-                    }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ExportTimeContext(state)
-                    Text(
-                        "Destination folder",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    DesktopTextField(
-                        value = folderPath,
-                        onValueChange = { folderPath = it },
-                        description = "Destination folder",
-                        placeholder = "Select a folder",
-                        modifier = Modifier.fillMaxWidth(),
-                        trailing = {
-                            IconButton(
-                                onClick = {
-                                    val picked = pickDirectory("Select export folder") ?: return@IconButton
-                                    folderPath = picked
-                                },
-                                modifier = Modifier.size(28.dp).handPointer(),
-                            ) {
-                                Icon(
-                                    Icons.Filled.FolderOpen,
-                                    contentDescription = "Browse folder",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        },
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            ModalPrimaryButton(
-                label = "Export",
-                enabled = (exportAll || selectedModel != null) && state.timeTravelInputError == null,
-                onClick = {
-                    val modelId = if (exportAll) null else selectedModel?.id ?: return@ModalPrimaryButton
-                    val folder = folderPath.takeIf(String::isNotBlank)
-                        ?: pickDirectory("Select export folder")
-                        ?: return@ModalPrimaryButton
-                    onDismiss()
-                    val includeHistory = state.canExportHistory && includeVersionHistory
-                    if (modelId == null) {
-                        state.exportAllData(format, folder, includeHistory)
-                    } else {
-                        state.exportModelData(modelId, format, folder, includeHistory)
-                    }
-                },
-            )
-        },
-        dismissButton = {
-            ModalSecondaryButton(label = "Cancel", onClick = onDismiss)
-        },
-    )
-}
-
-@Composable
-private fun IncludeHistoryOption(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    DesktopCheckboxOption("Include version history", checked, onCheckedChange, Modifier.fillMaxWidth())
-}
-
-@Composable
-private fun ExportTimeContext(state: BrowserState) {
-    if (!state.timeTravelEnabled) return
-    val error = state.timeTravelInputError
-    val offset = state.timeTravelOffset?.let { " ${it.travelLabel()}" }.orEmpty()
-    Text(
-        error ?: "Export at ${state.timeTravelDate} ${state.timeTravelTime}$offset",
-        color = if (error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
-        style = MaterialTheme.typography.bodySmall,
-    )
-}
-
-@Composable
-private fun ImportDataDialog(
-    state: BrowserState,
-    onDismiss: () -> Unit,
-) {
-    var filePath by remember { mutableStateOf("") }
-
-    DesktopAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Import data", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Source file",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                DesktopTextField(
-                    value = filePath,
-                    onValueChange = { filePath = it },
-                    description = "Source file",
-                    placeholder = "Choose or enter a file path",
-                    modifier = Modifier.fillMaxWidth(),
-                    trailing = {
-                        IconButton(
-                            onClick = { pickFile("Select import file")?.let { filePath = it } },
-                            modifier = Modifier.size(28.dp).handPointer(),
-                        ) {
-                            Icon(
-                                Icons.Filled.FileOpen,
-                                contentDescription = "Browse file",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    },
-                )
-                Text(
-                    "You'll review the detected format and choose a destination model before importing.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        },
-        confirmButton = {
-            ModalPrimaryButton(
-                label = "Review import",
-                onClick = {
-                    val path = filePath.takeIf(String::isNotBlank)
-                        ?: pickFile("Select import file")
-                        ?: return@ModalPrimaryButton
-                    onDismiss()
-                    state.startImportFromPath(path)
-                },
-            )
-        },
-        dismissButton = {
-            ModalSecondaryButton(label = "Cancel", onClick = onDismiss)
-        },
-    )
-}
-
-@Composable
-private fun ImportModelDialog(
-    state: BrowserState,
-    request: ImportModelDialogRequest,
-    onDismiss: () -> Unit,
-) {
-    val models = state.models
-    val suggestedModelId = state.suggestedImportModelId
-    var selectedModelId by remember(request.path, models, suggestedModelId) { mutableStateOf(suggestedModelId) }
-    var modelMenuExpanded by remember { mutableStateOf(false) }
-    val selectedModelName = models.firstOrNull { it.id == selectedModelId }?.name ?: "Select model"
-    val fileName = request.path.substringAfterLast('/').substringAfterLast('\\')
-    val scope = if (request.scope == DataImportScope.SINGLE) "Single record" else "Record collection"
-
-    DesktopAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Import into model", style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SelectionContainer { Text(fileName, style = MaterialTheme.typography.bodyMedium) }
-                    Text("${request.format.label} · $scope", style = MaterialTheme.typography.bodySmall)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        "Destination model",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Box {
-                        DesktopSelectButton(
-                            text = selectedModelName,
-                            description = "Destination model",
-                            expanded = modelMenuExpanded,
-                            onClick = { modelMenuExpanded = true },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = models.isNotEmpty(),
-                        )
-                        DropdownMenu(
-                            expanded = modelMenuExpanded,
-                            onDismissRequest = { modelMenuExpanded = false },
-                        ) {
-                            models.forEach { model ->
-                                DropdownMenuItem(
-                                    text = { Text(model.name, style = MaterialTheme.typography.bodySmall) },
-                                    onClick = {
-                                        selectedModelId = model.id
-                                        modelMenuExpanded = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            ModalPrimaryButton(
-                label = "Import",
-                enabled = selectedModelId != null,
-                onClick = {
-                    val modelId = selectedModelId ?: return@ModalPrimaryButton
-                    state.importPreparedData(modelId)
-                },
-            )
-        },
-        dismissButton = {
-            ModalSecondaryButton(label = "Cancel", onClick = onDismiss)
-        },
-    )
 }
 
 @Composable

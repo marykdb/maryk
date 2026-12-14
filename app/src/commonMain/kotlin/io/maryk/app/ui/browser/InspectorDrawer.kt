@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -21,13 +22,10 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -56,10 +54,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -78,15 +79,17 @@ import io.maryk.app.data.formatHlcTimestamp
 import io.maryk.app.data.quoteRecordText
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
-import io.maryk.app.ui.DesktopScrollColumn
 import io.maryk.app.state.RecordDetails
 import io.maryk.app.state.RecordEditTarget
 import io.maryk.app.state.ResultsTab
+import io.maryk.app.ui.CopyButton
+import io.maryk.app.ui.DesktopScrollColumn
+import io.maryk.app.ui.DesktopTooltip
+import io.maryk.app.ui.TooltipCard
 import io.maryk.app.ui.browser.editor.RecordEditorDialog
 import io.maryk.app.ui.browser.editor.RecordEditorMode
 import io.maryk.app.ui.catalog.ModelDetailsPanel
 import io.maryk.app.ui.catalog.ModelRawPanel
-import io.maryk.app.ui.copyToClipboard
 import io.maryk.app.ui.handPointer
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
@@ -137,6 +140,8 @@ fun InspectorDrawer(
             } else {
                 if (details == null) {
                     when {
+                        state.timeTravelInputError != null && state.timeTravelRevision != null ->
+                            EmptyStateCard("Viewing a revision", state.timeTravelInputError.orEmpty())
                         state.timeTravelInputError != null && state.timeTravelOffsets.isNotEmpty() ->
                             EmptyStateCard("Select a time travel offset", "Choose which occurrence to inspect.")
                         state.timeTravelInputError != null ->
@@ -155,6 +160,18 @@ fun InspectorDrawer(
                     return
                 }
                 InspectorHeader(state, details)
+                val inGrid = details.model === state.currentDataModel() &&
+                    remember(state.scanResults, details.key) { state.scanResults.any { it.key == details.key } }
+                if (!inGrid && uiState.resultsTab == ResultsTab.DATA && readNotice == null && !state.isScanning) {
+                    Text(
+                        "This record is outside the loaded results.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.tertiaryContainer)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
                 if (readNotice?.retryable == true) {
                     EmptyStateCard("Could not refresh record", readNotice.message, state::refreshRecord)
                 }
@@ -164,13 +181,13 @@ fun InspectorDrawer(
                     Tab(
                         selected = tab == item,
                         onClick = { tab = item },
-                        modifier = Modifier.height(28.dp),
+                        modifier = Modifier.height(34.dp),
                         unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     ) {
                         Box(Modifier.fillMaxWidth().fillMaxHeight(), contentAlignment = Alignment.Center) {
                             Text(
                                 item.label,
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(horizontal = 2.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -213,7 +230,13 @@ fun InspectorDrawer(
                                 Text(state.historyLoadError.orEmpty(), color = MaterialTheme.colorScheme.error)
                                 OutlinedButton(onClick = state::requestRecordHistory) { Text("Retry history") }
                             }
-                            else -> HistoryTimeline(versions = state.historyChanges)
+                            else -> HistoryTimeline(
+                                versions = state.historyChanges,
+                                onViewRevision = if (state.canViewRevision) { version ->
+                                    state.viewRevision(version)
+                                    tab = InspectorTab.DATA
+                                } else null,
+                            )
                         }
                     }
                 }
@@ -250,24 +273,34 @@ private fun InspectorHeader(state: BrowserState, details: RecordDetails) {
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.63f)),
     ) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Text(
+                "${details.model.Meta.name} key",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(modifier = Modifier.weight(1f)) {
-                    SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                    SelectableTextBlock(Modifier.fillMaxWidth().semantics {
+                        contentDescription = "${details.model.Meta.name} key ${details.keyText}"
+                    }) {
                         Text(
                             details.keyText,
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontFamily.Monospace,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
-                SmallCopyButton(onClick = { copyToClipboard(details.keyText) })
+                CopyButton("Copy record key", details.keyText)
                 Box {
                     IconButton(onClick = { showActions = true }, modifier = Modifier.size(26.dp).handPointer()) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Record actions", modifier = Modifier.size(16.dp))
@@ -305,33 +338,17 @@ private fun InspectorHeader(state: BrowserState, details: RecordDetails) {
 }
 
 @Composable
-private fun SmallCopyButton(
-    onClick: () -> Unit = {},
-) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(18.dp).handPointer(),
-    ) {
-        Icon(
-            Icons.Default.ContentCopy,
-            contentDescription = "Copy",
-            modifier = Modifier.size(12.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
 private fun TimestampRow(label: String, version: ULong) {
+    val timestamp = formatHlcTimestamp(version)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = maxWidth < 190.dp
+        val compact = maxWidth < 215.dp
         val title: @Composable () -> Unit = {
             Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         val value: @Composable (Modifier) -> Unit = { modifier ->
-            SelectionContainer(modifier) {
+            SelectableTextBlock(modifier.semantics { contentDescription = "$label $timestamp" }) {
                 Text(
-                    formatHlcTimestamp(version),
+                    timestamp,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     textAlign = if (compact) TextAlign.Start else TextAlign.End,
@@ -367,6 +384,7 @@ internal fun InspectorData(
     var showSearch by remember { mutableStateOf(false) }
     var editTarget by remember { mutableStateOf<RecordEditTarget?>(null) }
     val searchFocusRequester = remember { FocusRequester() }
+    val searchButton = remember { FocusRequester() }
     val values = details.values
     val indexPaths = remember(details.model) { browserIndexColumns(details.model).mapTo(hashSetOf()) { it.path } }
     val modelId = state.resolveModelByName(details.model.Meta.name)?.first
@@ -376,7 +394,7 @@ internal fun InspectorData(
         buildFieldNodes(values)
     }
     val expandedFields = remember(details.model, details.key) { mutableStateMapOf<String, Boolean>() }
-    val query = fieldSearch.text.toString()
+    val query = fieldSearch.text.toString().trim()
     val filtered = remember(nodes, query) {
         if (query.isBlank()) {
             nodes
@@ -394,24 +412,30 @@ internal fun InspectorData(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (compact) {
-                    Spacer(Modifier.weight(1f))
-                } else {
-                    Text("Data", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                }
+                Text(
+                    if (filtered.size == 1) "1 field" else "${filtered.size} fields",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (showEdit) {
-                    IconButton(
+                    OutlinedButton(
                         onClick = {
                             state.activeConnection?.let { editTarget = RecordEditTarget(it, details) }
                         },
-                        modifier = Modifier.size(28.dp).handPointer(),
-                        enabled = true,
+                        modifier = Modifier.height(30.dp).handPointer(),
+                        shape = MaterialTheme.shapes.small,
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                     ) {
                         Icon(
                             Icons.Default.Edit,
-                            contentDescription = "Edit data",
+                            contentDescription = null,
                             modifier = Modifier.size(14.dp),
                         )
+                        Spacer(Modifier.width(5.dp))
+                        Text("Edit", style = MaterialTheme.typography.labelMedium)
                     }
                 }
                 IconButton(
@@ -421,13 +445,13 @@ internal fun InspectorData(
                             fieldSearch.clearText()
                         }
                     },
-                    modifier = Modifier.size(28.dp).handPointer(),
+                    modifier = Modifier.size(28.dp).focusRequester(searchButton).handPointer(),
                 ) {
                     Icon(
                         Icons.Default.Search,
                         contentDescription = "Search data fields",
                         tint = if (showSearch) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
@@ -439,6 +463,10 @@ internal fun InspectorData(
                     state = fieldSearch,
                     placeholder = "Search fields",
                     modifier = Modifier.fillMaxWidth().focusRequester(searchFocusRequester),
+                    onDismiss = {
+                        showSearch = false
+                        searchButton.requestFocus()
+                    },
                 )
             }
             if (filtered.isEmpty()) {
@@ -468,8 +496,9 @@ private fun InspectorRaw(details: RecordDetails) {
     val search = rememberTextFieldState()
     var showSearch by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+    val searchButton = remember { FocusRequester() }
     val query = search.text.trim().toString()
-    val lines = remember(details.yaml) { details.yaml.lines() }
+    val lines = remember(details.yaml) { details.yaml.removeSuffix("\n").lines() }
     val filteredLines = remember(query, lines) {
         if (query.isBlank()) {
             lines
@@ -496,18 +525,8 @@ private fun InspectorRaw(details: RecordDetails) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Raw", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-            IconButton(
-                onClick = { copyToClipboard(details.yaml) },
-                modifier = Modifier.size(20.dp).alpha(0.65f).handPointer(),
-            ) {
-                Icon(
-                    Icons.Default.ContentCopy,
-                    contentDescription = "Copy raw data",
-                    modifier = Modifier.size(12.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                )
-            }
+            Text("YAML", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+            CopyButton("Copy complete YAML", details.yaml)
             IconButton(
                 onClick = {
                     showSearch = !showSearch
@@ -515,13 +534,13 @@ private fun InspectorRaw(details: RecordDetails) {
                         search.clearText()
                     }
                 },
-                modifier = Modifier.size(28.dp).handPointer(),
+                modifier = Modifier.size(28.dp).focusRequester(searchButton).handPointer(),
             ) {
                 Icon(
                     Icons.Default.Search,
                     contentDescription = "Search raw data",
                     tint = if (showSearch) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -533,35 +552,42 @@ private fun InspectorRaw(details: RecordDetails) {
                 state = search,
                 placeholder = "Search data",
                 modifier = Modifier.fillMaxWidth().focusRequester(searchFocusRequester),
+                onDismiss = {
+                    showSearch = false
+                    searchButton.requestFocus()
+                },
             )
         }
-        Surface(shape = RoundedCornerShape(8.dp), color = Color.Transparent) {
-            SelectionContainer {
-                if (query.isBlank()) {
-                    Text(
-                        text = details.yaml,
-                        style = baseStyle,
-                    )
-                } else {
-                    Column(modifier = Modifier.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        highlightedLines.forEach { line ->
-                            Surface(
-                                color = highlightColor.copy(alpha = 0.12f),
-                                shape = RoundedCornerShape(4.dp),
-                            ) {
-                                Text(
-                                    text = line,
-                                    style = baseStyle,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                                )
-                            }
+        if (query.isNotBlank()) {
+            Text(
+                if (filteredLines.isEmpty()) "No matching lines." else "${filteredLines.size} of ${lines.size} lines",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+        if (filteredLines.isEmpty()) return@DesktopScrollColumn
+        SelectableTextBlock {
+            if (query.isBlank()) {
+                Text(text = details.yaml, style = baseStyle)
+            } else {
+                Column(modifier = Modifier.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    highlightedLines.forEach { line ->
+                        Surface(
+                            color = highlightColor.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            Text(
+                                text = line,
+                                style = baseStyle,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                            )
                         }
                     }
                 }
             }
         }
     }
-
 }
 
 private fun buildHighlightedLine(
@@ -635,14 +661,14 @@ private fun DataField(
             }
         } else {
             Row(fieldModifier, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                label(Modifier.width(140.dp))
-                value(Modifier.weight(1f))
+                label(Modifier.weight(0.38f))
+                value(Modifier.weight(0.62f))
             }
         }
     }
     if (field.reference == null) {
-        HoverTooltip(text = field.type.ifBlank { "Unknown" }, monospace = false) { modifier ->
-            SelectionContainer { content(modifier) }
+        DesktopTooltip(field.type.ifBlank { "Unknown" }) {
+            SelectableTextBlock { content(Modifier) }
         }
     } else {
         content(Modifier)
@@ -667,7 +693,7 @@ private fun ReferenceValue(
             offset = DpOffset(12.dp, 8.dp),
         ),
     ) {
-        SelectionContainer {
+        SelectableTextBlock {
             Text(
                 reference.keyText,
                 style = MaterialTheme.typography.bodySmall.copy(
@@ -680,29 +706,6 @@ private fun ReferenceValue(
                 },
             )
         }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun HoverTooltip(
-    text: String,
-    monospace: Boolean,
-    content: @Composable (Modifier) -> Unit,
-) {
-    if (text.isBlank()) {
-        content(Modifier)
-        return
-    }
-    TooltipArea(
-        tooltip = { TooltipCard(text, monospace) },
-        delayMillis = 600,
-        tooltipPlacement = TooltipPlacement.CursorPoint(
-            alignment = Alignment.BottomEnd,
-            offset = DpOffset(12.dp, 8.dp),
-        ),
-    ) {
-        content(Modifier)
     }
 }
 
@@ -736,28 +739,6 @@ private data class ReferenceMeta(
     val key: Key<IsRootDataModel>,
     val keyText: String,
 )
-
-@Composable
-private fun TooltipCard(
-    text: String,
-    monospace: Boolean,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(6.dp),
-        shadowElevation = 6.dp,
-    ) {
-        Text(
-            text,
-            style = if (monospace) {
-                MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
-            } else {
-                MaterialTheme.typography.labelSmall
-            },
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp).widthIn(max = 320.dp),
-        )
-    }
-}
 
 @Composable
 private fun EmptyStateCard(title: String, message: String, onRetry: (() -> Unit)? = null) {
@@ -963,14 +944,11 @@ private fun FieldNodeView(
     var searchExpanded by remember(node.path, query) { mutableStateOf(true) }
     val visible = if (node.revealForSearch) searchExpanded else expanded
     val headerLabel = if (node.count != null) "${node.label} (${node.count})" else node.label
-    HoverTooltip(
-        text = node.type.ifBlank { "Embedded" },
-        monospace = false,
-    ) { hoverModifier ->
+    DesktopTooltip(node.type.ifBlank { "Embedded" }) {
         Surface(
             color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
             shape = RoundedCornerShape(6.dp),
-            modifier = hoverModifier
+            modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = indentation, top = 2.dp)
                 .offset(x = (-6).dp)

@@ -264,6 +264,15 @@ private fun runMarykApp() = application {
                 BrowserWindowContent(
                     state = browserState,
                     onClose = closeWindow,
+                    onEditStore = if (browserState.connectionError != null && storesState.editableStore(session.store.id) != null) {
+                        {
+                            browserState.requestClose {
+                                showStoresWindow()
+                                closeBrowserWindow(session)
+                                storesState.editableStore(session.store.id)?.let(storesState::openStoreEditor)
+                            }
+                        }
+                    } else null,
                 )
             }
         }

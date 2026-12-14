@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -48,10 +47,12 @@ import androidx.compose.material3.SecondaryTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,11 +75,13 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import io.maryk.app.data.ScanQueryParser
 import io.maryk.app.data.buildRequestContext
+import io.maryk.app.data.rethrowIfFatalUnlessDocumentParse
+import io.maryk.app.data.runCatchingDocumentInput
 import io.maryk.app.ui.CalendarPickerDialog
 import io.maryk.app.ui.DesktopCheckboxOption
 import io.maryk.app.ui.DesktopScrollColumn
@@ -122,7 +125,6 @@ import maryk.core.query.filters.ValueIn
 import maryk.core.yaml.MarykYamlReader
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.json.JsonToken
-import maryk.lib.exceptions.ParseException
 import maryk.yaml.YamlWriter
 
 internal enum class FilterGroupType(val label: String) {
@@ -156,12 +158,12 @@ private enum class FilterTab(val label: String) {
 
 private val compactFieldHeight = 30.dp
 
-private sealed interface FilterNodeState {
+internal sealed interface FilterNodeState {
     val id: Int
     var negated: Boolean
 }
 
-private class FilterGroupState(
+internal class FilterGroupState(
     override val id: Int,
     type: FilterGroupType = FilterGroupType.AND,
     negated: Boolean = false,
@@ -171,7 +173,7 @@ private class FilterGroupState(
     val children = mutableStateListOf<FilterNodeState>()
 }
 
-private class FilterConditionState(
+internal class FilterConditionState(
     override val id: Int,
     path: String = "",
     operator: FilterOperator = FilterOperator.EQUALS,
@@ -180,6 +182,10 @@ private class FilterConditionState(
     values: String = "",
     negated: Boolean = false,
 ) : FilterNodeState {
+    val isBlank: Boolean
+        get() = path.isBlank() && operator == FilterOperator.EQUALS && !negated &&
+            value.isBlank() && secondValue.isBlank() && values.isBlank()
+
     val pathField = TextFieldState(path)
     var path: String
         get() = pathField.text.toString()
@@ -200,18 +206,18 @@ private class FilterConditionState(
     override var negated by mutableStateOf(negated)
 }
 
-private data class ConditionValidation(
+internal data class ConditionValidation(
     val error: String?,
     val yaml: String?,
 )
 
-private data class FilterPathInfo(
+internal data class FilterPathInfo(
     val paths: List<String>,
     val children: Map<String, List<String>>,
     val definitions: Map<String, IsPropertyDefinition<*>>,
 )
 
-private data class FilterChipData(
+internal data class FilterChipData(
     val text: String,
     val isOperator: Boolean = false,
 )
@@ -257,16 +263,23 @@ internal fun FilterStatusBar(
                     shape = RoundedCornerShape(6.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        chips.forEach { chip ->
-                            FilterChip(
-                                text = chip.text,
-                                isOperator = chip.isOperator,
-                            )
+                    key(filterText) {
+                        DesktopScrollColumn(
+                            scrollDescription = "Scroll filter summary",
+                            modifier = Modifier.heightIn(max = 80.dp),
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                chips.forEach { chip ->
+                                    FilterChip(
+                                        text = chip.text,
+                                        isOperator = chip.isOperator,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -318,18 +331,19 @@ internal fun FilterDialog(
     }
 
     fun addGroup(target: FilterGroupState) {
-        target.children.add(FilterGroupState(id = newId()))
+        target.children.add(FilterGroupState(id = newId()).also(::addCondition))
     }
 
     fun importRaw(raw: String): Boolean {
         var id = 1
         val parsed = if (raw.isBlank()) FilterGroupState(id = 0)
         else parseFilterRoot(dataModel, raw) { id++ } ?: return false
-        if (buildValidationMap(dataModel, context, parsed).values.any { it.error != null }) return false
+        val imported = parsed.draft(dataModel, context)
+        if (!imported.canShowRaw) return false
         nextId = id
         updateRootGroup(parsed)
         if (rootGroup.children.isEmpty()) addCondition(rootGroup)
-        lastBuilderYaml = buildNodeYaml(rootGroup, buildValidationMap(dataModel, context, rootGroup), isRoot = true)
+        lastBuilderYaml = imported.yaml
         rawNeedsImport = false
         return true
     }
@@ -346,14 +360,17 @@ internal fun FilterDialog(
         }
     }
 
-    val validationMap by remember(dataModel, context) {
-        derivedStateOf { buildValidationMap(dataModel, context, rootGroup) }
+    val draft by remember(dataModel, context) {
+        derivedStateOf { rootGroup.draft(dataModel, context) }
     }
-    val hasErrors = validationMap.values.any { it.error != null }
-    val yaml = buildNodeYaml(rootGroup, validationMap, isRoot = true)
+    val yaml = draft.yaml
     val canApply = when (activeTab) {
-        FilterTab.UI -> !hasErrors && !yaml.isNullOrBlank()
+        FilterTab.UI -> yaml != null
         FilterTab.RAW -> rawText.isNotBlank() || initialFilterText.isNotBlank()
+    }
+
+    LaunchedEffect(draft, activeTab) {
+        if (activeTab == FilterTab.UI) errorMessage = null
     }
 
     fun switchTab(tab: FilterTab) {
@@ -364,6 +381,10 @@ internal fun FilterDialog(
                 return
             }
         } else {
+            if (!draft.canShowRaw) {
+                errorMessage = "Finish or remove incomplete conditions and groups before switching to Raw."
+                return
+            }
             if (yaml != lastBuilderYaml) rawText = yaml.orEmpty()
             rawAtTabSwitch = rawText
             lastBuilderYaml = yaml
@@ -375,7 +396,7 @@ internal fun FilterDialog(
     ModalSurface(onDismiss = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Filter data", style = MaterialTheme.typography.titleMedium)
+                Text("Filter ${dataModel.Meta.name}", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.weight(1f))
                 IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp).handPointer()) {
                     Icon(Icons.Default.Close, contentDescription = "Close filter")
@@ -407,7 +428,7 @@ internal fun FilterDialog(
                     FilterGroupEditor(
                         group = rootGroup,
                         pathInfo = pathInfo,
-                        validationMap = validationMap,
+                        validationMap = draft.validations,
                         onAddCondition = ::addCondition,
                         onAddGroup = ::addGroup,
                         onRemoveGroup = null,
@@ -423,10 +444,15 @@ internal fun FilterDialog(
                     },
                     label = { Text("YAML filter") },
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(min = 180.dp),
-                    textStyle = MaterialTheme.typography.labelSmall,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (initialFilterText.isNotBlank()) {
+                    TextButton(onClick = { onApply("") }, modifier = Modifier.handPointer()) {
+                        Text("Clear filter")
+                    }
+                }
                 Spacer(modifier = Modifier.weight(1f))
                 ModalSecondaryButton(
                     label = "Cancel",
@@ -436,27 +462,20 @@ internal fun FilterDialog(
                     label = "Apply",
                     enabled = canApply,
                     onClick = {
-                        if (activeTab == FilterTab.RAW) {
-                            val raw = rawText.trim()
-                            if (raw.isBlank()) {
-                                onApply("")
-                                return@ModalPrimaryButton
-                            }
-                            val failure = runCatchingNonFatal { ScanQueryParser.parseFilter(dataModel, raw) }.exceptionOrNull()
+                        val output = when {
+                            activeTab == FilterTab.RAW -> rawText.trim()
+                            yaml == lastBuilderYaml && rawText.isNotBlank() -> rawText
+                            else -> yaml ?: return@ModalPrimaryButton
+                        }
+                        if (output.isNotBlank()) {
+                            val failure = runCatchingDocumentInput { ScanQueryParser.parseFilter(dataModel, output) }.exceptionOrNull()
                             if (failure != null) {
                                 val detail = failure.message?.takeIf { it.isNotBlank() }
                                 errorMessage = if (detail == null) "Invalid YAML filter." else "Filter error: $detail"
                                 return@ModalPrimaryButton
                             }
-                            onApply(raw)
-                            return@ModalPrimaryButton
                         }
-                        val output = yaml
-                        if (output.isNullOrBlank()) {
-                            errorMessage = "Define at least one filter condition."
-                            return@ModalPrimaryButton
-                        }
-                        onApply(if (output == lastBuilderYaml && rawText.isNotBlank()) rawText else output)
+                        onApply(output)
                     },
                 )
             }
@@ -474,19 +493,17 @@ private fun FilterGroupEditor(
     onRemoveGroup: ((FilterGroupState) -> Unit)?,
     indent: Int,
 ) {
-    val paddingStart = (indent * 10).dp
+    val paddingStart = if (indent > 0) 6.dp else 0.dp
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
         modifier = Modifier.fillMaxWidth().padding(start = paddingStart),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (group.children.size > 1) {
-                    GroupTypeToggle(group)
-                }
-                Spacer(modifier = Modifier.weight(1f))
+            if (group.children.size > 1 || group.negated || onRemoveGroup != null) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (group.children.size > 1) GroupTypeToggle(group)
+                    Spacer(modifier = Modifier.weight(1f))
                     if (group.children.size > 1 || group.negated) {
                         DesktopCheckboxOption(
                             label = "Not",
@@ -504,48 +521,35 @@ private fun FilterGroupEditor(
             }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 group.children.forEach { child ->
-                    when (child) {
-                        is FilterConditionState -> {
-                            FilterConditionRow(
-                                condition = child,
-                                pathInfo = pathInfo,
-                                error = validationMap[child.id]?.error,
-                                onRemove = { group.children.remove(child) },
-                                indent = indent + 1,
-                            )
-                        }
-                        is FilterGroupState -> {
-                            FilterGroupEditor(
-                                group = child,
-                                pathInfo = pathInfo,
-                                validationMap = validationMap,
-                                onAddCondition = onAddCondition,
-                                onAddGroup = onAddGroup,
-                                onRemoveGroup = { group.children.remove(child) },
-                                indent = indent + 1,
-                            )
+                    key(child) {
+                        when (child) {
+                            is FilterConditionState -> {
+                                FilterConditionRow(
+                                    condition = child,
+                                    pathInfo = pathInfo,
+                                    error = validationMap[child.id]?.error?.takeUnless { child.isBlank },
+                                    onRemove = { group.children.remove(child) },
+                                    indent = indent + 1,
+                                )
+                            }
+                            is FilterGroupState -> {
+                                FilterGroupEditor(
+                                    group = child,
+                                    pathInfo = pathInfo,
+                                    validationMap = validationMap,
+                                    onAddCondition = onAddCondition,
+                                    onAddGroup = onAddGroup,
+                                    onRemoveGroup = { group.children.remove(child) },
+                                    indent = indent + 1,
+                                )
+                            }
                         }
                     }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                Spacer(modifier = Modifier.weight(1f))
-                SquaredIconButton(
-                    icon = Icons.Default.Add,
-                    contentDescription = "Add condition",
-                    onClick = { onAddCondition(group) },
-                    size = 28.dp,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    background = MaterialTheme.colorScheme.surface,
-                )
-                SquaredIconButton(modifier = Modifier.handPointer(),
-                    icon = Icons.Default.LibraryAdd,
-                    contentDescription = "Add group",
-                    onClick = { onAddGroup(group) },
-                    size = 28.dp,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    background = MaterialTheme.colorScheme.surface,
-                )
+                AddFilterButton(Icons.Default.Add, "Add condition") { onAddCondition(group) }
+                AddFilterButton(Icons.Default.LibraryAdd, "Add group") { onAddGroup(group) }
             }
         }
     }
@@ -554,16 +558,17 @@ private fun FilterGroupEditor(
 @Composable
 private fun GroupTypeToggle(group: FilterGroupState) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Match", style = MaterialTheme.typography.bodySmall)
         FilterGroupType.entries.forEach { type ->
             val selected = group.type == type
             val background = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent
             Text(
-                type.label,
-                style = MaterialTheme.typography.labelSmall,
+                if (type == FilterGroupType.AND) "All" else "Any",
+                style = MaterialTheme.typography.labelMedium,
                 color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier
                     .background(background, RoundedCornerShape(6.dp))
-                    .handPointer().clickable { group.type = type }
+                    .handPointer().clickable { group.type = type }.semantics { this.selected = selected }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
@@ -586,7 +591,7 @@ private fun FilterConditionRow(
         (baseDefinition as? EnumDefinition<*>)?.enum?.cases()?.map { it.toString() }.orEmpty()
     }
     val isBoolean = baseDefinition is BooleanDefinition
-    val paddingStart = (indent * 10).dp
+    val paddingStart = if (indent > 1) 4.dp else 0.dp
     val rowShape = RoundedCornerShape(6.dp)
     Surface(
         shape = rowShape,
@@ -607,7 +612,7 @@ private fun FilterConditionRow(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
                         modifier = Modifier.heightIn(min = compactFieldHeight).handPointer(),
                     ) {
-                        Text(condition.operator.label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        Text(condition.operator.label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         Spacer(modifier = Modifier.width(4.dp))
                         Icon(
                             if (operatorExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
@@ -831,14 +836,14 @@ private fun CompactField(
             BasicTextField(
                 state = state,
                 lineLimits = TextFieldLineLimits.SingleLine,
-                textStyle = MaterialTheme.typography.labelSmall.copy(color = colors.onSurface),
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = colors.onSurface),
                 modifier = inputModifier.fillMaxWidth().semantics { contentDescription = placeholder },
             )
             if (state.text.isBlank()) {
                 Text(
                     placeholder,
                     modifier = Modifier.clearAndSetSemantics {},
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant,
                 )
             }
@@ -962,20 +967,27 @@ private fun unwrapDefinition(definition: IsPropertyDefinition<*>): IsPropertyDef
     }
 }
 
-private fun buildValidationMap(
+internal data class FilterDraft(
+    val validations: Map<Int, ConditionValidation>,
+    val yaml: String?,
+    val canShowRaw: Boolean,
+)
+
+internal fun FilterGroupState.draft(
     dataModel: IsRootDataModel,
-    context: RequestContext,
-    root: FilterGroupState,
-): Map<Int, ConditionValidation> {
-    val result = mutableMapOf<Int, ConditionValidation>()
+    context: RequestContext = buildRequestContext(dataModel),
+): FilterDraft {
+    val validations = mutableMapOf<Int, ConditionValidation>()
     fun visit(node: FilterNodeState) {
         when (node) {
-            is FilterConditionState -> result[node.id] = validateCondition(dataModel, context, node)
+            is FilterConditionState -> validations[node.id] = validateCondition(dataModel, context, node)
             is FilterGroupState -> node.children.forEach(::visit)
         }
     }
-    visit(root)
-    return result
+    visit(this)
+    val yaml = buildNodeYaml(this, validations, isRoot = true)
+    val empty = children.isEmpty() || (!negated && (children.singleOrNull() as? FilterConditionState)?.isBlank == true)
+    return FilterDraft(validations, yaml, canShowRaw = yaml != null || empty)
 }
 
 private fun buildNodeYaml(
@@ -989,7 +1001,8 @@ private fun buildNodeYaml(
             if (node.negated) "!Not\n${formatListItem(yaml)}" else yaml
         }
         is FilterGroupState -> {
-            val childYamls = node.children.mapNotNull { child -> buildNodeYaml(child, validations, isRoot = false) }
+            // A partial group would silently change which records match in Raw.
+            val childYamls = node.children.map { child -> buildNodeYaml(child, validations, isRoot = false) ?: return null }
             if (childYamls.isEmpty()) return null
             val groupYaml = if (childYamls.size == 1) {
                 childYamls.first()
@@ -1036,7 +1049,7 @@ private fun validateCondition(
         ?: return ConditionValidation("Unknown field.", null)
 
     if (condition.operator.requiresComparable) {
-        val comparable = reference.propertyDefinition is IsComparableDefinition<*, *>
+        val comparable = unwrapDefinition(reference.propertyDefinition) is IsComparableDefinition<*, *>
         if (!comparable) {
             return ConditionValidation("Field is not comparable.", null)
         }
@@ -1081,7 +1094,7 @@ private fun validateCondition(
             }
         }
         condition.operator.allowsMultipleValues -> {
-            runCatchingNonFatal {
+            runCatchingDocumentInput {
                 val reader = MarykYamlReader("[${condition.values}]")
                 require(reader.nextToken() is JsonToken.StartArray)
                 val values = buildList {
@@ -1131,9 +1144,8 @@ private fun parseValue(
         val value = serializable.readJson(reader, context)
         require(reader.nextToken() is JsonToken.EndDocument) { "Unexpected content after the value." }
         ParsedValueResult(value, null)
-    } catch (exception: ParseException) {
-        ParsedValueResult(null, exception.message ?: "Invalid value.")
-    } catch (exception: Exception) {
+    } catch (exception: Throwable) {
+        exception.rethrowIfFatalUnlessDocumentParse()
         ParsedValueResult(null, exception.message ?: "Invalid value.")
     }
 }
@@ -1224,48 +1236,34 @@ private fun FilterChip(text: String, isOperator: Boolean) {
 }
 
 @Composable
-private fun SquaredIconButton(
-    icon: ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit,
-    size: Dp,
-    tint: Color,
-    background: Color,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        color = background,
-        shape = RoundedCornerShape(4.dp),
-        modifier = modifier.size(size),
+private fun AddFilterButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        modifier = Modifier.heightIn(min = 30.dp).handPointer(),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
     ) {
-        IconButton(onClick = onClick, modifier = Modifier.fillMaxSize().handPointer()) {
-            Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(16.dp), tint = tint)
-        }
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium)
     }
 }
 
-private fun buildFilterChips(
+internal fun buildFilterChips(
     filterText: String,
     dataModel: IsRootDataModel?,
 ): List<FilterChipData> {
     val raw = filterText.trim()
     if (raw.isBlank()) return emptyList()
-    if (dataModel == null) {
-        return buildFallbackChips(raw).ifEmpty { listOf(FilterChipData("Custom filter", isOperator = true)) }
-    }
-    val root = parseFilterRoot(dataModel, raw) { 0 }
-        ?: return buildFallbackChips(raw).ifEmpty { listOf(FilterChipData("Custom filter", isOperator = true)) }
+    val root = dataModel?.let { parseFilterRoot(it, raw) { 0 } }
+        ?: return listOf(FilterChipData("Custom YAML filter", isOperator = true))
     val chips = mutableListOf<FilterChipData>()
     fun appendNode(node: FilterNodeState) {
         when (node) {
             is FilterConditionState -> chips.add(FilterChipData(formatConditionChip(node)))
             is FilterGroupState -> {
-                val prefix = if (node.negated) listOf(FilterChipData("NOT", isOperator = true)) else emptyList()
-                if (node.children.size > 1) {
-                    chips.addAll(prefix)
-                } else if (prefix.isNotEmpty()) {
-                    chips.addAll(prefix)
-                }
+                val grouped = node.children.size > 1 && (node !== root || node.negated)
+                if (node.negated) chips.add(FilterChipData("NOT", isOperator = true))
+                if (grouped) chips.add(FilterChipData("(", isOperator = true))
                 node.children.forEachIndexed { index, child ->
                     if (index > 0) {
                         val op = if (node.type == FilterGroupType.AND) "AND" else "OR"
@@ -1273,38 +1271,11 @@ private fun buildFilterChips(
                     }
                     appendNode(child)
                 }
+                if (grouped) chips.add(FilterChipData(")", isOperator = true))
             }
         }
     }
     appendNode(root)
-    return chips
-}
-
-private fun buildFallbackChips(raw: String): List<FilterChipData> {
-    val chips = mutableListOf<FilterChipData>()
-    val regex = Regex("!(Equals|GreaterThanEquals|GreaterThan|LessThanEquals|LessThan|Prefix|RegEx|Range|ValueIn)\\s*\\{\\s*([^:}]+):\\s*([^}]+)}")
-    val existsRegex = Regex("!Exists\\s+([^\\s]+)")
-    regex.findAll(raw).forEach { match ->
-        val op = match.groupValues[1]
-        val path = match.groupValues[2].trim()
-        val value = match.groupValues[3].trim()
-        val label = when (op) {
-            "Equals" -> "$path = $value"
-            "GreaterThan" -> "$path > $value"
-            "GreaterThanEquals" -> "$path >= $value"
-            "LessThan" -> "$path < $value"
-            "LessThanEquals" -> "$path <= $value"
-            "Prefix" -> "$path starts $value"
-            "RegEx" -> "$path matches $value"
-            "Range" -> "$path ${value.trim('[', ']')}"
-            "ValueIn" -> "$path in $value"
-            else -> "$path $value"
-        }
-        chips.add(FilterChipData(label))
-    }
-    existsRegex.findAll(raw).forEach { match ->
-        chips.add(FilterChipData("${match.groupValues[1]} exists"))
-    }
     return chips
 }
 
@@ -1325,14 +1296,14 @@ private fun formatConditionChip(condition: FilterConditionState): String {
     }
 }
 
-private fun parseFilterRoot(
+internal fun parseFilterRoot(
     dataModel: IsRootDataModel,
     raw: String,
     newId: () -> Int,
 ): FilterGroupState? {
     val trimmed = raw.trim()
     if (trimmed.isBlank()) return null
-    val filter = runCatchingNonFatal { ScanQueryParser.parseFilter(dataModel, trimmed) }
+    val filter = runCatchingDocumentInput { ScanQueryParser.parseFilter(dataModel, trimmed) }
         .getOrNull() ?: return null
     val node = buildNodeFromFilter(filter, newId) ?: return null
     return when (node) {
@@ -1446,7 +1417,7 @@ private fun conditionFromValue(
     value = value,
 )
 
-private fun collectFilterPathInfo(model: IsTypedDataModel<*>): FilterPathInfo {
+internal fun collectFilterPathInfo(model: IsTypedDataModel<*>): FilterPathInfo {
     val children = mutableMapOf<String, MutableList<String>>()
     val definitions = mutableMapOf<String, IsPropertyDefinition<*>>()
     fun addChild(parent: String, child: String) {
@@ -1455,13 +1426,17 @@ private fun collectFilterPathInfo(model: IsTypedDataModel<*>): FilterPathInfo {
     }
     lateinit var collectModelPaths: (IsTypedDataModel<*>, String) -> Unit
     lateinit var collectDefinitionPaths: (IsPropertyDefinition<*>, String) -> Unit
-    collectModelPaths = { typedModel, prefix ->
+    val ancestors = mutableListOf<IsTypedDataModel<*>>()
+    collectModelPaths = visit@{ typedModel, prefix ->
+        if (ancestors.any { it === typedModel }) return@visit
+        ancestors.add(typedModel)
         typedModel.forEach { wrapper ->
             val path = if (prefix.isBlank()) wrapper.name else "$prefix.${wrapper.name}"
             addChild(prefix, wrapper.name)
             definitions[path] = wrapper.definition
             collectDefinitionPaths(wrapper.definition, path)
         }
+        ancestors.removeAt(ancestors.lastIndex)
     }
     collectDefinitionPaths = { definition, parent ->
         when (definition) {

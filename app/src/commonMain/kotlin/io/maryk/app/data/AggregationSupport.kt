@@ -96,8 +96,9 @@ internal data class AggregationField(
 
 internal fun collectAggregationFields(model: IsTypedDataModel<*>): List<AggregationField> {
     val fields = mutableListOf<AggregationField>()
+    val ancestors = listOf(model)
     model.forEach { wrapper ->
-        collectDefinitionFields(wrapper.definition, wrapper.name, fields)
+        collectDefinitionFields(wrapper.definition, wrapper.name, fields, ancestors)
     }
     return fields
 }
@@ -106,18 +107,22 @@ private fun collectDefinitionFields(
     definition: IsPropertyDefinition<*>,
     path: String,
     output: MutableList<AggregationField>,
+    ancestors: List<IsTypedDataModel<*>>,
 ) {
     when (definition) {
         is IsEmbeddedDefinition<*> -> {
-            definition.dataModel.forEach { wrapper ->
-                collectDefinitionFields(wrapper.definition, "$path.${wrapper.name}", output)
+            val model = definition.dataModel
+            if (ancestors.any { it === model }) return
+            val branch = ancestors + listOf(model)
+            model.forEach { wrapper ->
+                collectDefinitionFields(wrapper.definition, "$path.${wrapper.name}", output, branch)
             }
         }
         is IsMultiTypeDefinition<*, *, *> -> {
             output.add(AggregationField(path, definition))
             definition.typeEnum.cases().forEach { typeCase ->
                 val sub = definition.definition(typeCase.index) ?: return@forEach
-                collectDefinitionFields(sub, "$path.*${typeCase.name}", output)
+                collectDefinitionFields(sub, "$path.*${typeCase.name}", output, ancestors)
             }
         }
         else -> output.add(AggregationField(path, definition))

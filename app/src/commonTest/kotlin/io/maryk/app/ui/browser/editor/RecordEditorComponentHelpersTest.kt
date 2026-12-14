@@ -18,6 +18,22 @@ import kotlin.test.assertTrue
 
 class RecordEditorComponentHelpersTest {
     @Test
+    fun referenceSearchIncludesTheNameAndSortValuesOutsideTheShortPreview() {
+        val candidate = ReferenceCandidate(
+            keyText = "AAAAAg",
+            title = "The Left Hand of Darkness",
+            summary = "author: Ursula K. Le Guin",
+            sortValues = listOf("1969", "Science fiction"),
+        )
+        assertTrue(candidate.matches("AAAAAg"))
+        assertTrue(candidate.matches("left hand"))
+        assertTrue(candidate.matches("LE GUIN"))
+        assertTrue(candidate.matches("1969"))
+        assertTrue(candidate.matches("fiction"))
+        assertFalse(candidate.matches("Kindred"))
+    }
+
+    @Test
     fun loadReferencePickerPagesIncludesCandidatesBeyondFirstPage() = runBlocking {
         val rows = mutableListOf<Int>()
         loadReferencePickerPages<String, Int>(onPage = { rows.addAll(it) }) { cursor ->

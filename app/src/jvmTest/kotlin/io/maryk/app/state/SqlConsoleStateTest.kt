@@ -162,6 +162,73 @@ class SqlConsoleStateTest {
         assertFalse(browser.sqlConsole.writeMode)
     }
 
+    @Test fun aRejectedEditCannotRunTheOldStatementByAccident() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val state = SqlConsoleState(this)
+        try {
+            state.attach(store)
+            val write = "INSERT INTO ConsoleItem (id, name) VALUES (1, 'Ada')"
+            state.writeMode = true
+            state.updateEditor(write)
+            state.updateEditor("x".repeat(65_537))
+            assertTrue(state.editRejected)
+            assertEquals(write, state.editor.text)
+            state.updateEditor(state.editor.copy(selection = TextRange.Zero))
+            state.run(0)
+            state.finished()
+            assertFalse(state.hasExecution)
+            state.keepCurrentStatement()
+            state.run(0)
+            state.finished()
+            assertEquals("Affected rows: 1", state.message)
+            state.updateEditor("x".repeat(65_537))
+            state.updateEditor("SELECT 1".padEnd(65_536))
+            assertFalse(state.editRejected)
+            assertEquals(65_536, state.editor.text.length)
+        } finally {
+            state.detach()
+            store.close()
+        }
+    }
+
+    @Test fun plansFollowSqlTextAndClearOnExecutionOrContextChange() = runBlocking {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
+        val state = SqlConsoleState(this)
+        try {
+            state.attach(store)
+            val query = "SELECT name FROM ConsoleItem WHERE id = ?"
+            state.updateEditor(query)
+            state.run(1, explain = true)
+            state.finished()
+            val plan = assertNotNull(state.queryPlan)
+            assertTrue(plan.operators.any { it.table == "public.ConsoleItem" }, state.message)
+            assertTrue(state.rows.isEmpty())
+            state.initializeParameters(1)
+            state.updateParameter(0, SqlParameterInput(SqlParameterKind.UNSIGNED, "1"))
+            assertFalse(state.showingEarlierExecution)
+            state.updateEditor("SELECT name FROM ConsoleItem")
+            assertTrue(state.showingEarlierExecution)
+            state.run(0)
+            state.finished()
+            assertNull(state.queryPlan)
+            assertFalse(state.showingEarlierExecution)
+
+            state.run(0, explain = true)
+            state.finished()
+            assertNotNull(state.queryPlan)
+            state.invalidateReadContext()
+            assertNull(state.queryPlan)
+            state.run(0, explain = true)
+            state.finished()
+            assertNotNull(state.queryPlan)
+            state.detach()
+            assertNull(state.queryPlan)
+        } finally {
+            state.detach()
+            store.close()
+        }
+    }
+
     @Test fun readsWritesParametersAndErrorsAreVisible() = runBlocking {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to ConsoleItem))
         val state = SqlConsoleState(this)

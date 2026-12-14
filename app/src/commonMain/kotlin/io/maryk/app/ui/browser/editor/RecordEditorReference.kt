@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,7 +52,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -62,20 +66,21 @@ import io.maryk.app.data.buildRequestContext
 import io.maryk.app.data.buildSummary
 import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
-import io.maryk.app.state.ScanRow
 import io.maryk.app.ui.ModalSecondaryButton
 import io.maryk.app.ui.ModalSurface
 import io.maryk.app.ui.browser.InspectorData
+import io.maryk.app.ui.browser.RecordKeyRow
 import io.maryk.app.ui.browser.ReferenceLookup
 import io.maryk.app.ui.browser.rememberReferenceLookup
 import io.maryk.app.ui.browser.tooltipText
+import io.maryk.app.ui.catalog.defaultPinnedPaths
 import io.maryk.app.ui.handPointer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IsReferenceDefinition
-import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.ScanCursor
 import maryk.datastore.shared.runCatchingNonFatal
@@ -154,6 +159,7 @@ internal fun ReferenceEditor(
         ReferencePickerDialog(
             state = state,
             dataModel = dataModel,
+            currentKey = text.trim(),
             onDismiss = { showPicker = false },
             onPick = { keyText ->
                 text = keyText
@@ -244,14 +250,25 @@ private fun ReferenceInfoDialog(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Reference data", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text(
+                    lookup.details?.let { "${it.model.Meta.name} reference" } ?: "Reference data",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
                     Icon(Icons.Default.Close, contentDescription = "Close reference info", modifier = Modifier.size(14.dp))
                 }
             }
             val details = lookup.details
             if (details != null) {
-                Box(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 480.dp)) {
+                RecordKeyRow(details.keyText)
+                if (details.isDeleted) {
+                    Text("This record is marked deleted.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+                HorizontalDivider()
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 440.dp)) {
                     InspectorData(state, uiState, details, showEdit = false)
                 }
             } else {
@@ -269,11 +286,12 @@ private fun ReferenceInfoDialog(
 private fun ReferencePickerDialog(
     state: BrowserState,
     dataModel: IsRootDataModel,
+    currentKey: String,
     onDismiss: () -> Unit,
     onPick: (String) -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
-    val rows = remember { mutableStateListOf<ScanRow>() }
+    val rows = remember { mutableStateListOf<ReferenceCandidate>() }
     val listState = rememberLazyListState()
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
@@ -283,15 +301,11 @@ private fun ReferencePickerDialog(
     var selectedSort by remember(dataModel) { mutableStateOf(sortOptions.firstOrNull()) }
     var sortDescending by remember(dataModel) { mutableStateOf(false) }
     var sortExpanded by remember { mutableStateOf(false) }
-    val requestContext = remember(dataModel) { buildRequestContext(dataModel) }
-    val sortStringRefs = remember(selectedSort, dataModel) {
-        val option = selectedSort ?: return@remember emptyList()
-        option.fieldPaths.mapNotNull { path ->
-            val reference = runCatchingNonFatal {
-                dataModel.getPropertyReferenceByName(path, requestContext)
-            }.getOrNull() ?: return@mapNotNull null
-            if (reference.propertyDefinition is StringDefinition) reference else null
-        }
+    val titles = remember(dataModel) {
+        referenceFields(dataModel, defaultPinnedPaths(dataModel.map { it.name }))
+    }
+    val sortFields = remember(selectedSort, dataModel) {
+        referenceFields(dataModel, selectedSort?.fieldPaths.orEmpty())
     }
 
     LaunchedEffect(
@@ -323,7 +337,7 @@ private fun ReferencePickerDialog(
         runCatchingNonFatal {
             val tokens = selectedSort?.orderTokens(sortDescending).orEmpty()
             val order = ScanQueryParser.parseOrder(dataModel, tokens)
-            loadReferencePickerPages<ScanCursor, ScanRow>(onPage = { rows.addAll(it) }) { cursor ->
+            loadReferencePickerPages<ScanCursor, ReferenceCandidate>(onPage = { rows.addAll(it) }) { cursor ->
                 if (cursor != null) {
                     loading = false
                     waitingForScroll = true
@@ -349,12 +363,12 @@ private fun ReferencePickerDialog(
                     )
                     ReferencePickerPage(
                         values = response.values.map { entry ->
-                            ScanRow(
-                                key = entry.key,
+                            val values = entry.values
+                            ReferenceCandidate(
                                 keyText = entry.key.toString(),
-                                values = entry.values,
-                                isDeleted = entry.isDeleted,
-                                lastVersion = entry.lastVersion,
+                                title = titles.mapNotNull { resolvePropertyValue(it, values) as? String }
+                                    .joinToString(" ").trim(),
+                                sortValues = sortFields.mapNotNull { resolvePropertyValue(it, values)?.toString() },
                                 summary = buildSummary(
                                     dataModel = dataModel,
                                     values = entry.values,
@@ -376,12 +390,8 @@ private fun ReferencePickerDialog(
 
     val query = search.trim()
     val loadedRows = rows.toList()
-    val filtered = remember(query, loadedRows, sortStringRefs) {
-        if (query.isBlank()) loadedRows else loadedRows.filter { row ->
-            row.keyText.contains(query, true) ||
-                row.summary.contains(query, true) ||
-                sortStringRefs.any { ref -> resolvePropertyValue(ref, row.values)?.toString()?.contains(query, true) == true }
-        }
+    val filtered = remember(query, loadedRows) {
+        if (query.isBlank()) loadedRows else loadedRows.filter { it.matches(query) }
     }
 
     ModalSurface(onDismiss = onDismiss) {
@@ -390,7 +400,10 @@ private fun ReferencePickerDialog(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Pick reference", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Choose a ${dataModel.Meta.name} record", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
                 IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp).handPointer()) {
                     Icon(Icons.Default.Close, contentDescription = "Close reference picker")
                 }
@@ -401,7 +414,20 @@ private fun ReferencePickerDialog(
                 value = search,
                 onValueChange = { search = it },
                 enabled = true,
-                placeholder = "Search key, summary, or sort field",
+                placeholder = "Search by name, key, summary or sort field",
+                trailingContent = {
+                    if (search.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                search = ""
+                                focus.requestFocus()
+                            },
+                            modifier = Modifier.size(26.dp).handPointer(),
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear reference search", modifier = Modifier.size(14.dp))
+                        }
+                    }
+                },
                 isError = false,
                 focusRequester = focus,
             )
@@ -449,30 +475,7 @@ private fun ReferencePickerDialog(
                 Box(modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 360.dp)) {
                     LazyColumn(state = listState) {
                         items(filtered) { row ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .handPointer().clickable { onPick(row.keyText) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    row.keyText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (row.summary.isNotBlank()) {
-                                    Text(
-                                        row.summary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
+                            ReferenceRow(row, currentKey == row.keyText) { onPick(row.keyText) }
                         }
                     }
                     Box(Modifier.matchParentSize()) {
@@ -480,23 +483,29 @@ private fun ReferencePickerDialog(
                     }
                 }
             }
+            val count = if (filtered.size == 1) "1 record" else "${filtered.size} records"
             val status = when {
-                loadError != null -> loadError
-                loading && query.isNotBlank() -> "Searching more records…"
-                loading && rows.isNotEmpty() -> "Loading more records…"
+                loadError != null -> loadError.orEmpty()
+                loading && query.isNotBlank() -> "$count matched · Searching more…"
+                loading && rows.isNotEmpty() -> "$count · Loading more…"
                 loading -> "Loading records…"
-                waitingForScroll && query.isBlank() -> "Scroll to load more records."
-                filtered.isEmpty() -> "No matching records."
-                else -> null
+                waitingForScroll && query.isBlank() -> "$count · Scroll for more"
+                rows.isEmpty() -> "No active records in ${dataModel.Meta.name}."
+                filtered.isEmpty() -> "No matches in ${rows.size} records. Try another name or key."
+                query.isNotEmpty() -> "$count matched"
+                else -> count
             }
-            status?.let { message ->
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
-                    message,
+                    status,
+                    modifier = Modifier.weight(1f),
                     color = if (loadError == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                 if (loadError != null && state.timeTravelInputError == null) {
                     ModalSecondaryButton(label = "Retry", onClick = { retry++ })
                 }
@@ -504,6 +513,69 @@ private fun ReferencePickerDialog(
             }
         }
     }
+}
+
+private fun referenceFields(model: IsRootDataModel, paths: Collection<String>): List<AnyPropertyReference> {
+    val context = buildRequestContext(model)
+    return paths.mapNotNull { path ->
+        runCatchingNonFatal { model.getPropertyReferenceByName(path, context) }.getOrNull()
+    }
+}
+
+// A text search can span many pages. Keep the searchable strings instead of every full record.
+internal data class ReferenceCandidate(
+    val keyText: String,
+    val title: String,
+    val summary: String,
+    val sortValues: List<String>,
+) {
+    fun matches(query: String): Boolean =
+        keyText.contains(query, true) || title.contains(query, true) || summary.contains(query, true) ||
+            sortValues.any { it.contains(query, true) }
+}
+
+@Composable
+private fun ReferenceRow(row: ReferenceCandidate, current: Boolean, onPick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().semantics { selected = current }.handPointer()
+            .clickable(onClickLabel = "Use this record", onClick = onPick),
+        color = if (current) colors.primaryContainer else Color.Transparent,
+        shape = MaterialTheme.shapes.small,
+    ) {
+        Column(
+            modifier = Modifier.padding(start = 10.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    row.title.ifBlank { row.keyText },
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = if (row.title.isBlank()) FontFamily.Monospace else null,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (current) Text("Current", style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                if (row.title.isNotBlank()) {
+                    Text(
+                        row.keyText, modifier = Modifier.widthIn(max = 190.dp),
+                        style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (row.summary.isNotBlank()) {
+                Text(
+                    row.summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+    HorizontalDivider(color = colors.outlineVariant)
 }
 
 private const val REFERENCE_PICKER_PAGE_SIZE = 250u

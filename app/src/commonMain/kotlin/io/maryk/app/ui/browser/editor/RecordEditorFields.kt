@@ -37,14 +37,16 @@ internal fun EditorField(
     val definition = wrapper.definition
     val currentValue = resolvePropertyValue(ref, editorState.currentValues)
     val required = definition.required
-    val enabled = editable && (!definition.final || editorState.allowFinalEdit || currentValue == null)
+    val fixed = definition.final && !editorState.allowFinalEdit && currentValue != null
+    val enabled = editable && !fixed
+    val fieldLabel = if (fixed) "$label (final)" else label
     val path = ref.completeName
 
     when (definition) {
         is IsListDefinition<*, *> -> {
             @Suppress("UNCHECKED_CAST")
             EditorListField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition as IsListDefinition<Any, *>,
                 value = currentValue as? List<Any>,
@@ -62,7 +64,7 @@ internal fun EditorField(
         is IsSetDefinition<*, *> -> {
             @Suppress("UNCHECKED_CAST")
             EditorSetField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition as IsSetDefinition<Any, *>,
                 value = currentValue as? Set<Any>,
@@ -84,7 +86,7 @@ internal fun EditorField(
             } else null
             @Suppress("UNCHECKED_CAST")
             EditorMapField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition as IsMapDefinition<Any, Any, *>,
                 value = currentValue as? Map<Any, Any>,
@@ -114,7 +116,7 @@ internal fun EditorField(
         is IsMultiTypeDefinition<*, *, *> -> {
             @Suppress("UNCHECKED_CAST")
             EditorMultiTypeField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition as IsMultiTypeDefinition<TypeEnum<Any>, Any, *>,
                 value = currentValue as? TypedValue<TypeEnum<Any>, Any>,
@@ -140,7 +142,7 @@ internal fun EditorField(
             }
             val canUnset = !required && enabled && embeddedValues != null
             EditorEmbeddedField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition,
                 values = embeddedValues,
@@ -168,7 +170,7 @@ internal fun EditorField(
                 }
             }
             EditorEmbeddedObjectField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition,
                 value = currentValue,
@@ -186,7 +188,7 @@ internal fun EditorField(
         }
         is ValueObjectDefinition<*, *> -> {
             EditorValueObjectField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition,
                 value = currentValue,
@@ -203,7 +205,7 @@ internal fun EditorField(
         }
         is IsReferenceDefinition<*, *> -> {
             ReferenceEditor(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition,
                 value = currentValue,
@@ -218,7 +220,7 @@ internal fun EditorField(
         }
         else -> {
             EditorValueField(
-                label = label,
+                label = fieldLabel,
                 path = path,
                 definition = definition,
                 value = currentValue,

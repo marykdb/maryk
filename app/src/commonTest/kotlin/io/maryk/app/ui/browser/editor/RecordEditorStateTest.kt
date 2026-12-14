@@ -26,6 +26,12 @@ import kotlin.test.assertTrue
 
 class RecordEditorStateTest {
     @Test
+    fun keyHintNamesTheSourceFieldOrGeneratedKeyType() {
+        assertEquals("Leave blank to use id", keyPlaceholder(EditorStateModel))
+        assertEquals("Leave blank to generate a UUIDv4 key", keyPlaceholder(GeneratedKeyModel))
+    }
+
+    @Test
     fun buildChangesReturnsEmptyWithoutUpdates() {
         val initialValues = EditorStateModel.create {
             id with 1u
@@ -125,6 +131,8 @@ class RecordEditorStateTest {
         )
 
         assertFalse(state.validateAll())
+        assertEquals("Required.", state.errorFor("name"))
+        assertEquals(listOf("name"), state.invalidFields)
         state.setError("manual", "Required.")
 
         assertEquals("Required.", state.errorFor("manual"))
@@ -154,6 +162,9 @@ class RecordEditorStateTest {
         assertNotNull(state.errorFor("child.name"))
         assertNotNull(state.errorFor("tags[0]"))
         assertNotNull(state.errorFor("attributes[k].value"))
+        assertEquals(listOf("child", "tags", "attributes"), state.invalidFields)
+        state.discard("child")
+        assertEquals(listOf("tags", "attributes"), state.invalidFields)
     }
 
     @Test
@@ -249,6 +260,10 @@ class RecordEditorStateTest {
         state.removeIncMapValue(path, 0)
         assertFalse(state.hasChanges)
     }
+}
+
+private object GeneratedKeyModel : RootDataModel<GeneratedKeyModel>() {
+    val title by string(1u)
 }
 
 private object EditorStateModel : RootDataModel<EditorStateModel>(

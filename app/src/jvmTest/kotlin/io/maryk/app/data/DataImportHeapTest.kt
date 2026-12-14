@@ -21,7 +21,9 @@ import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.ProcessResponse
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
+import maryk.file.publishManagedRevision
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -31,7 +33,7 @@ class DataImportHeapTest {
         val java = System.getProperty("java.home") + "/bin/java"
         val process = ProcessBuilder(
             java,
-            "-Xmx256m",
+            "-Xmx128m",
             "-cp",
             System.getProperty("java.class.path"),
             DataImportHeapProbe::class.java.name,
@@ -63,27 +65,33 @@ object DataImportHeapProbe {
             )
             val record = Files.readString(folder.resolve(rowDataExportFileName(HeapImportModel, "1", DataExportFormat.JSON, false)))
             val recordBytes = record.encodeToByteArray().size
-            val path = folder.resolve("records.json")
-            Files.newBufferedWriter(path).use { writer ->
-                writer.append('[')
-                var first = true
-                var written = 1L
-                while (written + recordBytes + 1 < 63L * 1024L * 1024L) {
-                    if (!first) writer.append(',')
-                    writer.append(record)
-                    written += recordBytes + if (first) 0 else 1
-                    first = false
+            val revision = publishManagedRevision(folder.toString()) {
+                Files.newBufferedWriter(Path.of(path("records.json"))).use { writer ->
+                    writer.append('[')
+                    var first = true
+                    var written = 1L
+                    while (written + recordBytes + 1 < 63L * 1024L * 1024L) {
+                        if (!first) writer.append(',')
+                        writer.append(record)
+                        written += recordBytes + if (first) 0 else 1
+                        first = false
+                    }
+                    writer.append(']')
                 }
-                writer.append(']')
             }
 
-            importDataFromFile(
+            val snapshot = ImportSnapshot.read("${revision.directory}/records.json")
+            val preview = snapshot.preview(HeapImportModel, DataExportFormat.JSON, DataImportScope.MULTIPLE)
+            check(preview.verifiedRevision == revision.id)
+            check(preview.records > 0 && preview.revisions == null)
+            val result = importDataFromSnapshot(
                 dataStore = CountingDataStore,
                 model = HeapImportModel,
                 format = DataExportFormat.JSON,
                 scope = DataImportScope.MULTIPLE,
-                path = path.toString(),
+                snapshot = snapshot,
             )
+            check(result.imported == preview.records)
         } finally {
             source.close()
             folder.toFile().deleteRecursively()

@@ -49,6 +49,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import io.maryk.app.ui.DesktopTooltip
 import io.maryk.app.ui.handPointer
 
 internal fun buildEditorHeaderLabel(
@@ -155,6 +156,7 @@ internal fun EditorTextRow(
             EditorTextField(
                 value = value,
                 onValueChange = onValueChange,
+                modifier = Modifier.weight(1f),
                 enabled = enabled,
                 placeholder = placeholder,
                 isError = error != null,
@@ -164,8 +166,10 @@ internal fun EditorTextRow(
                 isMultiline = isMultiline,
             )
             if (allowUnset && onUnset != null) {
-                IconButton(onClick = onUnset, modifier = Modifier.size(22.dp).handPointer()) {
-                    Icon(Icons.Default.Close, contentDescription = "Unset", modifier = Modifier.size(14.dp))
+                DesktopTooltip("Unset $label") {
+                    IconButton(onClick = onUnset, enabled = enabled, modifier = Modifier.size(26.dp).handPointer(enabled)) {
+                        Icon(Icons.Default.Close, contentDescription = "Unset $label", modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
@@ -188,7 +192,7 @@ internal fun EditorRowShell(
             val labelText = if (required) "$label *" else label
             Text(
                 labelText,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.width(140.dp).padding(top = 6.dp),
             )
@@ -213,6 +217,7 @@ internal fun EditorTextField(
     enabled: Boolean,
     placeholder: String?,
     isError: Boolean,
+    modifier: Modifier = Modifier,
     accessibilityLabel: String? = placeholder,
     focusRequester: FocusRequester? = null,
     trailingContent: (@Composable () -> Unit)? = null,
@@ -234,7 +239,7 @@ internal fun EditorTextField(
         shape = MaterialTheme.shapes.extraSmall,
         color = background,
         border = BorderStroke(if (focused) 2.dp else 1.dp, borderColor),
-        modifier = Modifier
+        modifier = modifier
             .height(if (isMultiline) 72.dp else 30.dp)
             .widthIn(min = 180.dp),
     ) {
@@ -260,7 +265,7 @@ internal fun EditorTextField(
                     }.onFocusChanged { focused = it.isFocused }
                         .semantics { accessibilityLabel?.let { contentDescription = it } },
                 )
-                if (value.isBlank() && placeholder != null) {
+                if (value.isEmpty() && placeholder != null) {
                     Text(
                         placeholder,
                         modifier = Modifier.clearAndSetSemantics {},

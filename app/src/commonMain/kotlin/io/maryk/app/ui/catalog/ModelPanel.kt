@@ -35,7 +35,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -91,7 +90,7 @@ import maryk.core.properties.references.IsIndexablePropertyReference
 private val fieldDisclosureWidth = 18.dp
 private val fieldActionWidth = 28.dp
 
-private data class ModelNode(
+internal data class ModelNode(
     val path: String,
     val label: String,
     val type: String,
@@ -333,8 +332,7 @@ private fun WrapRow(
     }
 }
 
-private fun buildModelRefMap(model: IsRootDataModel): Map<String, ModelFieldRef> {
-    val nodes = buildModelNodes(model)
+private fun buildModelRefMap(nodes: List<ModelNode>): Map<String, ModelFieldRef> {
     val map = mutableMapOf<String, ModelFieldRef>()
     fun visit(node: ModelNode) {
         node.wrapper?.let { map[node.path] = ModelFieldRef(node.path, it, definition = it.definition) }
@@ -359,14 +357,10 @@ fun ModelTabPanel(
         return
     }
     val nodes = remember(dataModel) { buildModelNodes(dataModel) }
-    val refMap = remember(dataModel) { buildModelRefMap(dataModel) }
+    val refMap = remember(nodes) { buildModelRefMap(nodes) }
     val indexPaths = remember(dataModel) { browserIndexColumns(dataModel).mapTo(hashSetOf()) { it.path } }
     val modelId = state.selectedModelId
     val scopeKey = state.activeConnection?.definition?.id
-    LaunchedEffect(dataModel, modelId, scopeKey) {
-        val autoPins = collectAutoPinPaths(dataModel) - indexPaths
-        uiState.ensureAutoPins(scopeKey, modelId, autoPins)
-    }
     DesktopScrollColumn(
         scrollDescription = "Scroll model fields",
         modifier = modifier.fillMaxHeight(),
@@ -630,127 +624,84 @@ private fun isPinnableDefinition(definition: IsPropertyDefinition<*>): Boolean {
     }
 }
 
-internal fun collectPinnableColumnPaths(model: IsTypedDataModel<*>): List<String> =
-    collectPinnableColumnPaths(model, "") { true }
-
-private fun collectPinnableColumnPaths(
+// Only stop recursion on the current branch. Two fields can legitimately
+// embed the same model, and both sets of paths should be available.
+internal fun collectPinnableColumnPaths(
     model: IsTypedDataModel<*>,
-    prefix: String,
-    include: (String) -> Boolean,
+    prefix: String = "",
+    ancestors: List<IsTypedDataModel<*>> = emptyList(),
 ): List<String> = buildList {
+    if (ancestors.any { it === model }) return@buildList
+    val branch = ancestors + listOf(model)
     model.forEach { wrapper ->
-        val label = wrapper.name
-        val path = if (prefix.isBlank()) label else "$prefix.$label"
+        val path = if (prefix.isEmpty()) wrapper.name else "$prefix.${wrapper.name}"
         when (val definition = wrapper.definition) {
-            is IsEmbeddedDefinition<*> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, include))
-            is ValueObjectDefinition<*, *> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, include))
-            else -> if (isPinnableDefinition(definition) && include(label)) add(path)
+            is IsEmbeddedDefinition<*> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, branch))
+            is ValueObjectDefinition<*, *> -> addAll(collectPinnableColumnPaths(definition.dataModel, path, branch))
+            else -> if (isPinnableDefinition(definition)) add(path)
         }
     }
 }
 
-private fun collectAutoPinPaths(model: IsTypedDataModel<*>): Set<String> =
-    collectPinnableColumnPaths(model, "", ::matchesAutoPin).toSet()
+internal fun defaultPinnedPaths(available: List<String>): Set<String> =
+    available.asSequence().filter { path ->
+        val name = path.substringAfterLast('.').lowercase()
+        name == "name" || name == "title" || name.startsWith("firstname") || name == "lastname" || name == "surname"
+    }.take(3).toSet()
 
-private fun matchesAutoPin(label: String): Boolean {
-    val lower = label.lowercase()
-    return lower == "name"
-        || lower == "title"
-        || lower.startsWith("firstname")
-        || lower == "lastname"
-        || lower == "surname"
-}
-
-private fun buildModelNodes(model: IsTypedDataModel<*>): List<ModelNode> {
-    return buildModelNodes(model, "")
-}
-
-private fun buildModelNodes(
+internal fun buildModelNodes(
     model: IsTypedDataModel<*>,
-    prefix: String,
+    prefix: String = "",
+    ancestors: List<IsTypedDataModel<*>> = emptyList(),
 ): List<ModelNode> {
+    if (ancestors.any { it === model }) return emptyList()
+    val branch = ancestors + listOf(model)
     return model.map { wrapper ->
-        buildModelNode(wrapper, wrapper.name, prefix)
+        val path = if (prefix.isEmpty()) wrapper.name else "$prefix.${wrapper.name}"
+        val definition = wrapper.definition
+        val children = buildDefinitionChildren(definition, path, branch)
+        ModelNode(
+            path = path,
+            label = wrapper.name,
+            type = definitionTypeHint(definition),
+            wrapper = wrapper,
+            children = children,
+            defaultExpanded = children.isEmpty(),
+        )
     }
-}
-
-private fun buildModelNode(
-    wrapper: IsDefinitionWrapper<*, *, *, *>,
-    label: String,
-    prefix: String,
-): ModelNode {
-    val path = if (prefix.isBlank()) label else "$prefix.$label"
-    val type = definitionTypeHint(wrapper.definition)
-    val children = buildDefinitionChildren(wrapper.definition, path)
-    val defaultExpanded = children.isEmpty()
-    return ModelNode(
-        path = path,
-        label = label,
-        type = type,
-        wrapper = wrapper,
-        children = children,
-        defaultExpanded = defaultExpanded,
-    )
 }
 
 private fun buildDefinitionChildren(
     definition: IsPropertyDefinition<*>,
     parentPath: String,
+    ancestors: List<IsTypedDataModel<*>>,
 ): List<ModelNode> {
-    return when (definition) {
-        is IsEmbeddedDefinition<*> -> buildModelNodes(definition.dataModel, parentPath)
-        is IsMultiTypeDefinition<*, *, *> -> buildMultiTypeChildren(definition, parentPath)
-        is IsMapDefinition<*, *, *> -> {
-            listOf(
-                buildDefinitionNode("Key", definition.keyDefinition, "$parentPath.key"),
-                buildDefinitionNode("Value", definition.valueDefinition, "$parentPath.value"),
-            )
-        }
-        is IsListDefinition<*, *> -> listOf(
-            buildDefinitionNode("Value", definition.valueDefinition, "$parentPath.value"),
-        )
-        is IsSetDefinition<*, *> -> listOf(
-            buildDefinitionNode("Value", definition.valueDefinition, "$parentPath.value"),
-        )
-        else -> emptyList()
-    }
-}
-
-private fun buildDefinitionNode(
-    label: String,
-    definition: IsPropertyDefinition<*>,
-    path: String,
-): ModelNode {
-    val children = buildDefinitionChildren(definition, path)
-    return ModelNode(
-        path = path,
-        label = label,
-        type = definitionTypeHint(definition),
-        wrapper = null,
-        subDefinition = definition,
-        children = children,
-        defaultExpanded = children.isEmpty(),
-    )
-}
-
-private fun buildMultiTypeChildren(
-    definition: IsMultiTypeDefinition<*, *, *>,
-    parentPath: String,
-): List<ModelNode> {
-    return definition.typeEnum.cases().mapNotNull { typeCase ->
-        val sub = definition.definition(typeCase.index) ?: return@mapNotNull null
-        val label = typeCase.toString()
-        val path = "$parentPath.${typeCase.index}"
-        val children = buildDefinitionChildren(sub, path)
-        ModelNode(
+    fun node(label: String, child: IsPropertyDefinition<*>, suffix: String): ModelNode {
+        val path = "$parentPath.$suffix"
+        val children = buildDefinitionChildren(child, path, ancestors)
+        return ModelNode(
             path = path,
             label = label,
-            type = definitionTypeHint(sub),
+            type = definitionTypeHint(child),
             wrapper = null,
-            subDefinition = sub,
+            subDefinition = child,
             children = children,
             defaultExpanded = children.isEmpty(),
         )
+    }
+
+    return when (definition) {
+        is IsEmbeddedDefinition<*> -> buildModelNodes(definition.dataModel, parentPath, ancestors)
+        is IsMultiTypeDefinition<*, *, *> -> definition.typeEnum.cases().mapNotNull { type ->
+            definition.definition(type.index)?.let { node(type.toString(), it, type.index.toString()) }
+        }
+        is IsMapDefinition<*, *, *> -> listOf(
+            node("Key", definition.keyDefinition, "key"),
+            node("Value", definition.valueDefinition, "value"),
+        )
+        is IsListDefinition<*, *> -> listOf(node("Value", definition.valueDefinition, "value"))
+        is IsSetDefinition<*, *> -> listOf(node("Value", definition.valueDefinition, "value"))
+        else -> emptyList()
     }
 }
 

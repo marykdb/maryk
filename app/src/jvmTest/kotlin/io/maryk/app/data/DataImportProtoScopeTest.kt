@@ -708,6 +708,50 @@ class DataImportProtoScopeTest {
     }
 
     @Test
+    fun implicitSecondYamlRootDoesNotMutateTheDestination() = runBlocking {
+        val destination = InMemoryDataStore.open(dataModelsById = mapOf(1u to ProtoScopeModel))
+        val values = ProtoScopeModel.create {
+            id with 7u
+            number with 42u
+        }
+        val requestContext = buildRequestContext(ProtoScopeModel)
+        val record = ValuesWithMetaData(
+            key = ProtoScopeModel.key(values),
+            values = values,
+            firstVersion = 1uL,
+            lastVersion = 1uL,
+            isDeleted = false,
+        )
+        val validYaml = buildString {
+            val writer = YamlWriter { append(it) }
+            ValuesWithMetaData.Serializer.writeJson(
+                ValuesWithMetaData.asValues(record, requestContext),
+                writer,
+                requestContext,
+            )
+        }
+        val path = Files.createTempFile("maryk-import-second-root-", ".yaml")
+        try {
+            for (suffix in listOf("\n- trailing\n", "\n# comment\n- trailing\n")) {
+                Files.writeString(path, validYaml + suffix)
+                assertTrue(runCatching {
+                    importDataFromFile(
+                        dataStore = destination,
+                        model = ProtoScopeModel,
+                        format = DataExportFormat.YAML,
+                        scope = DataImportScope.SINGLE,
+                        path = path.toString(),
+                    )
+                }.isFailure, "suffix=$suffix")
+                assertTrue(destination.execute(ProtoScopeModel.scan(allowTableScan = true)).values.isEmpty())
+            }
+        } finally {
+            destination.close()
+            Files.deleteIfExists(path)
+        }
+    }
+
+    @Test
     fun detectsAndImportsUnframedVersionedProtoExport() = runBlocking {
         val source = InMemoryDataStore.open(
             keepAllVersions = true,

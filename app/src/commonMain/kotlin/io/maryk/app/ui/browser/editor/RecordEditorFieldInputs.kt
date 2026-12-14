@@ -260,11 +260,16 @@ private fun SimpleTextEditor(
         },
         enabled = enabled,
         indent = indent,
-        placeholder = placeholder,
+        placeholder = when {
+            definition !is StringDefinition -> placeholder
+            value == "" -> "Empty string"
+            !required && value == null -> "Not set"
+            else -> placeholder
+        },
         error = error,
         autoFocus = autoFocus,
         isMultiline = isLongText,
-        allowUnset = !required && enabled,
+        allowUnset = !required && enabled && (value != null || text.isNotEmpty()),
         onUnset = {
             text = ""
             submit(null)

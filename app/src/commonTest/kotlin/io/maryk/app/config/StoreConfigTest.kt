@@ -8,6 +8,29 @@ import maryk.file.File
 
 class StoreConfigTest {
     @Test
+    fun savedIdentitiesCannotDisappearOrMakeTheFileUneditable() {
+        val path = "build/test-store-config-identities.txt"
+        val repository = StoreRepository(path)
+        val store = StoreDefinition("  #primary", "Primary", StoreKind.ROCKS_DB, "records")
+        try {
+            repository.save(listOf(store))
+            assertEquals(listOf(store), repository.load())
+            val original = File.readText(path)
+            assertFailsWith<IllegalArgumentException> { repository.save(listOf(store, store.copy(name = "Other"))) }
+            for (invalid in listOf(store.copy(id = " "), store.copy(name = ""), store.copy(directory = ""))) {
+                assertFailsWith<IllegalArgumentException> { repository.save(listOf(invalid)) }
+            }
+            assertFailsWith<IllegalArgumentException> { repository.updateStore(store, store.copy(directory = "")) }
+            assertEquals(original, File.readText(path))
+            val renamed = store.copy(name = "Renamed")
+            repository.updateStore(store, renamed)
+            assertEquals(listOf(renamed), repository.load())
+        } finally {
+            File.delete(path)
+        }
+    }
+
+    @Test
     fun storeRepositoryRoundTripsSshFields() {
         val path = "build/test-store-config-roundtrip.txt"
         val repository = StoreRepository(path)

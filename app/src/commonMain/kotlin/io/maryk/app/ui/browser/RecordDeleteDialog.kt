@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.maryk.app.ui.DesktopAlertDialog
 import io.maryk.app.ui.DesktopCheckboxOption
@@ -40,11 +41,17 @@ internal fun RecordDeleteDialog(
 ) {
     DesktopAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Delete record", style = MaterialTheme.typography.titleMedium) },
+        title = {
+            Text(
+                "Delete $modelName record?",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(modelName, style = MaterialTheme.typography.titleSmall)
-                SelectionContainer { Text(keyText, style = MaterialTheme.typography.bodySmall) }
+                RecordKeyRow(keyText)
                 if (!preview.isNullOrEmpty()) {
                     val scroll = rememberScrollState()
                     Surface(
@@ -67,11 +74,11 @@ internal fun RecordDeleteDialog(
                         }
                     }
                 }
-                DesktopCheckboxOption("Hard delete", hardDelete, onHardDeleteChange)
+                DesktopCheckboxOption("Hard delete", hardDelete, onHardDeleteChange, enabled = enabled)
                 val message = when {
-                    hardDelete -> "Hard delete is permanent and cannot be recovered."
-                    isDeleted -> "This record is already marked deleted."
-                    else -> "Mark this record deleted. It remains visible when Show deleted is enabled."
+                    hardDelete -> "This permanently removes the record from the store. You cannot undo this action."
+                    isDeleted -> "This record is already marked deleted. Only a hard delete is available."
+                    else -> "Marking this record deleted hides it from results. Choose Show deleted to see it again."
                 }
                 Text(
                     message,

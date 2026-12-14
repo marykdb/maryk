@@ -43,6 +43,9 @@ class BrowserUiState internal constructor(
     var showInspector by mutableStateOf(AppPreferences.getBoolean(keyInspectorOpen, false))
         private set
 
+    private data class Panes(val catalog: Boolean, val inspector: Boolean)
+    private var widePanes: Panes? = null
+
     var gridDensity by mutableStateOf(parseDensity(AppPreferences.getString(keyGridDensity, GridDensity.COMPACT.name)))
         private set
 
@@ -62,19 +65,37 @@ class BrowserUiState internal constructor(
         }
     }
 
+    // Narrow windows share one side pane. Switching between models and records
+    // there must leave the saved desktop layout intact.
+    internal fun setNarrowLayout(narrow: Boolean, inspectingRecord: Boolean) {
+        val saved = widePanes
+        if (narrow && saved == null) {
+            widePanes = Panes(showCatalog, showInspector)
+            if (showCatalog && showInspector) {
+                showInspector = inspectingRecord
+                showCatalog = !inspectingRecord
+            }
+        } else if (!narrow && saved != null) {
+            showCatalog = saved.catalog
+            showInspector = saved.inspector
+            widePanes = null
+        }
+    }
+
     fun toggleCatalog() {
         showCatalog = !showCatalog
-        AppPreferences.putBoolean(keyCatalogOpen, showCatalog)
+        if (widePanes == null) AppPreferences.putBoolean(keyCatalogOpen, showCatalog)
+        else if (showCatalog) showInspector = false
     }
 
     fun toggleInspector() {
-        showInspector = !showInspector
-        AppPreferences.putBoolean(keyInspectorOpen, showInspector)
+        setInspectorOpen(!showInspector)
     }
 
     fun setInspectorOpen(open: Boolean) {
         showInspector = open
-        AppPreferences.putBoolean(keyInspectorOpen, open)
+        if (widePanes == null) AppPreferences.putBoolean(keyInspectorOpen, open)
+        else if (open) showCatalog = false
     }
 
     fun markRefreshed(label: String) {
@@ -84,6 +105,11 @@ class BrowserUiState internal constructor(
     fun updateResultsTab(tab: ResultsTab) {
         resultsTab = tab
         AppPreferences.putString(keyResultsTab, tab.name)
+    }
+
+    fun updateGridDensity(density: GridDensity) {
+        gridDensity = density
+        AppPreferences.putString(keyGridDensity, density.name)
     }
 
     fun lastSelectedModelId(scopeKey: String?): UInt? {

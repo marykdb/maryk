@@ -54,6 +54,11 @@ class StoreConnector {
             block = {
                 val catalog = inspectStoredRocksDbCatalog(definition.directory)
                 val modelsById = catalog.modelsById
+                // A missing path and an empty catalog can both yield no models.
+                // The normal datastore open would initialize a new database here.
+                require(modelsById.isNotEmpty()) {
+                    "No Maryk models found. Choose the database directory itself, such as people.db in the tutorial."
+                }
                 val keepHistory = rocksDbCatalogUses(modelsById.keys, catalog.modelsWithFullHistory, "retained history")
                 val keepUpdateIndex = rocksDbCatalogUses(modelsById.keys, catalog.modelsWithUpdateHistoryIndex, "the update-history index")
                 val dataStore = runBlocking {
@@ -73,7 +78,7 @@ class StoreConnector {
             },
             recover = { e ->
                 val reason = if (e.isRocksDbLockError()) {
-                    "RocksDB already open in another process. Close it or open a copy of the store directory."
+                    "RocksDB is in use. Close the other window, CLI session or program using this directory, then retry."
                 } else {
                     e.message ?: e::class.simpleName ?: "Unknown error"
                 }
@@ -204,7 +209,10 @@ private fun Throwable.isRocksDbLockError(): Boolean {
     var current: Throwable? = this
     while (current != null) {
         val message = current.message?.lowercase() ?: ""
-        if (message.contains("lock file") || (message.contains("lock") && message.contains("resource temporarily unavailable"))) {
+        if (message.contains("lock file") || message.contains("lock hold by current process") ||
+            message.contains("lock held by current process") ||
+            (message.contains("lock") && message.contains("resource temporarily unavailable"))
+        ) {
             return true
         }
         current = current.cause

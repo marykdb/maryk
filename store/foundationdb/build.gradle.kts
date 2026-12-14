@@ -133,6 +133,7 @@ val startFoundationDBForTests = tasks.register("startFoundationDBForTests", Exec
 val stopFoundationDBForTests = tasks.register("stopFoundationDBForTests", Exec::class) {
     group = "verification"
     description = "Stop the local fdbserver started for tests"
+    mustRunAfter(startFoundationDBForTests)
     usesService(foundationDbTestServerLease)
     doFirst { foundationDbTestServerLease.get().acquire() }
     if (!os.isWindows) {
@@ -154,6 +155,10 @@ val resetFoundationDBTestData = tasks.register("resetFoundationDBTestData", Dele
     group = "verification"
     description = "Stop local fdbserver and reset FoundationDB test data directory"
     doNotTrackState("Always reset FoundationDB test data before local runs.")
+    // Compilation can fail after startup, in which case Gradle skips the test task
+    // and its finalizer. Arm cleanup for managed runs before the server starts.
+    // A standalone startFoundationDBForTests still leaves the server running.
+    finalizedBy(stopFoundationDBForTests)
     usesService(foundationDbTestServerLease)
     delete(
         rootProject.layout.buildDirectory.dir("testdatastore/data"),

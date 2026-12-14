@@ -69,6 +69,7 @@ import maryk.releasecompat.secondKey
 import maryk.releasecompat.seed
 import maryk.releasecompat.verify
 import maryk.releasecompat.verifyCurrentState
+import java.io.BufferedOutputStream
 import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -233,14 +234,18 @@ private suspend fun receiptClient(port: String, control: File) {
     }
 }
 
-private suspend fun writePortableArchive(control: File) {
+internal suspend fun writePortableArchive(
+    control: File,
+    createWriter: (Map<UInt, IsRootDataModel>, BufferedOutputStream) -> StateBackupArchiveWriter = { models, output ->
+        StateBackupArchiveWriter(models, writeBytes = { output.write(it) }, publish = { output.flush() })
+    },
+) {
     val models = mapOf(1u to Original)
     val source = InMemoryDataStore.open(dataModelsById = models, keepAllVersions = true)
     try {
         val revisions = seed(source)
         File(control, "state.archive").outputStream().buffered().use { output ->
-            val writer = StateBackupArchiveWriter(models, writeBytes = { output.write(it) }, publish = { output.flush() })
-            source.backupState(writer, DataStoreStateBackupOptions(batchSize = 1u))
+            source.backupState(createWriter(models, output), DataStoreStateBackupOptions(batchSize = 1u))
         }
         File(control, "revisions").writeText(revisions.encode())
     } finally {
@@ -311,7 +316,7 @@ private suspend fun storage(engine: String, phase: String, work: File) {
     suspend fun open(model: IsRootDataModel, pending: (suspend () -> Unit)? = null): IsDataStore {
         val models = if (engine == "foundationdb" && phase == "seed")
             mapOf(1u to model, 2u to FutureClockRecord) else mapOf(1u to model)
-        val versionOnly = phase == "unique-set-check"
+        val versionOnly = phase == "unique-set-check" || phase == "unique-set-reopen"
         return when (engine) {
             "rocksdb" -> RocksDBDataStore.open(
                 relativePath = File(work, if (uniqueSetCase) "unique-set-store" else "rocks-store").absolutePath,
@@ -380,18 +385,20 @@ private suspend fun storage(engine: String, phase: String, work: File) {
     }
 
     when (phase) {
-        "unique-set-seed" -> {
+        "unique-set-seed", "unique-set-reopen" -> {
             val model = UniqueSetRecord
             val key = model.key(ByteArray(16) { 4 })
-            val payload = Double.fromBits(0x7ff8000000000001L)
-            val store = open(model)
-            try {
-                val values = model.create {
-                    details with UniqueSetDetails.create { members with setOf(payload, 1.0) }
+            if (phase == "unique-set-seed") {
+                val payload = Double.fromBits(0x7ff8000000000001L)
+                val store = open(model)
+                try {
+                    val values = model.create {
+                        details with UniqueSetDetails.create { members with setOf(payload, 1.0) }
+                    }
+                    assertIs<AddSuccess<UniqueSetRecord>>(store.execute(model.add(key to values)).statuses.single())
+                } finally {
+                    store.close()
                 }
-                assertIs<AddSuccess<UniqueSetRecord>>(store.execute(model.add(key to values)).statuses.single())
-            } finally {
-                store.close()
             }
             val reopened = open(model)
             try {

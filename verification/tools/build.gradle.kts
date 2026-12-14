@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     implementation(projects.json)
+    testImplementation(kotlin("test"))
 }
 
 val repository = rootProject.layout.projectDirectory.asFile

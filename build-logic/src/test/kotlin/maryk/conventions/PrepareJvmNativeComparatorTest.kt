@@ -6,11 +6,21 @@ import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PrepareJvmNativeComparatorTest {
+    @Test
+    fun usesTheJniDeploymentMinimumEvenWhenTheSdkIsNewer() {
+        val commands = "cmd LC_BUILD_VERSION\n platform 1\n   minos 12.0\n     sdk 27.2\n"
+        assertEquals("12.0", macOsDeploymentTarget(commands))
+        assertEquals("13.2.1", macOsDeploymentTarget("minos 13.2.1"))
+        assertFailsWith<IllegalStateException> { macOsDeploymentTarget("sdk 27.2") }
+        assertFailsWith<IllegalStateException> { macOsDeploymentTarget(commands + "minos 13.0") }
+    }
+
     @Test
     fun offlineBuildWithoutCachedHeadersRemovesStaleNativeOutput() = withTask { task, root ->
         val stale = task.outputDirectory.file("maryk/rocksdb/native/stale.dylib").get().asFile

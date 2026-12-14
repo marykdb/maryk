@@ -136,3 +136,33 @@ grep -Fq 'did not become ready' <<<"$output" || {
   echo "$output" >&2
   exit 1
 }
+
+# A live database elsewhere can still answer the CLI after our server failed to bind.
+lost="$(new_fixture exited-during-probe)"
+cat > "$lost/bin/fdbserver" <<'EOF'
+#!/usr/bin/env bash
+while [[ ! -e "$TEST_MARKER" ]]; do sleep 0.02; done
+exit 1
+EOF
+cat > "$lost/bin/fdbcli" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *"status minimal"* ]]; then
+  touch "$TEST_MARKER"
+  sleep 0.3
+  echo "The database is available"
+else
+  echo "Database already exists"
+fi
+EOF
+chmod +x "$lost/bin/fdbserver" "$lost/bin/fdbcli"
+if output="$(PATH="$lost/bin:/usr/bin:/bin" TEST_MARKER="$lost/exit" \
+  FDB_READY_ATTEMPTS=1 FDB_READY_DELAY_SECONDS=0 FDB_STARTUP_PROBE_DELAY_SECONDS=0 \
+  bash "$lost/repo/store/foundationdb/scripts/run-fdb-for-tests.sh" 2>&1)"; then
+  echo "Launcher accepted another server's successful status after its own process exited." >&2
+  exit 1
+fi
+grep -Fq 'exited during startup' <<<"$output" || {
+  echo "Expected the launcher to report its lost process, got $output" >&2
+  exit 1
+}
+[[ ! -e "$lost/repo/build/testdatastore/fdbserver.pid" ]] || exit 1

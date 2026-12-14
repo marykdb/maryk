@@ -15,6 +15,13 @@
                 write.call(this, line, ...args);
             };
         }, config, emitter);
+
+        // Karma calls process.exit after its exit listeners finish. When Gradle
+        // reads more slowly than Node writes, the tail of the report is still
+        // buffered. Queue a callback behind those writes before allowing exit.
+        emitter.on('exit', (done) => {
+            process.stdout.write('', (error) => done(error ? 1 : 0));
+        });
     }
 
     KotlinReporterWithLines.$inject = KotlinReporter.$inject;

@@ -35,6 +35,13 @@ import java.util.Properties
 import java.util.zip.ZipFile
 import javax.inject.Inject
 
+/** Read the deployment target, not the SDK used to compile the Mach-O image. */
+internal fun macOsDeploymentTarget(loadCommands: String): String {
+    val minimum = Regex("""minos\s+(\d+\.\d+(?:\.\d+)?)""")
+    return loadCommands.lineSequence().mapNotNull { minimum.matchEntire(it.trim())?.groupValues?.get(1) }
+        .distinct().singleOrNull() ?: error("Expected one macOS deployment target in the selected Mach-O architecture")
+}
+
 /** Build a small extension against the resolved JNI image, or verify CI's exact-source bundles. */
 @DisableCachingByDefault(because = "Native output depends on the host compiler and signing tools")
 abstract class PrepareJvmNativeComparator @Inject constructor(
@@ -166,7 +173,11 @@ abstract class PrepareJvmNativeComparator @Inject constructor(
         if (platform.family == "windows") {
             buildWindows(headers, work, locator, comparator)
         } else {
-            val nativeFlags = (if (platform.family == "darwin") listOf("-arch", platform.arch, "-mmacosx-version-min=11.0")
+            fun deploymentTarget(library: File) = macOsDeploymentTarget(
+                capture(listOf("otool", "-arch", platform.arch, "-l", library.path))
+            )
+            val minimum = if (platform.family == "darwin") deploymentTarget(jni) else null
+            val nativeFlags = (if (minimum != null) listOf("-arch", platform.arch, "-mmacosx-version-min=$minimum")
                 else listOf("-fPIC", "-Wl,-z,defs")) + listOf(
                 "-ffile-prefix-map=${module.absolutePath}=maryk/store/rocksdb",
                 "-ffile-prefix-map=${work.absolutePath}=rocksdb-native-build",
@@ -195,7 +206,12 @@ abstract class PrepareJvmNativeComparator @Inject constructor(
             if (platform.family == "darwin") {
                 val name = capture(listOf("otool", "-D", jni.path)).lineSequence().drop(1).first().trim()
                 run(listOf("install_name_tool", "-change", name, "@loader_path/${platform.jni}", comparator.path))
-                for (library in listOf(locator, comparator)) run(listOf("codesign", "--force", "--sign", "-", library.path))
+                for (library in listOf(locator, comparator)) {
+                    check(deploymentTarget(library) == minimum) {
+                        "${library.name} must target the RocksDB JNI deployment minimum of macOS $minimum"
+                    }
+                    run(listOf("codesign", "--force", "--sign", "-", library.path))
+                }
             }
         }
         val manifest = expectedManifest(targetPlatform.get(), platform, config, sourceHash, digest(jni)) + mapOf(

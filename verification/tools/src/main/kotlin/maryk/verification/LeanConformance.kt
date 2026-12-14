@@ -17,6 +17,7 @@ fun main(args: Array<String>) {
     val reports = mutableSetOf<String>()
     var gradleArgs = false
     var requireWebKit = false
+    var checkBrowserSuites = false
     var reportProject: String? = null
     var excludedReportProject: String? = null
     val options = args.iterator()
@@ -30,6 +31,7 @@ fun main(args: Array<String>) {
             }
             "--gradle-args" -> gradleArgs = true
             "--require-webkit" -> requireWebKit = true
+            "--check-browser-suites" -> checkBrowserSuites = true
             "--report-project" -> {
                 require(options.hasNext() && reportProject == null) { "--report-project needs one project" }
                 reportProject = options.next()
@@ -45,10 +47,17 @@ fun main(args: Array<String>) {
         "--require-webkit needs a JS or Wasm browser report"
     }
     require(reportProject == null || excludedReportProject == null) { "Choose one report project filter" }
-    LeanConformance(Path.of("").toAbsolutePath().normalize()).check(reports, requireWebKit, gradleArgs, reportProject, excludedReportProject)
+    require(!checkBrowserSuites || reports.any { it in browserTargets } &&
+        reportProject == null && excludedReportProject == null && !gradleArgs) {
+        "--check-browser-suites needs full JS or Wasm browser reports without project filters"
+    }
+    LeanConformance(Path.of("").toAbsolutePath().normalize()).check(
+        reports, requireWebKit, gradleArgs, reportProject, excludedReportProject, checkBrowserSuites
+    )
 }
 
 private val browserTargets = mapOf("jsBrowserTest" to "js", "wasmJsBrowserTest" to "wasmJs")
+private val browserSuites = listOf("core", "json", "lib", "sql", "store/indexeddb", "store/memory", "store/shared", "yaml")
 private val leanImport = Regex("""^import[ \t]+(Maryk(?:\.\w+)+)[ \t]*$""", RegexOption.MULTILINE)
 private val kotlinPackage = Regex("""^package (\S+)""", RegexOption.MULTILINE)
 
@@ -56,7 +65,43 @@ private data class TestSelection(val project: String, val task: String, val clas
     val selector get() = "$className.$method"
 }
 
-private data class TestCase(val className: String, val name: String, val passed: Boolean)
+internal data class TestCase(val className: String, val name: String, val passed: Boolean)
+
+private fun requiredBrowsers(project: String, requireWebKit: Boolean) = buildList {
+    add("Chrome")
+    add("Firefox")
+    if (requireWebKit && project == "store/indexeddb") add("WebKit")
+}
+
+private fun browserName(label: String) = when {
+    label.startsWith("Chrome") -> "Chrome"
+    label.startsWith("Firefox") -> "Firefox"
+    label.startsWith("Safari") || label.startsWith("WebKit") || label.startsWith("PlaywrightWebKit") -> "WebKit"
+    else -> label
+}
+
+/** Match the entire method inventory, including multiplicity. A truncated report can still contain all linked proofs. */
+internal fun checkBrowserSuite(project: String, task: String, cases: List<TestCase>, requireWebKit: Boolean) {
+    val target = browserTargets.getValue(task)
+    val suffix = Regex("""\[$target, browser, ([^,\]]+)[^\]]*\]$""")
+    val byBrowser = cases.groupBy({ case ->
+        val environment = requireNotNull(suffix.find(case.name)) { "Missing $task browser in $project: ${case.name}" }
+        browserName(environment.groupValues[1])
+    }, { case -> case.copy(name = case.name.substringBeforeLast('[')) })
+    for (browser in requiredBrowsers(project, requireWebKit)) {
+        require(browser in byBrowser) { "Missing $browser results for $project:$task" }
+    }
+    val expected = byBrowser.getValue("Chrome").groupingBy { it }.eachCount()
+    for ((browser, methods) in byBrowser) {
+        if (browser == "Chrome") continue
+        val counts = methods.groupingBy { it }.eachCount()
+        require(counts == expected) {
+            val method = (expected.keys + counts.keys).first { expected[it] != counts[it] }
+            "Browser result mismatch for $project:$task ${method.className}.${method.name} (passed=${method.passed}): " +
+                "Chrome=${expected[method] ?: 0}, $browser=${counts[method] ?: 0}"
+        }
+    }
+}
 
 private class LeanConformance(private val repo: Path) {
     private val proofRoot = repo.resolve("verification/lean")
@@ -68,6 +113,7 @@ private class LeanConformance(private val repo: Path) {
         gradleArgs: Boolean,
         reportProject: String?,
         excludedReportProject: String?,
+        checkBrowserSuites: Boolean,
     ) {
         val contracts = proofRoot.resolve("conformance.json").readObject()
         val runtime = proofRoot.resolve("runtime-evidence.json").readObject()
@@ -130,6 +176,15 @@ private class LeanConformance(private val repo: Path) {
             (reportProject == null || it.project == reportProject) && it.project != excludedReportProject
         }
         for (selection in checked) verifyExecution(selection, requireWebKit)
+        if (checkBrowserSuites) {
+            for (task in reports.intersect(browserTargets.keys)) {
+                for (project in browserSuites) {
+                    val cases = testCases.getOrPut(project to task) { readTestCases(project, task) }
+                    checkBrowserSuite(project, task, cases, requireWebKit)
+                }
+                println("Matched browser results across ${browserSuites.size} suites for $task.")
+            }
+        }
         if (gradleArgs) {
             val output = buildString {
                 val writer = JsonWriter { append(it) }
@@ -170,13 +225,9 @@ private class LeanConformance(private val repo: Path) {
 
         browserTargets[task]?.let { target ->
             val environment = Regex("""\[$target, browser, ([^,\]]+)""")
-            val browsers = matching.mapNotNull { environment.find(it.name)?.groupValues?.get(1) }.toSet()
-            val required = mutableMapOf("Chrome" to listOf("Chrome"), "Firefox" to listOf("Firefox"))
-            if (requireWebKit && project == "store/indexeddb") {
-                required["WebKit"] = listOf("Safari", "WebKit", "PlaywrightWebKit")
-            }
-            for ((browser, prefixes) in required) {
-                require(browsers.any { name -> prefixes.any(name::startsWith) }) {
+            val browsers = matching.mapNotNull { environment.find(it.name)?.groupValues?.get(1) }.map(::browserName)
+            for (browser in requiredBrowsers(project, requireWebKit)) {
+                require(browser in browsers) {
                     "Required Kotlin test did not run in $browser: $label"
                 }
             }

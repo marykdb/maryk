@@ -73,7 +73,7 @@ fun main(args: Array<String>) = runBlocking {
             "remote-server" -> serve(dir, args[2], args[3].toIntOrNull())
             "remote-client" -> watchAndRetry(dir, args[2].toInt(), args[3] == "strict")
             "remote-verify" -> verifyDurableRetry(dir)
-            "legacy-receipt-client" -> legacyReceipt(args[2].toInt())
+            "legacy-receipt-client" -> legacyReceipt(args[2].toInt(), args[3])
             else -> error("Unknown combined recovery phase ${args[0]}")
         }
     }
@@ -231,10 +231,12 @@ private suspend fun transferHistory(dir: File, boundary: String, writeDuringExpo
         }
     }
     restoreAndVerify(chunks)
+    // History readers provide their own completeness check. Here the independent
+    // ledger catches the missing final chunk even when the reader returns normally.
     val omitted = assertFailsWith<AssertionError> { restoreAndVerify(chunks.dropLast(1)) }
     assertTrue(omitted.message.orEmpty().contains("archived record count"))
     println("PASS history format=${archivedManifest.formatVersion} exclusive-cutoff=$cutoff " +
-        "post-cutoff=$versionsDuringExport archived=${included.map { it.version }} chunks=${chunks.size} omitted-chunk=detected")
+        "post-cutoff=$versionsDuringExport archived=${included.map { it.version }} chunks=${chunks.size} omitted-chunk=detected-by-ledger")
 }
 
 private val head = ReceiptRow.key(keyBytes(1))
@@ -402,6 +404,9 @@ private suspend fun watchAndRetry(dir: File, originPort: Int, requireRebuild: Bo
                         assertTrue(orderedExactlyOnce, "Expected reset, two rebuilt rows and only the two live events through the fence")
                         assertReceiptAppend(throughFence[0], head, 1, live, "live-fence")
                         assertReceiptAppend(throughFence[1], tail, 0, fence, "last-fence")
+                    } else if (!orderedExactlyOnce) {
+                        println("WARNING released client did not rebuild the ordered cache correctly. " +
+                            "Check the cache separately from the durable receipt and row history.")
                     }
                     assertTrue(proxy.flowConnectionCount in 2..3)
                     val afterOpening = tx.resolveCommit()
@@ -410,7 +415,7 @@ private suspend fun watchAndRetry(dir: File, originPort: Int, requireRebuild: Bo
                     proxy.verifyForwarding()
                     File(dir, "receipt-ledger").writeText((seeds + listOf(commit, queued, live, fence)).joinToString("\n"))
                     File(dir, "same-client-result").writeText("committed")
-                    println("PASS stream and durability fixture completed connections=${proxy.flowConnectionCount}")
+                    println("Completed stream and durability fixture connections=${proxy.flowConnectionCount}")
                 } finally {
                     writer.close()
                 }
@@ -425,23 +430,34 @@ private suspend fun watchAndRetry(dir: File, originPort: Int, requireRebuild: Bo
     }
 }
 
-private suspend fun legacyReceipt(port: Int) {
+private suspend fun legacyReceipt(port: Int, release: String) {
     LoopbackRemoteFaultProxy(port).use { proxy ->
         val remote = RemoteDataStore.connect(RemoteStoreConfig(proxy.baseUrl))
         try {
-            val tx = remote.beginTransaction("released-server-without-receipt-route")
+            val tx = remote.beginTransaction("released-server-lost-reply")
             tx.execute(ReceiptRow.change(head.change(appendReceipt("once"))))
             val drop = proxy.observeNextExecute(dropResponse = true)
             assertEquals(TransactionStatus.OutcomeUnknown, tx.commit().status)
-            assertTrue(withTimeout(12_000) { drop.await() }.isNotEmpty())
+            val original = withTimeout(12_000) { drop.await() }
+            assertTrue(original.isNotEmpty())
 
-            val unexpectedExecute = proxy.observeNextExecute(dropResponse = false)
-            assertEquals(TransactionStatus.OutcomeUnknown, tx.resolveCommit().status)
-            assertFalse(unexpectedExecute.isCompleted, "An unbound client must not resubmit a journal")
+            val retry = proxy.observeNextExecute(dropResponse = false)
+            val resolved = tx.resolveCommit()
+            when (release) {
+                "0.14.0" -> {
+                    assertEquals(TransactionStatus.OutcomeUnknown, resolved.status)
+                    assertFalse(retry.isCompleted, "An unbound client must not resubmit a journal")
+                }
+                "0.15.0" -> {
+                    assertEquals(TransactionStatus.Committed, resolved.status)
+                    assertContentEquals(original, withTimeout(12_000) { retry.await() })
+                }
+                else -> error("Unknown receipt contract for Maryk $release")
+            }
             assertEquals(mapOf(1u to "once"), remote.execute(ReceiptRow.get(head)).values.single().values { entries })
             assertEquals(2, remote.execute(ReceiptRow.getChanges(head, maxVersions = 10u)).changes.single().changes.size)
             proxy.verifyForwarding()
-            println("PASS candidate client on released server preserved OutcomeUnknown without resubmitting")
+            println("PASS candidate client on $release resolved the lost reply as ${resolved.status} without a duplicate write")
         } finally {
             remote.close()
         }

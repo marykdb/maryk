@@ -86,7 +86,7 @@ jobs:
   storage-release-compatibility:
     name: Released storage, Remote and FoundationDB recovery
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ github.event_name == 'schedule' && 75 || 45 }}
     env:
       FDB_VERSION: '8.0.1'
     steps:
@@ -115,6 +115,19 @@ jobs:
           args=()
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then args+=(--extended); fi
           ./gradlew :verification:tools:runJvmCompatibility --dependency-verification=strict --console=plain --args="\"$work\" ${args[*]}"
+      - name: Check upgrades and Remote compatibility from 0.15.0
+        if: github.event_name == 'schedule'
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/maryk-previous-release.XXXXXX")"
+          verification/release-compatibility/prepare.sh "$work" both 0.15.0
+          ./gradlew :verification:tools:runJvmCompatibility --dependency-verification=strict --console=plain --args="\"$work\" --extended"
+      - name: Check Remote rolling upgrades and recovery after lost replies
+        if: github.event_name == 'schedule'
+        run: |
+          work="$(mktemp -d "$RUNNER_TEMP/maryk-combined-recovery.XXXXXX")"
+          verification/release-compatibility/prepare.sh "$work" combined 0.15.0
+          ./gradlew :verification:tools:runCombinedRecovery --dependency-verification=strict --console=plain \
+            --args="\"$work\" history-candidate-between remote-candidate remote-legacy-receipt remote-released-candidate-restart remote-before-receipt remote-older-backup-then-origin remote-portable-restore"
       - name: Back up and recover FoundationDB on disposable clusters
         env:
           FDB_RECOVERY_BIN_DIR: ${{ github.workspace }}/store/foundationdb/bin
@@ -259,10 +272,10 @@ jobs:
         if: matrix.foundationdb_jvm_checks
         run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports jvmTest --report-project store/foundationdb'
 
-      - name: Explore generated FoundationDB transaction histories
+      - name: Check all 90 three-client FoundationDB transaction orders
         if: github.event_name == 'schedule' && matrix.foundationdb_jvm_checks
         env:
-          MARYK_TRANSACTION_HISTORY_SEEDS: '32'
+          MARYK_TRANSACTION_HISTORY_SEEDS: 'all'
         run: ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun --dependency-verification=strict --console=plain
 
       - name: Upload build reports
@@ -400,6 +413,10 @@ jobs:
           echo "CHROME_BIN=$KARMA_CHROME_BIN" >> "$GITHUB_ENV"
           echo "FIREFOX_BIN=$FIREFOX_BIN" >> "$GITHUB_ENV"
 
+      - name: Check Kotlin browser reporter under backpressure
+        if: matrix.target == 'js'
+        run: node --test .github/scripts/kotlin-reporter.test.cjs
+
       - name: Run Gradle browser tasks
         if: matrix.gradle_task
         env:
@@ -411,9 +428,9 @@ jobs:
         shell: bash
         run: ./gradlew ${{ matrix.gradle_task }} --dependency-verification=strict --stacktrace --build-cache --no-parallel --profile
 
-      - name: Require Lean-linked browser test results
+      - name: Check browser suites and Lean-linked test results
         if: matrix.gradle_task
-        run: ./gradlew :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports ${{ matrix.target }}BrowserTest --require-webkit'
+        run: ./gradlew :verification:tools:test :verification:tools:checkLeanConformance --dependency-verification=strict --console=plain --args='--reports ${{ matrix.target }}BrowserTest --require-webkit --check-browser-suites'
 
       - name: Run native WebKit Maryk IndexedDB smoke
         if: matrix.gradle_task

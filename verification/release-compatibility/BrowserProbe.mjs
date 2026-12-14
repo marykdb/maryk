@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -65,22 +66,40 @@ async function bundle(build) {
   });
 }
 
+const releaseOf = build => readFileSync(join(work, build, "release-compatibility-version.txt"), "utf8").trim();
+const release = releaseOf("candidate");
+const seed = join(browserWork, "released.js");
+function cacheHeader(bytes) {
+  const checksum = createHash("sha256").update(bytes).digest("hex");
+  return Buffer.from(`// Maryk IndexedDB ${release} ${checksum}\n`);
+}
+
 const cachedRelease = releasedBundle ? statSync(releasedBundle, { throwIfNoEntry: false }) : undefined;
 if (cachedRelease?.isFile() && cachedRelease.size > 0) {
-  console.log("Using the cached released IndexedDB compatibility probe");
+  // Use exactly the bytes checked here for every browser process in the run.
+  const contents = readFileSync(releasedBundle);
+  const start = contents.indexOf(10) + 1;
+  const bytes = contents.subarray(start);
+  if (!bytes.length || !contents.subarray(0, start).equals(cacheHeader(bytes))) {
+    throw new Error(`Invalid or mismatched IndexedDB bundle for Maryk ${release}. Rebuild with browser-both and an empty cache path.`);
+  }
+  await writeFile(seed, bytes);
+  console.log(`Using the verified Maryk ${release} IndexedDB compatibility probe`);
 } else {
-  console.log("Bundling the released IndexedDB compatibility probe");
+  if (releaseOf("released") !== release) throw new Error("The compatibility snapshots were prepared for different releases");
+  console.log(`Bundling the Maryk ${release} IndexedDB compatibility probe`);
   await bundle("released");
-  if (releasedBundle) await copyFile(join(browserWork, "released.js"), releasedBundle);
+  if (releasedBundle) {
+    const bytes = readFileSync(seed);
+    await writeFile(releasedBundle, Buffer.concat([cacheHeader(bytes), bytes]));
+  }
 }
 console.log("Bundling the candidate IndexedDB compatibility probe");
 await bundle("candidate");
 const server = createServer((request, response) => {
   if (request.url === "/released.js" || request.url === "/candidate.js") {
     response.writeHead(200, { "content-type": "application/javascript" });
-    const bundlePath = request.url === "/released.js" && releasedBundle
-      ? releasedBundle : join(browserWork, request.url.slice(1));
-    createReadStream(bundlePath).pipe(response);
+    createReadStream(join(browserWork, request.url.slice(1))).pipe(response);
   } else {
     const build = request.url === "/?released" ? "released" : "candidate";
     response.writeHead(200, { "content-type": "text/html" });

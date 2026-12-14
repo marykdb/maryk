@@ -186,5 +186,12 @@ if ! wait_ready; then
   exit 1
 fi
 
+# A different server on this address can answer fdbcli while our child is
+# still starting or exiting after a failed bind. Only accept our live process.
+if ! pid_is_managed_server "$PID" || [[ "$(cat "$PID_FILE")" != "$PID" ]]; then
+  echo "Managed fdbserver exited during startup; see $LOG_DIR/fdbserver.out" >&2
+  exit 1
+fi
+
 trap - EXIT
-echo "FoundationDB is ready for tests (PID $(cat "$PID_FILE"))"
+echo "FoundationDB is ready for tests (PID $PID)"

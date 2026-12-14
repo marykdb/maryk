@@ -8,8 +8,12 @@ work=${1:?Pass a working directory}
 phase=${2:-both}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
-release=0.14.0
-expected_release=f8adb32478f487cb39fe4807db7146a16e5da0a2
+release=${3:-0.14.0}
+case "$release" in
+    0.14.0) expected_release=f8adb32478f487cb39fe4807db7146a16e5da0a2 ;;
+    0.15.0) expected_release=e355801f33f456a617345c2b0c7b515179be4633 ;;
+    *) echo "Unsupported compatibility release: $release" >&2; exit 2 ;;
+esac
 if [[ $(git -C "$root" rev-parse "$release^{commit}") != "$expected_release" ]]; then
     echo "Expected Maryk $release at $expected_release" >&2
     exit 1
@@ -17,21 +21,23 @@ fi
 
 prepare() {
     local checkout="$work/$1"
-    if [[ ! -d "$checkout" ]]; then
-        mkdir "$checkout"
-        if [[ "$1" == released ]]; then
-            git -C "$root" archive "$release" | tar -xf - -C "$checkout"
-        else
-            git -C "$root" ls-files -z --cached --others --exclude-standard |
-                while IFS= read -r -d '' name; do
-                    source="$root/$name"
-                    if [[ -f "$source" || -L "$source" ]]; then
-                        destination="$checkout/$name"
-                        mkdir -p "${destination%/*}"
-                        cp -pP "$source" "$destination"
-                    fi
-                done
-        fi
+    if [[ -e "$checkout" ]]; then
+        echo "Snapshot already exists at $checkout. Use a fresh work directory to avoid testing stale sources." >&2
+        exit 1
+    fi
+    mkdir "$checkout"
+    if [[ "$1" == released ]]; then
+        git -C "$root" archive "$release" | tar -xf - -C "$checkout"
+    else
+        # Snapshot working bytes, including new files and symlinks. Skip tracked
+        # deletions and avoid launching mkdir and cp separately for each file.
+        git -C "$root" ls-files -z --cached --others --exclude-standard |
+            while IFS= read -r -d '' name; do
+                if [[ -f "$root/$name" || -L "$root/$name" ]]; then
+                    printf '%s\0' "$name"
+                fi
+            done |
+            tar -C "$root" --null --no-recursion -cf - -T - | tar -xf - -C "$checkout"
     fi
     if [[ "$phase" == browser-* ]]; then
         local browser_sources="$checkout/store/indexeddb/src/jsTest/kotlin/maryk/releasecompat"
@@ -45,6 +51,7 @@ prepare() {
                 -Pkotlin.compiler.execution.strategy=in-process \
                 :store:indexeddb:jsTestTestDevelopmentExecutableCompileSync kotlinNpmInstall
         )
+        printf '%s\n' "$release" > "$checkout/release-compatibility-version.txt"
         return
     fi
     local module="$checkout/store/remote"
@@ -54,13 +61,20 @@ prepare() {
     if [[ "$phase" == combined* ]]; then
         cp "$probe/CombinedRecoveryProbe.kt" "$sources/"
         if [[ "$1" == released ]]; then
-            cp "$root/store/remote/src/jvmTest/kotlin/maryk/datastore/remote/LoopbackRemoteFaultProxy.kt" "$sources/"
+            # Only older releases lack this fixture. A second copy declares the same class.
+            local proxy=store/remote/src/jvmTest/kotlin/maryk/datastore/remote/LoopbackRemoteFaultProxy.kt
+            if [[ ! -f "$checkout/$proxy" ]]; then
+                cp "$root/$proxy" "$sources/"
+            fi
         else
             cp "$probe/ReceiptRecoveryBoundaryProbe.kt" "$sources/"
         fi
         args+=(-Pmaryk.combinedRecoveryProbe)
     else
         cp "$probe/ReleaseRecords.kt" "$probe/JvmProbe.kt" "$sources/"
+        if [[ "$1" == candidate ]]; then
+            cp "$probe/CandidateV2Archive.kt" "$sources/"
+        fi
     fi
     if ! grep -q 'tasks.register("releaseCompatibilityClasspath")' "$module/build.gradle.kts"; then
         cat "$probe/jvm-probe.gradle.kts" >> "$module/build.gradle.kts"
@@ -69,6 +83,7 @@ prepare() {
         cd "$checkout"
         ./gradlew "${args[@]}" :store:remote:releaseCompatibilityClasspath
     )
+    printf '%s\n' "$release" > "$checkout/release-compatibility-version.txt"
 }
 
 case "$phase" in

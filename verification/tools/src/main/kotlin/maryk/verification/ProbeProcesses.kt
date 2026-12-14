@@ -11,6 +11,15 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 internal class ProbeProcesses(private val work: Path, private val nativeLibraryDirectory: String? = null) {
+    val release = work.resolve("released/release-compatibility-version.txt").readText().trim()
+
+    init {
+        require(work.resolve("candidate/release-compatibility-version.txt").readText().trim() == release) {
+            "The compatibility snapshots were prepared for different releases"
+        }
+        require(release == "0.14.0" || release == "0.15.0") { "Unsupported compatibility release: $release" }
+    }
+
     private val java = Path.of(System.getenv("JAVA_HOME") ?: System.getProperty("java.home"), "bin", "java").toString()
 
     fun jvm(build: String, entryPoint: String, args: List<String>, vmOptions: List<String> = emptyList()): ProcessBuilder {
@@ -67,13 +76,18 @@ internal fun Process.waitForMarker(marker: Path, timeoutSeconds: Int = 90): Stri
     error("Timed out waiting for $marker")
 }
 
-internal fun runProbeCases(cases: List<String>, description: String, runCase: (String) -> Unit) {
+internal fun runProbeCases(
+    cases: List<String>,
+    description: String,
+    runCase: (String) -> Unit,
+    observations: Set<String> = emptySet(),
+) {
     val failed = mutableListOf<String>()
     for (case in cases) {
         println("Running $case")
         try {
             runCase(case)
-            println("PASS $case")
+            println(if (case in observations) "OBSERVED $case (diagnostic only)" else "PASS $case")
         } catch (failure: IOException) {
             println("FAIL $case: ${failure.message}")
             failed += case

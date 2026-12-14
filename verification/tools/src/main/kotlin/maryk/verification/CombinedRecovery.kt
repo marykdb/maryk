@@ -36,13 +36,19 @@ fun main(args: Array<String>) {
     val run = Files.createTempDirectory(work, "combined-recovery-")
     println("Evidence directory: $run")
     val probe = CombinedRecovery(work, run)
-    runProbeCases(cases, "Combined recovery", probe::runCase)
+    runProbeCases(cases, "Combined recovery", probe::runCase, probe.observations)
 }
 
 private class CombinedRecovery(work: Path, private val run: Path) {
     private val processes = ProbeProcesses(work)
+    // The 0.15.0 client uses receipt lookup after replacement and resets the
+    // subscriber's cache. The older client can only exercise the original route.
+    val observations = if (processes.release == "0.14.0") {
+        setOf("remote-released", "remote-released-candidate-restart")
+    } else emptySet()
 
     fun runCase(case: String) {
+        val releasedAssertions = if (case in observations) "observe" else "strict"
         when {
             case in receiptCases -> receiptBoundary(case.removePrefix("remote-"))
             case.startsWith("history-") -> {
@@ -55,9 +61,9 @@ private class CombinedRecovery(work: Path, private val run: Path) {
                 }
             }
             else -> when (case) {
-                "remote-released" -> remote("released", "observe")
+                "remote-released" -> remote("released", releasedAssertions)
                 "remote-legacy-receipt" -> legacyReceipt()
-                "remote-released-candidate-restart" -> remote("released", "observe", restartBuild = "candidate")
+                "remote-released-candidate-restart" -> remote("released", releasedAssertions, restartBuild = "candidate")
                 "remote-candidate-no-restart" -> remote("candidate", "strict", crash = false)
                 "remote-candidate" -> remote("candidate", "strict")
                 else -> error("Unknown case $case")
@@ -157,7 +163,7 @@ private class CombinedRecovery(work: Path, private val run: Path) {
         val fixture = run.resolve("remote-legacy-receipt").createDirectory()
         command("released", "remote-server", fixture, "first", "auto").withProcess(fixture.resolve("origin.log")) { origin ->
             val port = origin.waitForMarker(fixture.resolve("first-ready"), 30).trim()
-            command("candidate", "legacy-receipt-client", fixture, port).runChecked("Legacy receipt client", 100)
+            command("candidate", "legacy-receipt-client", fixture, port, processes.release).runChecked("Legacy receipt client", 100)
         }
     }
 }

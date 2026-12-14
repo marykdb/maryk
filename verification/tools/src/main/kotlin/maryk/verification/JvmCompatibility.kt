@@ -39,12 +39,22 @@ private class JvmCompatibility(work: Path, private val run: Path, private val ex
         ?: serverDirectory.resolve("lib").takeIf { it.isDirectory() }?.toString()
         ?: "/usr/local/lib"
     private val processes = ProbeProcesses(work, library)
+    private val uniqueSetCheck = when (val release = processes.release) {
+        "0.14.0" -> "unique-set-check"
+        "0.15.0" -> "unique-set-reopen"
+        else -> error("Unknown unique-set storage contract for Maryk $release")
+    }
 
     fun runCase(name: String) {
         when (name) {
             "old-client" -> remote("released", "candidate")
             "old-server" -> remote("candidate", "released")
-            "remote-receipt" -> remoteReceipt()
+            "remote-receipt" -> {
+                remoteReceipt("released")
+                // 0.15 introduced receipt lookup after a route replacement. A newer
+                // client can also have opened its connection before the upgrade.
+                if (processes.release == "0.15.0") remoteReceipt("candidate")
+            }
             "portable-archive" -> portableArchive()
             "rocksdb" -> upgrade("rocksdb", run.resolve("rocksdb").createDirectory())
             "foundationdb" -> foundationDb()
@@ -65,27 +75,34 @@ private class JvmCompatibility(work: Path, private val run: Path, private val ex
         }
     }
 
-    private fun remoteReceipt() {
-        val control = run.resolve("remote-receipt").createDirectory()
+    private fun remoteReceipt(clientBuild: String) {
+        val control = run.resolve("remote-receipt-$clientBuild").createDirectory()
         command("released", "receipt-server", control.toString(), "0").withProcess { original ->
             val port = original.waitForMarker(control.resolve("ready")).trim()
-            command("released", "receipt-client", port, control.toString()).withProcess { client ->
+            command(clientBuild, "receipt-client", port, control.toString()).withProcess { client ->
                 client.waitForMarker(control.resolve("commit-confirmed"))
                 original.killAtBarrier("Released receipt server")
                 command("candidate", "receipt-server", control.toString(), port).withProcess { candidate ->
                     candidate.waitForMarker(control.resolve("upgraded"))
-                    client.awaitSuccess("Released client resolving its commit after the upgrade", 45)
+                    client.awaitSuccess("$clientBuild client resolving its commit after the upgrade", 45)
                 }
             }
         }
     }
 
     private fun portableArchive() {
-        val control = run.resolve("portable-archive").createDirectory().toString()
-        command("released", "archive-write", control).runChecked("Released Memory archive writer", 105)
-        for (phase in listOf("archive-restore", "archive-reopen")) {
-            command("candidate", phase, control).runChecked("Candidate RocksDB $phase", 105)
+        fun restoreAndReopen(reader: String, directory: String) {
+            for (phase in listOf("archive-restore", "archive-reopen")) {
+                command(reader, phase, directory).runChecked("$reader RocksDB $phase", 105)
+            }
         }
+        val upgrade = run.resolve("portable-archive").createDirectory().toString()
+        command("released", "archive-write", upgrade).runChecked("Released Memory archive writer", 105)
+        restoreAndReopen("candidate", upgrade)
+
+        val legacy = run.resolve("portable-archive-v2").createDirectory().toString()
+        processes.jvm("candidate", "CandidateV2ArchiveKt", listOf(legacy)).runChecked("Candidate v2 archive writer", 105)
+        restoreAndReopen("released", legacy)
     }
 
     private fun interrupt(engine: String, data: Path, phase: String, barrier: String) {
@@ -105,7 +122,7 @@ private class JvmCompatibility(work: Path, private val run: Path, private val ex
 
     private fun upgrade(engine: String, data: Path) {
         command("released", engine, "unique-set-seed", data.toString()).runChecked("$engine release unique-set seed", 105)
-        command("candidate", engine, "unique-set-check", data.toString()).runChecked("$engine candidate unique-set migration check", 105)
+        command("candidate", engine, uniqueSetCheck, data.toString()).runChecked("$engine candidate $uniqueSetCheck", 105)
         command("released", engine, "seed", data.toString()).runChecked("$engine release seed", 105)
         interrupt(engine, data, "interrupt", "before schema publication")
         verifyUpgrade(engine, data, "resume", "reopen")

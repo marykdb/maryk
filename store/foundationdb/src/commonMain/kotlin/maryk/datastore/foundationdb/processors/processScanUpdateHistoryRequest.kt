@@ -70,7 +70,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
         throw updateHistoryNotAvailable()
     }
 
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val historyMetadata = HistoryReadMetadataCache(tableDirs)
     val keySize = scanRequest.dataModel.Meta.keyByteSize

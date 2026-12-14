@@ -64,6 +64,13 @@ Pass `--require-webkit` when the IndexedDB suites ran with
 `MARYK_INDEXEDDB_WEBKIT=1`. This checks the WebKit results for each linked
 case alongside the Chrome and Firefox results.
 
+After a **full** browser run, add `--check-browser-suites` to compare the
+classes, method names, execution counts and pass status across browsers in
+each of the eight suites. JS and Wasm have separate inventories. CI runs
+this check because a truncated report can still contain all proof-linked
+tests. For a filtered run, omit this option. An identical omission on every
+browser needs an independent check such as the registered test selections.
+
 ## Executable ordered replay oracle
 
 Build the Lean modules with `lake build --wfail` in `verification/lean`. Then
@@ -85,7 +92,10 @@ To rerun a seed, pass `-PorderedReplayOracleSeed=17`. On a mismatch the task
 prints the failing step and its exact TSV input. Save that line with its tabs
 intact and pass `-PorderedReplayOracleInput=/absolute/path/to/trace.tsv` to
 replay it. The Lean program also reads these files directly from standard
-input with `lake env lean --run OrderedReplayOracle.lean`.
+input with `lake env lean --run OrderedReplayOracle.lean`. The Kotlin adapter
+represents a key by its last byte, written as a decimal number from 0 to 255.
+The default run includes fixed cases on both sides of 127 in addition to the
+seeded traces.
 
 The Lean CI job runs this task alongside the fixed vectors. The datastore
 conformance tests exercise the snapshot, storage and transport behavior that

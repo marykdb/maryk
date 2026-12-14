@@ -33,18 +33,26 @@ import maryk.test.models.SimpleMarykModel
 
 class AtomicRequestTest {
     @Test
-    fun sharedAtomicContract() = runTest { withHistoryStore { runAtomicDataStoreTests(it) } }
+    fun sharedAtomicContract() = runTest {
+        // The thousand-record boundary runs last. Drop its dedicated database instead of
+        // issuing 2,000 more delete requests after verifying the commit and rollback.
+        withHistoryStore { runAtomicDataStoreTests(it, resetAfterLastCase = false) }
+    }
 
     @Test
     fun sharedTransactionContractWithHistory() = runTest { withHistoryStore { runTransactionDataStoreTests(it) } }
 
     private suspend fun withHistoryStore(test: suspend (IndexedDbDataStore) -> Unit) {
         installIndexedDbForTests()
-        val store = IndexedDbDataStore.open(databaseName = "maryk-atomic-${Random.nextInt()}", dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)
+        val name = "maryk-atomic-${Uuid.random()}"
+        val store = IndexedDbDataStore.open(databaseName = name, dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)
         try {
             assertTrue(store.supportsAtomicRequests)
             test(store)
-        } finally { store.close() }
+        } finally {
+            store.close()
+            deleteTestDatabase(name)
+        }
     }
     @Test
     fun competingBrowserContexts() = runTest {

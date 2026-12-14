@@ -337,15 +337,17 @@ private suspend fun <DM : IsRootDataModel> SendChannel<IsUpdateResponse<DM>>.sen
     listener: UpdateListener<DM, *>,
     addition: AdditionUpdate<DM>,
 ) {
-    val indices = if (listener is UpdateListenerForGet<DM, *>) {
-        listener.matchingKeys.value.mapIndexedNotNull { index, key -> index.takeIf { key == addition.key } }
-    } else listOf(addition.insertionIndex)
-    for (index in indices) {
+    suspend fun sendAt(index: Int) {
         send(addition.copy(
             insertionIndex = index,
             values = addition.values.copyWithOwnedValues(),
         ))
     }
+    if (listener is UpdateListenerForGet<DM, *>) {
+        listener.matchingKeys.value.forEachIndexed { index, key ->
+            if (key == addition.key) sendAt(index)
+        }
+    } else sendAt(addition.insertionIndex)
 }
 
 private fun <DM : IsRootDataModel> Change<DM>.createChangeUpdate(

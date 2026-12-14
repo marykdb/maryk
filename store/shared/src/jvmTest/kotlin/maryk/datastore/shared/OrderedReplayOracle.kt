@@ -46,7 +46,8 @@ fun main(args: Array<String>) {
         }
     } else {
         val seeds = seedArgument.takeIf(String::isNotEmpty)?.let { listOf(it.toInt()) } ?: defaultSeeds
-        seeds.flatMap(::generate)
+        val generated = seeds.flatMap(::generate)
+        if (seedArgument.isEmpty()) generated + unsignedKeyTraces else generated
     }
     require(traces.isNotEmpty()) { "No ordered replay traces supplied" }
     val oracle = runLean(File(leanDirectory), traces)
@@ -100,6 +101,13 @@ private fun runLean(directory: File, traces: List<Trace>): List<String> {
 }
 
 private val edgeRevisions = listOf(0uL, 1uL, 2uL, 10uL, 100uL, 1uL shl 63, ULong.MAX_VALUE)
+
+// Keep existing seeds reproducible while exercising the full range of the one-byte key suffix.
+private val unsignedKeyTraces = listOf(
+    Trace("unsigned reconnect", "R\tscan\t4\tH:1:0,128,255/A:0:0:1:-/A:128:1:1:-/A:255:2:1:-"),
+    Trace("unsigned scan", "S\t42\t128:1:4:0:3,255:1:5:0:9\t255:1:6:0:12,127:5:5:0:7\tH:128:8"),
+    Trace("unsigned point", "P\t12\t0\t-\t128,255,255\t-\t128:1:2:0:123,255:1:2:1:76"),
+)
 
 private fun generate(seed: Int): List<Trace> {
     val random = Random(seed)
@@ -299,7 +307,7 @@ private fun encodeRow(row: OracleRow): String =
     "${encodeKey(row.key)}:${row.firstVersion}:${row.lastVersion}:${if (row.isDeleted) 1 else 0}:${row.values { payload }}"
 
 private fun key(value: String): Key<OracleRecord> =
-    Key(ByteArray(OracleRecord.Meta.keyByteSize).also { it[it.lastIndex] = value.toByte() })
+    Key(ByteArray(OracleRecord.Meta.keyByteSize).also { it[it.lastIndex] = value.toUByte().toByte() })
 
 private fun encodeKey(key: Key<OracleRecord>) = key.bytes.last().toUByte().toString()
 private fun values(value: String) = OracleRecord.create { payload with value }

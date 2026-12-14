@@ -35,6 +35,7 @@ import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.Bytes
 import maryk.datastore.rocksdb.model.rewriteStoredModelDefinition
+import maryk.datastore.rocksdb.model.storeModelDefinition
 import maryk.datastore.rocksdb.model.modelStorageFormatKey
 import maryk.datastore.rocksdb.model.modelSecondaryIndexCoverageKey
 import maryk.datastore.rocksdb.metadata.readStoreMetaFile
@@ -660,7 +661,8 @@ class IndexDescriptorStorageUpgradeTest {
                     open = { model -> RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model)) },
                     emulateReleasedMetadata = if (released) { store, oldModel ->
                         val metadata = store.getColumnFamilies(1u).model
-                        rewriteStoredModelDefinition(store.db, metadata, oldModel)
+                        // Released stores retained both the previous definition and its version.
+                        storeModelDefinition(store.db, mutableMapOf(), 1u, metadata, oldModel)
                         store.db.delete(metadata, modelSecondaryIndexCoverageKey)
                     } else null,
                 )

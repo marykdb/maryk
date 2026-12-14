@@ -17,8 +17,10 @@ internal fun getCurrentValues(
     transaction.getIterator(transaction.rocksDBDataStore.defaultReadOptions, columnFamilies.table).use { iterator ->
         iterator.seek(prefix)
 
-        while (iterator.isValid() && prefix.compareDefinedRange(iterator.key()) == 0) {
-            currentValues.add(iterator.key() to iterator.value())
+        while (iterator.isValid()) {
+            val storedKey = iterator.key()
+            if (prefix.compareDefinedRange(storedKey) != 0) break
+            currentValues.add(storedKey to iterator.value())
             iterator.next()
         }
     }

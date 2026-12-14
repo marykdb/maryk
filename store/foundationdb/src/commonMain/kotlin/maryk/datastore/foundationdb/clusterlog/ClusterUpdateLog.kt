@@ -30,6 +30,7 @@ import maryk.lib.bytes.combineToByteArray
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.exceptions.ParseException
+import kotlin.text.CharacterCodingException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -64,7 +65,7 @@ internal class ClusterUpdateLog(
     private val retention: Duration,
     private val allowDeletedAdditions: Boolean = false,
 ) {
-    private val originBytes = originId.encodeToByteArray()
+    private val originBytes = originId.encodeToByteArray(throwOnInvalidSequence = true)
     private val migratedTransportModels = dataModelsById.filterValues { it.hasLegacyTransportStorage() }.keys
 
     init {
@@ -425,7 +426,11 @@ internal class ClusterUpdateLog(
 
         val originLen = ((value[o++].toInt() and 0xFF) shl 8) or (value[o++].toInt() and 0xFF)
         if (originLen < 0 || value.size < o + originLen + 4 + 1 + 8 + 2 + 4) return null
-        val origin = value.decodeToString(o, o + originLen)
+        val origin = try {
+            value.decodeToString(o, o + originLen, throwOnInvalidSequence = true)
+        } catch (_: CharacterCodingException) {
+            return null
+        }
         o += originLen
 
         val modelId = (

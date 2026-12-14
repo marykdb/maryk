@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb
 
+import maryk.lib.bytes.calculateUTF8ByteLength
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -23,6 +24,13 @@ data class FoundationDBClusterUpdateLogConfiguration(
     val clusterUpdateLogAllowDeletedAdditions: Boolean = false,
 ) {
     init {
+        // Validate both identities before opening the consumer directory. The consumer
+        // also supplies the origin when the caller does not specify a separate one.
+        val consumerSize = clusterUpdateLogConsumerId?.calculateUTF8ByteLength()
+        val originSize = clusterUpdateLogOriginId?.calculateUTF8ByteLength() ?: consumerSize
+        require(originSize == null || originSize <= UShort.MAX_VALUE.toInt()) {
+            "Cluster update log origin must fit in 65535 UTF-8 bytes"
+        }
         require(clusterUpdateLogShardCount in 1..MAX_CLUSTER_UPDATE_LOG_SHARD_COUNT) {
             "clusterUpdateLogShardCount should be between 1 and $MAX_CLUSTER_UPDATE_LOG_SHARD_COUNT but was $clusterUpdateLogShardCount"
         }

@@ -1,11 +1,13 @@
 # Remote HTTP protocol
 
-See the [Remote Store overview](../README.md) for a first connection.
+This reference describes how a Maryk client and server exchange requests,
+stream changes and transfer backups over HTTP. For a first connection, see
+the [Remote Store overview](../README.md).
 
 Structured request/response payloads use Maryk ProtoBuf. Snapshot versions and
 state archive transport use the binary forms described below.
 For application backup steps, use the [state](../../shared/docs/state-backups.md)
-or [history](../../shared/docs/history-backups.md) guide. This page describes the wire contract.
+or [history](../../shared/docs/history-backups.md) guide.
 
 ## Request limits and authorization
 
@@ -126,7 +128,10 @@ and send it with each state backup or restore request. Backup responses echo
 the binding before any archive data. The binding changes when the server
 registers its routes again. Reconnect to negotiate current definitions after
 a server restart or a binding mismatch. Both ends need to support this
-binding for state backup and restore. The portable archive remains state-v2.
+binding for state backup and restore. On the wire, both the stream and
+restore batches retain their v2 framing. A client writing a portable backup
+with `StateBackupArchiveWriter` includes the negotiated source definitions
+in a v3 archive. This requires no Remote protocol upgrade.
 
 For ordinary execute and flow requests, clients that received a binding use
 `application/x-maryk-schema-bound-request` and send that binding. The server

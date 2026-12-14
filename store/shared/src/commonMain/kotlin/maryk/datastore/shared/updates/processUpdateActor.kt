@@ -4,7 +4,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -23,6 +22,21 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
     updateSendChannelHasStarted: CompletableDeferred<Unit>,
     onActiveRegistrationChanged: (modelIds: Set<UInt>, added: Boolean) -> Unit = { _, _ -> },
     onFailure: suspend (Throwable) -> Unit = {},
+) {
+    try {
+        processUpdateActions(updateSendChannel, updateSendChannelHasStarted, onActiveRegistrationChanged)
+    } catch (error: Throwable) {
+        // A fatal child failure cancels collection first. Observe the actual failure when
+        // the worker scope finishes so the store can fail pending and subsequent requests.
+        if (error !is CancellationException || currentCoroutineContext().isActive) onFailure(error)
+        throw error
+    }
+}
+
+private suspend fun IsDataStore.processUpdateActions(
+    updateSendChannel: Flow<IsUpdateAction>,
+    updateSendChannelHasStarted: CompletableDeferred<Unit>,
+    onActiveRegistrationChanged: (modelIds: Set<UInt>, added: Boolean) -> Unit,
 ) = coroutineScope {
     val updateListeners = mutableMapOf<UInt, MutableList<ListenerRegistration>>()
 
@@ -100,7 +114,7 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                 }
                 is ReferencedViewFence -> update.completion.complete(Unit)
                 is AddUpdateListenerAction -> {
-                    register(createListenerRegistration(setOf(update.dataModelId), update.listener, this@startProcessUpdateFlow))
+                    register(createListenerRegistration(setOf(update.dataModelId), update.listener, this@processUpdateActions))
                     update.completion?.complete(Unit)
                 }
                 is AddPendingUpdateListenerAction -> {
@@ -135,7 +149,7 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                         try {
                             val pendingUpdates = update.pendingListener.takeUpdates()
                             registration = createListenerRegistration(
-                                pending.modelIds, update.listener, this@startProcessUpdateFlow, update.snapshotBoundary,
+                                pending.modelIds, update.listener, this@processUpdateActions, update.snapshotBoundary,
                                 update.refreshReferencedView,
                             )
                             remove(pending)
@@ -173,6 +187,9 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                     update.completion?.complete(Unit)
                 }
                 is RemovePendingUpdateListenerAction -> {
+                    // Cancellation can reach this actor before the store has a read permit
+                    // to send AddPending, even if other listeners already watch this model.
+                    update.listener.cancel()
                     val dataModelListeners = updateListeners[update.dataModelId]
                     val activeListener = update.listener.activatedListener.value
                     if (dataModelListeners != null) {
@@ -186,7 +203,6 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                         }
                         removedRegistrations.forEach { it.join() }
                     } else {
-                        update.listener.cancel()
                         activeListener?.close()
                     }
                     update.completion?.complete(Unit)
@@ -210,11 +226,6 @@ internal suspend fun IsDataStore.startProcessUpdateFlow(
                 else -> throw RuntimeException("Unknown update listener action: $update")
             }
         }
-    } catch (error: Throwable) {
-        if (error !is CancellationException) {
-            onFailure(error)
-        }
-        throw error
     } finally {
         removeAll()
     }
@@ -251,11 +262,6 @@ private fun CoroutineScope.createListenerRegistration(
                     }
                 }
             }
-        } catch (error: CancellationException) {
-            if (currentCoroutineContext().isActive) {
-                this@createListenerRegistration.cancel(error)
-            }
-            throw error
         } catch (error: Throwable) {
             error.rethrowIfFatal()
             updates.close(error)
@@ -265,6 +271,11 @@ private fun CoroutineScope.createListenerRegistration(
                 else -> UpdateListenerProcessingException(listener.request.dataModel.Meta.name, error)
             })
         }
+    }
+    job.invokeOnCompletion { cause ->
+        // A cancelled read or refresh belongs to this subscription. Store shutdown and
+        // explicit removal already close the listener and own their termination cause.
+        if (cause is CancellationException && isActive && updates.close(cause)) listener.close(cause)
     }
     return ActiveListenerRegistration(modelIds, originalListener, listener, updates, job, snapshotBoundary)
 }

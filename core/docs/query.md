@@ -1,158 +1,195 @@
-# Query Data
+# Query data
 
-Maryk stores support a range of query actions. Requests can run locally or be serialized and sent to a remote store.
+Build a typed request from a model and pass it to an open store. The same
+Kotlin code works with a local store and a Remote client. The store determines
+which indexes, history and transaction features are available.
 
-Use Maryk's typed request API as the main API for application reads, writes, history, and sync. Start with the requests in this guide. SQL is an optional layer for reporting, ad hoc queries, and tabular integrations; it is not required to use Maryk stores.
+Follow Jane’s record from a lookup to an edit, or jump to [Common tasks](#common-tasks)
+to find a particular call.
 
-## Mental model
-
-A Maryk query is a typed request object created from a `RootDataModel`.
-
-```kotlin
-val request = Person.get(key)
-val response = store.execute(request)
-```
-
-The same request shape works against every store engine. That is why the CLI, App, Remote Store and embedded stores can share behavior.
-
-| Request or API | Use it for |
-| --- | --- |
-| `Add`, `Change`, `Delete` | Writes |
-| `Get` | Reads when you know keys |
-| `Scan` | A range, filter, index order or page |
-| `GetChanges` / `ScanChanges` | Object history |
-| `GetUpdateHistory` / `ScanUpdateHistory` | Bounded, newest-first historical update entries |
-| `GetUpdates` / `ScanUpdates` | Chronological sync |
-| `executeFlow(...)` | Live views |
-| `executeAtomic(...)` | A fixed write set with initial-state guards |
-| `transaction { ... }` | Serializable reads and ordered writes |
-
-Use reference graphs with reads to fetch only the fields you need.
-
-## Common tasks
-
-| Task | Request to start with |
-| --- | --- |
-| Insert a new object | `Model.add(...)` |
-| Update known objects | `Model.change(key.change(...))` |
-| Fetch by key | `Model.get(key)` |
-| Browse a range or page | `Model.scan(...)` |
-| Fetch only a few fields | Add `select` with a reference graph |
-| Build a live view | `executeFlow(Model.scanUpdates(...))` |
-| Inspect field history | `Model.getChanges(...)` or `Model.scanChanges(...)` |
-| Page through record revisions | `Model.getUpdateHistory(key, ...)` |
-| Browse historical update entries | `Model.scanUpdateHistory(...)` |
-
-Start with `add`, `get`, and `scan`. Add filters, ordering, reference graphs, and update streams when the access pattern needs them.
-
-## Choosing a write boundary
-
-Atomic execution and transactions share the backend commit engine, but expose
-different contracts. Choose a fixed write set when values and guards are known;
-choose a transaction when reads determine the writes.
-
-
-```mermaid
-flowchart TB
-    accTitle: Choose the write boundary for the operation
-    accDescr: Protected reads, repeated writes, hard deletion or savepoints require a transaction. A fixed guarded write set fits an atomic request. Otherwise use ordinary requests with their existing semantics.
-    Needs{"Protected reads, repeated writes, hard deletes or savepoints?"}
-    Needs -->|Yes| Transaction["Transaction scope"]
-    Needs -->|No| Together{"Known writes and guards must commit together?"}
-    Together -->|Yes| Atomic["Atomic request"]
-    Together -->|No| Ordinary["Ordinary requests; inspect per-record statuses"]
-```
-
-| Requirement | Atomic request | Transaction scope |
-| --- | --- | --- |
-| Commit several models together | Yes, within one store | Yes, within one store |
-| Checks | All guards and preconditions use the initial state | Each operation sees the preceding staged operations |
-| Read and decide inside the boundary | Explicit record guards only; earlier application reads are outside it | Get and Scan, including empty predicates, protected by a revision fence |
-| Write the same record repeatedly | Once per write set | Separate ordered requests |
-| Hard deletion | Unsupported | Supported |
-| Savepoints and rollback | No interactive staging lifecycle | Supported before commit submission |
-| Recover an uncertain commit | Resubmit the identical request and change-set ID | Resolve the retained transaction's exact commit |
-
-For example, adding an observation and its report with known values fits an atomic
-request. Scanning for pending records and changing every match, while protecting
-the decision from concurrent insertions, requires a transaction. Atomic version
-guards protect selected records; they do not protect an earlier scan's predicate.
-
-Capabilities remain separate for custom adapters: inspect `atomicCapabilities`
-and `transactionCapabilities` for the operation you need. Built-in local engines
-provide both, and Remote advertises its backend's capabilities. Neither API falls
-back to a sequence of ordinary writes when unsupported.
-
-The optional [SQL layer](../../sql/README.md) follows the same distinction:
-`execute` uses serializable autocommit, `transaction` supplies an interactive
-scope, and `prepareAtomic` retains preselected targets for an atomic write set.
-
-## Basic Query Actions
-
-### Add
-
-Insert model values and inspect the per-record statuses. Ordinary multi-record adds can partially succeed.
-
-See [Add](query/reads-writes.md#add).
-
-### Change
-
-Change fields on existing records. Checks and ordered changes apply within each record mutation; use an explicit write boundary for several records.
-
-See [Change](query/reads-writes.md#change).
-
-### Delete
-
-Soft-delete for later recovery, or hard-delete to erase retained values. A historical version cannot recover erased persistent rows.
-
-See [Delete](query/reads-writes.md#delete).
-
-### Atomic
-
-Commit a known write set and its initial-state guards together. Retain the same request and ID to resolve an uncertain outcome.
-
-See [Atomic](query/atomic.md).
+## Read a record or a page
 
 ### Get
 
-Fetch known keys, optionally with a projection, filter or retained historical version. Repeated keys preserve request order.
+Open Jane’s profile using the key returned when you added her. In the
+[First Store Tutorial](https://maryk.io/tutorials/first-store/), put the
+calls at the end of the Memory store’s `use` block with `val store = this`
+and `val key = added.key`. Put the imports at the top of the file.
 
-See [Get](query/reads-writes.md#get).
+```kotlin
+import maryk.datastore.shared.getOrNull
+
+val person = store.getOrNull(Person, key)
+if (person != null) println(person.values { firstName })
+```
+
+A missing, soft-deleted or filtered-out record gives you `null`. A failed
+request still throws. The helper builds a [Get](query/reads-writes.md#get)
+for you. Use the request directly when you need the full response.
+
+```kotlin
+import maryk.core.query.requests.get
+
+val request = Person.get(key)
+val response = store.execute(request)
+val row = response.values.singleOrNull()
+```
 
 ### Scan
 
-Read a bounded page with filters, ordering and an opaque continuation cursor. A suitable key/index or explicit table-scan permission is required.
+To show a list before the user chooses a person, ask for a page. A
+[reference graph](reference-graphs.md) limits each row to the fields the
+list displays. The store still returns the key and whole-record version.
 
-See [Scan](query/reads-writes.md#scan).
+```kotlin
+import maryk.core.models.graph
+import maryk.core.query.requests.scan
 
-### Get/Scan Changes
+val names = Person.graph { listOf(lastName) }
+val people = Person.scan(select = names, limit = 20u, allowTableScan = true)
+val page = store.execute(people)
+val more = page.nextCursor?.let { cursor -> people.withPage(cursor) }
+```
 
-Read retained field revisions. Multiple versions require `keepAllVersions`; ScanChanges restricts filters and ordering to immutable paths.
+Pass `more` to `store.execute` when the user asks for another page and the
+cursor is present. This small example permits a table scan. For larger
+collections, [choose a key or index](index-recipes.md) that fits the filter
+and order. A [scan cursor](query/reads-writes.md#continuing-a-scan) marks a position.
+Use [one historical cutoff](query/reads-writes.md#read-several-results-at-one-version)
+when pages must reflect the same retained version.
 
-See [Get/Scan Changes](query/history.md#getscan-changes).
+## Edit the row you opened
 
-### Get/Scan Update History
+Keep the original `person` from the lookup while the user edits Jane’s
+surname. If another writer changes the record while the user types, the
+version guard rejects the stale edit.
 
-Page through newest-first record-version entries. Enable both `keepAllVersions` and `keepUpdateHistoryIndex` and continue with `nextCursor`.
+```kotlin
+import maryk.core.query.changes.Change
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.changeIfCurrent
+import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.ValidationFail
 
-See [Get/Scan Update History](query/history.md#getscan-update-history).
+if (person != null) {
+    val edit = person.changeIfCurrent(Change(Person.ref { lastName } with "Chen"))
+    val status = store.execute(edit).statuses.single()
+    when {
+        status is ChangeSuccess -> println(status.version)
+        status is ValidationFail && status.versionMismatch != null ->
+            println("The record changed. Review the latest values before saving.")
+        else -> println(status)
+    }
+}
+```
+
+A [targeted change](query/reads-writes.md#guard-a-change-from-a-projected-read)
+leaves fields outside the edit alone. Keep the draft if the guard fails.
+Reapply it only after the user has reviewed the newer row.
+
+## Keep a screen current or inspect the past
+
+For a live list, reuse the scan that describes the first page. Collect
+`store.observeRows(people)` while the screen is visible. The first emission
+contains the current rows, then each event gives you an updated list.
+[Build an Editable Live List](https://maryk.io/guides/build-an-editable-list/)
+shows what happens when two people edit the same task.
 
 ### Get/Scan Updates
 
-Read chronological synchronization events or use `executeFlow` for a current live view. Live views and finite history have different delivery and paging semantics.
+Use [updates](query/updates.md#getscan-updates) when you need individual
+events or a checkpoint to resume synchronization. The checkpoint belongs to
+the query. The version used to guard an edit belongs to one record.
+[Applying replicated changes](query/updates.md#applying-replicated-changes)
+also requires preserving the original versions and order.
 
-See [Get/Scan Updates](query/updates.md#getscan-updates).
+### Get/Scan Update History
 
-#### Applying replicated changes
+To show the newest edits first, page through [update history](query/history.md#getscan-update-history).
+Enable `keepAllVersions` and `keepUpdateHistoryIndex`. Use
+[`historyStates`](query/history.md#read-the-selected-state-after-each-event)
+to show the selected fields after each edit, including unchanged values.
 
-See [replication input validation](query/updates.md#applying-replicated-changes) for
-source-version ordering and envelope requirements.
+Use [Get or Scan Changes](query/history.md#getscan-changes) for field
+revisions grouped by record. Multiple versions require `keepAllVersions`.
+Scan Changes restricts filtering and ordering to immutable paths.
 
-## Serializable transactions
+## Choosing a write boundary
 
-Use a transaction when reads determine the writes, or when a record must be
-changed repeatedly. Reads see prior staged writes; commit can report a conflict.
-Staged versions are provisional, and uncertain commits require the original handle.
+For an ordinary [Add](query/reads-writes.md#add), [Change](query/reads-writes.md#change)
+or [Delete](query/reads-writes.md#delete), check each status. One record can
+succeed while another fails. When all writes must succeed together, choose
+the boundary according to when you know what to write.
 
-See [Serializable transactions](query/transactions.md) for an example, savepoints,
-retry policy, capabilities and recovery. These are distinct from snapshot reads.
+### Atomic
+
+Use an [atomic request](query/atomic.md) when you know all writes and checks
+up front. For example, create a task and update a project counter together.
+Each record can be written once. Guards check the initial state, so they
+can protect known records but cannot protect the result of an earlier scan.
+If the acknowledgement is lost, [retry the same request and ID](query/atomic.md#retries-and-uncertain-outcomes).
+
+### Serializable transactions
+
+Use a [transaction](query/transactions.md) when a read determines the writes.
+For example, archive a project only if a scan finds no unfinished tasks.
+The transaction protects that empty result against concurrent inserts.
+A conflict can require retrying the decision.
+
+A transaction can also change the same record repeatedly, use savepoints
+or hard-delete records. Current reads through `tx.execute` see earlier
+staged writes. Use the committed response for durable keys and versions.
+If the acknowledgement is lost, call [`resolveCommit()`](query/transactions.md#retries-and-commit-recovery)
+on the original transaction before deciding whether to retry.
+
+Check `atomicCapabilities` or `transactionCapabilities` for the store's limits.
+Remote advertises the capabilities of its backend. An unsupported operation
+fails without falling back to separate writes.
+
+For [SQL writes](../../sql/docs/writes.md), a standalone `execute` uses
+serializable autocommit. Use `transaction` to group statements or
+`prepareAtomic` to select fixed targets before submission.
+
+## Common tasks
+
+### Find records
+
+| Task | Start with |
+| --- | --- |
+| Fetch a record by key | [`getOrNull` or `getOrThrow`](query/reads-writes.md#get) |
+| Fetch a map or keep one result per input key | [`getByKeys` or `getAligned`](query/reads-writes.md#get) |
+| Check visibility or read just the metadata | [`exists` or `getMetadata`](query/reads-writes.md#get) |
+| Select the same fields under every map key | [`eachValueGraph`](reference-graphs.md#every-embedded-map-value) |
+| Filter and order a page | [`scan`](query/reads-writes.md#scan) |
+| Find the first match or require at most one | [`scanFirstOrNull` or `scanUniqueOrNull`](query/reads-writes.md#find-the-first-match-or-stream-keys) |
+| Stream a finite result in order | [`scanRows` or `scanPages`](query/reads-writes.md#stream-a-finite-scan) |
+| Fill a page using a local filter or transformation | [`scanMatching` or `scanMapNotNull`](query/reads-writes.md#fill-a-page-with-a-local-predicate) |
+| Resume after part of a page | [`scanPage` and `cursorAfter`](query/reads-writes.md#continuing-after-part-of-a-page) |
+| Bound local scan work and inspect it | [`scanPageWithinBudget` and `readStats`](query/reads-writes.md#continuing-after-part-of-a-page) |
+| Run several reads at one retained version | [`readAtSnapshot`](query/reads-writes.md#read-several-results-at-one-version) |
+| Count, sum or group results | [Aggregations](aggregations.md) |
+| Run a report or ad hoc query | [Maryk SQL](../../sql/README.md) |
+
+### Write records
+
+| Task | Start with |
+| --- | --- |
+| Save records and check every result | [`add` and `requireAllSuccessful`](query/reads-writes.md#add) |
+| Edit or delete the revision I read | [`changeIfCurrent`](query/reads-writes.md#guard-a-change-from-a-projected-read) or [`deleteIfCurrent`](query/reads-writes.md#delete) |
+| Find the keys allocated by an incrementing map | [`addedKeys` or `singleAddedKey`](query/reads-writes.md#read-generated-incrementing-map-keys) |
+| Make several writes together | [`executeAtomic` or `transaction`](#choosing-a-write-boundary) |
+| Import records without previewing every write | [`stage`](query/transactions.md#staging-and-savepoints) or [`stageTracked`](query/transactions.md#tracked-writes) |
+| Read committed rows without replaying prior requests | [`executeCommittedRead`](query/transactions.md#read-committed-rows-without-replaying-the-journal) |
+| Check the byte limit before submitting | [`encodedRequestSize`](query/transactions.md#measuring-the-journal) |
+
+### Follow changes
+
+| Task | Start with |
+| --- | --- |
+| Keep a single record or a list up to date | [`observeOne` or `observeRows`](query/updates.md#observe-current-rows) |
+| Process individual live events | [`executeFlow`](query/updates.md#opening-a-live-view) |
+| Show the selected state after each edit | [`historyStates`](query/history.md#read-the-selected-state-after-each-event) |
+| Stream revisions newest first | [`historyEntries` or `revisionVersions`](query/history.md#stream-revisions) |
+| See which fields changed per record | [`getChanges` or `scanChanges`](query/history.md#getscan-changes) |
+| Page through edits for a key or a model | [`getUpdateHistory` or `scanUpdateHistory`](query/history.md#getscan-update-history) |
+| Catch up on missed changes in chronological order | [`getUpdates` or `scanUpdates`](query/updates.md#getscan-updates) |

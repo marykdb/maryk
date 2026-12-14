@@ -5,16 +5,13 @@ import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
-import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
-import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
-import maryk.core.query.orders.Direction
 import maryk.core.query.requests.IsUpdatesRequest
 import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.responses.FetchByTableScan
@@ -44,7 +41,7 @@ import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
-import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
+import maryk.datastore.rocksdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.rocksdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.canUseUpdateHistoryIndex
@@ -56,7 +53,6 @@ import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.responseCheckpoint
 import maryk.datastore.shared.findHardDeleteRevisions
-import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.lib.recyclableByteArray
 import maryk.rocksdb.ReadOptions
@@ -82,9 +78,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
         return
     }
 
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
-    val matchingVersions = mutableMapOf<Key<DM>, ULong>()
+    val matchingVersions = if (!reconcileOpening && scanRequest.includesHardDeletesInTableWindow() &&
+        columnFamilies.updateHistory != null
+    ) mutableMapOf<Key<DM>, ULong>() else null
     val historicalSnapshots = if (scanRequest.toVersion != null && scanRequest.orderedKeys != null) {
         ArrayList<ValuesWithMetaData<DM>>(expectedSize)
     } else null
@@ -92,15 +90,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
         if (historicalSnapshots == null) scanRequest.dataModel.graph { emptyList() } else scanRequest.select
     }
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
-    val keyScanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
 
     var lastResponseVersion = 0uL
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     var sortingKeys: MutableList<ByteArray>? = null
-    var sortingIndex: IsIndexable? = null
-    var sortingDirection: Direction? = null
-    var sortingIndexScanRange: IndexableScanRanges? = null
 
     var insertionIndex = -1
     scanRequest.checkMaxVersions(keepAllVersions)
@@ -155,23 +149,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
                 }
             }
         }
-        fun selectSortingKey(getter: DBAccessorStoreValuesGetter, index: IsIndexable, keyBytes: ByteArray): ByteArray? {
-            val allIndexValues = index.toStorageByteArraysForIndex(getter, keyBytes)
-            return allIndexValues
-                .filter { indexValue ->
-                    sortingIndexScanRange?.let { scanRange ->
-                        scanRange.keyWithinRanges(indexValue) && scanRange.matchesPartials(indexValue)
-                    } ?: true
-                }
-                .ifEmpty { allIndexValues }
-                .let { candidateIndexValues ->
-                    when (sortingDirection) {
-                        Direction.ASC -> candidateIndexValues.minWithOrNull { a, b -> a compareTo b }
-                        Direction.DESC -> candidateIndexValues.maxWithOrNull { a, b -> a compareTo b }
-                        null -> candidateIndexValues.firstOrNull()
-                    }
-                }
-        }
+
         val objectIterator = if ((scanRequest.toVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
             requireNotNull(historicIterator)
         } else {
@@ -187,30 +165,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             softDeleteCache = softDeleteCache,
             historicalReader = reader,
             scanSetup = {
-                (it as? IndexScan)?.let { indexScan ->
-                    sortingKeys = mutableListOf()
-                    sortingIndex = indexScan.index
-                    sortingDirection = indexScan.direction
-                    sortingIndexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
-                }
+                if (it is IndexScan) sortingKeys = mutableListOf()
             }
         ) { key, creationVersion, sortingKey ->
             insertionIndex++
 
             matchingKeys.add(key)
 
-            // Add sorting index
-            sortingIndex?.let {
-                sortingKey?.let { indexableBytes ->
-                    sortingKeys?.add(indexableBytes)
-                } ?: DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { storeGetter ->
-                    storeGetter.moveToKey(key.bytes, dbAccessor, scanRequest.toVersion)
-
-                    selectSortingKey(storeGetter, it, key.bytes)?.let { indexableBytes ->
-                        sortingKeys?.add(indexableBytes)
-                    }
-                }
-            }
+            // The scanner already chose the canonical entry in the original cursor window.
+            sortingKeys?.add(checkNotNull(sortingKey) { "Missing sorting key for an indexed update" })
 
             val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                 cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -219,14 +182,14 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             val lastVersion = if (cutoff == null) {
                 val latestKey = key.bytes + LAST_VERSION_INDICATOR
                 val latestLength = dbAccessor.get(columnFamilies.table, defaultReadOptions, latestKey, recyclableByteArray)
-                recyclableByteArray.readVersionBytesIfExact(latestLength) ?: return@processScan true
+                recyclableByteArray.requireStoredLatestVersion(key, creationVersion, latestLength)
             } else {
                 val row = getSingleValues(key, creationVersion, cutoff, cacheReader, historicalSelection)
                     ?: throw StorageException("Missing historical record $key during ordered update scan")
                 historicalSnapshots?.add(row)
                 row.lastVersion
             }
-            matchingVersions[key] = lastVersion
+            matchingVersions?.set(key, lastVersion)
             lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
             if (reconcileOpening) return@processScan true
             if (scanRequest.orderedKeysSet?.contains(key) == false) return@processScan true
@@ -289,11 +252,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             true
         }
 
-        val updateHistory = columnFamilies.updateHistory
         var primaryViewKeys: List<Key<DM>> = matchingKeys
-        if (!reconcileOpening && dataFetchType is FetchByTableScan && scanRequest.includesHardDeletesInTableWindow() &&
-            updateHistory != null && canUseUpdateHistoryIndex(dbIndex)) {
+        if (matchingVersions != null && dataFetchType is FetchByTableScan && canUseUpdateHistoryIndex(dbIndex)) {
             if (scanRequest.orderedKeys != null) primaryViewKeys = matchingKeys.toList()
+            val keyScanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
             val window = HardDeleteScanWindow(matchingKeys, keyScanRange, dataFetchType.direction, scanRequest.limit.toInt())
             dbAccessor.visitHardDeleteHistory(scanRequest, columnFamilies, sequentialReadOptions) { key, version ->
                 window.offer(key, version)
@@ -477,7 +439,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
     val scanRequest = storeAction.request
     val reconcileOpening = storeAction.isFlowSnapshotRead && scanRequest.orderedKeys != null
     val keySize = scanRequest.dataModel.Meta.keyByteSize
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val matchingVersions = mutableMapOf<Key<DM>, ULong>()
     val matchingOrder = mutableMapOf<Key<DM>, Int>()
@@ -635,12 +597,11 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
 
                         val latestKey = key.bytes + LAST_VERSION_INDICATOR
                         val latestLength = dbAccessor.get(columnFamilies.table, defaultReadOptions, latestKey, recyclableByteArray)
-                        val head = recyclableByteArray.readVersionBytesIfExact(latestLength)
-                        val lastVersion = head ?: scanRequest.toVersion
+                        val lastVersion = recyclableByteArray.requireStoredLatestVersion(key, creationVersion, latestLength)
                         // A damaged marker may represent a real live revision. Confirm it before
                         // it can consume this key or displace another record in the window.
-                        if (lastVersion == null || version > lastVersion ||
-                            marker.isNotEmpty() && version != head && version != creationVersion
+                        if (version > lastVersion ||
+                            marker.isNotEmpty() && version != lastVersion && version != creationVersion
                         ) {
                             historyIterator.next()
                             continue

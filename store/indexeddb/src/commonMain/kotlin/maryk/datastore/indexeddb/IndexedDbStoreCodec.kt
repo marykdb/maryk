@@ -34,6 +34,7 @@ import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.invoke
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.values.Values
+import maryk.datastore.indexeddb.processors.scanObjectScopedRows
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.readValue
 import maryk.lib.bytes.decodeUtf8Strict
@@ -146,16 +147,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbByteStore.readCurrentValues
         return dataModel.emptyValues()
     }
 
-    val rowKeyPrefix = createObjectRowKeyPrefix(keyBytes)
-    val rows = scan(
-        storeName = tableStoreName,
-        startKey = rowKeyPrefix,
-        endKey = rowKeyPrefix.nextKeyPrefixUpperBound(),
-        includeEnd = false,
-    ).filter { (rowKey, _) ->
-        rowKey.matchesRangePart(0, rowKeyPrefix, sourceLength = rowKey.size, length = rowKeyPrefix.size)
-    }
+    return decodeCurrentTableRows(dataModel, keyBytes, scanObjectScopedRows(tableStoreName, keyBytes), select, decryptValue)
+}
 
+internal suspend fun <DM : IsRootDataModel> decodeCurrentTableRows(
+    dataModel: DM,
+    keyBytes: ByteArray,
+    rows: List<Pair<ByteArray, ByteArray>>,
+    select: RootPropRefGraph<DM>?,
+    decryptValue: suspend (ByteArray, ByteArray) -> ByteArray,
+): Values<DM>? {
     if (rows.isEmpty()) {
         return dataModel.emptyValues()
     }
@@ -255,17 +256,6 @@ internal fun recordKeyFromVersionedRow(row: ByteArray, keySize: Int): ByteArray?
     if (row.size != lengthPrefix.size + keySize + ULong.SIZE_BYTES ||
         !row.matchesRangePart(0, lengthPrefix)) return null
     return row.copyOfRange(lengthPrefix.size, lengthPrefix.size + keySize)
-}
-
-private fun ByteArray.nextKeyPrefixUpperBound(): ByteArray? {
-    val next = this.copyOf()
-    for (index in next.lastIndex downTo 0) {
-        if (next[index] != 0xFF.toByte()) {
-            next[index]++
-            return next
-        }
-    }
-    return null
 }
 
 /** Decrypt only payloads the selection decoder may consume, including structural parents. */

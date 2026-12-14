@@ -56,8 +56,6 @@ internal suspend fun encodeChangeJournalPayload(
     changePayload: ByteArray?,
     changes: List<IsChange>,
 ): ByteArray {
-    val indexChanges = changes.filterIsInstance<IndexChange>().flatMap(IndexChange::changes)
-    val parts = mutableListOf<ByteArray>()
     val ordinaryPayload = when {
         changePayload == null -> sensitiveFields.encryptChangeLogPayload(
             modelId,
@@ -74,21 +72,31 @@ internal suspend fun encodeChangeJournalPayload(
         changePayload.isUnserializableChangeLogMarker() -> null
         else -> changePayload
     }
-    parts += byteArrayOf(if (ordinaryPayload == null) UnavailableChangePayload else ReplayableChangePayload)
-    if (ordinaryPayload == null) return parts.single()
-    parts += ordinaryPayload.size.toUInt().toBigEndianBytes()
-    parts += ordinaryPayload
-    parts += indexChanges.size.toUInt().toBigEndianBytes()
-    for (change in indexChanges) {
-        parts += byteArrayOf(if (change is IndexUpdate) 1 else 2)
-        parts += encodeSizedBytes(change.index.bytes)
-        when (change) {
-            is IndexUpdate -> {
-                parts += encodeSizedBytes(change.indexKey.bytes)
-                parts += change.previousIndexKey?.bytes?.let(::encodeSizedBytes)
-                    ?: UInt.MAX_VALUE.toBigEndianBytes()
+    if (ordinaryPayload == null) return byteArrayOf(UnavailableChangePayload)
+
+    // Keep length prefixes and data separate until the final journal allocation.
+    val parts = mutableListOf<ByteArray>()
+    fun addBytes(bytes: ByteArray) {
+        parts += bytes.size.toUInt().toBigEndianBytes()
+        parts += bytes
+    }
+    parts += byteArrayOf(ReplayableChangePayload)
+    addBytes(ordinaryPayload)
+    val indexCount = changes.sumOf { if (it is IndexChange) it.changes.size else 0 }
+    parts += indexCount.toUInt().toBigEndianBytes()
+    for (group in changes) {
+        if (group !is IndexChange) continue
+        for (change in group.changes) {
+            parts += byteArrayOf(if (change is IndexUpdate) 1 else 2)
+            addBytes(change.index.bytes)
+            when (change) {
+                is IndexUpdate -> {
+                    addBytes(change.indexKey.bytes)
+                    val previous = change.previousIndexKey
+                    if (previous == null) parts += UInt.MAX_VALUE.toBigEndianBytes() else addBytes(previous.bytes)
+                }
+                is IndexDelete -> addBytes(change.indexKey.bytes)
             }
-            is IndexDelete -> parts += encodeSizedBytes(change.indexKey.bytes)
         }
     }
     return combineToByteArray(*parts.toTypedArray())
@@ -101,8 +109,9 @@ private suspend fun decodeChangeJournalPayload(
     key: ByteArray,
     version: ULong,
     payload: ByteArray,
+    start: Int,
 ): List<IsChange> {
-    var offset = 1
+    var offset = start + 1
     fun readSize(): UInt {
         if (payload.size - offset < UInt.SIZE_BYTES) throw StorageException("Truncated IndexedDB journal change payload")
         return payload.readBigEndianUInt(offset).also { offset += UInt.SIZE_BYTES }
@@ -111,7 +120,7 @@ private suspend fun decodeChangeJournalPayload(
         if (size > (payload.size - offset).toUInt()) throw StorageException("Invalid IndexedDB journal change payload length")
         return payload.copyOfRange(offset, offset + size.toInt()).also { offset += size.toInt() }
     }
-    when (payload.firstOrNull()) {
+    when (payload.getOrNull(start)) {
         ReplayableChangePayload -> Unit
         UnavailableChangePayload -> throw StorageException(
             "IndexedDB committed changes could not be serialized for cross-context replay; " +
@@ -153,8 +162,6 @@ private suspend fun decodeChangeJournalPayload(
     if (indexUpdates.isNotEmpty()) changes += IndexChange(indexUpdates)
     return changes
 }
-
-private fun encodeSizedBytes(bytes: ByteArray) = bytes.size.toUInt().toBigEndianBytes() + bytes
 
 private const val AdditionJournalEntry: Byte = 1
 private const val ChangeJournalEntry: Byte = 2
@@ -253,14 +260,13 @@ internal suspend fun decodeCommitJournalEntry(
     val keyEnd = JournalHeaderSize + dataModel.Meta.keyByteSize
     if (value.size < keyEnd) throw StorageException("Invalid IndexedDB commit journal record key")
     val objectKey = dataModel.key(value.copyOfRange(JournalHeaderSize, keyEnd))
-    val payload = value.copyOfRange(keyEnd, value.size)
     return when (type) {
         AdditionJournalEntry -> {
             val snapshot = requireNotNull(
                 decodeCurrentSnapshotRecord(
                     dataModel,
                     objectKey.bytes,
-                    payload,
+                    value.copyOfRange(keyEnd, value.size),
                     select = null,
                     allowEmptyDeletedSnapshot = true,
                     decryptValue = { qualifier, encoded ->
@@ -277,10 +283,10 @@ internal suspend fun decodeCommitJournalEntry(
             dataModel,
             objectKey,
             version,
-            decodeChangeJournalPayload(dataModel, modelId, sensitiveFields, objectKey.bytes, version, payload),
+            decodeChangeJournalPayload(dataModel, modelId, sensitiveFields, objectKey.bytes, version, value, keyEnd),
         )
         SoftDeleteJournalEntry, HardDeleteJournalEntry -> {
-            if (payload.isNotEmpty()) throw StorageException("Extra bytes in IndexedDB journal deletion")
+            if (value.size != keyEnd) throw StorageException("Extra bytes in IndexedDB journal deletion")
             Update.Deletion(dataModel, objectKey, version, type == HardDeleteJournalEntry)
         }
         else -> throw StorageException("Unknown IndexedDB commit journal entry type $type")

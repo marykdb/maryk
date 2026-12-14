@@ -26,6 +26,64 @@ import kotlin.time.Duration.Companion.milliseconds
 
 class ReferencedViewTest {
     @Test
+    fun slidingAndReorderingDoNotConfuseSurvivorsWithDepartures() = runTest {
+        val model = SimpleMarykModel
+        val values = model.create { value with "owner" }
+        val (a, b, c, d) = List(4) { i ->
+            ValuesWithMetaData(model.key(ByteArray(16) { i.toByte() }), values, 1uL, 1uL, false)
+        }
+        val opening = listOf(a, b, a, c)
+        val listener = UpdateListenerForGet(model.get(a.key, b.key, a.key, c.key, d.key), ValuesResponse(model, opening))
+        var current = listOf(b, c, d)
+        val view = ReferencedView(listener, { ReferencedViewSnapshot(current, FlowSnapshotBoundary(3)) },
+            { _, _ -> error("All departures have deletion evidence") })
+        try {
+            view.refresh(listOf(FlowUpdate(Update.Deletion(model, a.key, 2uL, true), 1))) { emptyList() }
+            current = listOf(d, b)
+            view.refresh(listOf(FlowUpdate(Update.Deletion(model, c.key, 3uL, true), 2))) { emptyList() }
+            val events = listener.getFlow().take(5).toList()
+            assertEquals(RemovalUpdate(a.key, 2uL, HardDelete), events[1])
+            val addition = assertIs<AdditionUpdate<SimpleMarykModel>>(events[2])
+            assertEquals(2, addition.insertionIndex)
+            assertEquals(d.key, addition.key)
+            assertEquals(RemovalUpdate(c.key, 3uL, HardDelete), events[3])
+            assertEquals(current, assertIs<InitialValuesUpdate<SimpleMarykModel>>(events[4]).values)
+        } finally {
+            listener.close()
+        }
+    }
+
+    @Test
+    fun anAppendPreservesDuplicatesButAChangedPrefixRequiresFreshValues() = runTest {
+        val model = SimpleMarykModel
+        val keys = List(3) { index -> model.key(ByteArray(16) { index.toByte() }) }
+        val values = model.create { value with "owner" }
+        val first = ValuesWithMetaData(keys[0], values, 1uL, 1uL, false)
+        val second = first.copy(key = keys[1], lastVersion = ULong.MAX_VALUE)
+        val third = first.copy(key = keys[2], lastVersion = 3uL)
+        val listener = UpdateListenerForGet(model.get(keys[0], keys[1], keys[1], keys[2]), ValuesResponse(model, listOf(first)))
+        var current = listOf(first, second, second)
+        val view = ReferencedView(listener, { ReferencedViewSnapshot(current, FlowSnapshotBoundary(1)) },
+            { _, _ -> error("No owner departed") })
+        try {
+            view.refresh(emptyList()) { emptyList() }
+            current = listOf(first.copy(lastVersion = 3uL), second, second, third)
+            view.refresh(emptyList()) { emptyList() }
+            val events = listener.getFlow().take(4).toList()
+            assertEquals(listOf(first), assertIs<InitialValuesUpdate<SimpleMarykModel>>(events[0]).values)
+            for (index in 1..2) {
+                val addition = assertIs<AdditionUpdate<SimpleMarykModel>>(events[index])
+                assertEquals(index, addition.insertionIndex)
+                assertEquals(second.key, addition.key)
+                assertEquals(ULong.MAX_VALUE, addition.version)
+            }
+            assertEquals(current, assertIs<InitialValuesUpdate<SimpleMarykModel>>(events[3]).values)
+        } finally {
+            listener.close()
+        }
+    }
+
+    @Test
     fun aKnownDeletionPrecedesReplacementAtEveryRequestedOccurrence() = runTest {
         val model = SimpleMarykModel
         val key = model.key(ByteArray(16))

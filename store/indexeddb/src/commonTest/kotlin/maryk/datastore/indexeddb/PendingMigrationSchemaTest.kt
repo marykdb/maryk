@@ -61,6 +61,40 @@ private object CompatibleTextTarget : RootDataModel<CompatibleTextTarget>(name =
 
 class PendingMigrationSchemaTest {
     @Test
+    fun malformedStoreNamesCannotDisappearFromTheLegacyInventory() = runTest {
+        installIndexedDbForTests()
+        for (invalid in listOf("t:0", "t:01", "ht:broken", "i:1:extra")) {
+            val store = openIndexedDbByteStore("invalid-store-${Random.nextInt()}", setOf("meta", invalid))
+            try {
+                assertFailsWith<MigrationException> { store.checkLegacyModelInventory() }
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun retainedIdentitiesMustObeyTheRegistrationRules() {
+        for (names in listOf(mapOf(0u to "Zero"), mapOf(1u to " "), mapOf(1u to "one\ntwo"))) {
+            assertFailsWith<MigrationException> { validateIndexedDbModelNames(names, emptyMap()) }
+        }
+    }
+
+    @Test
+    fun invalidInitializationNameBlocksOpeningEvenWhenThatModelIsOmitted() = runTest {
+        installIndexedDbForTests()
+        val database = "indexeddb-invalid-name-${Random.nextInt()}"
+        val models = mapOf(1u to PendingSource)
+        val store = IndexedDbDataStore.open(database, models)
+        try {
+            store.byteStore.put("meta", initializationMetadataKey(2u), byteArrayOf(-1) + ByteArray(32))
+        } finally {
+            store.close()
+        }
+        assertFailsWith<MigrationException> { IndexedDbDataStore.open(database, models).close() }
+    }
+
+    @Test
     fun interruptedInitializerCanRecoverAWriteToALaterModel() = runTest {
         installIndexedDbForTests()
         val database = "indexeddb-cross-seed-${Random.nextInt()}"

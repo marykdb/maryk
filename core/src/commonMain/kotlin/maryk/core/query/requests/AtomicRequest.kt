@@ -17,8 +17,19 @@ import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.Check
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.values.SimpleObjectValues
+import maryk.lib.bytes.calculateUTF8ByteLength
 
 const val MAX_ATOMIC_OPERATIONS = 1_000u
+
+// Receipt keys must identify the same request on every backend and after transport.
+internal fun String.requireReceiptId(label: String) {
+    if (isBlank() || length > 128) throw RequestException("$label must contain 1 to 128 characters")
+    try {
+        val _ = calculateUTF8ByteLength()
+    } catch (_: IllegalArgumentException) {
+        throw RequestException("$label must contain valid Unicode")
+    }
+}
 
 class AtomicRequestLimitException(val limit: String, val maximum: UInt, val actual: UInt) :
     RequestException("Atomic $limit exceeds limit: $actual > $maximum")
@@ -47,9 +58,7 @@ class AtomicRequest(
         this(changeSetId, requests.toList())
 
     init {
-        if (changeSetId.isBlank() || changeSetId.length > 128) {
-            throw RequestException("Atomic changeSetId must contain 1 to 128 characters")
-        }
+        changeSetId.requireReceiptId("Atomic changeSetId")
         if (requests.isEmpty()) throw RequestException("Atomic requests require at least one mutation")
         if (requests.size.toUInt() > MAX_ATOMIC_OPERATIONS) throw AtomicRequestLimitException("mutations", MAX_ATOMIC_OPERATIONS, requests.size.toUInt())
         if (guards.size.toUInt() > MAX_ATOMIC_OPERATIONS) throw AtomicRequestLimitException("guards", MAX_ATOMIC_OPERATIONS, guards.size.toUInt())

@@ -115,6 +115,16 @@ class ClusterUpdateLogCodecTest {
     )
 
     @Test
+    fun malformedOriginCannotDecodeAsAReplacementCharacter() {
+        val log = newLog(origin = "node-\uFFFD")
+        val update = ClusterLogDeletion(Bytes(ByteArray(16) { 1 }), HLC().timestamp, hardDelete = false)
+        val encoded = log.encodeValue(modelId, update, SimpleMarykModel)
+        assertEquals("node-\uFFFD", assertNotNull(log.decodeValue(encoded)).header.origin)
+        encoded[2] = 0xff.toByte()
+        assertNull(log.decodeValue(encoded))
+    }
+
+    @Test
     fun roundTripAddition() {
         val log = newLog()
         val key = ByteArray(16) { 7 }

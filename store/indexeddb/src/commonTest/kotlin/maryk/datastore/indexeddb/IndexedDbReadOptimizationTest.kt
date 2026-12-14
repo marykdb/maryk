@@ -33,6 +33,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertIs
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.time.Duration.Companion.minutes
 
 private object ProjectionEncryptionModel : RootDataModel<ProjectionEncryptionModel>() {
     val label by string(index = 1u)
@@ -45,8 +46,10 @@ private object ReferencedProjectionModel : RootDataModel<ReferencedProjectionMod
 }
 
 class IndexedDbReadOptimizationTest {
+    // The setup writes 8,192 individual list entries plus history in a real browser.
+    // Allow the same time as other large IndexedDB fixtures on loaded workers.
     @Test
-    fun largeRepeatedNativeHeadsOwnTheirContainersAndRetainFilterAndHistoryGuards() = runTest {
+    fun largeRepeatedNativeHeadsOwnTheirContainersAndRetainFilterAndHistoryGuards() = runTest(timeout = 3.minutes) {
         installIndexedDbForTests()
         val provider = ProjectionCountingProvider()
         val store = IndexedDbDataStore.open("large-repeated-native-${Random.nextInt()}",

@@ -8,9 +8,14 @@ import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.map
+import maryk.core.properties.definitions.multiType
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.set
+import maryk.core.properties.enum.IndexedEnumComparable
+import maryk.core.properties.enum.MultiTypeEnum
+import maryk.core.properties.enum.MultiTypeEnumDefinition
 import maryk.core.properties.references.dsl.at
+import maryk.core.properties.types.invoke
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.query.changes.Change
@@ -36,6 +41,18 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+private enum class ReadingType(override val index: UInt) : IndexedEnumComparable<ReadingType>, MultiTypeEnum<Double> {
+    Sample(1u);
+    override val alternativeNames: Set<String>? = null
+    override val definition = NumberDefinition(type = Float64)
+    companion object : MultiTypeEnumDefinition<ReadingType>(ReadingType::class, { entries })
+}
+
+private object TypedReading : RootDataModel<TypedReading>() {
+    val reading by multiType(1u, typeEnum = ReadingType)
+}
 
 private object RawUniqueDetails : DataModel<RawUniqueDetails>() {
     val double by number(1u, type = Float64, unique = true, required = false)
@@ -54,6 +71,28 @@ private object UniqueSetMembers : RootDataModel<UniqueSetMembers>() {
 }
 
 class FloatingUniqueIdentityTest {
+    @Test
+    fun typedReplacementsCompareTheStoredFloatingPayload() = runTest {
+        val model = TypedReading
+        val store = InMemoryDataStore.open(keepAllVersions = true, dataModelsById = mapOf(1u to model))
+        try {
+            for ((before, after) in distinctFloat64Fixtures) {
+                val value = model.create { reading with ReadingType.Sample(before) }
+                val added = assertIs<AddSuccess<TypedReading>>(store.execute(model.add(value)).statuses.single())
+                val edit = model.change(added.key.change(Change(model.ref { reading } with ReadingType.Sample(after))))
+                val updated = assertIs<ChangeSuccess<*>>(store.execute(edit).statuses.single())
+                assertTrue(updated.version > added.version)
+                assertEquals(updated.version, assertIs<ChangeSuccess<*>>(store.execute(edit).statuses.single()).version)
+                for ((version, expected) in listOf(added.version to before, updated.version to after)) {
+                    val actual = store.execute(model.get(added.key, toVersion = version)).values.single().values { reading }
+                    assertEquals(expected.toRawBits(), assertIs<Double>(actual?.value).toRawBits())
+                }
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun addingAnExistingSetMemberPreservesItsValueVersionAndOwnership() = runTest {
         val model = UniqueSetMembers

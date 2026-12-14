@@ -34,6 +34,7 @@ import maryk.datastore.rocksdb.processors.helpers.createHistoricIndexKey
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
 import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.rocksdb.processors.processScan
+import maryk.datastore.shared.scanPage
 import maryk.datastore.test.assertBoundedHistoricIndexPages
 import maryk.datastore.test.historicBoundedIndexModels
 import maryk.deleteFolder
@@ -107,6 +108,49 @@ private class HistoricIndexStepCounter(store: RocksDBDataStore, private val inde
 }
 
 class HistoricIndexSeekBoundsTest {
+    @Test
+    fun historicScalarPagesSeekPastEachCursorWithoutRevisitingThePrefix() = runTest {
+        val folder = createTestDBFolder("historic-index-page-work")
+        val model = seekRecord(keySize = 8)
+        try {
+            val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+            store.use {
+                val added = (1..24).map { id -> addRecord(store, model, id.toUByte(), "matching") }
+                val cutoff = added.last().version
+                val _ = execute(model.delete(added[9].key))
+                for (direction in Direction.entries) {
+                    val columns = listOf(model.target.ref(), model.second.ref(), model.third.ref())
+                    val order = Orders(columns.map { if (direction == Direction.ASC) it.ascending() else it.descending() })
+                    val sorted = if (direction == Direction.ASC) added else added.reversed()
+                    for (skip in listOf(0, 3)) {
+                        val visited = mutableListOf<Key<HistoricIndexSeekRecord>>()
+                        var entries = 0L
+                        var cursor: ScanCursor? = null
+                        do {
+                            val page = scanPage(model.scan(
+                                where = Equals(model.target.ref() with "matching"),
+                                order = order,
+                                startKey = sorted.getOrNull(skip - 1)?.key?.takeIf { cursor == null },
+                                includeStart = false,
+                                toVersion = cutoff,
+                                limit = 3u,
+                                cursor = cursor,
+                            ))
+                            entries += assertNotNull(page.readStats.indexEntriesVisited)
+                            visited.addAll(page.values.map { it.key })
+                            assertTrue(visited.size <= added.size, "Cursor did not make progress")
+                            cursor = page.nextCursor
+                        } while (cursor != null)
+                        assertEquals(sorted.drop(skip).map { it.key }, visited)
+                        assertTrue(entries <= added.size, "Visited $entries index entries for ${visited.size} rows in $direction")
+                    }
+                }
+            }
+        } finally {
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun sparseIndexPagesKeepCursorOrderAndFillPastResidualRejections() = runTest {
         val folder = createTestDBFolder("sparse-index-pages")

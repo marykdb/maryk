@@ -2,7 +2,6 @@ package maryk.datastore.remote
 
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
-import java.net.ServerSocket
 import maryk.core.query.changes.IncMapAddition
 import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.change
@@ -171,13 +170,13 @@ class AtomicRequestTest {
     fun generatedValuesMatchTheCommittedRemoteRequest() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = interruptedAtomicModels)
         val inputs = mutableListOf("submitted")
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false,
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false,
             config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer {
                 if (it.modelName == InterruptedAtomicRecord.Meta.name) inputs[0] = "changed after transmission"
                 true
             }))
         try {
+            val port = server.awaitBoundPort()
             seedInterruptedAtomicRecords(store)
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
@@ -198,8 +197,8 @@ class AtomicRequestTest {
     @Test
     fun sharedAtomicContractThroughRemote() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         try {
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
@@ -213,8 +212,8 @@ class AtomicRequestTest {
     fun unsupportedBackendHasNoAtomicLimitReport() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
         val legacy = object : IsDataStore by store { }
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(legacy).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(legacy).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         try {
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
@@ -227,10 +226,10 @@ class AtomicRequestTest {
     @Test
     fun authorizesEveryModelBeforeWriting() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false,
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false,
             config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { it.modelName != Person.Meta.name }))
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
                 val request = AtomicRequest("authorization", SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-allowed" }),
@@ -244,8 +243,8 @@ class AtomicRequestTest {
     @Test
     fun remoteBatchJoinsTheAmbientTransaction() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         try {
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
@@ -267,8 +266,8 @@ class AtomicRequestTest {
     @Test
     fun transactionContractWithoutHistoryThroughRemote() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         try {
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try { runTransactionDataStoreTests(remote) } finally { remote.close() }

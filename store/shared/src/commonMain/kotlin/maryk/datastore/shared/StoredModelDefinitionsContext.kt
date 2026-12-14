@@ -1,6 +1,7 @@
 package maryk.datastore.shared
 
 import maryk.core.exceptions.DefNotFoundException
+import maryk.core.exceptions.StorageException
 import maryk.core.models.IsDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.contextual.DataModelReference
@@ -31,6 +32,7 @@ inline fun <I> loadStoredModelDefinitions(
 ): Map<I, RootDataModel<*>> {
     val models = linkedMapOf<I, RootDataModel<*>>()
     var pending = identities.toList()
+    if (pending.toSet().size != pending.size) throw StorageException("Duplicate stored model identity")
     while (pending.isNotEmpty()) {
         val deferred = mutableListOf<I>()
         var firstFailure: DefNotFoundException? = null

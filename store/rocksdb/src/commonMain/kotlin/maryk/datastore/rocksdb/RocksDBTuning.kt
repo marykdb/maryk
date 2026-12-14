@@ -3,6 +3,15 @@ package maryk.datastore.rocksdb
 import maryk.rocksdb.ColumnFamilyConfiguration
 import maryk.rocksdb.RocksDBVersion
 
+/** When the engine may acknowledge a successful record or transaction write. */
+enum class RocksDBWriteDurability {
+    /** Use RocksDB's ordinary write-ahead log setting without requesting a sync per commit. */
+    AsyncWal,
+
+    /** Request a write-ahead log sync before reporting a successful commit. */
+    SyncWal,
+}
+
 /** Resource limits are shared by all column families in one store. */
 data class RocksDBTuning(
     val blockCacheBytes: Long = 64L * 1024 * 1024,

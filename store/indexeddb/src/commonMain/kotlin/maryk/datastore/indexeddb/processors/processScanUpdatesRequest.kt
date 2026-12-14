@@ -6,6 +6,7 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.ValuesWithMetaData
@@ -35,6 +36,7 @@ import maryk.datastore.indexeddb.scanTableRanges
 import maryk.datastore.shared.canUseUpdateHistoryIndex
 import maryk.datastore.shared.includesHardDeletesInTableWindow
 import maryk.datastore.shared.tableScanFetchType
+import maryk.datastore.indexeddb.advanceAfterMiss
 import maryk.datastore.indexeddb.scanInBatches
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
@@ -313,11 +315,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
             val matchedIndexValues = allIndexValues.filter { indexValue ->
                 resolveIndexValueSize(indexValue, keySize, indexScan.index.indexPartCount)?.let { valueSize ->
                     baseIndexRanges.matchesPartials(indexValue, length = valueSize, sourceEnd = indexValue.size) &&
-                        baseIndexRanges.ranges.any { range ->
-                            val rangeLength = indexRangeLength(baseIndexRanges, range, valueSize)
-                            !range.keyBeforeStart(indexValue, length = rangeLength) &&
-                                !range.keyOutOfRange(indexValue, length = rangeLength)
-                        }
+                        baseIndexRanges.containsIndexValue(indexValue, valueSize)
                 } == true
             }
             when (indexScan.direction) {
@@ -340,32 +338,19 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
         DESC -> indexRanges.ranges.first().getAscendingStartKey()
     }
 
-    val rangeList = if (indexScan.direction == ASC) indexRanges.ranges else indexRanges.ranges.asReversed()
+    val rangeList = indexRanges.rangesForScan(indexScan.direction, startIndexValue)
     rangeLoop@ for (range in rangeList) {
-        val startKey = when (indexScan.direction) {
-            ASC -> createIndexKeyWithPrefix(
-                indexPrefix,
-                startIndexValue?.let { range.ascendingIndexStartKey(it, keyScanRange.includeStart) } ?: range.start
-            )
-            DESC -> indexPrefix
-        }
-        val endKey = when (indexScan.direction) {
-            ASC -> when (val rangeEnd = range.getDescendingStartKey()) {
-                null -> createIndexRangeEnd(indexScan.index.referenceStorageByteArray.bytes)
-                else -> if (rangeEnd.isEmpty()) {
-                    createIndexRangeEnd(indexScan.index.referenceStorageByteArray.bytes)
-                } else {
-                    createIndexKeyWithPrefix(indexPrefix, rangeEnd)
-                }
-            }
-            DESC -> createIndexRangeEnd(indexScan.index.referenceStorageByteArray.bytes)
-        }
+        val before = rows.size
+        val startKey = createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction)
+        val endKey = createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction)
+        val includeEnd = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart &&
+            endKey.contentEquals(createIndexKeyWithPrefix(indexPrefix, startIndexValue))
         val historicRows = request.toVersion?.let { toVersion ->
             byteStore.readHistoricIndexRows(
                 storeName = historicIndexStoreName,
                 startKey = startKey,
-                endKey = endKey,
-                includeEnd = indexScan.direction == DESC && startIndexValue != null && request.includeStart,
+                endKey = if (includeEnd) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
+                includeEnd = includeEnd,
                 toVersion = toVersion,
                 reverse = indexScan.direction == DESC,
             )
@@ -422,9 +407,8 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
         if (historicRows == null && supportsBatchedIndexReads && limit > 1u) {
             scanIndexSnapshots(
                 indexStoreName, keyStoreName, indexPrefix, keySize,
-                createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction),
-                createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction),
-                includeEnd = indexScan.direction == DESC && startIndexValue != null && request.includeStart,
+                startKey, endKey,
+                includeEnd = includeEnd,
                 reverse = indexScan.direction == DESC,
                 remaining = { limit - rows.size.toUInt() },
                 prepareSnapshot = { PreparedCurrentSnapshot.prepare(request.dataModel, it, readSelect) },
@@ -436,7 +420,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
                 startKey = startKey,
                 includeStart = true,
                 endKey = endKey,
-                includeEnd = indexScan.direction == DESC && startIndexValue != null && request.includeStart,
+                includeEnd = includeEnd,
                 reverse = indexScan.direction == DESC,
                 targetLimit = UInt.MAX_VALUE,
             ) { rowKey, _ ->
@@ -448,6 +432,11 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
             }
         }
         if (rows.size.toUInt() == limit) break@rangeLoop
+        if (rows.size == before && !byteStore.advanceAfterMiss(
+                if (request.toVersion == null) indexStoreName else historicIndexStoreName,
+                rangeList, startKey, endKey, indexScan.direction == DESC, prefix = indexPrefix,
+            )
+        ) break
     }
 
     return ScanUpdateRows(
@@ -512,7 +501,7 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
     val hardDeletes = mutableListOf<RemovalUpdate<DM>>()
     val rowSize = keyScanRange.keySize + ULong.SIZE_BYTES
     val toVersion = request.toVersion ?: ULong.MAX_VALUE
-    val ranges = if (direction == ASC) keyScanRange.ranges else keyScanRange.ranges.asReversed()
+    val ranges = keyScanRange.rangesForScan(direction, keyScanRange.startKey)
     rangeLoop@ for (range in ranges) {
         val rangeStart = if (direction == ASC) {
             range.getAscendingStartKey(keyScanRange.startKey, keyScanRange.includeStart)
@@ -529,6 +518,7 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
                 if (keyScanRange.includeStart) keyPrefixUpperBound(startKey) else startKey
             } ?: range.getDescendingStartKey()
         }
+        val before = hardDeletes.size
         var rawHistoryRow = byteStore.firstRowOfSize(
             storeName = "hdk:$modelId",
             rowSize = rowSize,
@@ -579,6 +569,10 @@ private suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectHardDeleteS
             }
         }
         if (hardDeletes.size.toUInt() == request.limit) break@rangeLoop
+        if (hardDeletes.size == before && !byteStore.advanceAfterMiss(
+                "hdk:$modelId", ranges, rangeStart, rangeEnd, direction == DESC,
+            )
+        ) break
     }
     return hardDeletes
 }

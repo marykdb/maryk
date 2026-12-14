@@ -36,6 +36,32 @@ import kotlin.time.Duration.Companion.milliseconds
 
 class UpdateListenerForGetTest {
     @Test
+    fun fullAndPartialGetSnapshotsSurviveRepeatedRemovalAndReinsertion() {
+        val model = SimpleMarykModel
+        val keys = List(48) { n -> model.key(ByteArray(model.Meta.keyByteSize) { (n % 24).toByte() }) }
+        val value = model.create { value with "value" }
+        val listener = UpdateListenerForGet(model.get(*keys.toTypedArray()), ValuesResponse(model,
+            keys.map { ValuesWithMetaData(it, value, 1uL, 1uL, false) }))
+        try {
+            val opening = listener.matchingKeys.value
+            assertEquals(2, listener.removeKey(keys[2]))
+            val first = listener.matchingKeys.value
+            assertEquals(-1, listener.removeKey(keys[2]))
+            assertEquals(6, listener.removeKey(keys[7]))
+            assertEquals(6, listener.addValues(keys[7], value))
+            assertEquals(first, listener.matchingKeys.value)
+            assertEquals(2, listener.addValues(keys[2], value))
+            val restored = listener.matchingKeys.value
+            assertEquals(keys, restored)
+            assertEquals(0, listener.removeKey(keys[0]))
+            assertEquals(keys.filterNot { it == keys[0] }, listener.matchingKeys.value)
+            assertEquals(keys, opening)
+            assertEquals(keys, restored)
+            assertEquals(keys.filterNot { it == keys[2] }, first)
+        } finally { listener.close() }
+    }
+
+    @Test
     fun repeatedOccurrencesWorkForValuesChangesAndUpdates() = runTest {
         val model = SimpleMarykModel
         val key = model.key(ByteArray(model.Meta.keyByteSize) { 1 })

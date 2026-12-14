@@ -26,6 +26,10 @@ Expand, Backfill, Verify and Contract run in order, with persisted progress.
 See [phases and outcomes](../../shared/docs/migrations.md#phases-and-outcomes) and
 [target identity](../../shared/docs/migrations.md#target-identity-and-recovery).
 
+Each schema epoch contains 16 bytes. A duplicate field, a missing field or an
+invalid epoch stops the store from treating the schema as ready. Preserve the
+metadata and check the migration history before attempting recovery.
+
 For a compatible index addition, `versionUpdateHandler` runs while the model remains fenced as `Rebuilding`. Writes through the same `FoundationDBDataStore` are allowed only after each transaction proves ownership of that exact rebuild fence. Other open stores remain blocked until the hook succeeds and the definition and `Ready` epoch publish together.
 
 ## Dependency ordering and cycles

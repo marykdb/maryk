@@ -9,6 +9,7 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.core.properties.types.Key
 import maryk.core.query.requests.ScanRequest
 import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
@@ -31,6 +32,7 @@ import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupAllocations
 import maryk.datastore.shared.HistoryBackupCoverage
 import maryk.datastore.shared.RetainedDeletedHistorySource
+import maryk.datastore.shared.HardDeleteHistoryProvider
 import maryk.datastore.shared.RetainedDeletedLifetime
 import maryk.datastore.shared.validateRestoreVersion
 import io.ktor.client.HttpClient
@@ -67,6 +69,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
@@ -218,7 +221,8 @@ class RemoteDataStore private constructor(
     private val supportsRetainedDeletedLifetimes: Boolean?,
     private val supportsMapValueGraphs: Boolean,
     private val supportsScanPages: Boolean,
-) : IsDataStore, ScanPageStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
+) : IsDataStore, ScanPageStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, HardDeleteHistoryProvider {
+    override val retainsHardDeletedHistory: Boolean? get() = if (keepAllVersions) supportsRetainedDeletedLifetimes else false
     private val stateBackupRequests = RemoteStateBackupRequests()
     private val readSchema = atomic(stateSchema)
     private val readSchemaMutex = Mutex()
@@ -227,9 +231,9 @@ class RemoteDataStore private constructor(
     private val localDataModelsByName = mutableMapOf<String, IsRootDataModel>()
     private val closed = atomic(false)
 
-    override val dataModelIdsByString: Map<String, UInt> = dataModelsById.map { (id, model) ->
-        model.Meta.name to id
-    }.toMap()
+    override val dataModelIdsByString: Map<String, UInt> = buildMap {
+        for ((id, model) in dataModelsById) put(model.Meta.name, id)
+    }
 
     companion object {
         suspend fun connect(config: RemoteStoreConfig): RemoteDataStore =
@@ -443,12 +447,16 @@ class RemoteDataStore private constructor(
                 throw IllegalStateException("Duplicate model name(s) in remote info: ${duplicateNames.joinToString(", ")}")
             }
             val dataModels = definitionsContext.dataModels
-            return info.modelIds.associate { entry ->
-                val reference = dataModels[entry.name]
-                    ?: throw IllegalStateException("Model ${entry.name} missing from definitions")
-                val model = reference.get() as? IsRootDataModel
-                    ?: throw IllegalStateException("Model ${entry.name} is not a root data model")
-                entry.id to model
+            return buildMap {
+                for (entry in info.modelIds) {
+                    check(entry.id != 0u && entry.name.isPersistableModelName()) { "Invalid model identity in remote info" }
+                    val reference = dataModels[entry.name]
+                        ?: throw IllegalStateException("Model ${entry.name} missing from definitions")
+                    val model = reference.get() as? IsRootDataModel
+                        ?: throw IllegalStateException("Model ${entry.name} is not a root data model")
+                    check(model.Meta.name == entry.name) { "Remote definition does not match model name" }
+                    put(entry.id, model)
+                }
             }
         }
 
@@ -1867,6 +1875,7 @@ internal suspend fun <Response, Result> executeNonFlowRequest(
     request: suspend () -> Response,
     consumeResponse: suspend (Response) -> Result,
 ): Result = withTimeout(timeoutMillis) {
+    ensureActive()
     consumeResponse(request())
 }
 

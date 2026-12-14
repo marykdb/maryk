@@ -389,7 +389,7 @@
       "newestEligibleHistoricalMarkerMatchesAnIndependentCutoff"
     ],
     "command": "./gradlew :store:foundationdb:jvmTest --tests '*HistoricKeyPackingTest.newestEligibleHistoricalMarkerMatchesAnIndependentCutoff'",
-    "assumptions": "The native fixture computes newest eligible revision from independently ordered primary inputs and includes a malformed key and an explicitly rejected value."
+    "assumptions": "Each qualifier's revisions are contiguous and stored newest first. firstHistoricEntry selects the first eligible revision. For FoundationDB scanIndex, reverse_batches_select_latest covers forEachHistoricIndexEntry replacing its pending marker on reverse reads, including removals and a split within one qualifier. Runtime fixtures check rejected rows, both traversal directions, cursor pages and repeated index changes."
   },
   "Maryk.Recovery.HistoricalExportEvidence": {
     "failure": "A coherent current image hides a missing intermediate history entry.",
@@ -459,7 +459,7 @@
       "transactionDispatcherMatchesLeanVectors"
     ],
     "command": "./gradlew :store:shared:jvmTest --tests '*LeanVersionRangeConformanceTest'",
-    "assumptions": "Ordered transaction requests fit the public request bound. The vectors exercise dispatch and rejection. Backend tests check receipt replay after revision exhaustion and reopening on RocksDB, FoundationDB and IndexedDB."
+    "assumptions": "Ordered requests fit the public operation limit. Only an empty read-only opening can choose a private base. The vectors check both sides of that boundary and verify that writable previews and all commits still use the store clock. Backend tests check receipt replay after revision exhaustion and reopening on RocksDB, FoundationDB and IndexedDB."
   },
   "Maryk.Indexes.IndexFraming": {
     "failure": "An exclusive index boundary repeats or skips a row when adjacent entries have different encoded lengths.",

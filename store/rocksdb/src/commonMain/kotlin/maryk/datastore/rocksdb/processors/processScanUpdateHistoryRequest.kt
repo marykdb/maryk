@@ -114,7 +114,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdateHi
         }
     } else null
     val readFence = if (verified == null) paging.readFence(erasureRevision, filterRevision, replayRevision) else null
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val keySize = scanRequest.dataModel.Meta.keyByteSize
     val pointKey = scanRequest.historyKey.takeUnless { paging.requiresIndexVerification }

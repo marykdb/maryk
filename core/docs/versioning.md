@@ -1,33 +1,32 @@
 # Versioning in Maryk
 
-Maryk assigns every stored value change a monotonically ordered version. Versions make four workflows possible:
+When Jane Doe becomes Jane Lee, the record keeps its key and gets a new
+version. Keep the version returned by the write if you need to read that
+revision later or guard a subsequent edit.
 
-- read a record as it looked at an earlier version,
-- fetch the changes for one record or a scan range,
-- stream live additions, changes and removals,
-- synchronize another store or client by replaying update responses.
-
-Versioning is store-backed behavior. To retain historic values, open the store with `keepAllVersions = true`. For newest-first historical pages, also enable `keepUpdateHistoryIndex = true` where supported.
+To read earlier values, open the store with `keepAllVersions = true` before
+writing them. For newest-first history pages, also enable
+`keepUpdateHistoryIndex = true` where supported. Turning on retention later
+cannot recover discarded values.
 
 ## Versions vs model versions
 
-Maryk uses two different ideas that are easy to confuse:
+| Value | Meaning | Example |
+| --- | --- | --- |
+| Record version | The revision of one record. Several records can change at the same version. | Guard a [change](query/reads-writes.md#change) with the version you read. |
+| Query checkpoint | The boundary through which you have applied updates for a particular view. | [Resume a subscription](query/updates.md) after a disconnect. |
+| Model version | The revision of a schema. | Check compatibility when opening a store with a changed model. |
 
-| Version kind | Purpose |
-| --- | --- |
-| Data versions | generated per write by the store. Used by `toVersion`, changes, updates and history. |
-| Model versions | schema definition changes. Used by store migration logic and compatibility checks. |
-
-This page is about data versions.
+A record that enters a result can be older than the query checkpoint. Keep the
+two values separately. When replaying revisions from another store, the
+original data versions can be preserved.
 
 ## Published API compatibility
 
-For a published JVM module, the compatibility baseline is the latest released
-public API. Minor and patch releases keep public binary signatures compatible.
-An intentional removal or signature change needs a major release and migration
-notes. Check the released baseline before changing a public type, constructor,
-method, property, or serialized default; an unreleased branch is not itself a
-compatibility promise.
+Library releases have their own version numbers. The [JVM compatibility
+policy](../../store/shared/README.md#published-api-compatibility) compares public
+binary signatures against the latest release. When changing a stored model,
+check [schema compatibility](https://maryk.io/guides/change-models-safely/) separately.
 
 ## Reading a previous state
 
@@ -60,49 +59,64 @@ val changes = store.execute(
 
 `GetChanges` and `ScanChanges` return changes grouped by object and version. They are useful for audit views, object history screens and targeted sync.
 
-See [`GetChanges`/`ScanChanges`](query.md#getscan-changes).
+See [changes grouped by record](query/history.md#getscan-changes).
 
 For newest-first pages bounded by distinct record-version entries, use
 `getUpdateHistory(key, limit = 25u)` or `scanUpdateHistory(limit = 25u)`. Both use
 `UpdatesResponse.nextCursor` for continuation and require a ready update-history
 index as well as retained values. Their page limit is independent of the
 property-history `maxVersions` behavior in RocksDB and FoundationDB.
-See [update-history paging](query.md#getscan-update-history).
+See [update-history paging](query/history.md#getscan-update-history).
 
 ## Updates: chronological stream
 
-Use `GetUpdates` or `ScanUpdates` when chronological order matters. Updates include additions, changes and removals, including hard deletes.
+Use `GetUpdates` or `ScanUpdates` for chronological additions, changes and
+removals. A removal can also mean a record left the query. To catch up on
+retained hard deletes across a model, use a positive `fromVersion`, an
+unfiltered primary-key scan and a ready update-history index. See
+[hard deletes and reused keys](query/updates.md#hard-deletes-and-reused-keys)
+for the requirements by request and engine.
 
 ```kotlin
 val updates = store.execute(
     Person.scanUpdates(
         fromVersion = lastSyncedVersion,
+        filterSoftDeleted = false,
         maxVersions = 100u
     )
 )
 ```
 
-`ScanUpdates(order = null)` can use the update-history index when the engine was opened with `keepUpdateHistoryIndex = true`.
+The example above is a catch-up query. Its version bound and `maxVersions`
+mean it follows the normal scan order when selecting records, even with no
+explicit `order`. The [default current window](query/updates.md#newest-first-subscription-ordering)
+can use the update-history index to select recently changed records first.
+The events for synchronization still run in chronological order.
 
-See [`GetUpdates`/`ScanUpdates`](query.md#getscan-updates).
+See [`GetUpdates`/`ScanUpdates`](query/updates.md#getscan-updates).
 
 ## Live update flows
 
-For live views, use `executeFlow` with a `Get`, `Scan`, `GetUpdates` or `ScanUpdates` style request supported by the store. Collection starts the initial read and subscription; merely obtaining the flow does not start either. Each collector owns a separate subscription. Cancelling collection releases its listener (or Remote stream). A historical `toVersion` is not allowed on a live request.
+For live views, use `executeFlow` with a supported `Get`, `Scan`, `GetUpdates`
+or `ScanUpdates` request. Collection starts the initial read and subscription.
+Each collector owns a separate subscription. Cancelling collection releases
+its listener or Remote stream. A historical `toVersion` is invalid on a live request.
 
 `Get` and `Scan` emit an initial values snapshot followed by additions, changes
 and removals. Update requests emit their requested initial updates before live
 changes; that initial response is not necessarily a complete values snapshot.
 
 ```kotlin
-val updates = store.executeFlow(Person.scan())
+val livePeople = store.executeFlow(Person.scan(limit = 50u, allowTableScan = true))
 
-updates.collect { update ->
+livePeople.collect { update ->
     // apply update to UI, cache or another store
 }
 ```
 
-Use this for desktop screens, local caches, and sync loops that should keep running after the first fetch.
+This live view tracks up to 50 records. The small tutorial model uses a UUID key
+and has no name index, so the example explicitly permits a table scan. For a
+larger collection, choose a [key range or an index](query/reads-writes.md#scan).
 
 ## Sync pattern
 
@@ -155,8 +169,8 @@ A version is an unsigned 64-bit integer containing a Hybrid Logical Clock:
 
 | Version bits | Contents |
 | --- | --- |
-| upper 44 bits | physical UNIX millisecond timestamp, |
-| lower 20 bits | logical counter for multiple events in the same millisecond. |
+| Upper 44 bits | Physical time in milliseconds since the Unix epoch |
+| Lower 20 bits | Logical counter for events in the same millisecond |
 
 The logical part supports high write density within a single millisecond while preserving total ordering for generated store versions.
 
@@ -170,22 +184,32 @@ For background, see the [Hybrid Logical Clocks paper](https://cse.buffalo.edu/te
   Stores without that capability reject the operation rather than exporting mixed
   pages. Without historic retention, a current-state export can include concurrent
   writes across pages instead.
-- A portable backup uses format version `2`. Restore accepts only the exact
-  manifest version, so a format change must increment the version and document
-  any compatibility reader; it must not silently reinterpret old data.
-- A portable backup contains complete versioned changes, including the
-  soft-delete transition/state at its snapshot. Hard deletion can erase earlier
-  history in persistent engines; capturing a version does not preserve erased
-  rows. Coordinate hard deletion with backup creation, or use soft deletion until
-  the backup completes. Keep its
-  destination encrypted and access-controlled; writer implementations should
-  add integrity checks and publish only after completion.
-- Restore portable backups into an empty disposable store. Restore is streaming,
-  not globally transactional, so validate and switch to the restored store only
-  after it succeeds. Restore rejects a mismatched major model version; review
-  minor/patch schema compatibility before restoring. The target must also keep
-  all versions so restore preserves the backup's history.
 - Keep model IDs stable in `dataModelsById`; IDs are part of store identity.
 - Prefer `GetChanges` for one-object history and `ScanUpdates` for synchronization.
 - Use reference graphs with history requests to limit returned fields.
 - Test migration plans with representative stored data before changing keys, indexes or property definitions.
+
+## Backup versions and retention
+
+Choose a [portable backup](../../store/shared/docs/backup-restore.md) according
+to what you must be able to read after restore. State records, binary state
+archives and history backups each have their own version number.
+
+| What must survive? | API and format in this source tree | Target store |
+| --- | --- | --- |
+| Current values, soft-delete state and creation/update versions | [State](../../store/shared/docs/state-backups.md) · `backupState` / `restoreState` · record format 2 | Disable `keepAllVersions`. Earlier field values are unavailable. |
+| Retained record revisions, including soft-delete transitions | [History](../../store/shared/docs/history-backups.md) · `backup` / `restore` · format 4 | Enable `keepAllVersions` on both stores. Coordinate hard deletes and replay of older revisions throughout capture. |
+
+The default binary state archive (version 3) includes the source model
+definitions alongside the version 2 records. To read a version 2 state
+archive, supply the original source definitions separately.
+
+History restore also accepts history format 3 for models without incrementing maps.
+See the [format and schema rules](../../store/shared/docs/backup-reference.md#formats-and-schema-compatibility)
+before restoring an older archive. Model names and major versions must match.
+Review minor and patch changes for schema compatibility as well.
+
+Start with an isolated, empty target. Restore commits in batches, so an error
+can leave earlier batches in place. Validate the result before switching over.
+Protect the destination, check integrity and publish an archive only after
+the writer completes.

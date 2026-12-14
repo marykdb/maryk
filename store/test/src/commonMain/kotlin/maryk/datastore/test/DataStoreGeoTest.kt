@@ -40,12 +40,15 @@ suspend fun assertGeoRadiusCandidateCoverage(store: IsDataStore) {
     val split = GeoPoint(-86.8359375, 0.0)
     val crossing = GeoPoint(10.0, 179.9999)
     val polar = GeoPoint(89.999, 179.8)
+    val equator = GeoPoint(0.0, 0.0)
+    val west = GeoPoint(0.0, -1.7470402)
     val points = listOf(
         split, GeoPoint(split.latitude - 0.0000001, 0.0),
         crossing, GeoPoint(10.0, -179.9999), GeoPoint(10.0, 179.9),
         polar, GeoPoint(90.0, 0.0), GeoPoint(89.999, 0.0), GeoPoint(89.0, 0.0),
         GeoPoint(0.0, 180.0), GeoPoint(0.0, -180.0), GeoPoint(90.0, -135.0),
         GeoPoint(-90.0, 35.0), GeoPoint(-90.0, -42.0),
+        equator, GeoPoint(0.0, 0.0000001),
     )
     val rowKeys = store.execute(GeoLocation.add(*points.mapIndexed { index, point ->
         GeoLocation.create {
@@ -55,7 +58,9 @@ suspend fun assertGeoRadiusCandidateCoverage(store: IsDataStore) {
     }.toTypedArray())).statuses.map { assertIs<AddSuccess<GeoLocation>>(it).key }
     val primary = store.execute(GeoLocation.get(*rowKeys.toTypedArray())).values
     assertEquals(points.size, primary.size)
-    for ((center, radius) in listOf(split to 0.0, crossing to 100.0, polar to 1_000.0)) {
+    for ((center, radius) in listOf(
+        split to 0.0, crossing to 100.0, polar to 1_000.0, west to west.distanceTo(equator),
+    )) {
         val reference = primary.filter { row -> center.distanceTo(row.values { location }!!) <= radius }.map { it.key }.toSet()
         val response = store.execute(GeoLocation.scan(where = GeoWithinRadius(GeoLocation.location.ref(), center, radius)))
         assertIs<FetchByIndexScan>(response.dataFetchType)
@@ -80,6 +85,7 @@ suspend fun assertGeoPolygonCandidateCoverage(store: IsDataStore) {
         GeoPoint(0.0, -135.0), GeoPoint(0.0, 0.0), GeoPoint(0.0, 70.0), GeoPoint(8.0, 135.0),
         GeoPoint(0.0, -150.0), GeoPoint(0.0, 150.0),
         GeoPoint(15.0, 175.0), GeoPoint(15.0, 180.0), GeoPoint(15.0, -180.0), GeoPoint(15.0, -179.9),
+        GeoPoint(31.000001, 12.000001), GeoPoint(31.0000011, 12.000001),
     )
     val keys = store.execute(GeoLocation.add(*samples.mapIndexed { index, point ->
         GeoLocation.create { name with "sample-$index"; location with point }
@@ -104,6 +110,8 @@ suspend fun assertGeoPolygonCandidateCoverage(store: IsDataStore) {
         wide to keys.slice(0..3).toSet(),
         wide.reversed() to keys.slice(0..3).toSet(),
         meridianEdge to keys.slice(6..8).toSet(),
+        listOf(GeoPoint(20.0, 0.0), GeoPoint(20.0, 120.0), GeoPoint(20.0, -120.0)) to keys.slice(10..11).toSet(),
+        listOf(GeoPoint(31.0, 12.0), GeoPoint(31.0, 12.000002), GeoPoint(31.000002, 12.0)) to setOf(keys[10]),
     )) {
         val filter = GeoWithinPolygon(GeoLocation.location.ref(), vertices)
         val direct = store.execute(GeoLocation.get(*keys.toTypedArray(), where = filter))

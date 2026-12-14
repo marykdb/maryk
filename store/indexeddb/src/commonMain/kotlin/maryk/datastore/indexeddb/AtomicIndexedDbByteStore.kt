@@ -2,6 +2,7 @@ package maryk.datastore.indexeddb
 
 import kotlin.uuid.Uuid
 import maryk.core.properties.types.Bytes
+import maryk.datastore.indexeddb.processors.keyPrefixUpperBound
 import maryk.datastore.shared.rejectAtomicLimit
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.datastore.shared.MAX_ATOMIC_SCAN_ROWS
@@ -54,8 +55,9 @@ internal class AtomicAwareIndexedDbByteStore(
 }
 
 internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore) : IndexedDbByteStore by delegate,
-    IndexedDbPairReadStore, IndexedDbKeyRangeProbe, IndexedDbAddTargetReadStore {
+    IndexedDbPairReadStore, IndexedDbKeyRangeProbe, IndexedDbAddTargetReadStore, IndexedDbBatchReadStore {
     private val pending = linkedMapOf<Pair<String, Bytes>, IndexedDbWriteOperation>()
+    private val primaryPrefixes = mutableMapOf<String, PendingPrefixes>()
     val operations: List<IndexedDbWriteOperation> get() = pending.values.toList()
     var journalKey: ByteArray? = null
     private var workBytes = 0L
@@ -69,6 +71,36 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
             is IndexedDbWriteOperation.Delete -> null
             null -> delegate.get(storeName, key)?.also { budget(it.size.toLong() + key.size) }
         }
+
+    override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?> {
+        if (delegate !is IndexedDbBatchReadStore) return keys.map { get(storeName, it) }
+        // Charge native values as each request completes, so a batch cannot
+        // accumulate an unbounded response before the atomic budget is checked.
+        fun stored(index: Int, value: ByteArray?): ByteArray? {
+            if (value != null) budget(keys[index].size.toLong() + value.size)
+            return value
+        }
+        if (pending.isEmpty()) return delegate.mapBatchValues(storeName, keys, ::stored)
+
+        // Never fetch a shadowed value. The staged operation already paid for
+        // its bytes, while each repeated native read still counts separately.
+        val result = MutableList<ByteArray?>(keys.size) { null }
+        val positions = ArrayList<Int>(keys.size)
+        keys.forEachIndexed { index, key ->
+            when (val operation = pending[storeName to Bytes(key)]) {
+                is IndexedDbWriteOperation.Put -> result[index] = operation.value
+                is IndexedDbWriteOperation.Delete -> Unit
+                null -> positions += index
+            }
+        }
+        if (positions.isNotEmpty()) {
+            delegate.mapBatchValues(storeName, positions.map(keys::get)) { offset, value ->
+                val index = positions[offset]
+                result[index] = stored(index, value)
+            }
+        }
+        return result
+    }
 
     override suspend fun getPair(
         firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray,
@@ -93,11 +125,11 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
     override suspend fun readAddTarget(
         directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
     ): IndexedDbAddTarget {
-        // A fenced read can reuse the native transaction while all relevant
-        // stores still reflect the same view as the staged transaction.
-        if (delegate is IndexedDbAddTargetReadStore && pending.keys.none {
-            it.first == directory || it.first == tombstones || it.first in primary
-        }) {
+        // An unrelated insert in the same store must not turn every later probe
+        // into one scan of all pending operations per primary store.
+        if (delegate is IndexedDbAddTargetReadStore &&
+            !hasPendingAddTarget(directory, tombstones, primary, key, start, end)
+        ) {
             val result = delegate.readAddTarget(directory, tombstones, primary, key, start, end)
             result.record?.let { budget(it.size.toLong() + key.size) }
             result.tombstone?.let { budget(it.size.toLong() + key.size) }
@@ -105,6 +137,38 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
         }
         val (record, tombstone) = getPair(directory, key, tombstones, key)
         return IndexedDbAddTarget(record, tombstone, record == null && hasAnyKeyInRange(primary, start, end))
+    }
+
+    private fun hasPendingAddTarget(
+        directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?,
+    ): Boolean {
+        if (pending.isEmpty()) return false
+        val record = Bytes(key)
+        if (directory to record in pending || tombstones to record in pending) return true
+        if (!keyPrefixUpperBound(start).contentEquals(end)) return true
+        val prefix = Bytes(start)
+        return primary.any { store ->
+            val index = primaryPrefixes.getOrPut(store) {
+                PendingPrefixes(start.size).also { prefixes ->
+                    for (op in pending.values) if (op.storeName == store) prefixes.add(op.key)
+                }
+            }
+            index.mayContain(prefix)
+        }
+    }
+
+    // Both puts and deletes shadow the native view. Shorter keys can sort
+    // inside a fixed-width range when its upper bound carries, so fall back
+    // to the full merge for those stores and for a different prefix width.
+    private class PendingPrefixes(private val width: Int) {
+        private val keys = mutableSetOf<Bytes>()
+        private var hasShortKey = false
+
+        fun add(key: ByteArray) {
+            if (key.size < width) hasShortKey = true else keys.add(Bytes(key.copyOf(width)))
+        }
+
+        fun mayContain(prefix: Bytes) = hasShortKey || prefix.size != width || prefix in keys
     }
 
     override suspend fun put(storeName: String, key: ByteArray, value: ByteArray) =
@@ -115,6 +179,7 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
         operations.forEach { operation ->
             budget(operation.key.size.toLong() + ((operation as? IndexedDbWriteOperation.Put)?.value?.size ?: 0))
             pending[operation.storeName to Bytes(operation.key)] = operation
+            primaryPrefixes[operation.storeName]?.add(operation.key)
         }
     }
     override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt): List<Pair<ByteArray, ByteArray>> {

@@ -150,8 +150,10 @@ internal class ReferencedView<DM : IsRootDataModel>(
         val allUpdates = notifications + queuedUpdates()
         val (included, future) = allUpdates.partition { it.isIncludedIn(boundary) }
         val covered = included.map { it.update }
-        val visibleVersion = maxOf(covered.maxOfOrNull { it.version } ?: 0uL, current.maxOfOrNull { it.lastVersion } ?: 0uL)
-        val nextCheckpoint = maxOf(checkpoint, visibleVersion, readCheckpoint(boundary) ?: 0uL)
+        // Keep the unsigned maximum unboxed even for large windows.
+        val coveredVersion = covered.fold(checkpoint) { version, update -> maxOf(version, update.version) }
+        val visibleVersion = current.fold(coveredVersion) { version, row -> maxOf(version, row.lastVersion) }
+        val nextCheckpoint = maxOf(visibleVersion, readCheckpoint(boundary) ?: 0uL)
         val previous = rows
         if (previous == null) {
             checkpoint = nextCheckpoint
@@ -160,30 +162,61 @@ internal class ReferencedView<DM : IsRootDataModel>(
             return future
         }
 
-        val currentByKey = current.associateBy { it.key }
-        val (retained, departed) = previous.partition { currentByKey[it.key]?.firstVersion == it.firstVersion }
-        val canRetry = canRetryUnprovenDeparture && future.isNotEmpty()
-        val removals = resolveRemovals(departed.distinctBy { it.key }, currentByKey, covered, boundary, nextCheckpoint, canRetry)
-            // An owner read can see a later commit than the view. When later
-            // notices are available, requery once with that additional evidence.
-            ?: return refresh(allUpdates, queuedUpdates, canRetryUnprovenDeparture = false)
+        // Stream the retained prefix in result order. Only rows that fail to
+        // line up can have departed, including when a window slides by one.
+        var unmatched: MutableMap<Key<DM>, ValuesWithMetaData<DM>>? = null
+        val incoming = current.iterator()
+        var next = if (incoming.hasNext()) incoming.next() else null
+        var retained = 0
+        var reset = false
+        for (prior in previous) {
+            val unchanged = prior == next
+            if (unchanged || next != null && prior.key == next.key && prior.firstVersion == next.firstVersion) {
+                if (!unchanged) reset = true
+                retained++
+                next = if (incoming.hasNext()) incoming.next() else null
+            } else {
+                if (unmatched == null) unmatched = linkedMapOf()
+                if (prior.key !in unmatched) unmatched[prior.key] = prior
+            }
+        }
+
+        val removals = if (unmatched == null) emptyList() else {
+            // A skipped key can still occur after a reorder or insertion.
+            // Publish a fresh snapshot for those survivors.
+            val replacements = mutableMapOf<Key<DM>, ValuesWithMetaData<DM>>()
+            for (row in current) {
+                val prior = unmatched[row.key] ?: continue
+                if (prior.firstVersion == row.firstVersion) {
+                    unmatched.remove(row.key)
+                    reset = true
+                } else {
+                    replacements[row.key] = row
+                }
+            }
+            val canRetry = canRetryUnprovenDeparture && future.isNotEmpty()
+            resolveRemovals(unmatched.values, replacements, covered, boundary, nextCheckpoint, canRetry)
+                // An owner read can see a later commit than the view. When later
+                // notices are available, requery once with that additional evidence.
+                ?: return refresh(allUpdates, queuedUpdates, canRetryUnprovenDeparture = false)
+        }
         checkpoint = nextCheckpoint
         rows = current
         for (removal in removals.sortedBy { if (it.reason == NotInRange) checkpoint else it.version }) {
             listener.publish(if (removal.reason == NotInRange) removal.copy(version = checkpoint) else removal)
         }
-        if (retained == current.take(retained.size)) {
-            for (index in retained.size until current.size) {
+        if (reset) {
+            listener.publish(InitialValuesUpdate(checkpoint, current.map { it.owned() }))
+        } else {
+            for (index in retained until current.size) {
                 listener.publish(current[index].owned().toAdditionUpdate(checkpoint, index))
             }
-        } else {
-            listener.publish(InitialValuesUpdate(checkpoint, current.map { it.owned() }))
         }
         return future
     }
 
     private suspend fun resolveRemovals(
-        departed: List<ValuesWithMetaData<DM>>,
+        departed: Collection<ValuesWithMetaData<DM>>,
         currentByKey: Map<Key<DM>, ValuesWithMetaData<DM>>,
         notifications: List<Update<*>>,
         boundary: FlowSnapshotBoundary,

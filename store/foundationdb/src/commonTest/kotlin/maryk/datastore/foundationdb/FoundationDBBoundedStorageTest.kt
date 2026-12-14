@@ -172,6 +172,7 @@ class FoundationDBBoundedStorageTest {
             )
             val largeOne = auditEvent("1".repeat(120_000))
             val largeTwo = auditEvent("2".repeat(120_000))
+            assertFailsWith<IllegalArgumentException> { auditStore.append(1u, largeOne.copy(modelId = 2u)) }
             auditStore.append(1u, largeOne)
             auditStore.append(1u, largeTwo)
 
@@ -197,6 +198,18 @@ class FoundationDBBoundedStorageTest {
             assertTrue(readFailure.message.orEmpty().contains("Missing migration audit chunk"))
             val appendFailure = assertFails { auditStore.append(1u, auditEvent("must-not-overwrite")) }
             assertTrue(appendFailure.message.orEmpty().contains("Missing migration audit chunk"))
+
+            val wrongModel = auditEvent("oldest").copy(modelId = 2u)
+            val fullLog = (listOf(wrongModel) + legacyEvents).joinToString("\n") { it.toPersistedLine() }
+            for (damaged in listOf(byteArrayOf(-1), fullLog.encodeToByteArray())) {
+                store.runTransaction { transaction ->
+                    transaction.set(packKey(modelPrefix, modelMigrationAuditLogKey), damaged)
+                }
+                assertFailsWith<StorageException> { auditStore.read(1u, limit = 1) }
+                val damagedAppend = assertFails { auditStore.append(1u, largeOne) }
+                assertTrue(generateSequence(damagedAppend) { it.cause }.any { it is StorageException })
+                assertFailsWith<StorageException> { auditStore.read(1u) }
+            }
 
             store.runTransaction { transaction ->
                 transaction.clear(Range.startsWith(packKey(modelPrefix, modelMigrationAuditLogChunksKey)))

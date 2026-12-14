@@ -5,6 +5,7 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.orders.Direction.ASC
@@ -17,6 +18,7 @@ import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
 import maryk.datastore.indexeddb.scanTableRanges
 import maryk.datastore.shared.tableScanFetchType
+import maryk.datastore.indexeddb.advanceAfterMiss
 import maryk.datastore.indexeddb.scanInBatches
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.ScanType.TableScan
@@ -150,11 +152,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             val matchedIndexValues = allIndexValues.filter { indexValue ->
                 resolveIndexValueSize(indexValue, keySize, indexScan.index.indexPartCount)?.let { valueSize ->
                     baseIndexRanges.matchesPartials(indexValue, length = valueSize, sourceEnd = indexValue.size) &&
-                        baseIndexRanges.ranges.any { range ->
-                            val rangeLength = indexRangeLength(baseIndexRanges, range, valueSize)
-                            !range.keyBeforeStart(indexValue, length = rangeLength) &&
-                                !range.keyOutOfRange(indexValue, length = rangeLength)
-                        }
+                        baseIndexRanges.containsIndexValue(indexValue, valueSize)
                 } == true
             }
             when (indexScan.direction) {
@@ -178,8 +176,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
         DESC -> indexRanges.ranges.first().getAscendingStartKey()
     }
 
-    val rangeList = if (indexScan.direction == ASC) indexRanges.ranges else indexRanges.ranges.asReversed()
+    val rangeList = indexRanges.rangesForScan(indexScan.direction, startIndexValue)
     rangeLoop@ for (range in rangeList) {
+        val before = changes.size
         val startKey = createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction)
         val endKey = createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction)
         val includeEnd = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart &&
@@ -302,6 +301,11 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             }
         }
         if (changes.size.toUInt() == request.limit) break@rangeLoop
+        if (changes.size == before && !byteStore.advanceAfterMiss(
+                if (toVersion == null) indexStoreName else historicIndexStoreName,
+                rangeList, startKey, endKey, indexScan.direction == DESC, prefix = indexPrefix,
+            )
+        ) break
     }
 
     return ChangesResponse(

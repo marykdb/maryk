@@ -4,6 +4,35 @@ Use the [query guide](../../../core/docs/query.md) for request syntax and the
 transaction contract. This reference explains behavior that matters when changing
 or synchronizing records.
 
+## Model identity
+
+Give each root model a unique, nonzero ID and a unique, nonblank name.
+Names must be valid Unicode on a single line because migration records and
+model catalogues use line breaks to separate fields. Check existing names
+before upgrading. Renaming a stored model requires a migration.
+
+RocksDB and FoundationDB compare each configured model's stored definition
+with its recorded name and version, even when only checking versions. RocksDB
+also checks the key size in `MARYK_META.yml` and rejects writes that would
+exceed the file's 4 MiB read limit. IndexedDB checks retained object store
+IDs even for models omitted from the current configuration.
+
+If these checks fail, first confirm the database path or directory and the
+configured ID-to-model mapping. If the stored metadata itself disagrees,
+preserve a copy for diagnosis and restore a consistent backup. Deleting the
+catalogue or reassigning an ID can associate existing records with the wrong
+definition.
+
+## Request cancellation
+
+Local stores check for cancellation before submitting a request. The remote
+client also checks before starting a non-streaming request. Cancellation can
+still race with submission. Once submitted, a write may commit even if its
+caller never receives a response. Reconcile an ordinary write against stored
+state before retrying. For an [atomic request](../../../core/docs/query/atomic.md)
+reuse its original ID and contents. For a [transaction](../../../core/docs/query/transactions.md)
+keep its handle and call `resolveCommit()`.
+
 ## Filters that follow record references
 
 A reference field stores the target's key. A filter that reads properties of the
@@ -115,6 +144,9 @@ Sensitive unique values are checked against every configured token candidate.
 Persistent stores permanently erase current and historic values on hard deletion,
 even with `keepAllVersions`. Use soft deletion when recovery is needed. Memory
 retains archived hard-deleted records for history queries during its lifetime.
+Read `store.retainsHardDeletedHistory` to check this behavior. It is false
+when history is disabled. A null result means the store or an older Remote
+server did not report the policy. Use soft deletion for portable recovery.
 
 RocksDB and FoundationDB also clean up retained history when opened in
 current-only mode. With full retention and update-history indexing disabled,
@@ -149,8 +181,12 @@ key. Backfills keep deletions from earlier lifetimes in history without letting
 them suppress writes to a later lifetime.
 Accepted no-op replication changes advance the replay watermark so older events
 cannot overwrite acknowledged state. With `keepAllVersions`, stores retain the
-revision for portable history backup and replay. Local no-op requests keep their
-existing version and listener behavior.
+revision for portable history backup and replay. A local replacement that leaves
+the stored fields unchanged keeps the existing version and emits no update.
+This includes an identical embedded object, an unchanged typed value and a map
+supplied in a different iteration order. A replayed replacement with the same
+content still records the newer source version. A read at that version reports
+it even after subsequent edits.
 
 Replay uses committed values and resolved incrementing-map keys in source operation
 order. Source checks and derived index/type notifications are not new mutations.
@@ -224,6 +260,12 @@ values needed for ordering.
   the live result even when its location is final.
 
 ## Listener shutdown
+
+Cancelling a collection while it waits for its opening read prevents a late
+registration. A cancelled read or refresh inside one listener reaches that
+collector as a cancellation. Other collectors can continue and new ones can
+subscribe. If the shared update processor itself fails, pending and subsequent
+requests fail instead of waiting for an acknowledgement that cannot arrive.
 
 Flow completion includes listener cleanup. If store shutdown overlaps cleanup,
 its acknowledgement preserves the flow's cancellation or original failure. Other

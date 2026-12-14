@@ -1,5 +1,8 @@
 package maryk.datastore.shared
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.changes.change
@@ -29,6 +32,21 @@ import maryk.core.values.copyWithOwnedValues
 enum class RequestExecutionKind {
     Read,
     Mutation,
+}
+
+/**
+ * Give a store-owned worker a cancellation signal scoped to one call. Watching the caller's
+ * completion directly can deadlock when its finally block waits for the worker to release the
+ * store. This child has no cleanup of its own, so it completes as soon as cancellation starts.
+ */
+internal suspend fun <T> withRequestLifetime(submit: suspend (Job) -> T): T {
+    val lifetime = Job(currentCoroutineContext()[Job])
+    try {
+        lifetime.ensureActive()
+        return submit(lifetime)
+    } finally {
+        lifetime.cancel()
+    }
 }
 
 internal val Any.isOrdinaryRead: Boolean

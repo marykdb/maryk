@@ -3,14 +3,111 @@ package maryk.datastore.indexeddb
 import kotlinx.coroutines.test.runTest
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AtomicStagingTest {
+    @Test
+    fun stagedBatchReadsOnlyUnchangedKeysAndKeepsPositions() = runTest {
+        val rows = RowsByteStore(0)
+        val batches = mutableListOf<List<Int>>()
+        val native = object : IndexedDbByteStore by rows, IndexedDbBatchReadStore {
+            override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>): List<ByteArray?> {
+                assertEquals("rows", storeName)
+                batches += keys.map(::number)
+                return keys.map { if (number(it) == 3) null else it }
+            }
+        }
+        val staged = StagedIndexedDbByteStore(native)
+        staged.put("rows", key(1), key(9))
+        staged.delete("rows", key(2))
+        staged.put("other", key(4), key(5))
+        val input = List(600) { 1 + it % 4 }
+        val actual = staged.getBatch("rows", input.map(::key))
+        assertEquals(0, rows.pointReads)
+        assertEquals(input.chunked(256).map { batch -> batch.filter { it > 2 } }, batches)
+        val expected = input.map {
+            when (it) {
+                1 -> 9
+                4 -> 4
+                else -> null
+            }
+        }
+        assertEquals(expected, actual.map { it?.let(::number) })
+        val pending = staged.getBatch("rows", listOf(key(2), key(1)))
+        assertEquals(listOf(null, 9), pending.map { it?.let(::number) })
+        assertEquals(3, batches.size)
+    }
+
+    @Test
+    fun stagedBatchChargesEachStoredValueIncludingDuplicates() = runTest {
+        installIndexedDbForTests()
+        val name = "staged-budget-${Random.nextInt()}"
+        val native = openIndexedDbByteStore(name, setOf("rows"))
+        try {
+            val rowBytes = 64 * 1024
+            val key = key(1)
+            native.put("rows", key, ByteArray(rowBytes - key.size))
+            val repeated = List(MAX_ATOMIC_WORK_BYTES / rowBytes) { key }
+            val staged = StagedIndexedDbByteStore(native)
+            val bytes = assertFailsWith<AtomicAbort> { staged.getBatch("rows", repeated + listOf(key, key)) }
+            assertEquals("workBytes", bytes.response.failure?.limit)
+            assertEquals((MAX_ATOMIC_WORK_BYTES + rowBytes).toULong(), bytes.response.failure?.actual)
+
+            // Aborting a native batch must leave the connection usable.
+            val next = StagedIndexedDbByteStore(native)
+            assertEquals(repeated.size, next.getBatch("rows", repeated).size)
+        } finally {
+            native.close()
+            deleteTestDatabase(name)
+        }
+    }
+
+    @Test
+    fun unrelatedStagedRowsKeepTheNativeAddProbeAvailable() = runTest {
+        var probes = 0
+        val native = object : IndexedDbByteStore by RowsByteStore(0), IndexedDbAddTargetReadStore {
+            override suspend fun get(storeName: String, key: ByteArray): ByteArray? = null
+            override suspend fun readAddTarget(
+                directory: String, tombstones: String, primary: List<String>, key: ByteArray,
+                start: ByteArray, end: ByteArray?,
+            ): IndexedDbAddTarget {
+                probes++
+                return IndexedDbAddTarget(null, null, false)
+            }
+        }
+        val staged = StagedIndexedDbByteStore(native)
+        suspend fun read(n: Int) = staged.readAddTarget(
+            "directory", "tombstones", listOf("rows", "history"), key(n), key(n), key(n + 1),
+        )
+        staged.put("history", key(0) + 1, byteArrayOf(1))
+        for (i in 1..1000) {
+            assertFalse(read(i).hasPrimaryRows)
+            staged.put("directory", key(i), byteArrayOf(2))
+            staged.put("rows", key(i) + 1, byteArrayOf(3))
+        }
+        assertEquals(1000, probes)
+        assertTrue(read(0).hasPrimaryRows)
+        assertContentEquals(byteArrayOf(2), read(1).record)
+        staged.put("tombstones", key(1001), byteArrayOf(4))
+        assertContentEquals(byteArrayOf(4), read(1001).tombstone)
+        staged.put("rows", key(1002) + 1, byteArrayOf(5))
+        assertTrue(read(1002).hasPrimaryRows)
+        staged.delete("rows", key(1002) + 1)
+        assertFalse(read(1002).hasPrimaryRows)
+
+        // A shorter key can fall between a prefix ending in ff and its next fixed-width bound.
+        staged.put("rows", byteArrayOf(0, 0, 5), byteArrayOf(6))
+        assertTrue(read(1279).hasPrimaryRows)
+        assertEquals(1000, probes)
+    }
+
     @Test
     fun pairedPointReadHonorsStagedWritesAndDeletes() = runTest {
         val native = RowsByteStore(0)

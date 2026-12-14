@@ -2,11 +2,24 @@ package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
 
 /** JS Number containers may canonicalize NaNs before datastore code receives them. */
 internal expect fun supportsDistinctNaNPayloadsForTests(): Boolean
 
 internal expect suspend fun installIndexedDbForTests()
+
+internal suspend fun deleteTestDatabase(databaseName: String) = suspendCoroutine<Unit> { continuation ->
+    deleteTestDatabase(
+        databaseName,
+        onSuccess = { continuation.resume(Unit) },
+        onError = { continuation.resumeWithException(IllegalStateException(it)) },
+    )
+}
+
+internal expect fun deleteTestDatabase(databaseName: String, onSuccess: () -> Unit, onError: (String) -> Unit)
 
 internal expect suspend fun upgradeNativeIndexedDbForTests(databaseName: String)
 

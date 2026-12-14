@@ -1,6 +1,5 @@
 package maryk.datastore.remote
 
-import java.net.ServerSocket
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.sql.conformance.assertSqlConformance
 import maryk.sql.conformance.sqlConformanceModels
@@ -10,8 +9,8 @@ class SqlConformanceTest {
     @Test
     fun sqlReadContractOverHttp() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = sqlConformanceModels, keepAllVersions = true)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         try {
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try { assertSqlConformance(remote) } finally { remote.close() }

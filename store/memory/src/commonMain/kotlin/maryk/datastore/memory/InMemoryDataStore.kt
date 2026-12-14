@@ -322,12 +322,12 @@ class InMemoryDataStore private constructor(
 
     private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse {
         val codec = AtomicReceiptCodec(dataModelsById)
-        val fingerprint = codec.transactionFingerprint(request)
         atomicReceipts[request.transactionId]?.let { receipt ->
             if (version == null && origin != null && receipt.origin != origin) return transactionReceiptUnavailable()
-            return codec.replayTransaction(receipt.bytes, fingerprint, request)
+            return codec.replayTransaction(receipt.bytes, codec.transactionFingerprint(request), request)
         }
         if (version == null) return transactionReceiptUnavailable()
+        val fingerprint = if (request.commit) codec.transactionFingerprint(request) else null
         val revision = transactionRevision
         val staged = mutableMapOf<UInt, DataStore<IsRootDataModel>>()
         val targetKeys = request.mutationKeys().mapKeys { getDataModelId(it.key) }
@@ -364,8 +364,8 @@ class InMemoryDataStore private constructor(
                 }
                 response.await() as IsDataModelResponse<*>
             }
-            val receipt = codec.transactionReceipt(fingerprint, result)
-            if (request.commit) {
+            if (fingerprint != null) {
+                val receipt = codec.transactionReceipt(fingerprint, result)
                 // No suspension between publishing models and recording the receipt.
                 staged.values.forEach { it.finishAtomicCopy() }
                 atomicDataStores.putAll(staged)

@@ -10,6 +10,23 @@ import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.ProcessResponse
 
+/** A proxy can report the upstream policy independently of its own merge support. */
+interface HardDeleteHistoryProvider {
+    val retainsHardDeletedHistory: Boolean?
+}
+
+/** Whether historical values survive hard deletion. Null means the backend did not report a policy. */
+val IsDataStore.retainsHardDeletedHistory: Boolean?
+    get() = when {
+        !keepAllVersions -> false
+        this is HardDeleteHistoryProvider -> this.retainsHardDeletedHistory
+        retainedDeletedHistorySource is HardDeleteHistoryProvider ->
+            (retainedDeletedHistorySource as HardDeleteHistoryProvider).retainsHardDeletedHistory
+        retainedDeletedHistorySource != null -> true
+        this is AbstractDataStore -> false
+        else -> null
+    }
+
 /** Processes actions on data stores. */
 interface IsDataStore {
     val dataModelsById: Map<UInt, IsRootDataModel>

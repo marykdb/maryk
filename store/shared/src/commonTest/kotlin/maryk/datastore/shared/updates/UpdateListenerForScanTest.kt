@@ -103,6 +103,9 @@ class UpdateListenerForScanTest {
                 }
             )
         )
+        val openingKeys = listener.matchingKeys.value
+        val openingOrder = checkNotNull(listener.sortedValues).value
+        val expectedOrder = openingOrder.map { it.copyOf() }
         var refillSelect: RootPropRefGraph<AnyValueMapIndexModel>? = select
         val dataStore = object : IsDataStore {
             override val dataModelsById = emptyMap<UInt, IsRootDataModel>()
@@ -186,6 +189,9 @@ class UpdateListenerForScanTest {
         }
 
         assertEquals(null, refillSelect)
+        assertEquals(initialValues.map { it.first }, openingKeys)
+        assertEquals(expectedOrder.size, openingOrder.size)
+        expectedOrder.forEachIndexed { i, bytes -> assertContentEquals(bytes, openingOrder[i]) }
         assertEquals(
             when (direction) {
                 Direction.ASC -> initialValues.drop(1).map { it.first } + refill.first
@@ -231,6 +237,41 @@ class UpdateListenerForScanTest {
 
         assertEquals(1, updates.size)
         assertIs<InitialValuesUpdate<*>>(updates.single())
+    }
+
+    @Test
+    fun movingAnIndexedRowKeepsPriorSnapshotsAndUpdatesItsSortKey() = runTest {
+        val model = AnyValueMapIndexModel
+        val keys = List(3) { n -> model.key(ByteArray(16) { n.toByte() }) }
+        fun values(word: String) = model.create {
+            name with word
+            mapValues with mapOf(word to word)
+        }
+        val request = model.scanUpdates(order = model.ref { mapValues.anyKey() }.ascending(), limit = 4u)
+        val listener = UpdateListenerForScan(
+            request, model.createScanRange(request.where, request.startKey?.bytes, request.includeStart),
+            ValuesResponse(dataModel = model, values = listOf("b", "d", "f").mapIndexed { i, word ->
+                ValuesWithMetaData(keys[i], values(word), 1uL, 1uL, false)
+            }),
+        )
+        val order = checkNotNull(listener.sortedValues)
+        val key = keys[1]
+        for ((i, move) in listOf("a" to 0, "z" to 2, "g" to 2, "e" to 1).withIndex()) {
+            val before = listener.matchingKeys.value
+            val expected = before.toList()
+            val oldOrder = order.value
+            val oldBytes = oldOrder.map { it.copyOf() }
+            val row = values(move.first)
+            var destination: Int? = null
+            listener.changeOrder(Update.Change(model, key, i.toULong() + 2uL, emptyList()), row) { position, _ ->
+                destination = position
+            }
+            assertEquals(move.second, destination)
+            assertEquals(expected, before)
+            oldBytes.forEachIndexed { n, bytes -> assertContentEquals(bytes, oldOrder[n]) }
+            assertEquals(keys.toMutableList().apply { removeAt(1); add(move.second, key) }, listener.matchingKeys.value)
+            assertContentEquals(listener.resolveIndexKey(row, key.bytes), order.value[move.second])
+        }
     }
 
     @Test

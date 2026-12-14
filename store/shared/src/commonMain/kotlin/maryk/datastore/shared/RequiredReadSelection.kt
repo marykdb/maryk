@@ -11,6 +11,8 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Normalize
+import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.AnyPropertyReference
@@ -65,6 +67,10 @@ fun <DM : IsRootDataModel> DM.requiredReadSelection(
     }
     fun addIndex(current: IsIndexable): Boolean = when (current) {
         is Multiple -> current.references.all(::addIndex)
+        // These wrappers transform a component without introducing another
+        // dependency. A wildcard or nested reference still requires a full read.
+        is Reversed<*> -> add(current.reference)
+        is Normalize -> addIndex(current.reference)
         is AnyPropertyReference -> add(current)
         else -> false
     }

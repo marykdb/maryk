@@ -1,6 +1,5 @@
 package maryk.datastore.remote
 
-import java.net.ServerSocket
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.change
@@ -36,10 +35,10 @@ class SqlAuthorizationTest {
         val local = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
         local.execute("INSERT INTO SqlConformanceItem (id, category) VALUES (1, 'keep')")
         val key = local.query("SELECT __key FROM SqlConformanceItem").rows.single()[0] as SqlValue.Key
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false,
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false,
             config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { it.requestType != denied }))
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
                 block(local, MarykSql.create(remote, options = SqlOptions(allowTableScan = true)), remote, key)

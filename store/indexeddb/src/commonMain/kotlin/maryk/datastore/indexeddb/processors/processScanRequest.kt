@@ -7,6 +7,7 @@ import maryk.core.models.key
 import maryk.core.processors.datastore.StorageTypeEnum.Value
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.Bytes
 import maryk.core.query.ValuesWithMetaData
@@ -26,11 +27,13 @@ import maryk.core.query.responses.ValuesResponse
 import maryk.core.values.IsValuesGetter
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.scanTableRanges
+import maryk.datastore.shared.IndexScanPositions
 import maryk.datastore.shared.OrderedIndexLookup
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.admitsOrderedSingleton
 import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.tableScanFetchType
+import maryk.datastore.indexeddb.advanceAfterMiss
 import maryk.datastore.indexeddb.scanInBatches
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.ScanType.IndexScan
@@ -299,7 +302,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, request.aggregations, indexScan.index)
     val values = ArrayList<ValuesWithMetaData<DM>>(request.limit.coerceIn(4u, 256u).toInt())
     var processed = 0u
-    val seenKeys = mutableSetOf<Bytes>()
+    val seenKeys = IndexScanPositions<Bytes>(indexScan.direction, continuation?.orderKey)
     val keySize = request.dataModel.Meta.keyByteSize
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
     val indexPrefix = createIndexKeyPrefix(indexReference)
@@ -330,11 +333,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
                 if (window != null && !window.accepts(indexValue, indexScan.direction)) return@filter false
                 resolveIndexValueSize(indexValue, keySize, indexScan.index.indexPartCount)?.let { valueSize ->
                     baseIndexRanges.matchesPartials(indexValue, length = valueSize, sourceEnd = indexValue.size) &&
-                        baseIndexRanges.ranges.any { range ->
-                            val rangeLength = indexRangeLength(baseIndexRanges, range, valueSize)
-                            !range.keyBeforeStart(indexValue, length = rangeLength) &&
-                                !range.keyOutOfRange(indexValue, length = rangeLength)
-                        }
+                        baseIndexRanges.containsIndexValue(indexValue, valueSize)
                 } == true
             }
         return when (indexScan.direction) {
@@ -390,13 +389,15 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
     }
     val pointRow = pointSortKey?.let { createIndexKeyWithPrefix(indexPrefix, it) }
         ?.takeIf { byteStore.get(indexStoreName, it) != null }
-    val rangeList = if (indexScan.direction == ASC) indexRanges.ranges else indexRanges.ranges.asReversed()
+    val rangeList = indexRanges.rangesForScan(indexScan.direction, startIndexValue)
+    if (pointRow != null) rangeList.skipTo(pointRow, indexPrefix.size)
     val toVersion = request.toVersion
     val fixedHistoricBaseSize = if (
-        toVersion != null && indexScan.direction == ASC && rangeList.size == 1 && request.limit > 0u
+        toVersion != null && indexScan.direction == ASC && rangeList.remaining == 1 && request.limit > 0u
     ) request.dataModel.fixedHistoricIndexBaseSize(indexScan.index, indexPrefix.size) else null
     for (range in rangeList) {
         if (restrictToPoint && pointRow == null) break
+        val before = processed
         val startKey = createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction)
         val endKey = createIndexScanEnd(indexReference, indexPrefix, range, startIndexValue, indexScan.direction)
 
@@ -443,7 +444,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
             val validOrderingEntry = if (continuation == null) {
                 indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)
             } else {
-                selectCanonicalIndexValue(record.values, keyBytes, originalWindow)?.contentEquals(valueAndKey) == true
+                seenKeys.matches(dedupe, valueAndKey, 0, selectCanonicalIndexValue(record.values, keyBytes, originalWindow))
             }
             if (!validOrderingEntry) return true
 
@@ -526,6 +527,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScan(
                     ?.let { request.createCursor(it, lastEmittedOrderKey, originalWindow) },
             )
         }
+        if (pointRow != null) break
+        if (processed == before && !byteStore.advanceAfterMiss(
+                if (toVersion == null) indexStoreName else historicIndexStoreName,
+                rangeList, startKey, endKey, indexScan.direction == DESC, prefix = indexPrefix,
+            )
+        ) break
     }
 
     return ValuesResponse(

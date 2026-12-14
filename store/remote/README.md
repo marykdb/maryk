@@ -49,9 +49,11 @@ authenticated connections, batches, reconnect behavior and migration controls.
 
 ## SSH tunneling
 
-Supply `RemoteSshConfig` to forward a local loopback port before connecting.
-See the [SSH example](docs/client.md#ssh-tunneling). Flow reconnection is opt-in;
-reconnecting obtains a fresh state and can repeat updates.
+Supply `RemoteSshConfig` to connect through a private Unix socket. The system
+`ssh` client forwards to the HTTP endpoint as seen from the SSH host. For a server
+listening there on loopback, use `http://127.0.0.1:8210` as the base URL and
+specify the machine in `ssh.host`. See the [SSH example](docs/client.md#ssh-tunneling).
+Flow reconnection is opt-in. Reconnecting can repeat updates.
 
 ## Update history
 

@@ -98,6 +98,10 @@ implicit foreign-key constraints or cascading deletes.
 
 ## Retries and uncertain outcomes
 
+Choose a nonblank `changeSetId` of at most 128 UTF-16 code units. Unpaired
+surrogates are rejected so two IDs cannot collapse to the same receipt key
+during UTF-8 conversion.
+
 A successful receipt is recorded in the same commit as the mutations. Repeating
 an identical request with the same `changeSetId` returns the original committed
 result without rerunning its now-stale guards. Reusing that ID with different

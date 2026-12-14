@@ -1,6 +1,7 @@
 package maryk.datastore.memory
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -25,6 +26,7 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.exceptions.RequestException
 import maryk.core.query.responses.AddResponse
+import maryk.core.query.responses.AtomicFailure
 import maryk.core.query.responses.AtomicFailureCode
 import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.ValuesResponse
@@ -341,6 +343,46 @@ class TransactionTest {
     }
 
     @Test
+    fun cancellationWithoutAnotherSuspensionCannotReleaseASavepoint() = runTest {
+        withStore { store ->
+            val tx = store.beginTransaction()
+            val kept = SimpleMarykModel.create { value with "haha-keep" }
+            val discarded = SimpleMarykModel.create { value with "haha-discard" }
+            tx.execute(SimpleMarykModel.add(kept))
+            launch {
+                tx.savepoint {
+                    it.execute(SimpleMarykModel.add(discarded))
+                    currentCoroutineContext().cancel()
+                }
+            }.join()
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(listOf(kept), store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.map { it.values })
+        }
+    }
+
+    @Test
+    fun cancelledPreviewCannotLeaveAnUnacknowledgedWriteInTheJournal() = runTest {
+        withStore { store ->
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    if (!request.commit && request.requests.size == 2) currentCoroutineContext().cancel()
+                    return response
+                }
+            }
+            val tx = backend.beginTransaction()
+            val kept = SimpleMarykModel.create { value with "haha-keep" }
+            tx.execute(SimpleMarykModel.add(kept))
+            launch {
+                tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-cancel" }))
+            }.join()
+            assertEquals(1, tx.operationCount)
+            assertEquals(TransactionStatus.Committed, tx.commit().status)
+            assertEquals(listOf(kept), store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.map { it.values })
+        }
+    }
+
+    @Test
     fun cancellingASavepointScopeDiscardsItsWritesEvenWhenTheJournalLockIsBusy() = runTest {
         withStore { store ->
             val staged = CompletableDeferred<Unit>()
@@ -471,6 +513,46 @@ class TransactionTest {
     }
 
     @Test
+    fun retryRequiresAnAbortedConflictAndCannotRepeatAnExplicitCommit() = runTest {
+        val conflict = TransactionResponse(TransactionStatus.Aborted, failure = AtomicFailure(AtomicFailureCode.Conflict))
+        withStore { store ->
+            var commits = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    if (request.commit && ++commits == 1) return conflict
+                    return store.executeTransaction(request)
+                }
+            }
+            val result = backend.transactionWithRetry { it.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-retry" })) }
+            assertEquals(TransactionStatus.Committed, result.commit.status)
+            assertEquals(2, commits)
+            assertEquals(1, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+        }
+
+        for (loseReply in listOf(false, true)) withStore { store ->
+            var attempts = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    return if (request.commit && loseReply) TransactionResponse(TransactionStatus.OutcomeUnknown) else response
+                }
+            }
+            val failure = assertFailsWith<TransactionException> {
+                backend.transactionWithRetry { tx ->
+                    attempts++
+                    tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-published-$attempts" }))
+                    tx.commit()
+                    // A second operation failed after this store published its changes.
+                    throw TransactionException(conflict)
+                }
+            }
+            assertEquals(conflict, failure.response)
+            assertEquals(1, attempts)
+            assertEquals(1, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+        }
+    }
+
+    @Test
     fun nestedStoreCommitLeavesOuterStoreWriteSubjectToRollback() = runTest {
         withStore { outer ->
             withStore { inner ->
@@ -516,6 +598,91 @@ class TransactionTest {
                 assertEquals(TransactionStatus.Committed, result.commit.status)
                 assertTrue(outer.execute(model.get(key)).values.isEmpty())
             }
+        }
+    }
+
+    @Test
+    fun cancelledCallbackDoesNotSubmitACommitEvenIfItReturnsNormally() = runTest {
+        withStore { store ->
+            var commits = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    if (request.commit) commits++
+                    return store.executeTransaction(request)
+                }
+            }
+            assertFailsWith<CancellationException> {
+                backend.transaction { tx ->
+                    tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-cancel" }))
+                    currentCoroutineContext().cancel()
+                }
+            }
+            assertEquals(0, commits)
+            assertTrue(store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+        }
+    }
+
+    @Test
+    fun aFailingChildOfTheCallbackCannotFailAfterPublication() = runTest {
+        withStore { store ->
+            val failure = assertFailsWith<IllegalStateException> {
+                store.transaction { tx ->
+                    tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-child" }))
+                    CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+                        yield()
+                        error("child failed")
+                    }
+                }
+            }
+            assertEquals("child failed", failure.message)
+            assertTrue(store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+        }
+    }
+
+    @Test
+    fun confirmedCommitAtTheDeadlineKeepsItsReceiptAndCallbackValue() = runTest {
+        withStore { store ->
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override val transactionCapabilities = TransactionCapabilities(store.atomicCapabilities, maxLifetimeMillis = 500u)
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    if (request.commit) {
+                        // Model an uninterruptible commit whose reply arrives as the deadline fires.
+                        try { delay(2_000) } catch (_: CancellationException) { }
+                    }
+                    return response
+                }
+            }
+            val result = backend.transaction { tx ->
+                tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-late" }))
+                "confirmed"
+            }
+            assertEquals(TransactionStatus.Committed, result.commit.status)
+            assertEquals("confirmed", result.value)
+            assertEquals(result.commit, result.transaction.resolveCommit())
+            assertEquals(1, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+        }
+    }
+
+    @Test
+    fun cancellationWhileReturningAKnownCommitRetainsTheReceipt() = runTest {
+        withStore { store ->
+            var commits = 0
+            val backend = object : IsDataStore by store, TransactionalDataStore by store {
+                override suspend fun executeTransaction(request: TransactionRequest): TransactionResponse {
+                    val response = store.executeTransaction(request)
+                    if (request.commit) {
+                        commits++
+                        currentCoroutineContext().cancel()
+                    }
+                    return response
+                }
+            }
+            val failure = assertFailsWith<TransactionCancellationException> {
+                backend.transaction { tx -> tx.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-known" })) }
+            }
+            assertEquals(TransactionStatus.Committed, failure.transaction.resolveCommit().status)
+            assertEquals(1, commits)
         }
     }
 

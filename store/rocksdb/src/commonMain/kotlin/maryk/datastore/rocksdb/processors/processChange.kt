@@ -140,6 +140,7 @@ import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.UpdateHistoryReplayRevisionKey
 import maryk.lib.bytes.combineToByteArray
 import maryk.core.extensions.bytes.invert
+import maryk.lib.extensions.compare.compareToRange
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
 import kotlin.uuid.Uuid
@@ -614,11 +615,16 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                         previous as TypedValue<MultiTypeEnum<Any>, Any>?,
                                         value as TypedValue<MultiTypeEnum<Any>, Any>
                                     ) { multiTypeReference }
-                                    val hadPrevValue = deleteByReference(transaction, columnFamilies, defaultReadOptions, key,
-                                        multiTypeReference, reference.toStorageByteArray(), versionBytes, isReplacement = true, handlePreviousValue = null)
-
+                                    val current = getCurrentValues(transaction, columnFamilies, key, reference.toStorageByteArray())
+                                    val hadPrevValue = hasCurrentComplexValue(current, keyBytes, reference)
+                                    val keep = mutableListOf<ByteArray>()
+                                    var didWrite = false
                                     val valueWriter = createValueWriter(
-                                        dbIndex, transaction, columnFamilies, key, versionBytes, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim
+                                        dbIndex, transaction, columnFamilies, key, versionBytes, keep,
+                                        doesCurrentNotContainExactQualifierAndValue(keyBytes, current),
+                                        onWrite = { didWrite = true },
+                                        skipCurrentUniqueOwnership = targetIsDeleted,
+                                        onUniqueClaim = rememberUniqueClaim,
                                     )
 
                                     if (!hadPrevValue) checkParentReference(reference, transaction, columnFamilies, key, versionBytes)
@@ -630,7 +636,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                         reference.propertyDefinition,
                                         value
                                     )
-                                    setChanged(true)
+                                    val didDelete = unsetNonChangedValues(transaction, columnFamilies, key, current, keep, versionBytes)
+                                    setChanged(didWrite || didDelete)
                                 }
                                 is Values<*> -> {
                                     // Process any reference containing values
@@ -654,6 +661,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                     ) { valuesReference }
 
                                     val qualifiersToKeep = mutableListOf<ByteArray>()
+                                    var didWrite = false
                                     val valueWriter = createValueWriter(
                                         dbIndex,
                                         transaction,
@@ -662,6 +670,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                         versionBytes,
                                         qualifiersToKeep,
                                         doesCurrentNotContainExactQualifierAndValue(keyBytes, currentValues),
+                                        onWrite = { didWrite = true },
                                         skipCurrentUniqueOwnership = targetIsDeleted,
                                         onUniqueClaim = rememberUniqueClaim,
                                     )
@@ -683,8 +692,8 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.applyChanges(
                                     )
 
                                     // Delete unneeded old values
-                                    unsetNonChangedValues(transaction, columnFamilies, key, currentValues, qualifiersToKeep, versionBytes)
-                                    setChanged(true)
+                                    val didDelete = unsetNonChangedValues(transaction, columnFamilies, key, currentValues, qualifiersToKeep, versionBytes)
+                                    setChanged(didWrite || didDelete)
                                 }
                                 else -> {
                                     try {
@@ -1491,22 +1500,13 @@ private fun doesCurrentNotContainExactQualifierAndValue(
     currentValues: List<Pair<ByteArray, ByteArray>>
 ): (ByteArray, ByteArray) -> Boolean =
     { qualifier, value ->
-        currentValues.none { (currentQualifier, currentValue) ->
-            currentQualifier.size > keyBytes.size &&
-                currentQualifier.size - keyBytes.size == qualifier.size &&
-                currentQualifier.matchesRangePart(
-                    fromOffset = keyBytes.size,
-                    bytes = qualifier,
-                    sourceLength = currentQualifier.size - keyBytes.size
-                ) &&
-                currentValue.size > VERSION_BYTE_SIZE &&
-                currentValue.size - VERSION_BYTE_SIZE == value.size &&
-                currentValue.matchesRangePart(
-                    fromOffset = VERSION_BYTE_SIZE,
-                    bytes = value,
-                    sourceLength = currentValue.size - VERSION_BYTE_SIZE
-                )
-        }
+        // getCurrentValues walks one ordered record prefix. Seek each replacement cell
+        // independently because a map's iteration order can differ from storage order.
+        val index = currentValues.binarySearch { -qualifier.compareToRange(it.first, keyBytes.size) }
+        val current = currentValues.getOrNull(index)?.second
+        current == null || current.size <= VERSION_BYTE_SIZE ||
+            current.size - VERSION_BYTE_SIZE != value.size ||
+            !current.matchesRangePart(VERSION_BYTE_SIZE, value, sourceLength = value.size)
     }
 
 private fun hasCurrentComplexValue(

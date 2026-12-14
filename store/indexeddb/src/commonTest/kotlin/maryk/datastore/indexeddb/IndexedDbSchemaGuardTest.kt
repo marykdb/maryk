@@ -50,6 +50,31 @@ import kotlin.test.assertTrue
 
 class IndexedDbSchemaGuardTest {
     @Test
+    fun openingRejectsDamagedModelMetadataWithoutReplacingIt() = runTest {
+        installIndexedDbForTests()
+        val models = mapOf(1u to SimpleMarykModel)
+        val key = byteArrayOf(2)
+        for (prefix in listOf("1=conflicting\n".encodeToByteArray(), byteArrayOf(50, 61, -1, 10))) {
+            val database = "model-metadata-${Random.nextInt()}"
+            val store = IndexedDbDataStore.open(database, models)
+            val damaged = try {
+                val value = prefix + requireNotNull(store.byteStore.get("meta", key))
+                store.byteStore.writeBatch(listOf(IndexedDbWriteOperation.Put("meta", key, value)))
+                value
+            } finally {
+                store.close()
+            }
+            assertFailsWith<RequestException> { IndexedDbDataStore.open(database, models).close() }
+            val raw = openIndexedDbByteStore(database, setOf("meta"))
+            try {
+                assertTrue(damaged.contentEquals(raw.get("meta", key)))
+            } finally {
+                raw.close()
+            }
+        }
+    }
+
+    @Test
     fun staleOrdinaryMutationsDoNotChangePersistedState() = runTest {
         installIndexedDbForTests()
         checkStaleOrdinaryMutations()

@@ -90,6 +90,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.text.CharacterCodingException
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -116,8 +117,30 @@ private object AdditiveText : RootDataModel<AdditiveText>(name = "AdditiveTransi
 private class DirectoryBatchModel(name: String) : RootDataModel<DirectoryBatchModel>(name = name) {
     val value by string(1u)
 }
+private object ReplacementNameModel : RootDataModel<ReplacementNameModel>(name = "Broken\uFFFDName") {
+    val value by string(1u)
+}
 
 class FoundationDBDataStoreMigrationTest {
+    @Test
+    fun malformedStoredModelNameCannotMatchAReplacementCharacter() = runTest(timeout = 3.minutes) {
+        val directory = listOf("maryk", "malformed-model-name", Uuid.random().toString())
+        val models = mapOf(1u to ReplacementNameModel)
+        val store = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = models)
+        try {
+            store.tc.run { transaction ->
+                val prefix = store.rootDirectory.open(transaction, listOf("__meta__", "models_by_id")).awaitResult().pack()
+                val malformed = "Broken".encodeToByteArray() + byteArrayOf(0xff.toByte()) + "Name".encodeToByteArray()
+                transaction.set(prefix + 1u.toMetadataBytes(), malformed)
+            }
+        } finally {
+            store.close()
+        }
+        assertFailsWith<CharacterCodingException> {
+            FoundationDBDataStore.open(directoryPath = directory, dataModelsById = models).close()
+        }
+    }
+
     @Test
     fun interruptedInitializerCanRecoverSeedWrittenToAnotherNewModel() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "cross-model-initialization", Uuid.random().toString())
@@ -385,14 +408,21 @@ class FoundationDBDataStoreMigrationTest {
         suspend fun open() = FoundationDBDataStore.open(directoryPath = directory, dataModelsById = mapOf(1u to ModelV1))
         val source = open()
         try {
-            val extraId = source.tc.run { transaction ->
+            val prefix = source.tc.run { transaction ->
                 val prefix = source.rootDirectory.open(transaction, listOf("__meta__", "models_by_id")).awaitResult().pack()
-                (prefix + 2u.toMetadataBytes()).also { transaction.set(it, ModelV1.Meta.name.encodeToByteArray()) }
+                transaction.set(prefix + 2u.toMetadataBytes(), ModelV1.Meta.name.encodeToByteArray())
+                prefix
             }
             val failure = assertFailsWith<StorageException> { open().close() }
             assertTrue(failure.message.orEmpty().contains("multiple model IDs"))
-            assertEquals(mapOf(1u to ModelV1.Meta.name, 2u to ModelV1.Meta.name), source.readStoredModelNamesById())
-            source.tc.run { it.clear(extraId) }
+            assertFailsWith<StorageException> { source.readStoredModelNamesById() }
+            source.tc.run { transaction ->
+                // Verify the failed open preserved both rows without going through catalogue validation.
+                for (id in 1u..2u) {
+                    assertContentEquals(ModelV1.Meta.name.encodeToByteArray(), transaction.get(prefix + id.toMetadataBytes()).awaitResult())
+                }
+                transaction.clear(prefix + 2u.toMetadataBytes())
+            }
         } finally { source.close() }
         val reopened = open()
         try { assertEquals(mapOf(1u to ModelV1.Meta.name), reopened.readStoredModelNamesById()) }

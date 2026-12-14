@@ -1,9 +1,12 @@
 package maryk.datastore.indexeddb
 
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.processors.datastore.scanRange.ScanRangeIterator
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.DESC
 import maryk.lib.extensions.compare.compareTo
+import maryk.lib.extensions.compare.matchesRangePart
 
 private const val ScanBatchSize = 256u
 
@@ -70,7 +73,8 @@ internal suspend fun IndexedDbByteStore.scanTableRanges(
 ) {
     val reverse = direction == DESC
     val boundary = scan.startKey
-    for (range in if (reverse) scan.ranges.asReversed() else scan.ranges) {
+    val ranges = scan.rangesForScan(direction, boundary)
+    for (range in ranges) {
         var lower = range.start
         var includeLower = range.startInclusive
         var upper = range.end
@@ -86,15 +90,45 @@ internal suspend fun IndexedDbByteStore.scanTableRanges(
         }
         if (upper != null && (lower > upper || (lower.contentEquals(upper) && !(includeLower && includeUpper)))) continue
         var keepScanning = true
+        var empty = true
         scanInBatches(
             storeName, lower, includeLower, upper, includeUpper, reverse, UInt.MAX_VALUE,
             firstBatchSize = firstBatchSize,
         ) { key, value ->
+            empty = false
             if (key.size == scan.keySize && scan.matchesPartials(key)) keepScanning = process(key, value)
             keepScanning
         }
         if (!keepScanning) break
+        if (empty && !advanceAfterMiss(storeName, ranges, lower, upper, reverse, includeLower, includeUpper)) break
     }
+}
+
+/**
+ * A cursor bounded to one partition cannot see the next stored key. For large
+ * sparse plans, seek one key beyond a miss. Version suffixes follow the entire
+ * sort key and therefore cannot change which partition could contain the row.
+ */
+internal suspend fun IndexedDbByteStore.advanceAfterMiss(
+    storeName: String,
+    ranges: ScanRangeIterator,
+    lower: ByteArray,
+    upper: ByteArray?,
+    reverse: Boolean,
+    includeLower: Boolean = true,
+    includeUpper: Boolean = false,
+    prefix: ByteArray? = null,
+): Boolean {
+    if (ranges.remaining < 32) return true
+    val next = if (reverse) {
+        scan(storeName, endKey = lower, includeEnd = !includeLower, reverse = true, limit = 1u).firstOrNull()?.first
+    } else {
+        if (upper == null) return false
+        getAllKeys(storeName, startKey = upper, includeStart = !includeUpper, limit = 1).firstOrNull()
+    } ?: return false
+    if (prefix != null && !next.matchesRangePart(0, prefix, length = prefix.size)) return false
+    ranges.skipTo(next, prefix?.size ?: 0)
+    return true
 }
 
 /** Seek one fixed-width row, continuing past malformed neighbors without using them as logical boundaries. */

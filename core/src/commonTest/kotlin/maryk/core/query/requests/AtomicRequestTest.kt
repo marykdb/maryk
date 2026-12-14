@@ -32,6 +32,19 @@ class AtomicRequestTest {
         add(Person, Person.create { firstName with "Atomic"; surname with "Test" })
         expect(SimpleMarykModel, key, Check(SimpleMarykModel.ref { value } with "haha-atomic"))
     }
+    @Test
+    fun receiptIdsMustRoundTripWithoutReplacement() {
+        val high = charArrayOf(Char.MIN_HIGH_SURROGATE).concatToString()
+        val low = charArrayOf(Char.MIN_LOW_SURROGATE).concatToString()
+        for (invalid in listOf("id-$high", "$low-id")) {
+            assertFailsWith<RequestException> { AtomicRequest(invalid, request.requests) }
+            assertFailsWith<RequestException> { TransactionRequest(invalid, request.requests) }
+        }
+        val valid = "id-🧪-\uFFFD"
+        assertEquals(valid, AtomicRequest(valid, request.requests).changeSetId)
+        assertEquals(valid, TransactionRequest(valid, request.requests).transactionId)
+    }
+
     private fun compare(converted: AtomicRequest, original: AtomicRequest) {
         assertEquals(original.changeSetId, converted.changeSetId)
         assertEquals(original.requests, converted.requests)

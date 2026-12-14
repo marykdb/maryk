@@ -9,11 +9,13 @@ import maryk.core.properties.types.Key
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.indexeddb.processors.collectCurrentUniqueRows
 import maryk.datastore.indexeddb.processors.createStoragePlan
 import kotlin.random.Random
@@ -28,6 +30,32 @@ private object BatchedUniqueMap : RootDataModel<BatchedUniqueMap>() {
 }
 
 class UniqueBatchReadTest {
+    @Test
+    fun deletesReleaseOnlyClaimsOwnedByTheRecordAcrossBatchBoundaries() = runTest {
+        installIndexedDbForTests()
+        val models = mapOf(1u to BatchedUniqueMap)
+        val store = IndexedDbDataStore.open("unique-delete-${Random.nextInt()}", models, keepAllVersions = true)
+        try {
+            val other = ByteArray(BatchedUniqueMap.Meta.keyByteSize) { 2 }
+            for (hard in listOf(false, true)) {
+                val values = BatchedUniqueMap.create {
+                    entries with (0 until 300).associate { "key-$it" to "value-$hard-$it" }
+                }
+                val added = assertIs<AddSuccess<BatchedUniqueMap>>(store.execute(BatchedUniqueMap.add(values)).statuses.single())
+                val rows = createStoragePlan(BatchedUniqueMap, 1u, added.key.bytes, values,
+                    IndexedDbSensitiveFieldSupport(models, null)).uniqueRows
+                assertEquals(300, rows.size)
+                store.byteStore.put("u:1", rows[256].uniqueKey, other)
+                assertIs<DeleteSuccess<BatchedUniqueMap>>(
+                    store.execute(BatchedUniqueMap.delete(added.key, hardDelete = hard)).statuses.single()
+                )
+                val owners = store.byteStore.getBatch("u:1", rows.map { it.uniqueKey })
+                assertContentEquals(other, owners[256])
+                assertEquals(1, owners.count { it != null })
+            }
+        } finally { store.close() }
+    }
+
     @Test
     fun changingAndClearingUniqueValuesNeverDeletesAnotherOwnersClaim() = runTest {
         installIndexedDbForTests()

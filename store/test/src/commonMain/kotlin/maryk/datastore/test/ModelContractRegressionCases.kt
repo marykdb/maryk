@@ -28,6 +28,8 @@ import maryk.core.query.filters.GreaterThan
 import maryk.core.query.filters.GreaterThanEquals
 import maryk.core.query.filters.LessThan
 import maryk.core.query.filters.LessThanEquals
+import maryk.core.query.filters.Prefix
+import maryk.core.query.filters.ValueIn
 import maryk.core.query.orders.Orders
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.descending
@@ -105,29 +107,60 @@ class ModelContractRegressionCases(private val createStore: suspend (String) -> 
     }
 
     suspend fun variableLengthBoundariesKeepExactUpperAndStrictLowerSemantics() = withStore("string-boundaries") { store ->
-        for ((id, text) in listOf(1u to "Jan", 2u to "Janne", 3u to "Jao", 4u to "Iam")) {
+        var snapshot: ULong? = null
+        for ((id, text) in listOf(1u to "Jan", 2u to "Janne", 3u to "Jao", 4u to "Iam", 5u to "Jan")) {
             assertIs<AddSuccess<ModelContractModel>>(store.execute(ModelContractModel.add(ModelContractModel.create {
-                this.id with id; anchor with 1u; date with LocalDate(2026, 10, 13); kind with id; this.text with text
-            })).statuses.single())
+                this.id with id
+                anchor with if (id == 5u) 2u else 1u
+                date with LocalDate(2026, 10, 13)
+                kind with id
+                this.text with text
+            })).statuses.single()).also { snapshot = it.version }
         }
         val anchorFilter = Equals(ModelContractModel.ref { anchor } with 1u)
-        for (descending in listOf(false, true)) {
+        val prefix = Prefix(ModelContractModel.ref { text } with "Jan")
+        for (descending in listOf(false, true)) for (toVersion in listOf(null, snapshot)) {
+            val textOrder = if (descending) ModelContractModel.ref { text }.descending() else ModelContractModel.ref { text }.ascending()
+            val ordered = store.execute(ModelContractModel.scan(where = anchorFilter, order = textOrder, toVersion = toVersion))
+            val ascendingIds = listOf(4u, 1u, 2u, 3u)
+            assertEquals(if (descending) ascendingIds.reversed() else ascendingIds, ordered.values.map { it.values { id } })
             val order = if (descending) Orders(ModelContractModel.ref { anchor }.descending(), ModelContractModel.ref { text }.descending(), ModelContractModel.ref { kind }.descending())
                 else Orders(ModelContractModel.ref { anchor }.ascending(), ModelContractModel.ref { text }.ascending(), ModelContractModel.ref { kind }.ascending())
             for ((filter, ids) in listOf(
+                // Most partitions are empty. Both cursor directions must keep the
+                // real entries between gaps, including two prefix-related strings.
+                And(
+                    ValueIn(ModelContractModel.ref { anchor } with (0u..6u).toSet()),
+                    ValueIn(ModelContractModel.ref { text } with setOf("A", "B", "Jan", "Janne", "Jz", "Z")),
+                    ValueIn(ModelContractModel.ref { kind } with (0u..7u).toSet()),
+                ) to listOf(1u, 2u, 5u),
                 And(anchorFilter, LessThanEquals(ModelContractModel.ref { text } with "Jan")) to listOf(4u, 1u),
                 And(anchorFilter, GreaterThan(ModelContractModel.ref { text } with "Jan")) to listOf(2u, 3u),
+                And(anchorFilter, prefix) to listOf(1u, 2u),
+                And(anchorFilter, prefix, Equals(ModelContractModel.ref { kind } with 2u)) to listOf(2u),
+                And(anchorFilter, prefix, ValueIn(ModelContractModel.ref { kind } with setOf(1u, 3u))) to listOf(1u),
+                And(ValueIn(ModelContractModel.ref { anchor } with setOf(1u, 2u)), prefix) to listOf(1u, 2u, 5u),
+                And(
+                    ValueIn(ModelContractModel.ref { anchor } with setOf(2u, 1u)),
+                    ValueIn(ModelContractModel.ref { text } with setOf("Janne", "Iam", "Jan")),
+                    ValueIn(ModelContractModel.ref { kind } with setOf(5u, 4u, 2u, 1u)),
+                ) to listOf(4u, 1u, 2u, 5u),
+                And(
+                    ValueIn(ModelContractModel.ref { anchor } with setOf(1u, 2u)),
+                    ValueIn(ModelContractModel.ref { text } with setOf("Jan", "Janne", "Jao")),
+                    GreaterThan(ModelContractModel.ref { kind } with 1u),
+                ) to listOf(2u, 3u, 5u),
             )) {
-                var page = store.execute(ModelContractModel.scan(where = filter, order = order, limit = 1u))
+                var page = store.execute(ModelContractModel.scan(where = filter, order = order, limit = 1u, toVersion = toVersion))
                 val actual = mutableListOf<UInt>()
                 var pages = 0
                 while (true) {
                     assertTrue(++pages <= 10, "Cursor traversal must terminate")
                     actual += page.values.map { it.values[ModelContractModel.ref { id }]!! }
                     val cursor = page.nextCursor ?: break
-                    page = store.execute(ModelContractModel.scan(where = filter, order = order, limit = 1u, cursor = cursor))
+                    page = store.execute(ModelContractModel.scan(where = filter, order = order, limit = 1u, cursor = cursor, toVersion = toVersion))
                 }
-                assertEquals(if (descending) ids.reversed() else ids, actual)
+                assertEquals(if (descending) ids.reversed() else ids, actual, "filter=$filter descending=$descending toVersion=$toVersion")
             }
         }
     }

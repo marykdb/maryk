@@ -56,6 +56,12 @@ transactions also reserve their committed receipt version as a durable checkpoin
 [opening existing stores](migrations.md#opening-existing-stores) for the one-time
 watermark repair on older stores.
 
+Reopening after a process exit and recovering after a power failure have
+different requirements. The default `AsyncWal` can acknowledge a write while
+its data and receipt are still in the operating system's cache. See
+[write acknowledgements](configuration.md#write-acknowledgements) for when
+to choose `SyncWal`.
+
 ## Serializable transaction scopes
 
 RocksDB replays through a native optimistic transaction. Point reads and iterators include its pending writes; a revision key participates in conflict detection and changes in each normal write commit. Preview closes without commit, and durable receipts survive reopen.

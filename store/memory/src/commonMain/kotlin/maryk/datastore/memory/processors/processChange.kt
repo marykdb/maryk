@@ -471,6 +471,14 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                                         previous as TypedValue<MultiTypeEnum<Any>, Any>?,
                                         value as TypedValue<MultiTypeEnum<Any>, Any>
                                     ) { multiTypeReference }
+                                    val current = getCurrentValuesForPrefix(newValueList, reference.toStorageByteArray())
+                                    if (current.isNotEmpty() && matchesReplacement(current) { writer ->
+                                            writeTypedValueToStorage(
+                                                reference.calculateStorageByteLength(), reference::writeStorageBytes,
+                                                writer, reference.propertyDefinition, value
+                                            )
+                                        }
+                                    ) continue
                                     val hadPrevValue = deleteByReference(
                                         newValueList, multiTypeReference, version, keepAllVersions, isReplacement = true,
                                     )
@@ -499,14 +507,9 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                                     @Suppress("UNCHECKED_CAST")
                                     val valuesReference = reference as IsPropertyReference<Values<IsValuesDataModel>, IsPropertyDefinition<Values<IsValuesDataModel>>, *>
 
-                                    // Delete all existing values in placeholder
-                                    val hadPrevValue = deleteByReference(
-                                        newValueList,
-                                        valuesReference,
-                                        version,
-                                        keepAllVersions,
-                                        isReplacement = true,
-                                    )
+                                    val referenceBytes = reference.toStorageByteArray()
+                                    val current = getCurrentValuesForPrefix(newValueList, referenceBytes)
+                                    val hadPrevValue = current.isNotEmpty()
 
                                     @Suppress("UNCHECKED_CAST")
                                     valuesDefinition.validateValueWithRef(
@@ -514,13 +517,19 @@ private suspend fun <DM : IsRootDataModel> processChangeIntoStore(
                                         value as Values<IsValuesDataModel>
                                     ) { valuesReference }
 
+                                    if (hadPrevValue && matchesReplacement(current) { writer ->
+                                            writer(Embed, referenceBytes, valuesDefinition, Unit)
+                                            value.writeToStorage(referenceBytes.size, reference::writeStorageBytes, writer)
+                                        }
+                                    ) continue
+                                    deleteByReference(newValueList, valuesReference, version, keepAllVersions, isReplacement = true)
                                     val valueWriter = createValueWriter(newValueList, version, keepAllVersions)
 
                                     // Write complex values existence indicator
                                     // Write parent value with Unit so it knows this one is not deleted. So possible lingering old types are not read.
                                     valueWriter(
                                         Embed,
-                                        reference.toStorageByteArray(),
+                                        referenceBytes,
                                         valuesDefinition,
                                         Unit
                                     )
@@ -974,6 +983,15 @@ private fun getCurrentValuesForPrefix(
     }
 
     return currentValues
+}
+
+private inline fun matchesReplacement(
+    current: List<Pair<ByteArray, Any?>>,
+    write: (ValueWriter<IsPropertyDefinition<*>>) -> Unit,
+): Boolean {
+    val expected = mutableListOf<Pair<ByteArray, Any?>>()
+    write { _, qualifier, definition, value -> expected.add(qualifier to canonicalStoredValue(definition, value)) }
+    return hasSameStorageValues(current, expected)
 }
 
 private fun hasSameStorageValues(

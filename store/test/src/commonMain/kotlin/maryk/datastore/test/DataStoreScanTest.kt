@@ -12,6 +12,7 @@ import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.core.properties.types.Key
 import maryk.core.query.filters.Equals
+import maryk.core.query.filters.ValueIn
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Order.Companion.ascending
 import maryk.core.query.orders.Order.Companion.descending
@@ -296,6 +297,18 @@ class DataStoreScanTest(
     }
 
     private suspend fun executeBoundedScansInPrimaryKeyOrder() {
+        // Both instants in the first millisecond identify the same physical key.
+        val timestamps = ValueIn(Log.timestamp.ref() with setOf(
+            LocalDateTime(2018, 11, 14, 12, 0, 0, 1),
+            LocalDateTime(2018, 11, 14, 12, 0, 0, 999_999),
+            LocalDateTime(2018, 11, 14, 11, 22, 33, 40_000_000),
+        ))
+        expect(listOf(keys[1], keys[0])) {
+            dataStore.execute(Log.scan(where = timestamps, order = ascending, limit = 2u)).values.map { it.key }
+        }
+        expect(listOf(keys[0], keys[1])) {
+            dataStore.execute(Log.scan(where = timestamps, order = descending)).values.map { it.key }
+        }
         val info = Equals(Log.severity.ref() with INFO)
         val exact = Equals(Log.severity.ref() with INFO, Log.timestamp.ref() with LocalDateTime(2018, 11, 14, 12, 33, 22, 111000000))
         val ordered = dataStore.execute(Log.scan(where = info, order = descending, limit = 1u))

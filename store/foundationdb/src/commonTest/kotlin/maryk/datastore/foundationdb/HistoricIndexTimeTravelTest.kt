@@ -10,6 +10,7 @@ import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.orders.ascending
+import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
@@ -50,6 +51,43 @@ import maryk.datastore.shared.restore
 import maryk.datastore.test.AtomicRestoreBackup
 
 class HistoricIndexTimeTravelTest {
+    @Test
+    fun cursorPagesSelectTheLatestEligibleMarkerAcrossReadBatches() = runTest(timeout = 3.minutes) {
+        val model = EmptyIndexedStringModel
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "historic-marker-batches", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to model),
+            keepAllVersions = true,
+        )
+        try {
+            val low = "\u0000"
+            val high = "z\u0000"
+            val reference = model.value.ref()
+            val (fixed, moving) = store.execute(model.add(
+                model.create { value with "middle" }, model.create { value with low },
+            )).statuses.map { assertIs<AddSuccess<EmptyIndexedStringModel>>(it) }
+            val revisions = (1..9).map { step ->
+                val value = if (step % 2 == 0) low else high
+                val result = store.execute(model.change(moving.key.change(Change(reference with value))))
+                assertIs<ChangeSuccess<EmptyIndexedStringModel>>(result.statuses.single()).version to value
+            }
+            // A limit of one starts with a one-marker read. Neither the marker
+            // at the read boundary nor the last one stored is necessarily visible.
+            for ((version, value) in revisions) {
+                val expected = if (value == low) listOf(moving.key, fixed.key) else listOf(fixed.key, moving.key)
+                for ((order, keys) in listOf(reference.ascending() to expected, reference.descending() to expected.reversed())) {
+                    val first = store.execute(model.scan(order = order, toVersion = version, limit = 1u))
+                    val second = store.execute(model.scan(
+                        order = order, toVersion = version, limit = 1u, cursor = checkNotNull(first.nextCursor),
+                    ))
+                    assertEquals(keys, listOf(first.values.single().key, second.values.single().key), "at $version, $order")
+                }
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun hardDeleteRemovesHistoricalFallbackForAnInitiallyAbsentValue() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "test", "historic-index-optional-fallback-cleanup", Uuid.random().toString())

@@ -65,6 +65,24 @@ class TransactionRequestTest {
         assertFailsWith<RequestException> { TransactionRequest("too-many", List(2001) { request.requests[1] }) }
         assertFailsWith<RequestException> { TransactionRequest("read-only", listOf(add), readOnly = true) }
     }
+    @Test fun duplicateTargetsAreRejectedOnlyWithinEachMutationMember() {
+        val first = SimpleMarykModel.key(key.bytes)
+        val same = SimpleMarykModel.key(key.bytes.copyOf())
+        val row = SimpleMarykModel.create { value with "value" }
+        val change = first.change(Change(SimpleMarykModel.ref { value } with "changed"))
+        assertFailsWith<RequestException> {
+            TransactionRequest("add", listOf(SimpleMarykModel.add(first to row, same to row)))
+        }
+        assertFailsWith<RequestException> {
+            TransactionRequest("change", listOf(SimpleMarykModel.change(change, change)))
+        }
+        assertFailsWith<RequestException> {
+            TransactionRequest("delete", listOf(SimpleMarykModel.delete(first, same)))
+        }
+        val repeated = TransactionRequest("ordered", listOf(SimpleMarykModel.change(change), SimpleMarykModel.delete(same)))
+        assertEquals(2u, repeated.mutationCount)
+    }
+
     @Test fun rejectsInvalidGuardModesAndOverflowingVersions() {
         val guard = SimpleMarykModel.change(SimpleMarykModel.key(key.bytes).change())
         assertFailsWith<RequestException> { TransactionRequest("ignored-guard", initialGuards = listOf(guard)) }

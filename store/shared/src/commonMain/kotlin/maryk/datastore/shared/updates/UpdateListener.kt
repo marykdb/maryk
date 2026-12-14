@@ -105,7 +105,7 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
         when (response) {
             is UpdatesResponse<DM> -> {
                 matchingKeys = atomic((response.updates.firstOrNull() as? OrderedKeysUpdate<DM>)?.keys ?: listOf())
-                responseVersion = response.updates.maxOfOrNull { it.version } ?: 0uL
+                responseVersion = response.updates.fold(0uL) { version, update -> maxOf(version, update.version) }
                 val openingKeys = matchingKeys.value.toHashSet()
                 val view = response.orderedView
                 if (view != null) {
@@ -127,15 +127,25 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
                 }
             }
             is ValuesResponse<DM> -> {
-                matchingKeys = atomic(response.values.map { it.key })
-                responseVersion = response.values.maxByOrNull { it.lastVersion }?.lastVersion ?: 0uL
-                for (row in response.values) rememberCreation(row.key, row.firstVersion)
+                val keys = ArrayList<Key<DM>>(response.values.size)
+                var version = 0uL
+                for (row in response.values) {
+                    keys.add(row.key)
+                    version = maxOf(version, row.lastVersion)
+                    rememberCreation(row.key, row.firstVersion)
+                }
+                matchingKeys = atomic(keys)
+                responseVersion = version
             }
             is ChangesResponse<DM> -> {
-                matchingKeys = atomic(response.changes.map { it.key })
-                responseVersion = response.changes.fold(0uL) { acc, value ->
-                    maxOf(acc, value.changes.maxByOrNull { it.version }?.version ?: 0uL)
+                val keys = ArrayList<Key<DM>>(response.changes.size)
+                var version = 0uL
+                for (row in response.changes) {
+                    keys.add(row.key)
+                    for (change in row.changes) version = maxOf(version, change.version)
                 }
+                matchingKeys = atomic(keys)
+                responseVersion = version
             }
             else -> throw IllegalArgumentException("Unknown response type $response. Cannot process its values")
         }
@@ -159,8 +169,11 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
     open fun addValues(key: Key<DM>, values: Values<DM>, version: ULong): Int? = addValues(key, values)
 
     /** Remove [key] from local index */
-    open fun removeKey(key: Key<DM>): Int {
-        val index = matchingKeys.value.indexOf(key)
+    open fun removeKey(key: Key<DM>): Int = removeKey(key, allOccurrences = false)
+
+    internal fun removeKey(key: Key<DM>, allOccurrences: Boolean): Int {
+        val keys = matchingKeys.value
+        val index = keys.indexOf(key)
         creationVersions.remove(key)
         snapshotVersions.remove(key)
         deferredChanges?.let { pending ->
@@ -170,7 +183,9 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
         rememberDeparture(key)
 
         if (index >= 0) {
-            matchingKeys.value = matchingKeys.value.filterIndexed { i, _ -> i != index }
+            matchingKeys.value = if (allOccurrences) {
+                keys.filterNotTo(ArrayList(keys.size - 1)) { it == key }
+            } else keys.withoutIndex(index)
         }
         return index
     }
@@ -252,3 +267,6 @@ abstract class UpdateListener<DM: IsRootDataModel, RQ: IsFlowRequest<DM, *>>(
         }
     }
 }
+
+internal fun <T> List<T>.withoutIndex(index: Int): List<T> =
+    if (index !in indices) this else filterIndexedTo(ArrayList(size - 1)) { position, _ -> position != index }

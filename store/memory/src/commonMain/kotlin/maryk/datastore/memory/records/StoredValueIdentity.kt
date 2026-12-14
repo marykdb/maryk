@@ -1,5 +1,6 @@
 package maryk.datastore.memory.records
 
+import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.NumberType
 import maryk.core.properties.types.numeric.NumberType.Float32Type
 import maryk.core.properties.types.numeric.NumberType.Float64Type
@@ -19,6 +20,8 @@ internal fun <T : Comparable<T>> compareUniqueValues(left: T, right: T, numberTy
 
 /** A raw NaN payload change must update both its stored value and its unique claim. */
 internal fun haveSameStoredValue(left: Any?, right: Any?): Boolean = when {
+    left is TypedValue<*, *> && right is TypedValue<*, *> ->
+        left.type == right.type && haveSameStoredValue(left.value, right.value)
     left is Double && right is Double && left.isNaN() && right.isNaN() -> left.toRawBits() == right.toRawBits()
     left is Float && right is Float && left.isNaN() && right.isNaN() -> left.toRawBits() == right.toRawBits()
     else -> left == right

@@ -23,6 +23,20 @@ internal actual suspend fun installIndexedDbForTests() {
     }
 }
 
+internal actual fun deleteTestDatabase(databaseName: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
+    js(
+        """
+        const request = globalThis.indexedDB.deleteDatabase(databaseName);
+        request.onsuccess = () => onSuccess();
+        request.onerror = () => onError((request.error && request.error.message) || "IndexedDB deletion failed");
+        request.onblocked = () => {
+            request.onsuccess = request.onerror = request.onblocked = null;
+            onError("IndexedDB deletion blocked after closing the test store");
+        };
+        """
+    )
+}
+
 internal actual suspend fun upgradeNativeIndexedDbForTests(databaseName: String) = suspendCancellableCoroutine<Unit> { continuation ->
     upgradeNativeIndexedDbForTests(
         databaseName = databaseName,

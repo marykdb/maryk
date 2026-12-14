@@ -14,13 +14,19 @@ import maryk.core.models.graph
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.SInt32
+import maryk.core.query.filters.And
 import maryk.core.query.filters.Equals
+import maryk.core.query.filters.ValueIn
+import maryk.core.query.orders.ascending
+import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.add
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
 import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.processors.processGetRequest
@@ -36,10 +42,13 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.uuid.Uuid
 
-private object RefactorRecord : RootDataModel<RefactorRecord>() {
+private object RefactorRecord : RootDataModel<RefactorRecord>(
+    indexes = { listOf(RefactorRecord.title.ref(), RefactorRecord.ref { tags.any() }) },
+) {
     val title by string(1u)
     val entries by list(2u, valueDefinition = StringDefinition())
     val amount by number(3u, type = SInt32, sensitive = true)
+    val tags by set(4u, required = false, valueDefinition = StringDefinition())
 }
 
 private class CountingRefactorProvider : ContextualFieldEncryptionProvider {
@@ -61,6 +70,65 @@ private class CountingRefactorProvider : ContextualFieldEncryptionProvider {
 }
 
 class GetRefactorIntegrationTest {
+    @Test
+    fun historicalFanOutFiltersConsecutiveEntriesForOneRecordOnce() = runBoundedIntegrationTest {
+        val provider = CountingRefactorProvider()
+        val store = openStore(provider)
+        try {
+            val manyTags = (1..80).map { "tag-$it" }.toSet()
+            val rows = listOf(setOf("a"), manyTags, setOf("z")).mapIndexed { index, terms ->
+                RefactorRecord.create {
+                    title with "row-$index"
+                    entries with emptyList()
+                    amount with if (index == 1) 2 else 1
+                    tags with terms
+                }
+            }
+            val added = store.execute(RefactorRecord.add(*rows.toTypedArray()))
+            val version = added.statuses.maxOf { assertIs<AddSuccess<RefactorRecord>>(it).version }
+            val ref = RefactorRecord.ref { tags.any() }
+            for (descending in listOf(false, true)) {
+                for (value in listOf(1, 2)) {
+                    provider.decryptions.value = 0
+                    val response = store.execute(RefactorRecord.scan(
+                        order = if (descending) ref.descending() else ref.ascending(),
+                        where = Equals(RefactorRecord.amount.ref() with value),
+                        toVersion = version,
+                        select = RefactorRecord.graph { listOf(title) },
+                    ))
+                    val expected = if (value == 1) listOf("row-0", "row-2") else listOf("row-1")
+                    assertEquals(if (descending) expected.reversed() else expected, response.values.map { it.values { title } })
+                    assertEquals(3, provider.decryptions.value)
+                }
+            }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun historicalIndexPagesStopFilteringAtTheLimitInBothDirections() = runBoundedIntegrationTest {
+        val provider = CountingRefactorProvider()
+        val store = openStore(provider)
+        try {
+            val titles = ('a'..'h').map { it.toString() }
+            val rows = titles.map { name ->
+                RefactorRecord.create { title with name; entries with emptyList(); amount with 1 }
+            }
+            val added = store.execute(RefactorRecord.add(*rows.toTypedArray()))
+            val version = added.statuses.maxOf { assertIs<AddSuccess<RefactorRecord>>(it).version }
+            val ref = RefactorRecord.title.ref()
+            val where = And(ValueIn(ref with titles.toSet()), Equals(RefactorRecord.amount.ref() with 1))
+            for ((order, expected) in listOf(ref.ascending() to titles.first(), ref.descending() to titles.last())) {
+                provider.decryptions.value = 0
+                val response = store.execute(RefactorRecord.scan(
+                    where = where, order = order, toVersion = version,
+                    select = RefactorRecord.graph { listOf(title) }, limit = 1u,
+                ))
+                assertEquals(expected, response.values.single().values { title })
+                assertEquals(1, provider.decryptions.value, "Only the first matching record needs its filter evaluated")
+            }
+        } finally { store.close() }
+    }
+
     @Test
     fun metricReuseCrossesWindowsWithoutExposingFieldsOrLosingDuplicateContributions() = runBoundedIntegrationTest {
         val provider = CountingRefactorProvider()

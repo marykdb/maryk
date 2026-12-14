@@ -26,8 +26,37 @@ import maryk.core.query.responses.updates.InitialChangesUpdate
 /** A retained replication watermark is a version without field mutations. */
 fun List<VersionedChanges>.withReplayWatermarks(watermarks: List<ULong>): List<VersionedChanges> {
     if (watermarks.isEmpty()) return this
-    val versions = mapTo(mutableSetOf()) { it.version }
-    return (this + watermarks.filter(versions::add).map { VersionedChanges(it, emptyList()) }).sortedBy { it.version }
+    // History reads normally deliver ascending revisions and newest-first
+    // watermarks. Merge them without hashing and re-sorting the full history.
+    val revisions = if (isOrderedByVersion { it.version }) this else sortedBy { it.version }
+    val marks = when {
+        watermarks.isOrderedByVersion { it } -> watermarks
+        watermarks.asReversed().isOrderedByVersion { it } -> watermarks.asReversed()
+        else -> watermarks.sorted()
+    }
+    return buildList(revisions.size + marks.size) {
+        val iterator = revisions.iterator()
+        var revision = if (iterator.hasNext()) iterator.next() else null
+        for (mark in marks) {
+            while (revision != null && revision.version <= mark) {
+                add(revision)
+                revision = if (iterator.hasNext()) iterator.next() else null
+            }
+            if (lastOrNull()?.version != mark) add(VersionedChanges(mark, emptyList()))
+        }
+        if (revision != null) add(revision)
+        while (iterator.hasNext()) add(iterator.next())
+    }
+}
+
+private inline fun <T> List<T>.isOrderedByVersion(version: (T) -> ULong): Boolean {
+    var previous = 0uL
+    for (item in this) {
+        val current = version(item)
+        if (current < previous) return false
+        previous = current
+    }
+    return true
 }
 
 /** Replay committed values, rather than rerunning source-side checks or key allocation. */

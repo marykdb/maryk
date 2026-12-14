@@ -46,7 +46,7 @@ class TransactionRequest(
     override val responseModel = TransactionResponse
 
     init {
-        if (transactionId.isBlank() || transactionId.length > 128) throw RequestException("Transaction ID must contain 1 to 128 characters")
+        transactionId.requireReceiptId("Transaction ID")
         if (requests.size.toUInt() > MAX_TRANSACTION_OPERATIONS) throw AtomicRequestLimitException("operations", MAX_TRANSACTION_OPERATIONS, requests.size.toUInt())
         if (initialGuards.size.toUInt() > MAX_ATOMIC_OPERATIONS) throw AtomicRequestLimitException("guards", MAX_ATOMIC_OPERATIONS, initialGuards.size.toUInt())
         if (expectedRevision != null && expectedRevision.size > 32) throw RequestException("Invalid transaction revision")
@@ -80,14 +80,16 @@ class TransactionRequest(
                 else -> throw RequestException("Transactions support Add, Change, Delete, Get and Scan")
             }
         }
-        this.requests.forEach { request ->
-            val keys = when (request) {
-                is AddRequest<*> -> request.keysForObjects.orEmpty()
-                is ChangeRequest<*> -> request.objects.map { it.key }
-                is DeleteRequest<*> -> request.keys
-                else -> emptyList()
+        // SQL writes normally have one target per journal member. Only
+        // multi-target members need a duplicate check, scoped to that member.
+        for (request in this.requests) {
+            val duplicate = when (request) {
+                is AddRequest<*> -> request.keysForObjects.orEmpty().hasDuplicateKeys { it }
+                is ChangeRequest<*> -> request.objects.hasDuplicateKeys { it.key }
+                is DeleteRequest<*> -> request.keys.hasDuplicateKeys { it }
+                else -> false
             }
-            if (keys.toSet().size != keys.size) throw RequestException("Each mutation request must target a key only once; use separate requests for ordered repeated writes")
+            if (duplicate) throw RequestException("Each mutation request must target a key only once; use separate requests for ordered repeated writes")
         }
         if (readOnly && hasMutations) throw RequestException("Read-only transactions cannot mutate records")
         if (initialGuards.any { it.objects.size != 1 || it.objects.single().changes.any { change -> change !is Check } }) {
@@ -125,6 +127,13 @@ class TransactionRequest(
             values(initialGuards.index), values(initialStateChecks.index), values(readOnly.index),
         )
     }
+}
+
+private inline fun <T, K> List<T>.hasDuplicateKeys(key: (T) -> K): Boolean {
+    if (size < 2) return false
+    val seen = HashSet<K>(size)
+    for (item in this) if (!seen.add(key(item))) return true
+    return false
 }
 
 /** Creation and generated replication/index changes belong to the replication API. */

@@ -81,10 +81,14 @@ class PreparedSnapshotReadTest {
                 assertEquals(listOf(0 to 22, 1 to null, 2 to 22, 3 to null, 4 to 33),
                     routed.mapBatchValues("rows", keys, transform))
             }
-            assertEquals(1, nativeMappings)
+            assertEquals(2, nativeMappings)
 
             val custom = object : IndexedDbByteStore by native {}
             assertEquals(original, AtomicAwareIndexedDbByteStore(custom, owner).mapBatchValues("rows", keys, transform))
+            val customStaged = StagedIndexedDbByteStore(custom)
+            customStaged.delete("rows", second)
+            assertEquals(original.map { if (it.first == 1) 1 to null else it },
+                customStaged.mapBatchValues("rows", keys, transform))
         } finally { native.close() }
     }
 

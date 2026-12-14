@@ -1,6 +1,7 @@
 package maryk.datastore.rocksdb
 
 import maryk.core.query.requests.IsFetchRequest
+import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.asTransactionRequest
 import maryk.datastore.shared.referencedFilterModels
 
@@ -111,7 +112,6 @@ import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
 import maryk.core.exceptions.TypeException
 import maryk.core.extensions.bytes.calculateVarByteLength
-import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
@@ -295,6 +295,7 @@ class RocksDBDataStore private constructor(
     maxConcurrentReads: Int = DEFAULT_MAX_CONCURRENT_READS,
     private val tuning: RocksDBTuning = RocksDBTuning(),
     tableConfiguration: RocksDBTableConfiguration = RocksDBTableConfiguration(),
+    val writeDurability: RocksDBWriteDurability,
 ) : AbstractDataStore(
     dataModelsById = dataModelsById,
     coroutineContext = Dispatchers.IO,
@@ -391,7 +392,7 @@ class RocksDBDataStore private constructor(
     override var transactionReceiptStoreId: String? = null
         private set
 
-    internal val defaultWriteOptions = WriteOptions()
+    internal val defaultWriteOptions = WriteOptions().setSync(writeDurability == RocksDBWriteDurability.SyncWal)
     internal val defaultReadOptions = ReadOptions().apply {
         setPrefixSameAsStart(true)
     }
@@ -934,7 +935,7 @@ class RocksDBDataStore private constructor(
         val modelFamilies = columnFamilyHandles.mapNotNull { handle ->
             val name = handle.getName()
             if (name.firstOrNull() != TableType.Model.byte) return@mapNotNull null
-            val id = name.decodeVarUInt(startIndex = 1) ?: throw StorageException("Invalid RocksDB model column family identity")
+            val id = TableType.Model.readModelId(name)
             id to handle
         }.toMap()
         // Reference protobuf metadata names its target without repeating its schema.
@@ -976,6 +977,9 @@ class RocksDBDataStore private constructor(
         val idsByName = namesById.entries.associateTo(mutableMapOf()) { (id, name) -> name to id }
         for ((id, model) in sourceModels) {
             val name = model.Meta.name
+            if (!name.isPersistableModelName() || modelMetas[id]?.keySize?.let { it != model.Meta.keyByteSize } == true) {
+                throw StorageException("Invalid stored model name or key size for ID $id")
+            }
             val storedName = namesById.put(id, name)
             val storedId = idsByName.put(name, id)
             if (storedName != null && storedName != name) {
@@ -989,7 +993,7 @@ class RocksDBDataStore private constructor(
         val configuredIdsByName = dataModelsById.entries.associate { (id, model) -> model.Meta.name to id }
         for ((id, handle) in modelFamilies) {
             if (id in sourceModels || !db.keyExists(handle, modelInitializationSchemaKey)) continue
-            val name = db.get(handle, modelInitializationNameKey)?.decodeToString() ?: namesById[id]
+            val name = db.get(handle, modelInitializationNameKey)?.decodeToString(throwOnInvalidSequence = true) ?: namesById[id]
             if (name == null) {
                 // Earlier builds retained a schema digest but no recoverable name.
                 if (dataModelsById.keys.any { it != id && it !in namesById }) {
@@ -997,6 +1001,7 @@ class RocksDBDataStore private constructor(
                 }
                 continue
             }
+            if (!name.isPersistableModelName()) throw MigrationException("Invalid pending model name for ID $id")
             val configuredId = configuredIdsByName[name]
             val storedId = idsByName.put(name, id)
             val previousName = namesById.put(id, name)
@@ -1850,7 +1855,7 @@ class RocksDBDataStore private constructor(
         for ((name, model) in retained) {
             val nameBytes = name.bytes
             if (nameBytes.firstOrNull() != Model.byte) continue
-            val id = nameBytes.decodeVarUInt(startIndex = 1) ?: continue
+            val id = Model.readModelId(nameBytes)
             storeWatermark = maxOf(storeWatermark, readModelClockWatermark(
                 model,
                 retained[Bytes(Keys.getName(id))],
@@ -2438,7 +2443,6 @@ class RocksDBDataStore private constructor(
 
     private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse {
         val codec = AtomicReceiptCodec(dataModelsById)
-        val fingerprints = codec.transactionFingerprints(request)
         val receiptKey = TransactionReceiptPrefix + request.transactionId.encodeToByteArray()
         val originKey = origin?.let { transactionReceiptOriginKey(request.transactionId) }
         val transaction = Transaction(this).apply { atomicOwner = true }
@@ -2449,10 +2453,12 @@ class RocksDBDataStore private constructor(
                 transaction.get(transactionMetadataHandle, defaultReadOptions, originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
             ) return transactionReceiptUnavailable()
             transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)?.let { receipt ->
+                val fingerprints = codec.transactionFingerprints(request)
                 return codec.replayTransaction(openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider,
                     fingerprints.current), fingerprints, request)
             }
             if (version == null) return transactionReceiptUnavailable()
+            val fingerprint = if (request.commit) codec.transactionFingerprint(request) else null
             val revision = Bytes(transaction.get(transactionMetadataHandle, defaultReadOptions, TransactionRevisionKey)
                 ?: byteArrayOf(0))
             val executionVersion = if (request.commit) version else HLC(request.stagingVersion ?: version.timestamp)
@@ -2474,9 +2480,9 @@ class RocksDBDataStore private constructor(
                     }
                 }
             }
-            if (request.commit) {
+            if (fingerprint != null) {
                 val receipt = protectTransactionReceipt(
-                    codec.transactionReceipt(fingerprints.current, result), request.transactionId,
+                    codec.transactionReceipt(fingerprint, result), request.transactionId,
                     requireNotNull(result.version), fieldEncryptionProvider,
                     sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
                 )
@@ -2701,6 +2707,7 @@ class RocksDBDataStore private constructor(
             mapOf(
                 "blockCacheHits" to statistics.getTickerCount(TickerType.BLOCK_CACHE_HIT),
                 "blockCacheMisses" to statistics.getTickerCount(TickerType.BLOCK_CACHE_MISS),
+                "walSyncs" to statistics.getTickerCount(TickerType.WAL_FILE_SYNCED),
                 "writeStallMicros" to statistics.getTickerCount(TickerType.STALL_MICROS),
             )
         } ?: emptyMap()
@@ -2880,6 +2887,33 @@ class RocksDBDataStore private constructor(
             fieldEncryptionProvider: FieldEncryptionProvider? = null,
             maxConcurrentReads: Int = DEFAULT_MAX_CONCURRENT_READS,
         ): RocksDBDataStore {
+            return open(
+                writeDurability = RocksDBWriteDurability.AsyncWal,
+                tableConfiguration = tableConfiguration, tuning = tuning,
+                keepAllVersions = keepAllVersions, keepUpdateHistoryIndex = keepUpdateHistoryIndex,
+                relativePath = relativePath, dataModelsById = dataModelsById, rocksDBOptions = rocksDBOptions,
+                onlyCheckModelVersion = onlyCheckModelVersion, migrationConfiguration = migrationConfiguration,
+                versionUpdateHandler = versionUpdateHandler, fieldEncryptionProvider = fieldEncryptionProvider,
+                maxConcurrentReads = maxConcurrentReads,
+            )
+        }
+
+        /** The durability choice applies to this open instance and is independent of the stored format. */
+        suspend fun open(
+            writeDurability: RocksDBWriteDurability,
+            tableConfiguration: RocksDBTableConfiguration = RocksDBTableConfiguration(),
+            tuning: RocksDBTuning = RocksDBTuning(),
+            keepAllVersions: Boolean = true,
+            keepUpdateHistoryIndex: Boolean = false,
+            relativePath: String,
+            dataModelsById: Map<UInt, IsRootDataModel>,
+            rocksDBOptions: DBOptions? = null,
+            onlyCheckModelVersion: Boolean = false,
+            migrationConfiguration: MigrationConfiguration<RocksDBDataStore> = MigrationConfiguration(),
+            versionUpdateHandler: VersionUpdateHandler<RocksDBDataStore>? = null,
+            fieldEncryptionProvider: FieldEncryptionProvider? = null,
+            maxConcurrentReads: Int = DEFAULT_MAX_CONCURRENT_READS,
+        ): RocksDBDataStore {
             require(tableConfiguration.persistentCache?.isOwningHandle() != false) { "Persistent cache is closed" }
             val tableSnapshot = tableConfiguration.copy(compressionPerLevel = tableConfiguration.compressionPerLevel.toList())
             return RocksDBDataStore(
@@ -2895,6 +2929,7 @@ class RocksDBDataStore private constructor(
                 maxConcurrentReads = maxConcurrentReads,
                 tuning = tuning,
                 tableConfiguration = tableSnapshot,
+                writeDurability = writeDurability,
             ).apply {
                 try {
                     initAsync()

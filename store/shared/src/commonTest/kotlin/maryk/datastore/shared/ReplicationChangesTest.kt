@@ -9,6 +9,7 @@ import maryk.core.query.changes.IncMapKeyAdditions
 import maryk.core.query.changes.IndexChange
 import maryk.core.query.changes.MultiTypeChange
 import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.test.models.TestMarykModel
@@ -17,6 +18,23 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class ReplicationChangesTest {
+    @Test
+    fun replayWatermarksOnlyFillMissingRevisionsInStableOrder() {
+        val records = listOf(
+            VersionedChanges(1uL, listOf(ObjectCreate)),
+            VersionedChanges(1uL, emptyList()),
+            VersionedChanges(4uL, listOf(ObjectCreate)),
+        )
+        val marks = listOf(0uL, 0uL, 1uL, 2uL, 2uL, 4uL, 5uL, ULong.MAX_VALUE, ULong.MAX_VALUE)
+        for (changes in listOf(records, records.reversed(), emptyList())) {
+            for (watermarks in listOf(marks, marks.reversed(), marks.drop(3) + marks.take(3), listOf(1uL))) {
+                val missing = watermarks.distinct().filter { version -> changes.none { it.version == version } }
+                val expected = (changes + missing.map { VersionedChanges(it, emptyList()) }).sortedBy { it.version }
+                assertEquals(expected, changes.withReplayWatermarks(watermarks))
+            }
+        }
+    }
+
     @Test
     fun duplicateAllocatedKeysCannotDiscardAnItemDuringReplay() {
         val reference = TestMarykModel.ref { incMap }

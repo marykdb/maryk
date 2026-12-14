@@ -1,7 +1,6 @@
 package maryk.datastore.rocksdb
 
 import kotlinx.atomicfu.atomic
-import maryk.core.extensions.bytes.decodeVarUInt
 import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.calculateVarByteLength
 import maryk.core.extensions.bytes.writeVarBytes
@@ -61,7 +60,7 @@ internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
     val familyInfo = handles.drop(1).mapNotNull { handle ->
         val name = handle.getName()
         val type = TableType.entries.firstOrNull { it.byte == name.firstOrNull() } ?: return@mapNotNull null
-        val modelId = name.decodeVarUInt(startIndex = 1) ?: return@mapNotNull null
+        val modelId = type.readModelId(name)
         Triple(modelId, type, handle)
     }
     val storedModels = loadStoredModelDefinitions(familyInfo.filter { it.second == TableType.Model }) { (id, _, handle) ->
@@ -71,6 +70,10 @@ internal suspend fun RocksDBDataStore.upgradeRocksStorageFormat(
         readStoredModelDefinition(db, handle, context)
     }
     for ((identity, model) in storedModels) {
+        val meta = storeMeta.models[identity.first]
+        if (meta != null && (meta.name != model.Meta.name || meta.keySize != model.Meta.keyByteSize)) {
+            throw MigrationException("Stored definition disagrees with RocksDB metadata before storage upgrade")
+        }
         models[identity.first] = model
     }
     for ((id, type, handle) in familyInfo) {

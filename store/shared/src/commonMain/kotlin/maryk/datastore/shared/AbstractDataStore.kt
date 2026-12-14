@@ -124,7 +124,8 @@ abstract class AbstractDataStore(
     private val closeCause = atomic<StorageException?>(null)
     private val isClosed get() = closeCause.value != null
     private val updateProcessorFailure = atomic<Throwable?>(null)
-    private val pendingResponsesMutex = Mutex()
+    // Removing a cancelled request must never suspend, even when many callers leave at once.
+    private val pendingResponsesLock = SynchronizedObject()
     private val pendingResponses = mutableSetOf<CompletableDeferred<*>>()
     private val mutationBarrier = Mutex()
     private val committedVersion = atomic(HLC().timestamp)
@@ -212,9 +213,11 @@ abstract class AbstractDataStore(
     protected suspend fun <T> executeIndexMaintenance(dataModelId: UInt, repair: Boolean, process: suspend (UInt) -> T): T {
         check(currentTransaction(this) == null) { "Index maintenance cannot run inside a transaction" }
         val model = dataModelsById[dataModelId] ?: throw RequestException("Unknown data model ID $dataModelId")
-        return execute(IndexMaintenanceRequest(model, currentCoroutineContext()[Job]) { id ->
-            if (repair) withIndependentReadsPaused { process(id) } else process(id)
-        }).result
+        return withRequestLifetime { lifetime ->
+            execute(IndexMaintenanceRequest(model, lifetime) { id ->
+                if (repair) withIndependentReadsPaused { process(id) } else process(id)
+            }).result
+        }
     }
 
     private class IndexMaintenanceRequest<T>(
@@ -371,7 +374,9 @@ abstract class AbstractDataStore(
         if (!supportsStateBackup) throw RequestException("Consistent state backup is unsupported")
         check(currentTransaction(this) == null) { "Backup is not a transaction operation" }
         val anchor = dataModelsById.values.firstOrNull() ?: EmptyStateBackupModel
-        return execute(StateBackupRequest(anchor, writer, options, currentCoroutineContext()[Job])).manifest
+        return withRequestLifetime { lifetime ->
+            execute(StateBackupRequest(anchor, writer, options, lifetime)).manifest
+        }
     }
 
     /** Engines without a persistent read context must fence external writers for the whole export. */
@@ -463,6 +468,9 @@ abstract class AbstractDataStore(
         val response = CompletableDeferred<RP>()
         val action = StoreAction(submitted, response, null, null, requestExecutionContext())
         if (capture != null) action.withScanCapture(capture)
+        // A send to a channel with room need not suspend or check cancellation. Once
+        // accepted, a mutation can still commit even if the caller loses its response.
+        currentCoroutineContext().ensureActive()
         if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action)) {
             currentCoroutineContext().ensureActive()
             ensureOpen()
@@ -861,6 +869,14 @@ abstract class AbstractDataStore(
             if (action.request.requestExecutionKind == RequestExecutionKind.Read) {
                 val deferFlowBoundary = action.onFlowSnapshotBoundary != null && capturesFlowBoundaryDuringRead
                 readSemaphore.acquire()
+                // A finite read can lose its caller in the queue or while waiting for this permit.
+                // Leave listener registration and backend-specific read protocols to their owners.
+                if (action.response.isCancelled && action.request.isOrdinaryRead &&
+                    action.onBeforeReadContext == null && action.onFlowSnapshotBoundary == null
+                ) {
+                    readSemaphore.release()
+                    continue
+                }
                 try {
                     action.onBeforeReadContext?.invoke()
                     if (action.request is StateBackupRequest) {
@@ -1098,21 +1114,21 @@ abstract class AbstractDataStore(
         }
     }
 
-    private suspend fun trackPendingResponse(response: CompletableDeferred<*>) {
-        pendingResponsesMutex.withLock {
+    private fun trackPendingResponse(response: CompletableDeferred<*>) {
+        synchronized(pendingResponsesLock) {
             ensureOpen()
             pendingResponses += response
         }
     }
 
-    private suspend fun untrackPendingResponse(response: CompletableDeferred<*>) {
-        pendingResponsesMutex.withLock {
+    private fun untrackPendingResponse(response: CompletableDeferred<*>) {
+        synchronized(pendingResponsesLock) {
             pendingResponses -= response
         }
     }
 
-    private suspend fun failPendingResponses(error: Throwable) {
-        val responses = pendingResponsesMutex.withLock {
+    private fun failPendingResponses(error: Throwable) {
+        val responses = synchronized(pendingResponsesLock) {
             pendingResponses.toList().also { pendingResponses.clear() }
         }
         responses.forEach { it.completeExceptionally(error) }

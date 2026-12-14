@@ -1538,7 +1538,7 @@ class FoundationDBDataStore private constructor(
         // Decode in catalogue order. Startup reuses bytes only after verifying the schema generation.
         loadStoredModelDefinitions(storedNames.entries) { (id, name) ->
             val batchIndex = batchById[id]
-            if (batchIndex != null && attempted.add(id)) {
+            val source = if (batchIndex != null && attempted.add(id)) {
                 if (activeBatch != batchIndex) {
                     prefetched = readStoredModelDefinitionBatch(tc, batches[batchIndex].associateWith { knownPrefixes.getValue(it) })
                     activeBatch = batchIndex
@@ -1560,6 +1560,8 @@ class FoundationDBDataStore private constructor(
                 }
                 readStoredModelDefinition(tc, prefix, context, storeFormat = StorageFormat.CURRENT)
             }
+            if (source != null && source.Meta.name != name) throw StorageException("Stored definition does not match directory $name")
+            source
         }
         return reusable
     }
@@ -3124,7 +3126,7 @@ class FoundationDBDataStore private constructor(
 
     private suspend fun processTransaction(request: TransactionRequest, version: HLC?, origin: Uuid? = null): TransactionResponse = withContext(Dispatchers.IO) {
         val codec = AtomicReceiptCodec(dataModelsById)
-        val fingerprints = codec.transactionFingerprints(request)
+        val fingerprint = if (request.commit && version != null) codec.transactionFingerprint(request) else null
         val originKey = origin?.let { packKey(storageFormatPrefix, transactionReceiptOriginKey(request.transactionId)) }
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
         val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this@FoundationDBDataStore }
@@ -3148,10 +3150,11 @@ class FoundationDBDataStore private constructor(
                     // our own attempt committed the receipt and its updates together.
                     localDeliveryPrepared = localDeliveryPrepared && transaction.get(requireNotNull(localDeliveryReceipt)).awaitResult() != null
                     if (!localDeliveryPrepared) updates = emptyList()
-                    val opened = runBlocking(parentJob) {
-                        openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider, fingerprints.current)
+                    return@runConfigured runBlocking(parentJob) {
+                        val fingerprints = codec.transactionFingerprints(request)
+                        val opened = openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider, fingerprints.current)
+                        codec.replayTransaction(opened, fingerprints, request)
                     }
-                    return@runConfigured codec.replayTransaction(opened, fingerprints, request)
                 }
                 if (version == null) return@runConfigured transactionReceiptUnavailable()
                 updates = emptyList()
@@ -3233,10 +3236,10 @@ class FoundationDBDataStore private constructor(
                 } finally {
                     atomicTransactions.update { it - transaction }
                 }
-                if (!request.commit) throw TransactionPreview(result)
+                if (fingerprint == null) throw TransactionPreview(result)
                 val receipt = runBlocking(parentJob) {
                     protectTransactionReceipt(
-                        codec.transactionReceipt(fingerprints.current, result), request.transactionId,
+                        codec.transactionReceipt(fingerprint, result), request.transactionId,
                         requireNotNull(result.version), fieldEncryptionProvider,
                         sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
                     )

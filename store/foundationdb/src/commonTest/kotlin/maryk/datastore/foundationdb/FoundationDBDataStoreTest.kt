@@ -95,6 +95,8 @@ private object ClockTargetModel : RootDataModel<ClockTargetModel>() {
 }
 
 class FoundationDBDataStoreTest {
+    // The full contract combines many cases; its helper still limits each case phase to one minute.
+    private val fullContractTimeout = 5.minutes
     @Test
     fun committedReceiptWithTrailingReadsIsADurableHistoryCheckpoint() = runTest(timeout = 3.minutes) {
         val path = listOf("maryk", "receipt-clock", Uuid.random().toString())
@@ -826,7 +828,7 @@ class FoundationDBDataStoreTest {
     }
 
     @Test
-    fun testDataStore() = runTest(timeout = 3.minutes) {
+    fun testDataStore() = runTest(timeout = fullContractTimeout) {
         val dataStore = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",
             directoryPath = listOf("maryk", "test", "no-history", Uuid.random().toString()),
@@ -858,7 +860,7 @@ class FoundationDBDataStoreTest {
     }
 
     @Test
-    fun testDataStoreWithKeepAllVersions() = runTest(timeout = 3.minutes) {
+    fun testDataStoreWithKeepAllVersions() = runTest(timeout = fullContractTimeout) {
         val dataStore = FoundationDBDataStore.open(
             directoryPath = listOf("maryk", "test", "history", Uuid.random().toString()),
             dataModelsById = dataModelsForTests,
@@ -871,7 +873,7 @@ class FoundationDBDataStoreTest {
     }
 
     @Test
-    fun testDataStoreWithUpdateHistoryIndex() = runTest(timeout = 3.minutes) {
+    fun testDataStoreWithUpdateHistoryIndex() = runTest(timeout = fullContractTimeout) {
         val dataStore = FoundationDBDataStore.open(
             directoryPath = listOf("maryk", "test", "update-history", Uuid.random().toString()),
             dataModelsById = dataModelsForTests,

@@ -299,11 +299,21 @@ class DataStoreAtomicTest(private val dataStore: IsDataStore) : IsDataStoreTest 
 }
 
 /** Standalone entry point for engines whose normal shared suite is selected case by case. */
-suspend fun runAtomicDataStoreTests(dataStore: IsDataStore) {
+suspend fun runAtomicDataStoreTests(dataStore: IsDataStore) =
+    runAtomicDataStoreTests(dataStore, resetAfterLastCase = true)
+
+/** Skip the final row-by-row reset only when the caller discards the entire test database. */
+suspend fun runAtomicDataStoreTests(dataStore: IsDataStore, resetAfterLastCase: Boolean) {
     val test = DataStoreAtomicTest(dataStore)
-    for (case in test.allTests.values) {
+    val cases = test.allTests.values.iterator()
+    while (cases.hasNext()) {
+        val case = cases.next()
         test.initData()
-        try { case() } finally { test.resetData() }
+        try {
+            case()
+        } finally {
+            if (resetAfterLastCase || cases.hasNext()) test.resetData()
+        }
     }
 }
 

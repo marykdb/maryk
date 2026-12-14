@@ -1,49 +1,45 @@
 # Maryk Memory Store
 
-In-memory Maryk data store implementation.
-Useful for tests and local development. No persistence. Requests are processed serially
-on the shared CPU dispatcher.
+Use Memory to try a model or test a request without a database service.
+Each open store owns its data and processes requests serially on the shared CPU
+dispatcher. Closing the store discards its records and transaction receipts.
 
 ## Getting started
 
+Add `io.maryk:maryk-memory` with the same version as the other Maryk dependencies.
+This program creates one note and reads it back by its generated key.
+
 ```kotlin
-InMemoryDataStore.open(
-    keepAllVersions = true,
-    keepUpdateHistoryIndex = true,
-    dataModelsById = mapOf(
-        1u to Account,
-        2u to Course
-    )
-).use {
-    // Run operations on the store
-    
-    execute(
-        Account.add(
-            Account(
-                username="test1",
-                password="test1234"
-            ),
-            Account(
-                username="test2",
-                password="test1234"
-            )
-        )
-    )
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.add
+import maryk.core.query.requests.get
+import maryk.core.query.responses.statuses.AddSuccess
+import maryk.datastore.memory.InMemoryDataStore
+
+object Note : RootDataModel<Note>() {
+    val message by string(index = 1u)
+}
+
+suspend fun main() {
+    InMemoryDataStore.open(
+        dataModelsById = mapOf(1u to Note),
+    ).use {
+        val note = Note.create { message with "Hello Maryk" }
+        val added = execute(Note.add(note)).statuses.single()
+        check(added is AddSuccess) { "Add failed: $added" }
+        val result = execute(Note.get(added.key))
+        println(result.values.single().values { message })
+    }
 }
 ```
 
-The `.use { ... }` scope closes the store automatically.
-
-## When to use
-
-- Unit/integration tests.
-- Local development.
-- CI with deterministic behavior and zero external dependencies.
+The program prints `Hello Maryk`. The `use` block closes the store even if the
+request fails. To keep the note across runs, see the equivalent
+[RocksDB example](../rocksdb/README.md#quick-start).
 
 ## Limitations
-
-- Data is lost on close/shutdown.
-- Not suitable as persistent production storage.
 
 Decoded cells retain the same precision as persistent storage: Time and
 DateTime use their declared precision, GeoPoint uses seven decimal places,

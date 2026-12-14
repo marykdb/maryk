@@ -127,7 +127,6 @@ import maryk.datastore.shared.diffIndexValues
 import maryk.datastore.shared.captureNestedKeyParts
 import maryk.datastore.foundationdb.processors.helpers.withCountUpdate
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricIndex
-import maryk.datastore.foundationdb.processors.helpers.writeHistoricTable
 import maryk.datastore.foundationdb.processors.helpers.writeHistoricUniqueRelease
 import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.areSameStoredScalarValues
@@ -667,20 +666,22 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                             addValidation(e)
                                             continue@pairLoop
                                         }
-                                        // Delete existing typed value placeholder entries
                                         val current = getCurrentValuesForPrefix(tr, tableDirs, key, referenceBytes)
-                                        for ((qualifier, _) in current) {
-                                            tr.clear(packKey(tableDirs.tablePrefix, keyBytes, qualifier))
-                                            writeHistoricTable(tr, tableDirs, keyBytes, qualifier, versionBytes, HISTORIC_DELETE_MARKER)
-                                        }
                                         val keep = mutableListOf<ByteArray>()
-                                        val writer = createValueWriter(dataModelId, tr, tableDirs, key, versionBytes, keep, null, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim, allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan)
+                                        var didWrite = false
+                                        val writer = createValueWriter(
+                                            dataModelId, tr, tableDirs, key, versionBytes, keep, current,
+                                            skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim,
+                                            allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan,
+                                            onWrite = { didWrite = true },
+                                        )
                                         if (!hasCurrentComplexValue(current, reference)) checkParentReference(reference)
                                         if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
                                         writeTypedValueToStorage(reference.calculateStorageByteLength(), reference::writeStorageBytes, writer, reference.propertyDefinition, value)
-                                        setChanged(true)
+                                        val didDelete = unsetNonChangedValues(tr, tableDirs, key, current, keep, versionBytes)
+                                        if (didWrite || didDelete) setChanged(true)
                                         putOverlay(reference, value)
                                     }
                                     is Values<*> -> {
@@ -705,7 +706,13 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                         }
 
                                         val keep = mutableListOf<ByteArray>()
-                                        val writer = createValueWriter(dataModelId, tr, tableDirs, key, versionBytes, keep, current, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim, allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan)
+                                        var didWrite = false
+                                        val writer = createValueWriter(
+                                            dataModelId, tr, tableDirs, key, versionBytes, keep, current,
+                                            skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim,
+                                            allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan,
+                                            onWrite = { didWrite = true },
+                                        )
                                         // Marker for embedded object
                                         writer(Embed, referenceBytes, reference.propertyDefinition, Unit)
                                         @Suppress("UNCHECKED_CAST")
@@ -717,8 +724,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                         if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
-                                        unsetNonChangedValues(tr, tableDirs, key, current, keep, versionBytes)
-                                        setChanged(true)
+                                        val didDelete = unsetNonChangedValues(tr, tableDirs, key, current, keep, versionBytes)
+                                        if (didWrite || didDelete) setChanged(true)
                                         putOverlay(reference, value)
                                     }
                                     else -> {

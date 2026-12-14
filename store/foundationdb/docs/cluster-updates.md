@@ -75,6 +75,6 @@ All options below belong to `clusterUpdateLogConfiguration`.
 | --- | --- |
 | `enableClusterUpdateLog` | Persist each local write (add/change/delete) into an FDB-backed update log and tail that log back into this process to drive `executeFlow` listeners across a whole cluster (multi-writer, multi-reader). It cannot be enabled when a registered model contains sensitive properties because cluster-log payload encryption is not yet supported. |
 | `clusterUpdateLogConsumerId` | Required when cluster update logging is enabled. Must be unique per node/process (cursor stored under `__updates__/v1/consumers/<id>`). |
-| `clusterUpdateLogOriginId` | Optional. Defaults to the consumer id. Labels the writer in journal entries. |
+| `clusterUpdateLogOriginId` | Optional. Defaults to the consumer ID. Both IDs must be valid Unicode. The effective origin must fit in 65,535 UTF-8 bytes. |
 | `clusterUpdateLogShardCount` | Number of log shards (per store root). Higher spreads write hot-spotting; tailers read per-shard cursors. The first enabled open persists this value; later opens must match it. Changing it requires an explicit offline log migration so backlog and retention GC remain reachable. |
 | `clusterUpdateLogRetention` | Time window to keep log entries (default 1 hour). A background job clears old ranges by timestamp. |

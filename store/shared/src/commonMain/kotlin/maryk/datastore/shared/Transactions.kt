@@ -6,6 +6,7 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -95,7 +96,7 @@ suspend fun IsDataStore.executeTransaction(request: TransactionRequest): Transac
         ?: TransactionResponse(TransactionStatus.Unsupported, message = "This datastore does not support transactions")
 
 class TransactionCancellationException(val transaction: Transaction, override val cause: Throwable) :
-    CancellationException("Transaction commit outcome is unknown; resolve the retained transaction")
+    CancellationException("Commit was submitted. Resolve the retained transaction to confirm its outcome.")
 
 class TransactionException(val response: TransactionResponse) : RequestException(response.message ?: "Transaction ${response.status}: ${response.failure}; ${response.responses}")
 
@@ -477,8 +478,20 @@ class Transaction internal constructor(
 
     suspend fun <T> savepoint(block: suspend (Transaction) -> T): T {
         val point = savepoint()
-        return try { block(this).also { release(point) } }
-        catch (error: Throwable) {
+        var callbackFailure: Throwable? = null
+        return try {
+            val value = coroutineScope {
+                try {
+                    block(this@Transaction)
+                } catch (error: Throwable) {
+                    callbackFailure = error
+                    throw error
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            release(point)
+            value
+        } catch (error: Throwable) {
             withContext(NonCancellable) {
                 lock.withLock {
                     // An outer rollback can already have discarded this scope.
@@ -488,6 +501,10 @@ class Transaction internal constructor(
                     }
                 }
             }
+            // Coroutine stack-trace recovery may copy the exception at the scope
+            // boundary. Preserve the callback's instance without hiding a child failure.
+            val original = callbackFailure
+            if (original != null && error.cause === original && error::class == original::class) throw original
             throw error
         }
     }
@@ -567,36 +584,57 @@ suspend fun <T> IsDataStore.transaction(readOnly: Boolean = false, block: suspen
     return try {
         val parent = currentCoroutineContext()[TransactionScopeContext]
         val completed = withContext(DISPATCHER + TransactionScopeContext(this, tx, parent)) {
+            // Timeout can win delivery even after the backend has confirmed publication.
+            // Retain a completed decision independently of the timeout's return value.
+            var result: TransactionResult<T>? = null
             withTimeoutOrNull(transactionCapabilities!!.maxLifetimeMillis.toLong()) {
-                val value = block(tx)
+                val value = coroutineScope { block(tx) }
                 val commit = tx.commit()
-                TransactionResult(if (commit.status == TransactionStatus.Committed) value else null, commit, tx)
+                result = TransactionResult(if (commit.status == TransactionStatus.Committed) value else null, commit, tx)
             }
+            result
         }
-        if (completed != null) completed else {
+        if (completed != null) completed else if (tx.state == TransactionState.Committed) {
+            // The callback committed explicitly before running out of time.
+            TransactionResult(null, tx.resolveCommit(), tx)
+        } else {
             val uncertain = tx.state == TransactionState.OutcomeUnknown
             if (!uncertain) tx.rollback()
             TransactionResult(null, TransactionResponse(
-            if (uncertain) TransactionStatus.OutcomeUnknown else TransactionStatus.Aborted,
-            message = "Transaction deadline exceeded", failure = AtomicFailure(AtomicFailureCode.Expired)), tx)
+                if (uncertain) TransactionStatus.OutcomeUnknown else TransactionStatus.Aborted,
+                message = "Transaction deadline exceeded", failure = AtomicFailure(AtomicFailureCode.Expired),
+            ), tx)
         }
     } catch (error: Throwable) {
         if (tx.state == TransactionState.Active || tx.state == TransactionState.Aborted || tx.state == TransactionState.Expired) {
             withContext(NonCancellable) { tx.rollback() }
         }
-        if (error is CancellationException && tx.state == TransactionState.OutcomeUnknown) throw TransactionCancellationException(tx, error)
+        if (error is CancellationException && (tx.state == TransactionState.OutcomeUnknown || tx.state == TransactionState.Committed)) {
+            throw TransactionCancellationException(tx, error)
+        }
         throw error
     }
 }
 
+private fun TransactionResponse.isRetryableConflict() =
+    status == TransactionStatus.Aborted && failure?.code == AtomicFailureCode.Conflict
+
 /** Explicitly reruns the whole callback on a conflict, at most three attempts. Keep external effects outside this callback. */
 suspend fun <T> IsDataStore.transactionWithRetry(readOnly: Boolean = false, block: suspend (Transaction) -> T): TransactionResult<T> {
     repeat(3) { attempt ->
+        var current: Transaction? = null
         try {
-            val result = transaction(readOnly, block)
-            if (result.commit.failure?.code != AtomicFailureCode.Conflict || attempt == 2) return result
+            val result = transaction(readOnly) { tx ->
+                current = tx
+                block(tx)
+            }
+            if (!result.commit.isRetryableConflict() || attempt == 2) return result
         } catch (error: TransactionException) {
-            if (error.response.failure?.code != AtomicFailureCode.Conflict || attempt == 2) throw error
+            // A conflict from later work inside the callback says nothing about
+            // an explicit commit that already succeeded or is still uncertain.
+            if (current?.state == TransactionState.Committed || current?.state == TransactionState.OutcomeUnknown ||
+                !error.response.isRetryableConflict() || attempt == 2
+            ) throw error
         }
         delay(25L shl attempt)
     }

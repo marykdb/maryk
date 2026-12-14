@@ -145,6 +145,10 @@ for model keys shorter than eight bytes and for missing or incompatible native
 bundles. Both implementations retain the `maryk.VersionedComparator` name and
 key ordering.
 
+On macOS ARM64, both support libraries target the minimum macOS version
+recorded in RocksDB JNI. The build checks their deployment targets after
+linking. The current JNI image requires macOS 12.0 or later.
+
 The loader verifies the active JNI image against its build manifest. Unix libraries
 link to that same image. The Windows DLL is a standalone MSVC-compatible subclass:
 it uses the matching RocksDB headers and shared Microsoft runtime, with local

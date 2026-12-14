@@ -34,6 +34,8 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.updates.processUpdateResponse
 import maryk.datastore.foundationdb.model.validateModelSchemaReady
 import maryk.datastore.foundationdb.model.matchesReadySchemaFence
+import maryk.datastore.foundationdb.metadata.missingModelNameMappings
+import maryk.datastore.foundationdb.model.decodeSchemaState
 import maryk.datastore.foundationdb.processors.helpers.filterReadQualifiers
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -41,6 +43,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertNull
+import kotlin.text.CharacterCodingException
 import kotlin.uuid.Uuid
 
 private object FilterPreparationModel : RootDataModel<FilterPreparationModel>(minimumKeyScanByteRange = 0u) {
@@ -51,6 +54,22 @@ private object FilterPreparationModel : RootDataModel<FilterPreparationModel>(mi
 }
 
 class ReadPreparationTest {
+    @Test
+    fun invalidModelIdentitiesCannotBeReservedOrRetained() {
+        for (names in listOf(mapOf(0u to "Zero"), mapOf(1u to " "), mapOf(1u to "one\rtwo"))) {
+            assertFailsWith<StorageException> { missingModelNameMappings(names, emptyMap()) }
+            assertFailsWith<StorageException> { missingModelNameMappings(emptyMap(), names) }
+        }
+    }
+
+    @Test
+    fun modelNamesMustBeUniqueWithinTheSameReservation() {
+        assertFailsWith<StorageException> {
+            missingModelNameMappings(emptyMap(), mapOf(1u to "Same", 2u to "Same"))
+        }
+        assertEquals(mapOf(2u to "New"), missingModelNameMappings(mapOf(1u to "Old"), mapOf(1u to "Old", 2u to "New")))
+    }
+
     @Test
     fun tableFilterWindowsPreserveOrderLimitsDeletionAndHistory() = runBoundedIntegrationTest {
         val store = FoundationDBDataStore.open(
@@ -351,10 +370,38 @@ class ReadPreparationTest {
     }
 
     @Test
+    fun ambiguousAndTruncatedSchemaStatesCannotBecomeReady() {
+        val epoch = "000102030405060708090a0b0c0d0e0f"
+        val ready = "v=1\nstate=ready\nepoch=$epoch\n"
+        val rebuilding = "v=1\nstate=rebuilding\nprevious=\nnext=$epoch\ntransition=t\nowner=o\ntarget=m\n"
+        decodeSchemaState(rebuilding.encodeToByteArray())
+        for (invalid in listOf(
+            "${rebuilding}state=ready\nepoch=$epoch\n",
+            "${ready}epoch=$epoch\n",
+            "${ready}truncated\n",
+            ready.replace(epoch, epoch.dropLast(2)),
+            ready.replace(epoch, "+0" + epoch.drop(2)),
+            rebuilding.replace("previous=\n", ""),
+            rebuilding.replace("owner=o", "owner="),
+            rebuilding.replace("next=$epoch", "next="),
+        )) {
+            assertFailsWith<StorageException>(invalid) { decodeSchemaState(invalid.encodeToByteArray()) }
+        }
+    }
+
+    @Test
+    fun malformedSchemaFenceTextIsRejected() {
+        val bytes = "v=1\nstate=rebuilding\nprevious=\nnext=00\ntransition=t\nowner=o\ntarget=Broken"
+            .encodeToByteArray() + byteArrayOf(0xff.toByte()) + "Name\n".encodeToByteArray()
+        assertFailsWith<CharacterCodingException> { decodeSchemaState(bytes) }
+    }
+
+    @Test
     fun readyFenceFastPathRequiresEveryCanonicalByteAndEpoch() {
         val epoch = ByteArray(16) { (it * 17).toByte() }
         val canonical = "v=1\nstate=ready\nepoch=00112233445566778899aabbccddeeff\n".encodeToByteArray()
         assertTrue(matchesReadySchemaFence(canonical, epoch))
+        assertFalse(matchesReadySchemaFence("v=1\nstate=ready\nepoch=00\n".encodeToByteArray(), byteArrayOf(0)))
         for (index in canonical.indices) {
             val changed = canonical.copyOf()
             changed[index] = (changed[index].toInt() xor 1).toByte()

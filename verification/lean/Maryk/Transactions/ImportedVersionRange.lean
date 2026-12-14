@@ -12,6 +12,22 @@ theorem accepts_exactly_safe_ranges (base count : Nat) :
   unfold accepts
   omega
 
+-- Only an empty, uncommitted read-only opening may substitute a private base.
+-- Subsequent previews use this number. Commits always use the datastore clock.
+def readOpeningBase (base limit : Nat) : Nat :=
+  if firstUnsafe - limit ≤ base then 0 else base
+
+theorem read_opening_leaves_room_for_every_preview (base limit count : Nat)
+    (admitted : limit < firstUnsafe) (bounded : count ≤ limit) :
+    accepts (readOpeningBase base limit) count := by
+  rw [accepts_exactly_safe_ranges]
+  unfold readOpeningBase
+  split <;> omega
+
+theorem read_opening_preserves_ordinary_clock (base limit : Nat)
+    (room : accepts base limit) : readOpeningBase base limit = base := by
+  exact ite_eq_right (Nat.not_le_of_lt room)
+
 theorem imported_range_has_ordered_members_and_snapshot_room
     (imported snapshot base count i j : Nat)
     (observed : imported < snapshot) (reserved : snapshot < base)

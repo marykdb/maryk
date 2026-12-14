@@ -23,6 +23,7 @@ import maryk.datastore.shared.isStoredPropertyDeleteMarker
 import maryk.core.exceptions.StorageException
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
+import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 
 internal fun FoundationDBDataStore.createValueWriter(
@@ -38,18 +39,15 @@ internal fun FoundationDBDataStore.createValueWriter(
     allowUniqueOwnershipRepairScan: Boolean = true,
     onWrite: (() -> Unit)? = null,
 ): ValueWriter<IsPropertyDefinition<*>> = { type, reference, definition, value ->
-    fun shouldSkip(referenceBytes: ByteArray, valueBytes: ByteArray): Boolean =
-        currentValues?.any {
-            val stored = it.second
-            it.first.contentEquals(referenceBytes) &&
-                stored.size > VERSION_BYTE_SIZE &&
-                stored.size - VERSION_BYTE_SIZE == valueBytes.size &&
-                stored.matchesRangePart(
-                    fromOffset = VERSION_BYTE_SIZE,
-                    bytes = valueBytes,
-                    sourceLength = stored.size - VERSION_BYTE_SIZE
-                )
-        } == true
+    fun shouldSkip(referenceBytes: ByteArray, valueBytes: ByteArray): Boolean {
+        // getCurrentValuesForPrefix preserves FoundationDB's bytewise range order.
+        if (currentValues == null) return false
+        val index = currentValues.binarySearch { it.first compareTo referenceBytes }
+        val stored = currentValues.getOrNull(index)?.second ?: return false
+        return stored.size > VERSION_BYTE_SIZE &&
+            stored.size - VERSION_BYTE_SIZE == valueBytes.size &&
+            stored.matchesRangePart(VERSION_BYTE_SIZE, valueBytes, sourceLength = valueBytes.size)
+    }
 
     when (type) {
         ObjectDelete -> { /* not used here */ }

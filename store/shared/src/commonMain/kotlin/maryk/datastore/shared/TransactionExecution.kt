@@ -14,6 +14,7 @@ import maryk.core.query.requests.AtomicRequest
 import maryk.core.query.requests.ChangeRequest
 import maryk.core.query.requests.DeleteRequest
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.MAX_TRANSACTION_OPERATIONS
 import maryk.core.query.requests.TransactionRequest
 import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.AtomicFailure
@@ -87,6 +88,14 @@ suspend fun applyTransactionMembers(
     apply: suspend (IsStoreRequest<IsRootDataModel, IsResponse>, HLC) -> IsDataModelResponse<*>,
 ): TransactionResponse {
     checkTransactionRevision(request, revision)
+    // A read-only opening needs a revision, even when the store cannot accept another write.
+    // Its private operation numbers never become record versions. Leave room for every subsequent
+    // preview without relaxing the clock checks on commits or writable transactions.
+    if (request.readOnly && !request.commit && !request.initialStateChecks && request.requests.isEmpty() &&
+        request.stagingVersion == null && version.timestamp >= FIRST_UNSAFE_UPDATE_VERSION - MAX_TRANSACTION_OPERATIONS.toULong()
+    ) {
+        return TransactionResponse(TransactionStatus.Staged, revision = revision, version = 0uL)
+    }
     val versionOffset = if (request.initialStateChecks) 0uL else request.requests.size.toULong()
     if (version.timestamp >= FIRST_UNSAFE_UPDATE_VERSION - versionOffset) {
         throw TransactionAbort(TransactionResponse(TransactionStatus.Aborted,

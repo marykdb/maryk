@@ -1,6 +1,5 @@
 package maryk.datastore.foundationdb
 
-import java.net.ServerSocket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,6 +49,7 @@ import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.remote.RemoteDataStore
 import maryk.datastore.remote.RemoteStoreConfig
 import maryk.datastore.remote.RemoteStoreServer
+import maryk.datastore.remote.awaitBoundPort
 import maryk.datastore.shared.AtomicDataStore
 import maryk.datastore.shared.IsDataStore
 import maryk.datastore.shared.beginTransaction
@@ -613,7 +613,6 @@ class ClusterSnapshotBoundaryTest {
                 val writer = open("writer")
                 try {
                     val reader = open("reader")
-                    val port = if (overHttp) ServerSocket(0).use { it.localPort } else null
                     val unpublishedReply = CompletableDeferred<AtomicResponse>()
                     val serverStore = if (overHttp && retryAt != null) object : IsDataStore by reader, AtomicDataStore by reader {
                         override suspend fun executeAtomic(request: AtomicRequest): AtomicResponse {
@@ -621,10 +620,11 @@ class ClusterSnapshotBoundaryTest {
                             throw StorageException("Injected interruption after commit and before acknowledgement")
                         }
                     } else reader
-                    val server = port?.let { RemoteStoreServer(serverStore).start("127.0.0.1", it, wait = false) }
+                    val server = if (overHttp) RemoteStoreServer(serverStore).start("127.0.0.1", 0, wait = false) else null
                     var remote: RemoteDataStore? = null
                     try {
-                        if (port != null) {
+                        if (server != null) {
+                            val port = server.awaitBoundPort()
                             remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
                         }
                         val listener = remote ?: reader

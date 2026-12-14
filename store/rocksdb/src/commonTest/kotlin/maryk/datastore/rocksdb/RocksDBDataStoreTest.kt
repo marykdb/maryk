@@ -13,7 +13,10 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import maryk.core.clock.HLC
 import maryk.core.extensions.bytes.invert
+import maryk.core.exceptions.StorageException
+import maryk.core.models.migration.MigrationAuditEvent
 import maryk.core.models.migration.MigrationAuditEventType
+import maryk.datastore.rocksdb.model.modelMigrationAuditLogKey
 import maryk.core.models.migration.MigrationConfiguration
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ListChange
@@ -60,6 +63,36 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
 class RocksDBDataStoreTest {
+    @Test
+    fun damagedAuditLogCannotBeRewrittenOrReadAsAnotherModel() = runTest {
+        val folder = createTestDBFolder("damaged-migration-audit")
+        val store = RocksDBDataStore.open(
+            relativePath = folder,
+            dataModelsById = mapOf(1u to TestMarykModel),
+            migrationConfiguration = MigrationConfiguration(persistMigrationAuditEvents = true),
+        )
+        try {
+            val log = requireNotNull(store.migrationAuditLogStore)
+            val handle = store.getColumnFamilies(TestMarykModel).model
+            val event = MigrationAuditEvent(1L, 1u, "test", MigrationAuditEventType.Partial)
+            val other = event.copy(modelId = 2u)
+            assertFailsWith<IllegalArgumentException> { log.append(1u, other) }
+            for (damaged in listOf(
+                other.toPersistedLine().encodeToByteArray(),
+                event.toPersistedLine().substringBefore(";message=").encodeToByteArray(),
+                byteArrayOf(-1),
+            )) {
+                store.db.put(handle, modelMigrationAuditLogKey, damaged)
+                assertFailsWith<StorageException> { log.read(1u) }
+                assertFailsWith<StorageException> { log.append(1u, event) }
+                assertContentEquals(damaged, store.db.get(handle, modelMigrationAuditLogKey))
+            }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun concurrentMigrationAuditAppendsKeepEveryEvent() = runTest {
         val folder = createTestDBFolder("concurrent-migration-audit")

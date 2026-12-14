@@ -5,8 +5,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
@@ -65,6 +68,33 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class RequestExecutionTest {
+    @Test
+    fun cancelledMaintenanceReleasesTheStoreBeforeItsCallersJobFinishes() = runTest {
+        withContext(Dispatchers.Default) {
+            for (history in listOf(false, true)) {
+                val store = SnapshotBarrierTestStore()
+                try {
+                    val released = CompletableDeferred<Boolean>()
+                    val caller = launch {
+                        try {
+                            if (history) store.verifyHistoryBackupCoverage(SimpleMarykModel, 1uL)
+                            else store.checkIndex()
+                        } finally {
+                            withContext(NonCancellable) {
+                                released.complete(withTimeoutOrNull(2.seconds) { store.checkStopped.await() } != null)
+                            }
+                        }
+                    }
+                    withTimeout(5.seconds) { store.checkStarted.await() }
+                    caller.cancelAndJoin()
+                    assertTrue(released.await(), "A cancelled check must not wait for its caller's cleanup")
+                } finally {
+                    store.close()
+                }
+            }
+        }
+    }
+
     @Test
     fun departureTrackingFallsBackToSnapshotReadsAtCapacity() {
         val model = SimpleMarykModel
@@ -130,6 +160,28 @@ class RequestExecutionTest {
                 } finally {
                     store.close()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun cancelledReadsWaitingForAPermitNeverRun() = runTest {
+        withContext(Dispatchers.Default) {
+            val store = BoundedReadTestStore()
+            try {
+                val busy = List(2) { async { store.execute(SimpleMarykModel.scan()) } }
+                repeat(2) { withTimeout(2.seconds) { store.readStarted.receive() } }
+                val queued = List(8) {
+                    launch(start = CoroutineStart.UNDISPATCHED) { store.execute(SimpleMarykModel.get()) }
+                }
+                queued.forEach { it.cancelAndJoin() }
+                store.releaseReads.complete(Unit)
+                busy.forEach { it.await() }
+                withTimeout(2.seconds) { store.drainActorReads() }
+                assertTrue(store.readStarted.tryReceive().isFailure)
+            } finally {
+                store.releaseReads.complete(Unit)
+                store.close()
             }
         }
     }
@@ -838,7 +890,7 @@ private class FlowRegistrationTestStore : AbstractDataStore(
 private class SnapshotBarrierTestStore : AbstractDataStore(
     dataModelsById = mapOf(1u to SimpleMarykModel),
     coroutineContext = Dispatchers.Default,
-), SnapshotVersionProvider {
+), SnapshotVersionProvider, HistoryBackupCoverage {
     override val keepAllVersions = true
     override val keepUpdateHistoryIndex = false
     override val supportsFuzzyQualifierFiltering = true
@@ -849,6 +901,19 @@ private class SnapshotBarrierTestStore : AbstractDataStore(
     var mutationVersion = 0uL
     val mutationStarted = CompletableDeferred<Unit>()
     val releaseMutation = CompletableDeferred<Unit>()
+    val checkStarted = CompletableDeferred<Unit>()
+    val checkStopped = CompletableDeferred<Unit>()
+
+    suspend fun checkIndex() = executeIndexMaintenance(1u, repair = false) { waitForCancellation() }
+
+    private suspend fun waitForCancellation() {
+        checkStarted.complete(Unit)
+        try {
+            awaitCancellation()
+        } finally {
+            checkStopped.complete(Unit)
+        }
+    }
 
     init {
         startFlows()
@@ -859,7 +924,12 @@ private class SnapshotBarrierTestStore : AbstractDataStore(
         launch {
             storeActorHasStarted.complete(Unit)
             processStoreActions { action ->
-                check(action.request is AddRequest<*>)
+                val request = action.request
+                if (request is HistoryBackupCoverageRequest) {
+                    request.checkCoverage { waitForCancellation() }
+                    return@processStoreActions
+                }
+                check(request is AddRequest<*>)
                 observeCommittedVersion(mutationVersion)
                 mutationStarted.complete(Unit)
                 releaseMutation.await()
@@ -921,6 +991,8 @@ private class BoundedReadTestStore : AbstractDataStore(
     val readStarted = Channel<Unit>(Channel.UNLIMITED)
     val readFilters = Channel<IsFilter?>(Channel.UNLIMITED)
     val releaseReads = CompletableDeferred<Unit>()
+
+    suspend fun drainActorReads() = executeIndexMaintenance(1u, repair = false) { Unit }
 
     init {
         startFlows()

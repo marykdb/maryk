@@ -36,12 +36,14 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -244,11 +246,10 @@ class RemoteDataStoreTest {
     @Test
     fun closeMakesCallerOwnedClientRemoteStoreTerminal() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
         val executeCalls = AtomicInteger()
         val server = RemoteStoreServer(store).start(
             "127.0.0.1",
-            port,
+            0,
             wait = false,
             config = RemoteStoreServerConfig(
                 authorizer = RemoteStoreAuthorizer { request ->
@@ -257,6 +258,7 @@ class RemoteDataStoreTest {
                 },
             ),
         )
+        val port = server.awaitBoundPort()
         val client = HttpClient()
         val remote = RemoteDataStore.connect(
             RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port", httpClient = client),
@@ -361,8 +363,8 @@ class RemoteDataStoreTest {
     @Test
     fun canceledCloseStillClosesSshTunnel() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         val tunnelClosed = AtomicBoolean(false)
         val remote = RemoteDataStore.connect(
             RemoteStoreConfig(
@@ -542,8 +544,8 @@ class RemoteDataStoreTest {
             keepAllVersions = true,
             dataModelsById = mapOf(1u to SimpleMarykModel),
         )
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(
             RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port")
         )
@@ -639,8 +641,8 @@ class RemoteDataStoreTest {
     @Test
     fun decodesRemoteResponseUsingCompatibleLocalModelInstance() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {
@@ -666,8 +668,8 @@ class RemoteDataStoreTest {
     fun remoteModelThenLocalModelDecodesWithTheLocalDefinition() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
         store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha-remote-first" }))
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {
@@ -690,8 +692,8 @@ class RemoteDataStoreTest {
     fun localModelThenRemoteModelKeepsTheDecodedRemoteDefinition() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
         store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha-local-first" }))
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {
@@ -710,9 +712,9 @@ class RemoteDataStoreTest {
     @Test
     fun rejectedBatchLeavesModelBindingsAvailableForAValidRead() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
                 assertFailsWith<IllegalArgumentException> {
@@ -762,10 +764,9 @@ class RemoteDataStoreTest {
     fun serverAuthorizerScopesByPrincipalModelAndAction() = runBoundedIntegrationTest {
         val decisions = mutableListOf<RemoteStoreAuthorizationRequest>()
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
-        val port = ServerSocket(0).use { it.localPort }
         val engine = RemoteStoreServer(store).start(
             "127.0.0.1",
-            port,
+            0,
             wait = false,
             config = RemoteStoreServerConfig(
                 bearerToken = "scoped-secret",
@@ -775,6 +776,7 @@ class RemoteDataStoreTest {
                 },
             ),
         )
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(
             RemoteStoreConfig(
                 baseUrl = "http://127.0.0.1:$port",
@@ -1371,7 +1373,7 @@ class RemoteDataStoreTest {
     }
 
     @Test
-    fun remoteExecuteAndFlow() = runBoundedIntegrationTest {
+    fun remoteExecuteAndFlow(): Unit = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
         val info = RemoteStoreInfo(
             definitions = RemoteDataStore.collectDefinitions(store.dataModelsById.values),
@@ -1384,13 +1386,13 @@ class RemoteDataStoreTest {
         )
         val infoBytes = RemoteStoreCodec.encode(RemoteStoreInfo.Serializer, info, DefinitionsConversionContext())
         RemoteStoreCodec.decode(RemoteStoreInfo.Serializer, infoBytes, DefinitionsConversionContext())
-        val port = ServerSocket(0).use { it.localPort }
         val engine = RemoteStoreServer(store).start(
             "127.0.0.1",
-            port,
+            0,
             wait = false,
             config = RemoteStoreServerConfig(bearerToken = "integration-secret"),
         )
+        val port = engine.awaitBoundPort()
 
         val remote = RemoteDataStore.connect(
             RemoteStoreConfig(
@@ -1517,8 +1519,8 @@ class RemoteDataStoreTest {
                 return store.execute(request)
             }
         }
-        val port = ServerSocket(0).use { it.localPort }
-        val engine = RemoteStoreServer(observed).start("127.0.0.1", port, wait = false)
+        val engine = RemoteStoreServer(observed).start("127.0.0.1", 0, wait = false)
+        val port = engine.awaitBoundPort()
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
 
         try {
@@ -1838,6 +1840,21 @@ class RemoteDataStoreTest {
     }
 
     @Test
+    fun connectRejectsReservedModelId(): Unit = runBoundedIntegrationTest {
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            duplicateInfoModule(listOf(RemoteStoreModelId(0u, SimpleMarykModel.Meta.name)))
+        }.start(wait = false)
+        try {
+            val port = server.engine.resolvedConnectors().single().port
+            assertFailsWith<IllegalStateException> {
+                RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port")).close()
+            }
+        } finally {
+            server.stop(500, 500)
+        }
+    }
+
+    @Test
     fun connectRejectsDuplicateModelIds() = runBoundedIntegrationTest {
         val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
             duplicateInfoModule(
@@ -2031,7 +2048,7 @@ class RemoteDataStoreTest {
     }
 
     @Test
-    fun executeAcceptsLegacyUnframedSingleResponse() = runBoundedIntegrationTest {
+    fun executeAcceptsLegacyUnframedSingleResponse(): Unit = runBoundedIntegrationTest {
         val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
             legacyExecuteModule()
         }.start(wait = false)
@@ -2152,6 +2169,18 @@ class RemoteDataStoreTest {
             remote.close()
             server.close()
         }
+    }
+
+    @Test
+    fun alreadyCancelledCallerCannotStartANonFlowRequest(): Unit = runBoundedIntegrationTest {
+        var attempted = false
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                cancel()
+                executeNonFlowRequest(request = { attempted = true }, consumeResponse = {})
+            }
+        }
+        assertTrue(!attempted)
     }
 
     @Test

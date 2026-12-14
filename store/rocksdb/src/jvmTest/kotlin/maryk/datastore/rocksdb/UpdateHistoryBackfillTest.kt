@@ -67,10 +67,10 @@ import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.models.key
 import maryk.core.models.IsRootDataModel
 import maryk.createTestDBFolder
-import java.net.ServerSocket
 import maryk.datastore.remote.RemoteDataStore
 import maryk.datastore.remote.RemoteStoreConfig
 import maryk.datastore.remote.RemoteStoreServer
+import maryk.datastore.remote.awaitBoundPort
 import maryk.datastore.shared.restore
 import maryk.datastore.shared.restoreState
 import maryk.datastore.shared.DataStoreRestoreResult
@@ -457,9 +457,9 @@ class UpdateHistoryBackfillTest {
     }
 
     private suspend fun withRemoteRestoreTarget(store: RocksDBDataStore, block: suspend (RemoteDataStore) -> DataStoreRestoreResult): DataStoreRestoreResult {
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try { return block(remote) } finally { remote.close() }
         } finally { server.stop(500, 500) }

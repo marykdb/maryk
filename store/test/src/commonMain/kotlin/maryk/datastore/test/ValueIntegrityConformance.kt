@@ -46,6 +46,7 @@ import maryk.core.properties.types.numeric.SInt32
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
+import maryk.core.query.ValueRange
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IncMapAddition
 import maryk.core.query.changes.IncMapChange
@@ -60,6 +61,8 @@ import maryk.core.query.changes.change
 import maryk.core.query.filters.Equals
 import maryk.core.query.filters.LessThan
 import maryk.core.query.filters.GreaterThan
+import maryk.core.query.filters.Range
+import maryk.core.query.filters.ValueIn
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.descending
 import maryk.core.query.pairs.with
@@ -276,6 +279,15 @@ suspend fun assertDecimalWriteIntegrity(store: IsDataStore) {
         amount with Decimal.parse("1.27")
     }
     val added = assertIs<AddSuccess<ValueIntegrityRecord>>(store.execute(model.add(original)).statuses.single())
+    val amountRef = model.amount.ref()
+    val equivalent = Decimal.parse("1.270")
+    for (where in listOf(Equals(amountRef with equivalent), ValueIn(amountRef with setOf(equivalent)))) {
+        assertEquals(listOf(added.key), store.execute(model.get(added.key, where = where)).values.map { it.key })
+        assertEquals(listOf(added.key), store.execute(model.scan(where = where, allowTableScan = true)).values.map { it.key })
+    }
+    val below = Range(amountRef with ValueRange(Decimal.parse("0"), equivalent, inclusiveTo = false))
+    assertTrue(store.execute(model.get(added.key, where = below)).values.isEmpty())
+    assertTrue(store.execute(model.scan(where = below, allowTableScan = true)).values.isEmpty())
     for (value in listOf("1.28", "-1.29", "0.001").map(Decimal::parse)) {
         assertIs<ValidationFail<ValueIntegrityRecord>>(store.execute(model.add(original.copy { amount with value })).statuses.single())
         val changes = listOf(

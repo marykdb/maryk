@@ -16,22 +16,20 @@ internal fun unsetNonChangedValues(
     versionBytes: ByteArray
 ): Boolean {
     val sortedQualifiersToKeep = qualifiersToKeep.sortedWith { o1, o2 -> o1.compareTo(o2) }
-    var minIndex = 0
+    var next = 0
     var deleted = false
 
-    for ((qualifier, storedValue) in currentValues) {
+    // Both sequences are in byte order. Walk them once, comparing past the shared record key.
+    current@ for ((qualifier, storedValue) in currentValues) {
         if (isStoredPropertyDeleteMarker(storedValue, VERSION_BYTE_SIZE, storedValue.size - VERSION_BYTE_SIZE)) continue
-        val index = sortedQualifiersToKeep.binarySearch(fromIndex = minIndex) {
-            it.compareToRange(qualifier, key.bytes.size, qualifier.size - key.bytes.size)
+        while (next < sortedQualifiersToKeep.size) {
+            val order = sortedQualifiersToKeep[next].compareToRange(qualifier, key.size)
+            if (order > 0) break
+            next++
+            if (order == 0) continue@current
         }
-        if (index < 0) {
-            // Delete the value by setting it to the DeletedIndicator
-            setDeletedValue(transaction, columnFamilies, qualifier, versionBytes)
-            deleted = true
-        } else {
-            // Start next time comparing with next value in qualifiersToKeep as they are ordered
-            minIndex = index + 1
-        }
+        setDeletedValue(transaction, columnFamilies, qualifier, versionBytes)
+        deleted = true
     }
     return deleted
 }

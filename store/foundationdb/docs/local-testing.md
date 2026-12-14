@@ -1,14 +1,14 @@
 # Local Test Server
 
-For an isolated native backup/restore rehearsal using separate disposable clusters,
-see the [recovery drill](backups.md#local-recovery-drill). It runs independently
-of the managed test-server lifecycle described below.
-
 On macOS and Linux, Gradle can install and run a local FoundationDB server for JVM
 and desktop Native tests. It places tools under `store/foundationdb/bin` and adds
 `bin/lib` to the JVM test process's native library paths.
 
-### Gradle Integration
+For an isolated native backup/restore rehearsal using separate disposable clusters,
+see the [recovery drill](backups.md#local-recovery-drill). It runs independently
+of the managed test-server lifecycle described below.
+
+## Gradle Integration
 
 - **Test server lifecycle:** JVM and supported Native test tasks reset the test database, start the server, and stop it afterward. The lease coordinates binary installation, data reset, and shutdown across Gradle invocations in the same checkout.
 - **Native client shutdown:** The Native test launcher calls `FDB.instance().shutdown()` after all selected tests finish, before process teardown. Test filters and failure exit codes are preserved. See [process lifecycle](architecture.md#process-lifecycle) for the host application contract.
@@ -18,7 +18,7 @@ and desktop Native tests. It places tools under `store/foundationdb/bin` and add
     - `startFoundationDBForTests`: starts the local server.
     - `stopFoundationDBForTests`: stops the server and cleans data.
 
-### Configuration
+## Configuration
 
 - **`FDB_VERSION`:** Selects the server and C client release. The default (`8.0.1`) matches the project dependency. Use the default for Maryk tests. The installer accepts other releases only when it has pinned checksums for them.
 - **`FDB_CLEAN_MODE`:** Post‑test cleanup (default `data`). Options:
@@ -28,7 +28,7 @@ and desktop Native tests. It places tools under `store/foundationdb/bin` and add
 - **Cluster file:** Tests use `store/foundationdb/fdb.cluster` (exported as `FDB_CLUSTER_FILE` for JVM tests). The run script will create it if missing.
 - **Ports/paths:** Default listen/public address `127.0.0.1:4500`, data `build/testdatastore/data`, logs `build/testdatastore/logs`.
 
-### Manual Usage
+## Manual Usage
 
 - **Install (macOS/Linux):** `bash scripts/install-foundationdb.sh`.
 - **Windows:** The PowerShell installer exits because Maryk does not pin Windows release artifacts for the test runtime.

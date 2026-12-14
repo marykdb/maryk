@@ -49,6 +49,7 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.model.encodeModelDefinition
 import maryk.datastore.foundationdb.model.FoundationDBSchemaState
 import maryk.datastore.foundationdb.model.modelDefinitionKey
+import maryk.datastore.foundationdb.model.modelVersionKey
 import maryk.datastore.foundationdb.model.readModelSchemaState
 import maryk.datastore.foundationdb.model.sourceSchemaStorageFormatKey
 import maryk.datastore.test.assertStandaloneSplitIndexMigration
@@ -595,7 +596,10 @@ class IndexDescriptorStorageUpgradeTest {
                 emulateReleasedMetadata = if (released) { store, oldModel ->
                     store.runTransaction { transaction ->
                         val modelPrefix = store.getTableDirs(1u).modelPrefix
-                        transaction.set(packKey(modelPrefix, modelDefinitionKey), encodeModelDefinition(oldModel).model)
+                        // Released stores retained both the previous definition and its version.
+                        val previous = encodeModelDefinition(oldModel)
+                        transaction.set(packKey(modelPrefix, modelDefinitionKey), previous.model)
+                        transaction.set(packKey(modelPrefix, modelVersionKey), previous.version)
                         transaction.clear(packKey(modelPrefix, "maryk.storage/secondary-index-coverage".encodeToByteArray()))
                     }
                 } else null,

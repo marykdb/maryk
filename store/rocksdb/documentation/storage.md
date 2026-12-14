@@ -1,5 +1,9 @@
 # RocksDB Record Storage Structure
 
+Maryk groups model metadata, keys, values and indexes into RocksDB column
+families. The history settings determine which additional families store
+older values and version-ordered updates.
+
 ## Store metadata column family
 
 Besides the per‑model column families, Maryk keeps a single metadata column family shared by the entire RocksDB store. Its byte is `0`. It contains the mapping from *model id → model name*, persisted as:
@@ -113,8 +117,14 @@ Supports model-wide update scans ordered by latest change.
 
 - `inverted(VERSION) || KEY` → empty for an ordinary event or one byte `1` for a hard delete.
 
-`scanUpdates(order = null)` uses this family when `keepUpdateHistoryIndex = true`.
-Forward scan yields newest-first.
+With `keepAllVersions` and a ready update-history index,
+[`scanUpdateHistory`](../../../core/docs/query/history.md#getscan-update-history)
+uses this family to page through retained revisions, newest first.
+
+[`scanUpdates`](../../../core/docs/query/updates.md#newest-first-subscription-ordering)
+can use the same index to select recently changed records for the default
+current window. Omitting `order` alone is insufficient. A start key or version
+bound also changes which scan runs. Synchronization events remain chronological.
 
 A malformed marker cannot assert a hard delete. History reads reconstruct
 ordinary events from primary history. The newest-first object scan accepts a

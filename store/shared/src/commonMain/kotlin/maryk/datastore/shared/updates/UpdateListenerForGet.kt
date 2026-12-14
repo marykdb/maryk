@@ -38,11 +38,8 @@ class UpdateListenerForGet<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
         return matchingKeys.value.indexOf(key)
     }
 
-    override fun removeKey(key: Key<DM>): Int = super.removeKey(key).also { index ->
-        if (index >= 0) {
-            matchingKeys.value = matchingKeys.value.filterNot { it == key }
-            keyIndex.remove(key)
-        }
+    override fun removeKey(key: Key<DM>): Int = removeKey(key, allOccurrences = true).also { index ->
+        if (index >= 0) keyIndex.remove(key)
     }
 
     override suspend fun changeOrder(
@@ -59,7 +56,8 @@ internal class OrderedKeyIndex<K>(
     requestedKeys: List<K>,
     presentKeys: List<K>,
 ) {
-    private val requestedKeys = requestedKeys.toList()
+    // This immutable snapshot can also be published whenever all keys are present.
+    private val requestedKeys = buildList(requestedKeys.size) { addAll(requestedKeys) }
     private val requested = requestedKeys.toHashSet()
     private val present = presentKeys.filterTo(mutableSetOf(), requested::contains)
 
@@ -75,5 +73,9 @@ internal class OrderedKeyIndex<K>(
         present -= key
     }
 
-    fun orderedPresentKeys(): List<K> = requestedKeys.filter { it in present }
+    fun orderedPresentKeys(): List<K> = when {
+        present.isEmpty() -> emptyList()
+        present.size == requested.size -> requestedKeys
+        else -> requestedKeys.filterTo(ArrayList(present.size)) { it in present }
+    }
 }

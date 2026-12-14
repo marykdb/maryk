@@ -1,6 +1,5 @@
 package maryk.datastore.remote
 
-import java.net.ServerSocket
 import kotlinx.atomicfu.atomic
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.TransactionRequest
@@ -50,10 +49,10 @@ class TransactionAuthorizationTest {
     @Test
     fun deniedJournalMemberCannotPublishEarlierStaging() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = dataModelsForTests)
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false,
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false,
             config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { it.modelName != Person.Meta.name }))
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
                 val tx = remote.beginTransaction()
@@ -78,10 +77,10 @@ class TransactionAuthorizationTest {
                 } else response
             }
         }
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(transport).start("127.0.0.1", port, wait = false,
+        val server = RemoteStoreServer(transport).start("127.0.0.1", 0, wait = false,
             config = RemoteStoreServerConfig(authorizer = RemoteStoreAuthorizer { it.modelName == null || allowed.value }))
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try {
                 val tx = remote.beginTransaction()

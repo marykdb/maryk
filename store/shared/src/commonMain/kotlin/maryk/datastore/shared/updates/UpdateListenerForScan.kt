@@ -6,9 +6,7 @@ import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toULong
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.findByteIndexAndSizeByPartIndex
-import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
-import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.definitions.index.stringIndexTransform
 import maryk.core.properties.types.Key
@@ -175,7 +173,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
     internal val sortedValues: AtomicRef<List<ByteArray>>? = when(response) {
         is UpdatesResponse<DM> -> {
             if (usesUpdateHistoryIndex) null else (response.updates.firstOrNull() as? OrderedKeysUpdate<DM>)?.sortingKeys?.let { sortingKeys ->
-                atomic(sortingKeys.map { it.bytes }.toList())
+                atomic(sortingKeys.map { it.bytes })
             }
         }
         is ValuesResponse<DM> -> {
@@ -239,15 +237,9 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                         indexPosition < 0 -> {
                             val newPos = indexPosition * -1 - 1
                             if (isWithinIndexStartBoundary(indexKey) && newPos.toUInt() < request.limit) {
-                                sortedValues?.value = buildList {
-                                    addAll(sortedValues.value)
-                                    add(newPos, indexKey)
-                                }
+                                sortedValues?.value = sortedValues.value.withInserted(newPos, indexKey)
 
-                                matchingKeys.value = buildList {
-                                    addAll(matchingKeys.value)
-                                    add(newPos, key)
-                                }
+                                matchingKeys.value = matchingKeys.value.withInserted(newPos, key)
                                 newPos
                             } else {
                                 null
@@ -263,10 +255,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                         indexPosition < 0 -> {
                             val newPos = indexPosition * -1 - 1
                             if (newPos.toUInt() < request.limit) {
-                                matchingKeys.value = buildList {
-                                    addAll(matchingKeys.value)
-                                    add(newPos, key)
-                                }
+                                matchingKeys.value = matchingKeys.value.withInserted(newPos, key)
                                 newPos
                             } else {
                                 null
@@ -295,7 +284,8 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
         if (usesUpdateHistoryIndex) addHistoryKey(key, version) else addValues(key, values)
 
     private fun addHistoryKey(key: Key<DM>, version: ULong): Int? {
-        val currentKeys = matchingKeys.value.filterNot { it == key }
+        val keys = matchingKeys.value
+        val currentKeys = keys.filterNotTo(ArrayList(keys.size + 1)) { it == key }
         val latestVersion = maxOf(historyVersions[key] ?: 0uL, version)
         // Match ScanUpdates' newest-first order, including deterministic ties
         // from a batch whose records share the same revision.
@@ -307,7 +297,8 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
             .takeIf { it >= 0 } ?: currentKeys.size
         if (position.toUInt() >= request.limit) return null
         historyVersions[key] = latestVersion
-        matchingKeys.value = currentKeys.toMutableList().apply { add(position, key) }
+        currentKeys.add(position, key)
+        matchingKeys.value = currentKeys
         return position
     }
 
@@ -365,7 +356,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
 
         if (index >= 0) {
             historyVersions.remove(key)
-            sortedValues?.value = sortedValues.value.filterIndexed { i, _ -> i != index }
+            sortedValues?.value = sortedValues.value.withoutIndex(index)
         }
         return index
     }
@@ -427,55 +418,30 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
                         if (indexKey != null) {
                             val index = findSortedKeyIndex(indexKey)
 
-                            if (existingIndex == -1 || existingIndex != index) { // Is at new index
-                                if (existingIndex >= 0) {
-                                    matchingKeys.value = matchingKeys.value.filterIndexed { i, _ -> i != existingIndex }
-                                    sortedValues?.value = sortedValues.value.filterIndexed { i, _ -> i != existingIndex }
+                            when {
+                                existingIndex >= 0 && existingIndex == index -> {
+                                    changedHandler(existingIndex, false)
                                 }
-
-                                if (index != null) {
-                                    if (index < 0) {
-                                        val newIndex = index * -1 - 1
-
-                                        if (newIndex.toUInt() >= request.limit) {
-                                            // Don't add items which are moved to after the limit
-                                            changedHandler(null, false)
-                                        } else {
-                                            if (!isWithinIndexStartBoundary(indexKey)) {
-                                                // Remove items which are before the first start key/range
-                                                changedHandler(null, false)
-                                            } else {
-                                                // correction if existing value delete made index to be off by one
-                                                val correction = if (existingIndex != -1 && existingIndex < newIndex) 1 else 0
-                                                val adjustedIndex = newIndex - correction
-
-                                                matchingKeys.value = buildList {
-                                                    addAll(matchingKeys.value)
-                                                    add(adjustedIndex, change.key)
-                                                }
-                                                sortedValues?.value = buildList {
-                                                    addAll(sortedValues.value)
-                                                    add(adjustedIndex, indexKey)
-                                                }
-
-                                                changedHandler(adjustedIndex, true)
-                                            }
-                                        }
-                                    } else {
-                                        throw StorageException("Unexpected existing index for ${change.key} its sorted key {${indexKey.toHexString()} for changes ${change.changes}")
+                                index != null && index >= 0 -> {
+                                    throw StorageException("Unexpected existing index for ${change.key} its sorted key ${indexKey.toHexString()} for changes ${change.changes}")
+                                }
+                                index == null || index.inv().toUInt() >= request.limit || !isWithinIndexStartBoundary(indexKey) -> {
+                                    // Moving past a full window requires a refill, even if the
+                                    // moving row itself turns out to be the new tail.
+                                    if (existingIndex >= 0) {
+                                        matchingKeys.value = matchingKeys.value.withoutIndex(existingIndex)
+                                        sortedValues?.value = sortedValues.value.withoutIndex(existingIndex)
                                     }
-                                } else { // removed
                                     changedHandler(null, false)
                                 }
-                            } else { // Is at same position as existing index
-                                if (existingIndex >= 0) {
-                                    if (existingIndexKey != null && !existingIndexKey.contentEquals(indexKey)) {
-                                        sortedValues?.value = buildList {
-                                            addAll(sortedValues.value)
-                                            set(existingIndex, indexKey)
-                                        }
+                                else -> {
+                                    val insertion = index.inv()
+                                    val adjusted = if (existingIndex in 0 until insertion) insertion - 1 else insertion
+                                    if (existingIndex != adjusted) {
+                                        matchingKeys.value = matchingKeys.value.withInserted(adjusted, change.key, existingIndex)
                                     }
-                                    changedHandler(existingIndex, false)
+                                    sortedValues?.value = sortedValues.value.withInserted(adjusted, indexKey, existingIndex)
+                                    changedHandler(adjusted, true)
                                 }
                             }
                         } else {
@@ -535,9 +501,7 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
             val matchesRange = indexScanRange?.let { range ->
                 resolveIndexValueSize(indexKey)?.let { valueSize ->
                     range.matchesPartials(indexKey, length = valueSize) &&
-                        range.ranges.any { scanRange ->
-                            scanRange.matchesIndexValue(range, indexKey, valueSize)
-                        }
+                        range.containsIndexValue(indexKey, valueSize)
                 } == true
             } ?: true
 
@@ -594,10 +558,13 @@ class UpdateListenerForScan<DM: IsRootDataModel, RP: IsDataResponse<DM>>(
     }
 }
 
-private fun ScanRange.matchesIndexValue(indexScanRange: IndexableScanRanges, indexValue: ByteArray, valueSize: Int): Boolean {
-    val rangeLength = indexRangeLength(indexScanRange, this, valueSize)
-    return !keyBeforeStart(indexValue, length = rangeLength) && !keyOutOfRange(indexValue, length = rangeLength)
-}
-
-private fun indexRangeLength(indexScanRange: IndexableScanRanges, range: ScanRange, valueSize: Int): Int =
-    indexScanRange.rangeLength(range, valueSize)
+/** Build a replacement snapshot in one allocation, also when moving an existing entry. */
+private fun <T> List<T>.withInserted(index: Int, value: T, previous: Int = -1): List<T> =
+    buildList(if (previous < 0) size + 1 else size) {
+        if (previous < 0) {
+            addAll(this@withInserted)
+        } else {
+            this@withInserted.filterIndexedTo(this) { i, _ -> i != previous }
+        }
+        add(index, value)
+    }

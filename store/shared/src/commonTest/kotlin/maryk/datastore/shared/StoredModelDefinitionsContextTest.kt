@@ -5,6 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import maryk.core.exceptions.DefNotFoundException
+import maryk.core.exceptions.StorageException
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.ReferenceDefinition
 import maryk.core.properties.definitions.contextual.DataModelReference
@@ -37,6 +38,13 @@ private object SourceReferenceKeyOwner : RootDataModel<SourceReferenceKeyOwner>(
 }
 
 class StoredModelDefinitionsContextTest {
+    @Test
+    fun duplicateIdentitiesFailBeforeLoadingAnyDefinitions() {
+        assertFailsWith<StorageException> {
+            loadStoredModelDefinitions(listOf(1u, 2u, 1u)) { error("Unexpected read of $it") }
+        }
+    }
+
     @Test
     fun forwardRootReferencesUseSourceWidthAfterTheCatalogueIsLoaded() {
         val catalogue = StoredModelDefinitionsContext()

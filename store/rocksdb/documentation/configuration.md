@@ -10,7 +10,7 @@ For lifecycle and model registration, start with the [module overview](../README
 | --- | --- |
 | Shared block cache | 64 MiB |
 | Shared memtable budget | 128 MiB, accounted separately from the block cache |
-| Write-ahead log | Enabled; asynchronous engine default |
+| Write-ahead log | Enabled, `RocksDBWriteDurability.AsyncWal` |
 | SST Bloom filters | 10 bits per key |
 | Bytewise index search | Automatic |
 | Historic index search | Binary, using Maryk's custom comparator |
@@ -21,11 +21,43 @@ For lifecycle and model registration, start with the [module overview](../README
 
 History retention is configured separately; see [history and transactions](history-and-transactions.md).
 
-## Memory budgets and ownership
+## Write acknowledgements
 
-Normal writes use the engine's asynchronous WAL default and return after the
-operating system accepts the log data. See [RocksDB write durability](https://github.com/meta/rocksdb/wiki/Basic-Operations#synchronous-writes)
-for the storage synchronisation semantics.
+The default `AsyncWal` lets ordinary writes succeed before the operating system
+has synced the log to storage. A process restart can recover writes in the
+operating system's cache. If the machine loses power first, recent writes may
+disappear.
+
+Choose `SyncWal` on each open when the application must wait for RocksDB to
+sync the write-ahead log before acknowledging a commit. For example, with the
+`Note` model in the [quick start](../README.md#quick-start), import
+`RocksDBWriteDurability` from `maryk.datastore.rocksdb` and open the store with
+
+```kotlin
+RocksDBDataStore.open(
+    writeDurability = RocksDBWriteDurability.SyncWal,
+    relativePath = "notes.db",
+    dataModelsById = mapOf(1u to Note),
+).use {
+    val note = Note.create { message with "Recorded" }
+    val result = execute(Note.add(note))
+    check(result.statuses.single() is AddSuccess)
+}
+```
+
+The setting applies to ordinary mutations, atomic requests and transaction
+commits on this instance. It leaves the stored format unchanged. An ordinary
+multi-record request can still commit each member separately. When the writes
+belong together, an [atomic request](../../../core/docs/query/atomic.md)
+can share one commit and the cost of the sync.
+
+The filesystem and hardware must honor sync requests. A missing reply still
+leaves the commit outcome uncertain. Resolve it with the original request
+identity before retrying. Keep independent backups for disk loss and accidental
+deletion. See [RocksDB write durability](https://github.com/meta/rocksdb/wiki/Basic-Operations#synchronous-writes)
+for the engine semantics.
+
+## Memory budgets and ownership
 
 Existing `open(...)` calls use the defaults above. To tune resources, use
 `tuning = RocksDBTuning(...)`. Defaults share a 64 MiB LRU block cache across
@@ -204,8 +236,10 @@ transaction writes; historic comparator scans retain their own boundary logic.
 Iterator read failures propagate instead of appearing as successful exhaustion.
 
 `diagnostics()` returns approximate memory accounting, cache usage and pins,
-compaction backlog, immutable memtables, write-stop state, and cumulative cache
-and write-stall counters when Maryk owns the statistics configuration.
+compaction backlog, immutable memtables and write-stop state. With Maryk-owned
+statistics enabled, its counters include cache hits and misses, write stalls and
+`walSyncs`. This last counter counts engine sync operations, including maintenance.
+Several changes can share a single sync.
 `configurationDiagnostics()` returns the engine version, Maryk’s SST write
 format, and the active configuration of each open column family.
 `verifyStorageChecksums()` checks RocksDB's SST files on the IO dispatcher and throws on corruption.

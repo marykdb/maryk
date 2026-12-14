@@ -6,10 +6,10 @@ import maryk.datastore.foundationdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.test.assertUnknownSoftDeleteFlagDoesNotMakeRecordLive
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.runBlocking
-import java.net.ServerSocket
 import maryk.datastore.remote.RemoteDataStore
 import maryk.datastore.remote.RemoteStoreConfig
 import maryk.datastore.remote.RemoteStoreServer
+import maryk.datastore.remote.awaitBoundPort
 import maryk.datastore.shared.readVerifiedUpdateHistory
 import maryk.datastore.shared.restore
 import maryk.datastore.shared.restoreState
@@ -472,9 +472,9 @@ class UpdateHistoryBackfillTest {
     }
 
     private suspend fun withRemoteRestoreTarget(store: FoundationDBDataStore, block: suspend (RemoteDataStore) -> DataStoreRestoreResult): DataStoreRestoreResult {
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
         try {
+            val port = server.awaitBoundPort()
             val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
             try { return block(remote) } finally { remote.close() }
         } finally { server.stop(500, 500) }

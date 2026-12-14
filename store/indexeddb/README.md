@@ -92,6 +92,29 @@ and its matching WebKit binary. With `CHROME_BIN` set, Playwright also launches
 the selected Chrome executable for this matrix. The browser CI job enables all
 three engines.
 
+For a single class, include its package and the trailing method wildcard.
+An unmatched filter can return success with zero tests. Check the execution
+count in the report.
+
+```bash
+./gradlew :store:indexeddb:jsBrowserTest --tests 'maryk.datastore.indexeddb.AtomicStagingTest.*'
+```
+
+To find a slow test, use the browser's own timer. Gradle can receive start
+and finish events together, which makes the elapsed time in its XML misleading.
+CI uploads `build/karma-diagnostics/` in each browser test report. For a local
+run, set `MARYK_KARMA_DIAGNOSTICS_DIR` to an empty directory before testing.
+Each `*.timings.jsonl` file records completed tests for one browser. List the
+ten longest tests with [jq](https://jqlang.org/).
+
+```bash
+jq -sr 'map(select(.durationMs != null)) | sort_by(-.durationMs) | .[:10][] |
+  [.durationMs, .target, .browser, .test] | @tsv' "$MARYK_KARMA_DIAGNOSTICS_DIR"/*.timings.jsonl
+```
+
+An interrupted run can lose the last partial batch of timings. Use the Gradle
+results and suite checks to confirm which tests passed.
+
 The process recovery test starts a disposable Chromium profile, kills its
 browser while an IndexedDB atomic write is pending and again after an
 acknowledged commit, then reopens each profile to check the rows, indexes and

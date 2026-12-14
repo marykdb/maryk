@@ -28,16 +28,17 @@ internal fun <T : Any> getList(
     key: Key<*>,
     reference: TypedPropertyReference<out List<T>>
 ): MutableList<T> {
-    val prefix = reference.toStorageByteArray(key.bytes)
+    val keyBytes = key.bytes
+    val prefix = reference.toStorageByteArray(keyBytes)
     dbAccessor.getIterator(readOptions, columnFamilies.table).use { iterator ->
         iterator.seek(prefix)
         var currentValue = byteArrayOf()
         var currentQualifier = byteArrayOf()
         return readStorageToList(reference,
             getQualifier = { handler ->
-                if (iterator.isValid() && iterator.key().matchesRangePart(0, prefix)) {
-                    val storedKey = iterator.key()
-                    val qualifier = storedKey.copyOfRange(key.bytes.size, storedKey.size)
+                val storedKey = if (iterator.isValid()) iterator.key() else null
+                if (storedKey != null && storedKey.matchesRangePart(0, prefix)) {
+                    val qualifier = storedKey.copyOfRange(keyBytes.size, storedKey.size)
                     currentQualifier = qualifier
                     currentValue = iterator.value()
                     requireVersionedValue(currentValue)
@@ -52,7 +53,7 @@ internal fun <T : Any> getList(
                     ListSize, SetSize, MapSize -> readStoredCount(currentValue, VERSION_BYTE_SIZE, currentValue.size - VERSION_BYTE_SIZE)
                     Embed -> if (hasStoredValuePayload(property.propertyDefinition, currentValue, VERSION_BYTE_SIZE, currentValue.size - VERSION_BYTE_SIZE)) Unit else null
                     TypeValue -> throw StorageException("Not used in direct encoding")
-                    Value -> dbAccessor.dataStore.withDecryptedValueIfNeeded(columnFamilies.modelId, key.bytes,
+                    Value -> dbAccessor.dataStore.withDecryptedValueIfNeeded(columnFamilies.modelId, keyBytes,
                         currentQualifier, currentValue, VERSION_BYTE_SIZE, currentValue.size - VERSION_BYTE_SIZE) { bytes, offset, length ->
                         var index = offset
                         val definition = (property.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition ?: property.propertyDefinition

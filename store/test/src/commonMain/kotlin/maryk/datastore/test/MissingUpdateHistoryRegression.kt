@@ -188,6 +188,12 @@ suspend fun assertReplicationRejectsInvalidRecordHead(
     assertIs<AddSuccess<Log>>(assertIs<AddResponse<Log>>(creation.result).statuses.single())
     damage(key)
 
+    // Neither a primary-key catch-up nor the newest-first index may advance a
+    // checkpoint over a live record whose current revision cannot be trusted.
+    assertFailsWith<StorageException>("current update window") { store.execute(Log.scanUpdates()) }
+    assertFailsWith<StorageException>("bounded update window") { store.execute(Log.scanUpdates(fromVersion = 1uL)) }
+    assertFailsWith<StorageException>("point updates") { store.execute(Log.getUpdates(key)) }
+
     requireStorageFailure("stale delete") {
         val staleDelete = store.processUpdate(UpdateResponse(Log, RemovalUpdate(key, 10uL, HardDelete)))
         assertIs<DeleteResponse<Log>>(staleDelete.result).statuses.single().statusType

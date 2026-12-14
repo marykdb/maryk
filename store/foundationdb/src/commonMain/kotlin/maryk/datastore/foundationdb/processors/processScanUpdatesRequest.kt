@@ -6,13 +6,7 @@ import maryk.core.extensions.bytes.toByteArray
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.graph
 import maryk.core.models.key
-import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.definitions.IsPropertyDefinition
-import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.graph.RootPropRefGraph
-import maryk.core.properties.references.IsMapReference
-import maryk.core.properties.references.IsPropertyReference
-import maryk.core.properties.references.SetReference
 import maryk.core.properties.references.IsPropertyReferenceForCache
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
@@ -20,7 +14,6 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.DataObjectVersionedChange
-import maryk.core.query.orders.Direction
 import maryk.core.query.requests.IsUpdatesRequest
 import maryk.core.query.requests.ScanUpdatesRequest
 import maryk.core.query.responses.FetchByUpdateHistoryIndex
@@ -35,25 +28,19 @@ import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.query.responses.updates.RemovalReason.NotInRange
 import maryk.core.query.responses.updates.RemovalReason.SoftDelete
 import maryk.core.query.responses.updates.RemovalUpdate
-import maryk.core.values.IsValuesGetter
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.FoundationDBReadContext
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.foundationdb.IsTableDirectories
-import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.forEachInRangeBatch
-import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
-import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
+import maryk.datastore.foundationdb.processors.helpers.requireStoredLatestVersion
 import maryk.datastore.foundationdb.processors.helpers.readReplicationTombstoneVersion
 import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
-import maryk.datastore.foundationdb.processors.helpers.readFilterStructure
-import maryk.datastore.foundationdb.processors.helpers.readMapByReference
-import maryk.datastore.foundationdb.processors.helpers.readSetByReference
 import maryk.datastore.foundationdb.processors.helpers.toReversedVersionBytes
 import maryk.datastore.shared.canUseUpdateHistoryIndex
 import maryk.datastore.shared.includesHardDeletesInTableWindow
@@ -65,15 +52,12 @@ import maryk.datastore.shared.checkMaxVersions
 import maryk.datastore.shared.responseCheckpoint
 import maryk.datastore.shared.findHardDeleteRevisions
 import maryk.datastore.shared.fromReplicationChanges
-import maryk.datastore.shared.helpers.convertToValue
-import maryk.datastore.shared.requiresStoredReferenceStructure
 import maryk.datastore.shared.updates.QueryCheckpoint
 import maryk.datastore.shared.updates.appendOrderedOpeningSnapshots
 import maryk.datastore.shared.updates.finishOrderedScanUpdates
 import maryk.datastore.shared.updates.orderedDeparture
 import maryk.foundationdb.Transaction
 import maryk.lib.bytes.combineToByteArray
-import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.nextByteInSameLength
 import maryk.foundationdb.Range as FDBRange
 
@@ -97,9 +81,11 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
         return
     }
 
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
-    val matchingVersions = mutableMapOf<Key<DM>, ULong>()
+    val matchingVersions = if (!reconcileOpening && scanRequest.includesHardDeletesInTableWindow() &&
+        tableDirs.updateHistoryPrefix != null
+    ) mutableMapOf<Key<DM>, ULong>() else null
     val historicalSnapshots = if (scanRequest.toVersion != null && scanRequest.orderedKeys != null) {
         ArrayList<ValuesWithMetaData<DM>>(expectedSize)
     } else null
@@ -107,15 +93,11 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
         if (historicalSnapshots == null) scanRequest.dataModel.graph { emptyList() } else scanRequest.select
     }
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
-    val keyScanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
 
     var lastResponseVersion = 0uL
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     var sortingKeys: MutableList<ByteArray>? = null
-    var sortingIndex: IsIndexable? = null
-    var sortingDirection: Direction? = null
-    var sortingIndexScanRange: maryk.core.processors.datastore.scanRange.IndexableScanRanges? = null
 
     var insertionIndex = -1
 
@@ -143,53 +125,20 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
         )
     }
 
-    fun selectSortingKey(getter: IsValuesGetter, index: IsIndexable, keyBytes: ByteArray): ByteArray? {
-        val allIndexValues = index.toStorageByteArraysForIndex(getter, keyBytes)
-        return allIndexValues
-            .filter { indexValue ->
-                sortingIndexScanRange?.let { scanRange ->
-                    scanRange.keyWithinRanges(indexValue) && scanRange.matchesPartials(indexValue)
-                } ?: true
-            }
-            .ifEmpty { allIndexValues }
-            .let { candidateIndexValues ->
-                when (sortingDirection) {
-                    Direction.ASC -> candidateIndexValues.minWithOrNull { a, b -> a compareTo b }
-                    Direction.DESC -> candidateIndexValues.maxWithOrNull { a, b -> a compareTo b }
-                    null -> candidateIndexValues.firstOrNull()
-                }
-            }
-    }
-
     val dataFetchType = this.processScan(
         scanRequest = scanRequest,
         tableDirs = tableDirs,
         readContext = readContext,
         scanSetup = {
-            (it as? IndexScan)?.let { indexScan ->
-                sortingKeys = mutableListOf()
-                sortingIndex = indexScan.index
-                sortingDirection = indexScan.direction
-                sortingIndexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
-            }
+            if (it is IndexScan) sortingKeys = mutableListOf()
         },
     ) { tr, key, creationVersion, sortingKey ->
             insertionIndex++
 
             matchingKeys.add(key)
 
-            // Add sorting index if requested
-            sortingIndex?.let { idx ->
-                sortingKey?.let { indexableBytes ->
-                    sortingKeys?.add(indexableBytes)
-                } ?: run {
-                    val getter = StoreValuesGetter(tr, tableDirs, valueDecryptor)
-                    getter.moveToKey(key.bytes, scanRequest.toVersion)
-                    selectSortingKey(getter, idx, key.bytes)?.let { indexableBytes ->
-                        sortingKeys?.add(indexableBytes)
-                    }
-                }
-            }
+            // The scanner already chose the canonical entry in the original cursor window.
+            sortingKeys?.add(checkNotNull(sortingKey) { "Missing sorting key for an indexed update" })
 
             val cacheReader = { reference: IsPropertyReferenceForCache<*, *>, version: ULong, valueReader: () -> Any? ->
                 cache.readValue(dbIndex, key, reference, version, valueReader)
@@ -197,14 +146,14 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
             val cutoff = scanRequest.toVersion
             val last = if (cutoff == null) {
                 tr.get(packKey(tableDirs.tablePrefix, key.bytes)).awaitResult()
-                    ?.readHLCTimestampIfExact() ?: return@processScan true
+                    .requireStoredLatestVersion(key, creationVersion)
             } else {
                 val row = getSingleValues(tr, key, creationVersion, cutoff, cacheReader, historicalSelection)
                     ?: throw StorageException("Missing historical record $key during ordered update scan")
                 historicalSnapshots?.add(row)
                 row.lastVersion
             }
-            matchingVersions[key] = last
+            matchingVersions?.set(key, last)
             lastResponseVersion = maxOf(lastResponseVersion, last)
             if (reconcileOpening) return@processScan true
             if (scanRequest.orderedKeysSet?.contains(key) == false) return@processScan true
@@ -279,11 +228,10 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpdatesRequ
             true
         }
 
-    val historyPrefix = tableDirs.updateHistoryPrefix
     var primaryViewKeys: List<Key<DM>> = matchingKeys
-    if (!reconcileOpening && dataFetchType is FetchByTableScan && scanRequest.includesHardDeletesInTableWindow() &&
-        historyPrefix != null && canUseUpdateHistoryIndex(dbIndex)) {
+    if (matchingVersions != null && dataFetchType is FetchByTableScan && canUseUpdateHistoryIndex(dbIndex)) {
         if (scanRequest.orderedKeys != null) primaryViewKeys = matchingKeys.toList()
+        val keyScanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
         val window = HardDeleteScanWindow(matchingKeys, keyScanRange, dataFetchType.direction, scanRequest.limit.toInt())
         visitHardDeleteHistory(scanRequest, tableDirs, readContext) { key, version ->
             window.offer(key, version)
@@ -462,7 +410,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
     val scanRequest = storeAction.request
     val reconcileOpening = storeAction.isFlowSnapshotRead && scanRequest.orderedKeys != null
     val keySize = scanRequest.dataModel.Meta.keyByteSize
-    val expectedSize = scanRequest.limit.toInt().coerceAtLeast(4)
+    val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val matchingVersions = mutableMapOf<Key<DM>, ULong>()
     val matchingOrder = mutableMapOf<Key<DM>, Int>()
@@ -518,11 +466,11 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                 return
             }
 
-            val head = tr.get(packKey(tableDirs.tablePrefix, key.bytes)).awaitResult()?.readHLCTimestampIfExact()
-            val last = head ?: scanRequest.toVersion ?: return
+            val last = tr.get(packKey(tableDirs.tablePrefix, key.bytes)).awaitResult()
+                .requireStoredLatestVersion(key, creationVersion)
             // A damaged marker may represent a real live revision. Confirm it before
             // it can consume this key or displace another record in the window.
-            if (version > last || marker.isNotEmpty() && version != head && version != creationVersion) return
+            if (version > last || marker.isNotEmpty() && version != last && version != creationVersion) return
             if (scanRequest.toVersion == null && version < last) {
                 throw StorageException("Update-history index is missing the latest revision $last for $key")
             }
@@ -732,63 +680,3 @@ private fun <DM : IsRootDataModel> DM.singleCreationValues(
 
 private fun ScanUpdatesRequest<*>.needsSoftDeleteFallback() =
     toVersion != null || maxVersions > 1u || !filterSoftDeleted
-
-/** Simple getter to compute index values for current key within a single transaction */
-private class StoreValuesGetter(
-    private val tr: Transaction,
-    private val tableDirs: IsTableDirectories,
-    private val decryptValue: DecryptValue? = null
-) : IsValuesGetter {
-    private lateinit var keyBytes: ByteArray
-    private val cache = HashMap<IsPropertyReference<*, *, *>, Any?>(8)
-
-    fun moveToKey(keyBytes: ByteArray, toVersion: ULong?) {
-        this.keyBytes = keyBytes
-        this.toVersion = toVersion
-        cache.clear()
-    }
-
-    private var toVersion: ULong? = null
-
-    override fun <T : Any, D : IsPropertyDefinition<T>, C : Any> get(
-        propertyReference: IsPropertyReference<T, D, C>
-    ): T? {
-        if (cache.containsKey(propertyReference)) {
-            @Suppress("UNCHECKED_CAST")
-            return cache[propertyReference] as T?
-        }
-
-        val value = if (propertyReference is IsMapReference<*, *, *, *>) {
-            @Suppress("UNCHECKED_CAST")
-            tr.readMapByReference(
-                tableDirs,
-                keyBytes,
-                propertyReference as IsMapReference<Any, Any, IsPropertyContext, *>,
-                decryptValue, toVersion
-            ) as T?
-        } else if (toVersion == null && propertyReference is SetReference<*, *>) {
-            @Suppress("UNCHECKED_CAST")
-            tr.readSetByReference(
-                tableDirs.tablePrefix,
-                keyBytes,
-                propertyReference as SetReference<Any, IsPropertyContext>
-            ) as T?
-        } else if (requiresStoredReferenceStructure(propertyReference)) {
-            @Suppress("UNCHECKED_CAST")
-            tr.readFilterStructure(tableDirs, keyBytes, propertyReference, toVersion, decryptValue) as T?
-        } else {
-            tr.getValue(
-                tableDirs,
-                toVersion,
-                keyBytes,
-                propertyReference.toStorageByteArray(),
-                decryptValue = decryptValue
-            ) { valueBytes, offset, length ->
-                valueBytes.convertToValue(propertyReference, offset, length) as T?
-            }
-        }
-
-        cache[propertyReference] = value
-        return value
-    }
-}

@@ -1,16 +1,17 @@
 # Maryk + FoundationDB: Storage Layout
 
-This document explains how Maryk stores data in FoundationDB (FDB): what subspaces are used, how keys and values are encoded, and how versioning, soft deletes, uniques, and indexes work. It is meant to be approachable for contributors and readers new to both Maryk and FDB.
+Maryk groups each model's records, indexes and metadata under a configurable
+FoundationDB directory. Each subspace reserves a distinct key prefix. For example,
+a read by key can look up the creation version in `keys` and fetch the requested
+fields from `table`, without reading old revisions.
 
-## TL;DR
+## Current values and retained history
 
-- Every DataModel gets its own FDB directory (subspace) tree under a configurable root.
-- We keep small, well‑known subspaces per model: `keys`, `table`, `unique`, `index`. If history is enabled, we also have `*_versioned` variants. If update-history indexing is enabled, we also have `update_history`.
-- “Latest” values live in `table` and are encoded as `(version || value)`. History (if enabled) lives in separate subspaces keyed by an inverted version suffix to keep “latest first” ordering.
-- Soft deletes are object‑level flags stored as a special qualifier. Hard deletes clear all records (and history) for a key.
-- Uniques and Indexes are first‑class citizens with current and (optionally) historic representations.
-
----
+The current value of a field includes its revision. With `keepAllVersions`,
+Maryk also writes a historical entry with an inverted revision suffix. This
+puts the most recent version of a field first in a forward scan. The separate
+`update_history` index orders changes across records. See
+[Update History](#update-history) for which requests use it.
 
 ### Store metadata directory
 
@@ -32,6 +33,7 @@ Per DataModel (e.g. `Log`, `Person`) we create these subspaces:
 | `table` | latest property values per object key, plus a small “latest version” marker per key. |
 | `unique` | latest unique constraints (per unique property or composite). |
 | `index` | latest secondary indexes. |
+| `replication_tombstones` | Hard-delete revisions used to reject older replicated writes for an absent key. |
 
 If `keepAllVersions = true`, we also create historic subspaces:
 
@@ -108,7 +110,10 @@ On the historic/versioned tables the version is encoded in the key suffix with i
   - All `table_versioned + key + ...` (if present)
   - And prunes related unique/index entries.
 
-Consumers can request `filterSoftDeleted = true` and Maryk will transparently hide soft‑deleted objects.
+Ordinary reads hide soft-deleted objects. Pass `filterSoftDeleted = false` to
+include them. A hard delete removes the record's values and retained field
+history. A deletion marker can remain for replication or update-history
+queries. It cannot reconstruct the erased values.
 
 ## Uniques
 
@@ -142,11 +147,11 @@ This design enables:
 
 | Read operation | Behavior |
 | --- | --- |
-| Get by key | check `keys` for existence and creation version, apply filters (including soft delete), then read values out of `table` or `table_versioned` depending on `toVersion`. |
-| Scan by key | compute key ranges from the model and filters, walk `keys` in ASC or DESC, apply filters, and collect up to `limit`. |
-| Scan by index | build index ranges from the filter and order, scan `index` (value+key) and map back to primary keys. When `toVersion` is provided, perform a historic index scan by computing the index value at that version per key and applying the same ordering and range filters. |
-| Scan updates with no explicit order | if `keepUpdateHistoryIndex = true`, scan `update_history` newest-first and map entries back to current records. |
-| Changes APIs (GetChanges/ScanChanges) | instead of returning full values, we stream `VersionedChanges` (creation + field changes) between `fromVersion`..`toVersion`, with `maxVersions` limiting per field. |
+| Get by key | Check the record's creation version in `keys` and apply the filters. Read current values from `table`, or use `table_versioned` for a `toVersion` cutoff. |
+| Scan by key | Walk the eligible key ranges in the requested direction and collect up to `limit` matching records. |
+| Scan by index | Read matching entries in `index` and follow each record key. With `toVersion`, use `index_versioned` to resolve membership and ordering at that revision. |
+| Scan updates | Select the records in query order. The [default current window](#update-history) can select recently changed records first. Synchronization events are chronological. |
+| Get or scan changes | Return [field changes grouped by record and revision](../../../core/docs/query/history.md#getscan-changes). The default `maxVersions` is one. |
 
 ## Filtering
 
@@ -190,7 +195,16 @@ When `keepUpdateHistoryIndex = true`, each add/change/delete also writes:
 - Key: `updateHistoryPrefix + inverted(version) + key`
 - Value: empty for an ordinary event or one byte `1` for a hard delete.
 
-This is used for `scanUpdates(order = null)` so a forward scan returns newest-first object updates.
+Two requests use this index for different purposes.
+
+- [`scanUpdateHistory`](../../../core/docs/query/history.md#getscan-update-history)
+  pages through retained revisions, newest first. It requires both
+  `keepAllVersions` and a ready update-history index.
+- [`scanUpdates`](../../../core/docs/query/updates.md#newest-first-subscription-ordering)
+  can use a ready index to select the most recently changed records for its
+  default current window. An explicit order, start key or version bound changes
+  this behavior. The order of the selected records is separate from the
+  chronological order of the synchronization events.
 
 A malformed marker cannot assert a hard delete. History reads reconstruct
 ordinary events from primary history. The newest-first object scan accepts a

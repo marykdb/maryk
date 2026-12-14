@@ -21,10 +21,12 @@ import maryk.core.properties.types.invoke
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.Check
+import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.SetChange
+import maryk.core.query.changes.VersionedChanges
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
@@ -32,10 +34,13 @@ import maryk.core.query.requests.change
 import maryk.core.query.requests.get
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scanUpdateHistory
+import maryk.core.query.responses.AddOrChangeResponse
+import maryk.core.query.responses.UpdateResponse
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.updates.AdditionUpdate
 import maryk.core.query.responses.updates.ChangeUpdate
+import maryk.core.query.responses.updates.InitialChangesUpdate
 import maryk.core.query.responses.updates.InitialValuesUpdate
 import maryk.core.query.responses.updates.IsUpdateResponse
 import maryk.core.query.responses.updates.processUpdateResponse
@@ -334,4 +339,82 @@ suspend fun assertSelectionIntegrity(store: IsDataStore, indexedHistory: Boolean
         collector.cancelAndJoin()
         events.close()
     }
+    assertReplacementRevisions(store)
+    assertMapReplacementOrder(store)
+}
+
+private suspend fun assertMapReplacementOrder(store: IsDataStore) {
+    val model = SelectionIntegrityModel
+    val keys = listOf("z", "a", "", "a\u0000", "é", "x".repeat(128), "aa")
+    val entries = keys.associateWith { name ->
+        SelectionIntegrityLeaf.create { first with name; child with SelectionIntegrityLeaf.create { second with name } }
+    }
+    val added = assertIs<AddSuccess<SelectionIntegrityModel>>(
+        store.execute(model.add(model.create { records with entries })).statuses.single()
+    )
+    suspend fun replace(next: Map<String, Values<SelectionIntegrityLeaf>>): ULong {
+        val request = model.change(added.key.change(Change(model.ref { records } with next)))
+        val version = assertIs<ChangeSuccess<*>>(store.execute(request).statuses.single()).version
+        val row = store.execute(model.get(added.key)).values.single()
+        assertEquals(next, row.values { records })
+        assertEquals(version, row.lastVersion)
+        return version
+    }
+    assertEquals(added.version, replace(entries.toList().reversed().toMap()))
+    val smaller = entries - listOf("a", "z", "é") + ("b" to SelectionIntegrityLeaf.create {})
+    val reduced = replace(smaller)
+    assertTrue(reduced > added.version)
+    assertEquals(reduced, replace(smaller.toList().reversed().toMap()))
+    assertTrue(replace(entries) > reduced)
+    assertEquals(smaller, store.execute(model.get(added.key, toVersion = reduced)).values.single().values { records })
+}
+
+/** Repeated local replacements are no-ops. Replay must still preserve the source revision. */
+private suspend fun assertReplacementRevisions(store: IsDataStore) {
+    val model = SelectionIntegrityModel
+    val blank = SelectionIntegrityLeaf.create {}
+    val leaf = SelectionIntegrityLeaf.create { first with "same"; child with blank }
+    val original = model.create {
+        details with blank
+        typed with SelectionIntegrityCase.A(leaf)
+        records with mapOf("k" to leaf)
+    }
+    val added = assertIs<AddSuccess<SelectionIntegrityModel>>(store.execute(model.add(original)).statuses.single())
+    val key = added.key
+    val edits = listOf(
+        Change(model.ref { details } with blank),
+        Change(model.ref { typed } with SelectionIntegrityCase.A(leaf)),
+        Change(model.ref { records.at("k") } with leaf),
+    )
+    for (edit in edits) {
+        val local = assertIs<ChangeSuccess<*>>(store.execute(model.change(key.change(edit))).statuses.single())
+        assertEquals(added.version, local.version, "Local replacement $edit")
+    }
+    val revisions = edits.mapIndexed { index, edit ->
+        VersionedChanges(added.version + index.toULong() + 1uL, listOf(edit))
+    }
+    val result = store.processUpdate(UpdateResponse(model, InitialChangesUpdate(
+        revisions.last().version + 1uL, listOf(DataObjectVersionedChange(key, changes = revisions)),
+    )))
+    val statuses = assertIs<AddOrChangeResponse<*>>(result.result).statuses
+    assertEquals(revisions.map { it.version }, statuses.map { assertIs<ChangeSuccess<*>>(it).version })
+    val replacement = SelectionIntegrityLeaf.create { second with "different" }
+    val updated = assertIs<ChangeSuccess<*>>(store.execute(model.change(key.change(Change(
+        model.ref { details } with leaf,
+        model.ref { typed } with SelectionIntegrityCase.B(replacement),
+        model.ref { records.at("k") } with replacement,
+    )))).statuses.single())
+    assertTrue(updated.version > revisions.last().version)
+    for (version in listOf(added.version) + revisions.map { it.version }) {
+        val record = store.execute(model.get(key, toVersion = version)).values.single()
+        assertEquals(original, record.values)
+        assertEquals(version, record.lastVersion)
+    }
+    val current = store.execute(model.get(key)).values.single()
+    assertEquals(updated.version, current.lastVersion)
+    assertEquals(model.create {
+        details with leaf
+        typed with SelectionIntegrityCase.B(replacement)
+        records with mapOf("k" to replacement)
+    }, current.values)
 }

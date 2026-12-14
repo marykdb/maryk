@@ -9,8 +9,9 @@ A newly visible record can be older than the checkpoint.
 
 ## Observe current rows
 
-Use an ordinary Get or Scan when a screen needs the current result after
-each update. For example, collect one of these flows in the screen's scope.
+Use `observeOne` for a record editor or `observeRows` for a list. Collect
+the flow while the screen is visible. The [editable list guide](https://maryk.io/guides/build-an-editable-list/)
+shows how to keep incoming changes separate from a draft.
 
 ```kotlin
 import maryk.core.query.requests.scan
@@ -36,10 +37,45 @@ avoid copying a large result on each update.
 
 ## Get/Scan Updates
 
-You can request updates on objects ordered by version with
-[`GetUpdatesRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/GetUpdatesRequest.kt)
-or [`ScanUpdatesRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ScanUpdatesRequest.kt).
-`maxVersions` (default=1) bounds the history read for each selected record. In
+Use [`getUpdates`](../../src/commonMain/kotlin/maryk/core/query/requests/GetUpdatesRequest.kt)
+for known keys and [`scanUpdates`](../../src/commonMain/kotlin/maryk/core/query/requests/ScanUpdatesRequest.kt)
+for a query window. Here, `Person` has two string fields and `added` is the
+successful add result for a person you edited. Run this in the `use` block
+of a store that retains versions. Put the imports at the top of the file.
+
+```kotlin
+import maryk.core.models.graph
+import maryk.core.query.requests.getUpdates
+import maryk.core.query.requests.scanUpdates
+import maryk.core.query.responses.updates.processUpdateResponse
+
+val names = Person.graph { listOf(firstName, lastName) }
+val changes = execute(
+    Person.getUpdates(
+        added.key,
+        select = names,
+        fromVersion = added.version,
+        maxVersions = 100u,
+    )
+)
+
+val response = execute(
+    Person.scanUpdates(
+        select = names,
+        limit = 50u,
+        orderedKeys = emptyList(),
+    )
+)
+val rows = processUpdateResponse(response, emptyList())
+```
+
+The first call asks for chronological updates starting at the creation version.
+The second constructs a view from an empty cache. Pass the previous ordered keys
+and matching cached rows when reconciling an existing view.
+
+### How many revisions are included?
+
+`maxVersions` (default `1u`) bounds the history read for each selected record. In
 RocksDB and FoundationDB, it applies per stored property, so it is not a bound on
 the total number of returned record revisions. The current Memory and IndexedDB
 paths limit grouped non-creation revisions and handle creation separately.
@@ -50,6 +86,9 @@ When a batch changes the same record more than once at a shared revision,
 history returns one event for that key and revision. Replaying that event
 reproduces the record after all writes at that revision. An engine that
 assigns separate revisions returns the corresponding events in version order.
+
+### Opening a live view
+
 A live `GetUpdates` request follows the same key membership as a finite
 `GetUpdates` request. Repeated keys keep their requested result positions.
 Finite responses carry each key's chronological revisions once.
@@ -59,8 +98,8 @@ checkpoint, followed by any retained hard-delete notices, an empty
 visible key in the requested order. Apply these events in order. The snapshots
 share the checkpoint and carry each record's actual revision separately when
 it differs. The rebuild works with a partial cache even if history omitted
-an earlier field edit. Use finite `GetUpdates` or the paged history APIs to
-read chronological revisions.
+an earlier field edit. Use finite `GetUpdates` for chronological revisions or the paged history APIs
+for newest-first results.
 
 For live `GetUpdates` and `ScanUpdates`, `fromVersion` bounds the opening
 history. After opening, the stream follows changes to the view from its storage
@@ -73,18 +112,13 @@ return an empty `ChangeUpdate` when an accepted replication revision is still
 the record head. Catch-up clients can replay that revision to keep older
 updates stale.
 
-When applied, it will deliver an [`UpdatesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/UpdatesResponse.kt)
-with a list of [`IsUpdatesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/updates/IsUpdateResponse.kt)
-which are either `AdditionUpdate`, `ChangeUpdate`, `RemovalUpdate`, and always starts with `OrderedKeysUpdate`,
-describing the result membership and order at the response version.
+### Rebuild the ordered result
 
-To rebuild an ordered view, pass the complete response and the previous rows
-to the core helper. For example:
-
-```kotlin
-val response = store.execute(request)
-val currentRows = processUpdateResponse(response, previousRows)
-```
+A finite [`UpdatesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/UpdatesResponse.kt)
+starts with an `OrderedKeysUpdate` that identifies the members of the result
+and their final order. The following [events](../../src/commonMain/kotlin/maryk/core/query/responses/updates/IsUpdateResponse.kt)
+can include additions, changes and removals. Pass the complete response to
+`processUpdateResponse`, as in the example above.
 
 Finite `GetUpdates` and `ScanUpdates` with explicit `orderedKeys` include an
 `orderedView` with projected rows from the same storage snapshot as the
@@ -120,6 +154,8 @@ When an older row enters the result, its addition carries an optional
 version in that case. A newer client needs an updated server to obtain the
 original row revision for these catch-up additions.
 
+### Hard deletes and reused keys
+
 With a ready update-history index and a positive `fromVersion`, an
 unfiltered primary-key `ScanUpdates` includes retained hard deletes at
 their recorded revisions. Each deleted key can occupy a slot in the
@@ -151,6 +187,8 @@ because of the query boundary receives a `NotInRange` removal. Its
 soft-delete transition is still available as a change when selected by
 the query.
 
+### Reconcile a live query window
+
 For a newest-first `scanUpdates` subscription that uses the update-history
 index, pass `orderedKeys = emptyList()` to receive the initial rows, or pass
 the keys already cached to reconcile that view. Ordered scan subscriptions
@@ -166,6 +204,8 @@ A live view may fetch a complete current row when a record enters its filter or
 refills its window. If that read includes newer queued commits, the addition uses
 the row's actual last version and already-included deltas are suppressed. This
 keeps list operations and other non-idempotent changes from being applied twice.
+
+### Filters that follow references
 
 When a live value filter follows a record reference, a write to the referenced
 model can change membership without editing the requested record. The
@@ -197,6 +237,8 @@ matching key.
 Ordering is derived from the same fetched values. Use finite history queries when
 every retained revision is needed instead of a current live view.
 
+### Newest-first subscription ordering
+
 The newest-first shortcut requires a current `scanUpdates` request with
 `fromVersion = 0`, no upper version, no start key or explicit order,
 `includeStart = true`, and `maxVersions = 1`. A version-bounded scan uses
@@ -227,6 +269,8 @@ key with missing creation metadata during window reconciliation.
 The separate finite `ScanUpdateHistory` cursor API retains its existing ascending
 key order within a tied revision.
 
+### Continuing a history scan
+
 On RocksDB, FoundationDB and IndexedDB, ordinary finite `ScanUpdateHistory`
 and `GetUpdateHistory` requests walk the index until they have a page and one
 matching lookahead entry. A selective filter may need more index rows. These
@@ -240,6 +284,8 @@ Replaying history or repairing an index entry for the queried model requires a
 fresh scan in either mode. These operations can restore an event in a page
 already returned, including when key reuse or tombstone compaction repairs a
 deletion entry.
+
+### Verified history reads
 
 Use `store.readVerifiedUpdateHistory(request)` on a local store with index maintenance when
 missing events must be detected.
@@ -287,6 +333,8 @@ Pass a verified cursor back to `readVerifiedUpdateHistory`. Opening a
 verified read with an older or ordinary cursor performs the initial audit. On FoundationDB, a concurrent mutation during the initial audit can
 require restarting the scan.
 
+### Reconciling cached keys
+
 Pass `orderedKeys` to reconcile a previously returned key list with the selected
 window. A newly visible key gets one addition containing its selected snapshot.
 When FoundationDB runs without retained values, finite incremental
@@ -315,64 +363,7 @@ and ordered reconciliation can read a retained replication tombstone by key
 even when the update-history index is disabled. `getUpdates` reads each requested
 key once, in the order of its first occurrence.
 
-**Get updates with all parameters:**
-
-```kotlin
-val person1Key // Key of person 1 to change
-val person2Key // Key of person 2 to change
-
-val getRequest = Person.run {
-    getUpdates(
-        person1Key,
-        person2Key,
-        select = graph {
-            listOf(
-                firstName,
-                lastName
-            )
-        },
-        where = And(
-            Equals(ref { firstName } with "Clark"),
-            Exists(ref { lastName })
-        ),
-        toVersion = 2000uL,
-        filterSoftDeleted = false,
-        fromVersion = 1000uL,
-        maxVersions = 100
-    )
-}
-```
-
-**Scan updates with all parameters:**
-
-```kotlin
-val timedKey // Key starting at a certain time
-
-val scanRequest = Logs.scanUpdates(
-    startKey = timedKey,
-    select = graph {
-        listOf(
-            timeStamp,
-            severity,
-            message
-        )
-    },
-    where = GreaterThanEquals(
-        Logs.ref { severity } with Severity.ERROR
-    ),
-    order = ref { timeStamp }.descending(),
-    filterSoftDeleted = false,
-    limit = 50,
-    fromVersion = 1000uL,
-    toVersion = 2000uL,
-    maxVersions = 100,
-    orderedKeys = listOf(log1Key, log2Key, log3Key)
-)
-
-```
-
-
-#### Applying replicated changes
+## Applying replicated changes
 
 Replication's `InitialChangesUpdate` carries each record's complete revisions in
 strictly increasing version order, with each version present once even when the

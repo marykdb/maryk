@@ -57,19 +57,62 @@ and checks local limits. It sends nothing and returns no provisional result.
 The next `execute`, `executeBatch` or commit validates all entries in order.
 For example, a duplicate key can surface on a later read. Use the zero-based
 `failedRequestIndex` to locate the failing entry in the complete journal.
-Current reads include deferred writes. A batch returns only the responses for
-its own entries. Every preview replays the journal so far, which accounts for
-the 1 + 2 + … + 100 entries in the last row.
+Current reads through `execute` include deferred writes. A batch returns only
+the responses for its own entries. Each of these previews replays the journal
+so far, which accounts for the 1 + 2 + … + 100 entries in the last row.
 
 Savepoints retain journal positions. `savepoint`, `rollbackTo` and `release` support nested
 work. A statement validation/limit failure can recover to an earlier savepoint;
 a revision conflict requires a new transaction. `rollback` discards staging.
-Cancelling a scoped savepoint discards its staged writes before the scope exits.
+The scope waits for its child coroutines before releasing a savepoint or submitting
+the outer commit. Cancelling a scoped savepoint discards its staged writes.
+Cancelling an in-flight preview discards that statement and preserves earlier
+staged work in a manually managed transaction.
 Read-only scopes use `transaction(readOnly = true)` or
 `beginTransaction(readOnly = true)`. Use a savepoint to nest work on the same
 datastore. A nested scope on a different datastore has its own commit or
 rollback. Requests sent to the outer datastore from within that scope still
 obey the outer transaction and its read-only setting.
+
+## Read committed rows without replaying the journal
+
+Use `tx.executeCommittedRead` for a Get or Scan that should ignore staged
+writes. Each call sends just that request and returns its `ValuesResponse`
+directly. The transaction still checks its opening revision at commit and
+charges the read against its operation, key and row limits.
+
+A read-only transaction can fetch current rows this way. For example,
+read the first page of people and look up the
+first record in full only when the page contains a match.
+
+```kotlin
+import maryk.core.models.graph
+import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
+import maryk.core.query.responses.TransactionStatus
+import maryk.datastore.shared.transaction
+
+val result = store.transaction(readOnly = true) { tx ->
+    val names = Person.graph { listOf(lastName) }
+    val page = tx.executeCommittedRead(
+        Person.scan(select = names, limit = 20u, allowTableScan = true)
+    )
+    val first = page.values.firstOrNull() ?: return@transaction null
+    tx.executeCommittedRead(Person.get(first.key)).values.singleOrNull()
+}
+if (result.commit.status == TransactionStatus.Committed) {
+    println(result.value?.key)
+}
+```
+
+The second request avoids replaying the scan. Use the result only after
+checking the commit status because another writer can cause a conflict.
+For independent reads with no shared consistency requirement, use ordinary
+Get and Scan requests.
+
+In a writable transaction, pass an explicit `toVersion` to
+`executeCommittedRead`. Use `tx.execute(request).response` when a current read
+must include your pending edits.
 
 ## Provisional results
 
@@ -82,6 +125,8 @@ The callback value can retain provisional metadata after commit; use the commit
 responses when durable mutation versions are needed.
 The ordered version range is checked before applying journal members. If it
 would overflow the store clock, the transaction aborts without publishing writes.
+Read-only previews can still inspect the last valid record version. Their
+operation numbers stay private. A commit still needs room on the store clock.
 The scoped callback runs on the shared datastore dispatcher. Ordinary store
 `execute` calls inside it join that scope. Replication and subscriptions belong
 outside the transaction.
@@ -138,11 +183,26 @@ is different. The store may have published the writes already. Keep the handle
 and call `resolveCommit()` to retrieve the original receipt.
 
 The callback runs once by default. `transactionWithRetry` explicitly retries the
-whole callback after a conflict, up to three attempts with short backoff. Keep
+whole callback after an aborted conflict, up to three attempts with short backoff.
+A later conflict cannot trigger a retry after an explicit commit has succeeded
+or while that commit is still uncertain. Keep
 external side effects after a successful commit. `result.transaction` retains the
 handle for an uncertain outcome; call `resolveCommit()` on that handle. A submitted
-commit cannot be rolled back. Cancellation during a submitted scoped commit exposes
-`TransactionCancellationException.transaction` so it can be resolved later.
+commit cannot be rolled back. If a callback is cancelled before submission, the
+scope discards its staged work. Cancellation during submission or reply delivery
+exposes `TransactionCancellationException.transaction`. Call `resolveCommit()`
+on that handle from an active coroutine. It returns an already confirmed receipt
+locally. Avoid starting a second transaction to repeat a write whose outcome is
+still uncertain.
+
+The scope deadline limits how long the client waits. A confirmed commit wins
+even if its response arrives as the deadline fires. If the callback committed
+explicitly and then timed out, the result contains the receipt and a null
+callback value. An unconfirmed submission returns `OutcomeUnknown`.
+
+If you supply a `TransactionRequest` ID, use a nonblank Unicode string of at
+most 128 UTF-16 code units. An unpaired surrogate fails request construction.
+
 Persistent stores record a successful receipt in the same native commit as the
 writes. Resolution resubmits the exact normalized journal: matching receipts
 return the original response before checking stale revisions, while a different

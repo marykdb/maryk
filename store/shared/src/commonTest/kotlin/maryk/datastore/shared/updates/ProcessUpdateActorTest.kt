@@ -68,6 +68,61 @@ class ProcessUpdateActorTest {
     }
 
     @Test
+    fun removingBeforeRegistrationWinsEvenWithAnotherListenerOnTheModel() = runTest {
+        val survivor = PendingUpdateListener()
+        val cancelled = PendingUpdateListener(setOf(2u))
+        val late = CompletableDeferred<Unit>()
+        TestDataStore.startProcessUpdateFlow(flow {
+            emit(AddPendingUpdateListenerAction(1u, survivor))
+            emit(RemovePendingUpdateListenerAction(1u, cancelled))
+            emit(AddPendingUpdateListenerAction(1u, cancelled, late))
+            assertFalse(survivor.isCancelled())
+            assertTrue(cancelled.isCancelled())
+            assertFailsWith<IllegalStateException> { late.await() }
+        }, CompletableDeferred())
+    }
+
+    @Test
+    fun cancelledListenerLeavesOtherCollectorsAndFutureRegistrationsRunning() = runTest {
+        val key = SimpleMarykModel.key(ByteArray(16))
+        val values = SimpleMarykModel.create { value with "value" }
+        val cancelled = ThrowingUpdateListener(CancellationException("read cancelled"), key, values)
+        var delivered = 0
+        val healthy = CountingUpdateListener(key, values) { delivered++ }
+        var lateDelivered = 0
+        val late = CountingUpdateListener(key, values) { lateDelivered++ }
+        TestDataStore.startProcessUpdateFlow(flow {
+            emit(AddUpdateListenerAction(1u, healthy))
+            emit(AddUpdateListenerAction(1u, cancelled))
+            emit(Update.Addition(SimpleMarykModel, key, 1uL, values))
+            yield()
+            emit(AddUpdateListenerAction(1u, late))
+            emit(Update.Addition(SimpleMarykModel, key, 2uL, values))
+            yield()
+        }, CompletableDeferred())
+        assertEquals(2, delivered)
+        assertEquals(1, lateDelivered)
+        val cause = assertFailsWith<CancellationException> { cancelled.getFlow().collect() }
+        assertEquals("read cancelled", cause.message)
+    }
+
+    @Test
+    fun fatalWorkerFailureReachesTheStoresFailureHandler() = runTest {
+        val key = SimpleMarykModel.key(ByteArray(16))
+        val values = SimpleMarykModel.create { value with "value" }
+        val listener = ThrowingUpdateListener(Error("failed worker"), key, values)
+        val reported = mutableListOf<Throwable>()
+        assertFailsWith<Error> {
+            TestDataStore.startProcessUpdateFlow(flow {
+                emit(AddUpdateListenerAction(1u, listener))
+                emit(Update.Addition(SimpleMarykModel, key, 1uL, values))
+                awaitCancellation()
+            }, CompletableDeferred()) { reported.add(it) }
+        }
+        assertEquals("failed worker", reported.single().message)
+    }
+
+    @Test
     fun pendingActivationReportsTheBackendGap() = runTest {
         val key = SimpleMarykModel.key(ByteArray(16))
         val values = SimpleMarykModel.create { value with "value" }
@@ -640,6 +695,8 @@ class ProcessUpdateActorTest {
         }
 
         TestDataStore.startProcessUpdateFlow(flow, CompletableDeferred())
+        // A listener-local cancellation is delivered to its collector.
+        listener.getFlow().collect()
     }
 
     private class ThrowingUpdateListener(

@@ -2,13 +2,17 @@ package maryk.datastore.test
 
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.RootDataModel
 import maryk.core.models.graph
 import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Normalize
+import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
@@ -30,15 +34,22 @@ import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.scanPage
 
 private object HistoricWindowRow : RootDataModel<HistoricWindowRow>(
     keyDefinition = { HistoricWindowRow.id.ref() },
-    indexes = { listOf(Multiple(HistoricWindowRow.bucket.ref(), HistoricWindowRow.rank.ref())) },
+    indexes = {
+        listOf(
+            Multiple(HistoricWindowRow.bucket.ref(), HistoricWindowRow.rank.ref()),
+            Multiple(Reversed(HistoricWindowRow.rank.ref()), Normalize(HistoricWindowRow.label.ref())),
+        )
+    },
 ) {
     val id by number(1u, SInt32, final = true)
     val bucket by number(2u, SInt32)
     val rank by number(3u, SInt32)
     val included by boolean(4u)
+    val label by string(5u)
 }
 
 val historicBoundedIndexModels: Map<UInt, IsRootDataModel> = mapOf(1u to HistoricWindowRow)
@@ -53,6 +64,7 @@ suspend fun assertBoundedHistoricIndexPages(store: IsDataStore) {
             bucket with rowBucket(row)
             rank with rowRank(row)
             included with (row % 5 == 0)
+            label with if (row % 2 == 0) "García" else "garcia"
         }
     })).statuses.map { assertIs<AddSuccess<HistoricWindowRow>>(it) }
     val cutoff = added.maxOf { it.version }
@@ -95,5 +107,29 @@ suspend fun assertBoundedHistoricIndexPages(store: IsDataStore) {
             val boundary = expected.indexOfFirst { it.key == added[anchor].key }
             assertEquals(expected.drop(boundary + if (inclusive) 0 else 1).take(3), response.values)
         }
+    }
+
+    // Both spellings collapse to the same value. The primary key must break
+    // ties even when the projection omits every indexed property.
+    val byRank = added.indices.sortedWith(compareByDescending<Int>(::rowRank).thenBy { it })
+    for (reverse in listOf(false, true)) {
+        val order = if (reverse) Orders(model.rank.ref().ascending(), model.label.ref().descending())
+            else Orders(model.rank.ref().descending(), model.label.ref().ascending())
+        val keys = mutableListOf<Int>()
+        var cursor: ScanCursor? = null
+        var entries = 0L
+        var pages = 0
+        do {
+            val page = store.scanPage(model.scan(
+                order = order, select = model.graph { listOf(id) }, toVersion = cutoff, limit = 8u, cursor = cursor,
+            ))
+            entries += assertNotNull(page.readStats.indexEntriesVisited)
+            keys += page.values.map { assertNotNull(it.values { id }) }
+            cursor = page.nextCursor
+            assertTrue(++pages <= added.size / 8 + 1)
+        } while (cursor != null)
+        assertEquals(if (reverse) byRank.asReversed() else byRank, keys)
+        // Allow for revisiting the anchor and the change after the cutoff.
+        assertTrue(entries <= added.size + pages + 1, "Visited $entries entries in $pages pages")
     }
 }

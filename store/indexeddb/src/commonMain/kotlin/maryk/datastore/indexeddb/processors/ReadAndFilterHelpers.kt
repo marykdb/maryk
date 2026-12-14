@@ -47,7 +47,7 @@ import maryk.core.query.filters.matchesFilter
 import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
-import maryk.datastore.indexeddb.createObjectRowKeyPrefix
+import maryk.datastore.indexeddb.decodeCurrentTableRows
 import maryk.datastore.indexeddb.readCurrentValues
 import maryk.datastore.indexeddb.readRecord
 import maryk.datastore.indexeddb.getBatch
@@ -66,26 +66,19 @@ import maryk.lib.extensions.compare.matchesRangePart
 internal suspend fun IndexedDbDataStore.scanTableRows(
     tableStoreName: String,
     keyBytes: ByteArray,
-): List<Pair<ByteArray, ByteArray>> {
-    val rowKeyPrefix = createObjectRowKeyPrefix(keyBytes)
-    return byteStore.scan(
-        storeName = tableStoreName,
-        startKey = rowKeyPrefix,
-        endKey = keyPrefixUpperBound(rowKeyPrefix),
-        includeEnd = false,
-    ).filter { (rowKey, _) ->
-        rowKey.matchesRangePart(0, rowKeyPrefix, sourceLength = rowKey.size, length = rowKeyPrefix.size)
-    }
-}
+): List<Pair<ByteArray, ByteArray>> = byteStore.scanObjectScopedRows(tableStoreName, keyBytes)
 
 internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectCurrentIndexRows(
     dataModel: DM,
     keyBytes: ByteArray,
+    tableRows: List<Pair<ByteArray, ByteArray>>,
 ): List<ByteArray> {
     val indexes = dataModel.Meta.indexes ?: return emptyList()
     if (indexes.isEmpty()) return emptyList()
-    val values = readCurrentValuesDecrypted(byteStore, dataModel, "t:${getDataModelId(dataModel)}", keyBytes, null)
-        ?: return emptyList()
+    val modelId = getDataModelId(dataModel)
+    val values = decodeCurrentTableRows(dataModel, keyBytes, tableRows, null) { qualifier, value ->
+        sensitiveFields.decryptValueIfNeeded(modelId, keyBytes, qualifier, value)
+    } ?: return emptyList()
     val rows = mutableListOf<ByteArray>()
     indexes.forEach { index ->
         index.toStorageByteArraysForIndex(values, keyBytes).forEach { valueAndKey ->

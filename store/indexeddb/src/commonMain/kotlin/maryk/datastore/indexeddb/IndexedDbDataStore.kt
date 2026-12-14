@@ -799,18 +799,18 @@ class IndexedDbDataStore private constructor(
     ) {
             journalCursorMutex.withLock {
                 val codec = AtomicReceiptCodec(dataModelsById)
-                val fingerprints = codec.transactionFingerprints(request)
-                val fingerprint = fingerprints.current
                 val receiptKey = "maryk.transaction/".encodeToByteArray() + request.transactionId.encodeToByteArray()
                 val originKey = origin?.let { transactionReceiptOriginKey(request.transactionId) }
                 if (version == null && originKey != null &&
                     nativeByteStore.get("meta", originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
                 ) return@withLock transactionReceiptUnavailable()
                 nativeByteStore.get("meta", receiptKey)?.let {
+                    val fingerprints = codec.transactionFingerprints(request)
                     return@withLock codec.replayTransaction(
-                        sensitiveFields.openReceipt(it, request.transactionId, fingerprint), fingerprints, request)
+                        sensitiveFields.openReceipt(it, request.transactionId, fingerprints.current), fingerprints, request)
                 }
                 if (version == null) return@withLock transactionReceiptUnavailable()
+                val fingerprint = if (request.commit) codec.transactionFingerprint(request) else null
                 if (!isSchemaCurrent()) {
                     return@withLock TransactionResponse(
                         TransactionStatus.Aborted,
@@ -845,7 +845,7 @@ class IndexedDbDataStore private constructor(
                             response.await() as IsDataModelResponse<*>
                         }
                     }
-                    if (!request.commit) return@withLock result
+                    if (fingerprint == null) return@withLock result
                     val committedVersion = requireNotNull(result.version)
                     val receipt = sensitiveFields.protectReceipt(
                         codec.transactionReceipt(fingerprint, result), request.transactionId, committedVersion,
@@ -2394,6 +2394,7 @@ class IndexedDbDataStore private constructor(
                         }
                         // The next phase can only write model stores with a source schema.
                         // Reuse the empty-store checks until this startup writer fence ends.
+                        val legacySignatures = byteStore.readLegacyModelSignatures()
                         val verifiedEmptyModelIds = byteStore.checkLegacyModelInventory()
                         byteStore.upgradeIndexedDbStorageFormat(
                             keepAllVersions,
@@ -2412,6 +2413,7 @@ class IndexedDbDataStore private constructor(
                         )
                         dataStore.initializeJournalCursor()
                         byteStore.migrateStoreMetadata(
+                            legacySignatures = legacySignatures,
                             dataStore = dataStore,
                             keepAllVersions = keepAllVersions,
                             keepUpdateHistoryIndex = keepUpdateHistoryIndex,

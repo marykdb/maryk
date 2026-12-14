@@ -1,8 +1,19 @@
 # Remote clients and recovery
 
-See the [Remote Store overview](../README.md) for a first connection.
+Connect a Kotlin client to a Maryk server, recover interrupted subscriptions
+and handle writes whose outcome is uncertain. Start with the
+[Remote Store overview](../README.md) to run a local server.
+
+## Open a connection
+
+This JVM example opts into retries for interrupted subscriptions.
+Call it from a coroutine and close the client with `remote.close()` when finished.
 
 ```kotlin
+import maryk.datastore.remote.RemoteDataStore
+import maryk.datastore.remote.RemoteFlowRetryPolicy
+import maryk.datastore.remote.RemoteStoreConfig
+
 val remote = RemoteDataStore.connect(
     RemoteStoreConfig(
         baseUrl = "https://store.example.test",
@@ -12,11 +23,21 @@ val remote = RemoteDataStore.connect(
 )
 ```
 
-Notes:
-- `RemoteDataStore.connect` is `suspend`; call it from a coroutine.
+### Endpoint and transport
+
 - HTTP and HTTPS are supported. A bearer token over public plain HTTP is rejected by default before network I/O. Loopback HTTP and SSH tunnel connections remain allowed; passing `allowInsecureBearerTransport = true` to the two-argument `RemoteDataStore.connect` overload is the deliberate unsafe opt-in for a public plaintext connection.
 - `baseUrl` must not contain query params, fragments, user info, or leading/trailing whitespace.
 - For direct internet exposure, terminate TLS in a reverse proxy and forward to the loopback server.
+
+## Recover a live query
+
+When upgrading from 0.14.0, update clients that maintain an ordered
+`ScanUpdates` view before relying on automatic reconnect. A 0.14.0 client
+can apply an addition to its old cache after a server restart and display
+the same row twice. If a client must stay on 0.14.0, discard the cached
+view after an interruption and open a fresh subscription. A successful
+commit receipt only confirms the write. It cannot verify the client’s view.
+
 - Flow reconnect is opt-in to preserve legacy completion behavior. `Default` retries
   five times with bounded exponential backoff. A retry can repeat opening data.
 - After a server restart, read-only batches and flows with reconnect enabled can
@@ -52,14 +73,20 @@ If you supply your own `RemoteStoreConfig.httpClient`, close it when you're done
 and configure it to avoid automatically replaying writes. A lost response can
 hide a committed write.
 
-Use it like any other store. This example assumes that the server registers the
-[Person model](../../../core/docs/datamodel.md) and the client uses the same definition:
+## Read records and send batches
+
+Use the same typed requests you would send to a local store. This example
+assumes the server and client share the [Person model](../../../core/docs/datamodel.md).
 
 ```kotlin
 import maryk.core.query.requests.scan
 
-val people = remote.execute(Person.scan(limit = 20u))
+val people = remote.execute(Person.scan(limit = 20u, allowTableScan = true))
 ```
+
+The example permits a table scan because `Person` has a generated key and no
+secondary index. The limit caps the returned page. For large stores, use a
+[key range or an index](../../../core/docs/query/reads-writes.md#scan).
 
 Stores with managed migrations also expose the shared `MigrationAdmin` API through
 the remote client. The desktop Operations → Migrations dialog uses the same
@@ -106,28 +133,27 @@ network outcome.
 ## SSH tunneling
 
 Remote store supports SSH forwarding through a private Unix-domain socket via the system `ssh` binary.
-Provide an SSH config and the client will open the socket before connecting.
+For a server bound to loopback on another machine, put its SSH address in
+`ssh.host`. The HTTP request goes to the loopback interface on that machine.
 
 ```kotlin
 val remote = RemoteDataStore.connect(
     RemoteStoreConfig(
-        baseUrl = "http://remote-host:8210",
+        baseUrl = "http://127.0.0.1:8210",
         ssh = RemoteSshConfig(
             host = "remote-host",
             user = "maryk",
-            remotePort = 8210,
-            identityFile = "~/.ssh/id_ed25519",
         )
     )
 )
 ```
 
-Notes:
-- `remotePort`/`remoteHost` default to the `baseUrl` host/port if omitted.
-- The built-in factory creates an owner-only directory under `/tmp` and forwards through its Unix socket. `localPort` is retained for direct callers of the legacy tunnel factory and is ignored by `RemoteDataStore.connect`.
-- The SSH HTTP client requires the private socket and disables redirects. Custom SSH factories must implement `SshUnixSocketTunnelFactory`. An injected HTTP client cannot be used with SSH. Platforms without POSIX Unix sockets reject this connection mode; use HTTPS there.
+- `remoteHost` and `remotePort` default to the host and port in `baseUrl`. The SSH login port defaults to 22.
+- Leave `localPort` unset. The built-in factory creates an owner-only directory under `/tmp` and forwards through its Unix socket. If a legacy configuration supplies `localPort`, `RemoteDataStore.connect` still checks the range 1–65535 even though it opens no local TCP listener.
+- Use an HTTP destination for the SSH tunnel. For an HTTPS endpoint, connect directly so the TLS client can verify the server name.
+- The SSH HTTP client requires the private socket and disables redirects. Custom SSH factories must implement `SshUnixSocketTunnelFactory`. An injected HTTP client cannot be used with SSH. On platforms without POSIX Unix sockets, use direct HTTPS.
 - OpenSSH uses `ExitOnForwardFailure` and reserves `LocalCommand` to confirm that it has bound the socket before the client sends HTTP requests.
-- An SSH tunnel can safely connect to a loopback-bound server without bearer authentication.
+- A loopback-bound server can still require a token. If configured, pass `bearerToken` alongside `ssh`. Close the client with `remote.close()` when finished.
 
 ## Update history
 

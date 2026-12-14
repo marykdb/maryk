@@ -76,6 +76,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.text.CharacterCodingException
 import kotlin.time.Duration.Companion.milliseconds
 
 private object SeedWritingModel : RootDataModel<SeedWritingModel>(name = "SeedSchemaFence") {
@@ -98,8 +99,30 @@ private object CompatibleSeedText : RootDataModel<CompatibleSeedText>(name = "Co
     val label by string(1u)
     val added by string(2u, required = false)
 }
+private object ReplacementNameModel : RootDataModel<ReplacementNameModel>(name = "Broken\uFFFDName") {
+    val value by string(1u)
+}
 
 class RocksDBDataStoreMigrationTest {
+    @Test
+    fun malformedStoredModelNameCannotMatchAReplacementCharacter() = runTest {
+        val path = createTestDBFolder("malformedStoredModelName")
+        try {
+            val store = RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to ReplacementNameModel))
+            try {
+                val malformed = "Broken".encodeToByteArray() + byteArrayOf(0xff.toByte()) + "Name".encodeToByteArray()
+                store.db.put(store.getColumnFamilies(1u).model, modelNameKey, malformed)
+            } finally {
+                store.close()
+            }
+            assertFailsWith<CharacterCodingException> {
+                RocksDBDataStore.open(relativePath = path, dataModelsById = mapOf(1u to ReplacementNameModel)).close()
+            }
+        } finally {
+            deleteFolder(path)
+        }
+    }
+
     @Test
     fun initializationCanWriteAnotherUnpublishedModelAndResumeAfterInterruption() = runTest {
         for (interrupt in listOf(false, true)) {

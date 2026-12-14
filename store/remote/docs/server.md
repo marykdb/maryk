@@ -1,19 +1,29 @@
 # Serving a remote store
 
-See the [Remote Store overview](../README.md) for a first connection.
+Serve an existing RocksDB or FoundationDB store over HTTP. Choose where to
+listen, how clients authenticate and which operations each client may perform.
+See the [Remote Store overview](../README.md) for the corresponding client.
 
-CLI (recommended for local serving):
+## Start a server
 
-```text
+For local use, close other processes using the RocksDB directory and start
+the server with the CLI.
+
+```bash
 maryk --exec "serve rocksdb --dir ./data --host 127.0.0.1 --port 8210"
 ```
 
-Programmatic server:
+To serve a store that your application already has open, pass it to the
+server. With `wait = true` this call blocks until shutdown.
 
 ```kotlin
+import maryk.datastore.remote.RemoteStoreServer
+
 val server = RemoteStoreServer(dataStore)
 server.start(host = "127.0.0.1", port = 8210, wait = true)
 ```
+
+### Client disconnects
 
 Subscription and state-backup routes cancel their work when the CIO server detects
 a client disconnect, releasing listeners, captures and admission permits. This is
@@ -23,7 +33,9 @@ finish after the client disconnects, and a missing response does not establish
 that the write failed. The client's explicit state-backup cancellation remains
 useful when its HTTP engine drains a response instead of closing the connection.
 
-Non-loopback plaintext binds require an explicit insecure opt-in, even when authentication is configured. Keep the Maryk server loopback-bound behind TLS termination or use SSH tunneling:
+## Authentication and binding
+
+Non-loopback plaintext binds require an explicit insecure opt-in, even when authentication is configured. Keep the Maryk server loopback-bound behind TLS termination or use SSH tunneling.
 
 ```kotlin
 server.start(
@@ -44,8 +56,10 @@ MARYK_BEARER_TOKEN=replace-with-a-secret maryk --exec "serve rocksdb --dir ./dat
 This authenticates requests but does not encrypt them. Prefer a loopback bind
 behind TLS or SSH whenever traffic crosses a machine boundary.
 
+## Authorize requests
+
 Programmatic deployments can replace the shared token with an identity provider
-and authorize each decoded operation by principal, request type, and model:
+and authorize each decoded operation by principal, request type and model.
 
 ```kotlin
 RemoteStoreServerConfig(
@@ -77,13 +91,15 @@ for the batch's add/change/delete contents. Update allowlists explicitly when
 enabling these endpoints. The advertised capability is backend support, not an
 authorization grant. See [state transport](protocol.md#state-archive-transport).
 
-FoundationDB:
+## Serve FoundationDB
 
-```text
+```bash
 maryk --exec "serve foundationdb --dir maryk/app/store --cluster /path/to/fdb.cluster --port 8210"
 ```
 
-Config file (simple key/value or YAML-style):
+## Configure the CLI server
+
+Put the settings in a file such as `serve.conf`.
 
 ```text
 # serve.conf
@@ -98,7 +114,7 @@ bearer-token-file: ./maryk-token
 maryk --exec "serve --config ./serve.conf"
 ```
 
-Accepted config keys:
+The server accepts the following settings.
 
 | Config key | Value or behavior |
 | --- | --- |

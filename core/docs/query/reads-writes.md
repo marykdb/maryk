@@ -267,11 +267,44 @@ val getRequest = Person.run {
 
 ## Scan
 
-With [`ScanRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ScanRequest.kt),
-multiple objects can be queried by passing a `startKey` to scan from and filters on key parts to end it.
-To select a subset of values in the query, use `select` with a [graph](../reference-graphs.md).
-It is possible to filter the results with [filters](../filters.md), order, or limit the results (default= 100).
-You can also include soft-deleted results by passing `filterSoftDeleted=false`.
+Use [`ScanRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ScanRequest.kt)
+to read an ordered page of records. The default limit is 100. Use `where` with
+[filters](../filters.md) to choose rows and `select` with a [graph](../reference-graphs.md)
+to choose fields. The [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
+contains a list of [records](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
+with `key`, `values`, `firstVersion`, `lastVersion`, and `isDeleted`.
+
+### Ordering within a group
+
+Suppose `Person` has an index on `(team, surname, firstName)`. Fixing `team` with
+`Equals` lets Maryk use this index to order by `surname` alone. A direct index
+on the requested property still takes precedence for a single-field order.
+The following query includes both `Jan` and `Janne` in the selected team.
+
+```kotlin
+fun page(cursor: ScanCursor? = null) = Person.scan(
+    where = And(
+        Equals(Person.ref { team } with "Support"),
+        Prefix(Person.ref { surname } with "Jan"),
+    ),
+    order = Person.ref { surname }.ascending(),
+    limit = 50u,
+    cursor = cursor,
+)
+val firstPage = dataStore.execute(page())
+val secondPage = firstPage.nextCursor?.let { cursor ->
+    dataStore.execute(page(cursor))
+}
+```
+
+An inclusive range bound on a composite-index part includes matching records
+with later index parts. Maryk checks later predicates on their own fields.
+`GreaterThan("Jan")` includes `"Janne"`, while `LessThanEquals("Jan")` excludes it.
+These rules apply in either direction and to retained historical index reads.
+
+### Including soft-deleted records
+
+Pass `filterSoftDeleted = false` to include soft-deleted records.
 
 Deleted-inclusive scans use primary-key table order, since deleted records no
 longer own current unique or secondary-index entries and several deleted records
@@ -286,17 +319,12 @@ finds no indexed owner. This applies to current and historical queries. A
 lookup for a value that does not exist can therefore read the permitted table
 range.
 
-Additionally, you can view the objects at a certain version with `toVersion` if the store supports historical views.
+### Continuing a scan
 
-When applied, it will deliver an [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
-with a list of [`ValuesWithMetaData`](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
-containing the `key`, `object`, `firstVersion`, `lastVersion`, and `isDeleted`.
-
-An inclusive range bound on a composite-index part includes matching records
-with later index parts. Later predicates are checked on their actual parts rather
-than appended to the range boundary. This also preserves strict string comparisons:
-`GreaterThan("Jan")` includes `"Janne"`, while `LessThanEquals("Jan")` excludes it.
-These rules apply in either direction and to retained historical index reads.
+A full page can have a cursor even when the next page is empty. Continue until
+`nextCursor` is null. Each page opens a new read view. To read retained history
+at one cutoff, pass the same `toVersion` on every page. A hard delete on a
+persistent store erases that record's history even for earlier cutoffs.
 
 For pagination, pass `response.nextCursor` unchanged into the next scan. The opaque,
 versioned cursor stores both the primary key and the effective ordering boundary, so
@@ -341,11 +369,10 @@ same weight.
 ```kotlin
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
-import maryk.core.query.requests.scan
 import maryk.datastore.shared.scanPages
 import maryk.datastore.shared.scanRows
 
-val request = Person.scan(limit = 50u, allowTableScan = true)
+val request = page()
 val firstHundred = dataStore.scanRows(request).take(100).toList()
 dataStore.scanPages(request).collect { response ->
     println(response.values.size)
@@ -445,19 +472,19 @@ val nextRequest = page.nextCursor?.let { request.withPage(it) }
 
 Use `scanPage` when an application filter may fill a result halfway through a
 candidate page. Count every candidate examined, including any that the filter
-rejects. Reuse the finite scan request above.
+rejects. Here `page()` is the scan builder from the ordering example.
 
 ```kotlin
 import maryk.datastore.shared.ScanPosition
 import maryk.datastore.shared.scanPage
 
-val candidates = dataStore.scanPage(request)
+val candidates = dataStore.scanPage(page())
 val examined = candidates.values.take(3)
 val position = candidates.cursorAfter(examined.size)
 val next = when (position) {
     ScanPosition.Unchanged -> null // Keep the input position. An empty page has no next cursor.
     ScanPosition.End -> null
-    is ScanPosition.Continue -> request.withPage(position.cursor)
+    is ScanPosition.Continue -> page(position.cursor)
 }
 ```
 

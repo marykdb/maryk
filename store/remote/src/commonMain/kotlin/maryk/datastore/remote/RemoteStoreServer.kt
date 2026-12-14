@@ -140,6 +140,7 @@ import maryk.core.query.responses.updates.ProcessResponse
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.ObjectValues
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.retainsHardDeletedHistory
 import maryk.datastore.shared.DataStoreReadBudgetExceeded
 import maryk.datastore.shared.supportsSnapshotVersion
 import maryk.datastore.shared.captureSnapshotVersion
@@ -1574,7 +1575,7 @@ private fun buildRemoteStoreInfo(dataStore: IsDataStore): RemoteStoreInfo {
         supportsRestoreTargetEmptiness = dataStore.supportsRestoreTargetEmptiness,
         supportsMapValueGraphs = true,
         supportsScanPages = dataStore is ScanPageStore,
-        supportsRetainedDeletedLifetimes = dataStore.keepAllVersions && dataStore.retainedDeletedHistorySource != null,
+        supportsRetainedDeletedLifetimes = dataStore.retainsHardDeletedHistory,
         valueStorageFormat = if (dataStore.dataModelsById.values.any { it.hasLegacyTransportStorage() }) StorageFormat.CURRENT.toUInt() else 1u,
     )
 }

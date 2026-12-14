@@ -18,6 +18,7 @@ import maryk.datastore.indexeddb.IndexedDbTransactionMode
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
 import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.indexeddb.readAddTarget
 import maryk.datastore.indexeddb.retainRestoreDeletion
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
 import maryk.datastore.shared.checkRecordDirectory
@@ -60,11 +61,15 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
         historicUniqueCleanupStoreName = historicUniqueCleanupStoreName,
     )
 
+    val primaryStores = primaryRecordStoreNames(modelId)
     for (key in request.keys) {
         byteStore.transaction(writeStoreNames, IndexedDbTransactionMode.READWRITE) { byteStore ->
-            val tombstoneVersion = byteStore.get(hardDeleteStoreName, key.bytes)?.readTombstoneVersion()
-            val currentMeta = byteStore.get(keyStoreName, key.bytes)?.let(::decodeRecordMeta)
-            checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRecordRows(byteStore, modelId, key.bytes) }) {
+            val (record, tombstone, hasPrimaryRows) = byteStore.readAddTarget(
+                keyStoreName, hardDeleteStoreName, primaryStores, key.bytes, createObjectRowKeyPrefix(key.bytes),
+            )
+            val tombstoneVersion = tombstone?.readTombstoneVersion()
+            val currentMeta = record?.let(::decodeRecordMeta)
+            checkRecordDirectory(key.bytes, currentMeta != null, { hasPrimaryRows }) {
                 statuses += ServerFail(it)
                 return@transaction
             }
@@ -109,12 +114,9 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 return@transaction
             }
 
-            val oldTableRows = if (!request.hardDelete) {
-                scanTableRows(tableStoreName, key.bytes)
-            } else {
-                emptyList()
-            }
-            val oldIndexRows = collectCurrentIndexRows(request.dataModel, key.bytes)
+            // Index removal, unique ownership and data removal use the same transaction view.
+            val oldTableRows = scanTableRows(tableStoreName, key.bytes)
+            val oldIndexRows = collectCurrentIndexRows(request.dataModel, key.bytes, oldTableRows)
             val oldUniqueRows = collectCurrentUniqueRows(
                 request.dataModel,
                 modelId,
@@ -122,17 +124,14 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 uniqueStoreName,
                 key.bytes,
                 byteStore,
+                oldTableRows,
             )
             val operations = mutableListOf<IndexedDbWriteOperation>()
             for (indexRow in oldIndexRows) {
                 operations.delete(indexStoreName, indexRow)
             }
             for (row in oldUniqueRows) {
-                for (candidateKey in row.candidateKeys) {
-                    if (byteStore.get(uniqueStoreName, candidateKey)?.contentEquals(row.keyBytes) == true) {
-                        operations.delete(uniqueStoreName, candidateKey)
-                    }
-                }
+                for (ownedKey in row.existingKeys) operations.delete(uniqueStoreName, ownedKey)
             }
 
             if (request.hardDelete) {
@@ -142,7 +141,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                 operations.put(hardDeleteStoreName, key.bytes, version.timestamp.toBigEndianBytes())
                 if (retainsRestoreDeletions) byteStore.retainRestoreDeletion(operations, modelId, key.bytes, version.timestamp)
                 operations.delete(keyStoreName, key.bytes)
-                for ((rowKey, _) in scanTableRows(tableStoreName, key.bytes)) {
+                for ((rowKey, _) in oldTableRows) {
                     operations.delete(tableStoreName, rowKey)
                 }
                 val revisionRowSize = createObjectRowKeyPrefix(key.bytes).size + ULong.SIZE_BYTES

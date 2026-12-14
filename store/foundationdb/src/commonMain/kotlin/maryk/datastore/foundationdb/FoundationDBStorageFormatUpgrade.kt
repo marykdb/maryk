@@ -97,6 +97,7 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
                 }
                 return@loadStoredModelDefinitions null
             }
+            if (model.Meta.name != name) throw MigrationException("Stored definition does not match directory $name")
             tc.run { transaction ->
                 if (transaction.get(packKey(dirs.modelPrefix, modelMigrationStateKey)).awaitResult() != null ||
                     !alreadyRebuilding && readModelSchemaState(transaction, dirs.modelPrefix) is FoundationDBSchemaState.Rebuilding) {

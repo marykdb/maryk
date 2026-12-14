@@ -18,7 +18,9 @@ interface HistoryBackupCoverage : IsDataStore {
 
     suspend fun verifyHistoryBackupCoverage(model: IsRootDataModel, toVersion: ULong) {
         if (!keepAllVersions) throw RequestException("History backup coverage requires keepAllVersions")
-        execute(HistoryBackupCoverageRequest(model, toVersion, currentCoroutineContext()[Job]))
+        withRequestLifetime { lifetime ->
+            execute(HistoryBackupCoverageRequest(model, toVersion, lifetime))
+        }
     }
 }
 
@@ -58,7 +60,9 @@ internal suspend fun IsDataStore.requireEmptyRestoreTarget(model: IsRootDataMode
     }
     // Local persistent stores can check primary evidence beyond the key directory used by scans.
     if (this is AbstractDataStore && this is HistoryBackupCoverage && supportsHistoryBackupCoverage) {
-        execute(HistoryBackupCoverageRequest.currentDirectory(model, currentCoroutineContext()[Job]))
+        withRequestLifetime { lifetime ->
+            execute(HistoryBackupCoverageRequest.currentDirectory(model, lifetime))
+        }
         if (keepAllVersions) verifyHistoryBackupCoverage(model, ULong.MAX_VALUE)
     }
 }

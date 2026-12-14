@@ -11,6 +11,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import maryk.core.exceptions.StorageException
 import maryk.core.models.key
 import maryk.core.properties.types.Bytes
 import maryk.core.query.changes.Change
@@ -549,7 +550,8 @@ class JournalReadOptimizationTest {
         val key = SimpleMarykModel.key(ByteArray(SimpleMarykModel.Meta.keyByteSize))
         val ordinary = Change(SimpleMarykModel.ref { value } with ("ha" + "x".repeat(131_072)))
         val indexes = IndexChange(List(128) { index ->
-            if (index % 2 == 0) IndexUpdate(Bytes(byteArrayOf(1)), Bytes(byteArrayOf(index.toByte())), null)
+            if (index % 2 == 0) IndexUpdate(Bytes(byteArrayOf(1)), Bytes(byteArrayOf(index.toByte())),
+                if (index % 4 == 0) Bytes(byteArrayOf(42)) else null)
             else IndexDelete(Bytes(byteArrayOf(1)), Bytes(byteArrayOf(index.toByte())))
         })
         val versioned = DataObjectVersionedChange(key, changes = listOf(VersionedChanges(2uL, listOf(ordinary))))
@@ -562,6 +564,11 @@ class JournalReadOptimizationTest {
             mapOf(1u to SimpleMarykModel), fields, createCommitJournalKey(2uL, 0u), encoded,
         ))
         assertEquals(update.changes, replayed.changes)
+        for (invalid in listOf(encoded.copyOf(encoded.size - 1), encoded + 0.toByte(), encoded.copyOf(encoded.size - payload.size))) {
+            assertFailsWith<StorageException> {
+                decodeCommitJournalEntry(mapOf(1u to SimpleMarykModel), fields, createCommitJournalKey(2uL, 0u), invalid)
+            }
+        }
     }
 }
 

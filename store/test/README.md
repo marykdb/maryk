@@ -87,14 +87,21 @@ The transaction contract runs fixed schedules in which clients overlap on an
 indexed range. The checker compares the recorded reads and committed writes
 with a plain serial model, checks the accompanying cross-model writes, and
 resolves one lost commit response. IndexedDB and FoundationDB also run the
-fixed schedules through separate store handles. To explore more schedules on
-FoundationDB, run the scheduled test with a seed count:
+fixed schedules through separate store handles. The Memory JVM suite and the
+scheduled FoundationDB job run all 90 orderings of three starts and their
+three corresponding commits. Each
+start groups the read and staging work into one step. The three actors use
+individual previews, a batch and deferred writes respectively. The checker
+also rejects an unnecessary abort when the revision has not changed.
+
+This command runs the same enumeration across two FoundationDB connections.
 
 ```sh
-MARYK_TRANSACTION_HISTORY_SEEDS=32 ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun
+MARYK_TRANSACTION_HISTORY_SEEDS=all ./gradlew :store:foundationdb:jvmTest --tests '*ScheduledTransactionHistoriesTest' --rerun
 ```
 
-Failures include the seed and the ordered list of operations. Positive actor
+For seeded sampling, replace `all` with a count from 1 to 100. Failures
+include the schedule and, where applicable, the seed. Positive actor
 numbers open and stage transactions. Negative numbers submit their commits.
 
 FoundationDB and IndexedDB also test two competing cross-model commits through

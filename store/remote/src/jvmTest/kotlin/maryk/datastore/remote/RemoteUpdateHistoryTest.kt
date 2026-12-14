@@ -1,6 +1,5 @@
 package maryk.datastore.remote
 
-import java.net.ServerSocket
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
@@ -27,8 +26,8 @@ class RemoteUpdateHistoryTest {
             keepAllVersions = true, keepUpdateHistoryIndex = true,
             dataModelsById = mapOf(1u to SimpleMarykModel),
         )
-        val port = ServerSocket(0).use { it.localPort }
-        val server = RemoteStoreServer(store).start("127.0.0.1", port, wait = false)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val port = server.awaitBoundPort()
         val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:$port"))
         try {
             val key = assertIs<AddSuccess<SimpleMarykModel>>(

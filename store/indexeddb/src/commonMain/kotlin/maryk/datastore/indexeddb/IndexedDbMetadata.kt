@@ -1,6 +1,7 @@
 package maryk.datastore.indexeddb
 
 import kotlinx.coroutines.delay
+import kotlin.text.CharacterCodingException
 import kotlin.uuid.Uuid
 import maryk.core.extensions.bytes.initUInt
 import maryk.core.exceptions.RequestException
@@ -26,6 +27,7 @@ import maryk.core.properties.definitions.wrapper.IsSensitiveValueDefinitionWrapp
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.query.DefinitionsConversionContext
+import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.decodeStorageFormat
@@ -167,7 +169,14 @@ private fun IndexedDbByteStore.retainedStoresByModelId(): Map<UInt, List<String>
     val prefixes = setOf("k", "t", "i", "u", "c", "hd", "ht", "hi", "hu", "hik", "huk", "uh", "hdk")
     return dataObjectStoreNames()
         .filter { it.substringBefore(':') in prefixes }
-        .mapNotNull { name -> name.substringAfter(':', "").toUIntOrNull()?.let { it to name } }
+        .map { name ->
+            val suffix = name.substringAfter(':', "")
+            val id = suffix.toUIntOrNull()
+            if (id == null || id == 0u || id.toString() != suffix) {
+                throw MigrationException("Invalid IndexedDB model object store name: $name")
+            }
+            id to name
+        }
         .groupBy({ it.first }, { it.second })
 }
 
@@ -185,7 +194,13 @@ private suspend fun IndexedDbByteStore.validateModelInventory(
         id to value
     }
     val namesById = storedModels.mapValues { (_, model) -> model.Meta.name } +
-        initializations.mapValues { (_, bytes) -> bytes.decodeToString(endIndex = bytes.size - InitializationDigestSize) }
+        initializations.mapValues { (id, bytes) ->
+            try {
+                bytes.decodeToString(endIndex = bytes.size - InitializationDigestSize, throwOnInvalidSequence = true)
+            } catch (_: CharacterCodingException) {
+                throw MigrationException("Invalid UTF-8 in IndexedDB initialization name for model $id")
+            }
+        }
     validateIndexedDbModelNames(namesById, configuredModels)
     firstModelWithRetainedRows(retainedStoresByModelId().filterKeys { it !in namesById && it !in verifiedEmptyModelIds })?.let { id ->
         throw MigrationException("IndexedDB model $id has retained data without a published schema or initialization identity. Recover its writing schema before opening.")
@@ -199,6 +214,9 @@ internal fun validateIndexedDbModelNames(
 ) {
     val idsByName = mutableMapOf<String, UInt>()
     for ((id, name) in namesById) {
+        if (id == 0u || !name.isPersistableModelName()) {
+            throw MigrationException("Invalid stored IndexedDB model identity for ID $id")
+        }
         val previousId = idsByName.put(name, id)
         if (previousId != null && previousId != id) {
             throw MigrationException("IndexedDB model $name is stored under IDs $previousId and $id. Reconcile those stores before opening.")
@@ -217,7 +235,28 @@ internal fun validateIndexedDbModelNames(
     }
 }
 
+/** Validate before any upgrade work can replace the original catalog. */
+internal suspend fun IndexedDbByteStore.readLegacyModelSignatures(): Map<UInt, String> {
+    val bytes = get("meta", ModelsMetadataKey) ?: return emptyMap()
+    val text = try {
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        throw RequestException("Invalid UTF-8 in IndexedDB model metadata")
+    }
+    return buildMap {
+        for (line in text.lineSequence()) {
+            if (line.isBlank()) continue
+            val id = line.substringBefore('=').toUIntOrNull()
+            val signature = line.substringAfter('=', "")
+            if (id == null || id == 0u || signature.isBlank() || put(id, signature) != null) {
+                throw RequestException("Invalid or duplicate IndexedDB model metadata entry")
+            }
+        }
+    }
+}
+
 internal suspend fun IndexedDbByteStore.migrateStoreMetadata(
+    legacySignatures: Map<UInt, String>,
     dataStore: IndexedDbDataStore,
     keepAllVersions: Boolean,
     keepUpdateHistoryIndex: Boolean,
@@ -240,7 +279,7 @@ internal suspend fun IndexedDbByteStore.migrateStoreMetadata(
         }
     }
     migrateIndexedDbModelDefinitions(
-        dataStore, dataModelsById, migrationConfiguration, versionUpdateHandler, verifiedEmptyModelIds, resumeLegacyPublication,
+        legacySignatures, dataStore, dataModelsById, migrationConfiguration, versionUpdateHandler, verifiedEmptyModelIds, resumeLegacyPublication,
     )
     writeBatch(listOf(
         IndexedDbWriteOperation.Put("meta", OptionsMetadataKey, optionsSummary.encodeToByteArray()),
@@ -261,6 +300,7 @@ internal fun indexedDbOptionsSummary(keepAllVersions: Boolean, keepUpdateHistory
 }
 
 private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
+    legacySignatures: Map<UInt, String>,
     dataStore: IndexedDbDataStore,
     dataModelsById: Map<UInt, IsRootDataModel>,
     migrationConfiguration: MigrationConfiguration<IndexedDbDataStore>,
@@ -268,24 +308,13 @@ private suspend fun IndexedDbByteStore.migrateIndexedDbModelDefinitions(
     verifiedEmptyModelIds: Set<UInt>,
     resumeLegacyPublication: suspend (Map<UInt, IsRootDataModel>) -> Unit,
 ) {
-    get("meta", ModelsMetadataKey)?.decodeToString()
-        ?.lineSequence()
-        ?.filter { it.isNotBlank() }
-        ?.associate { line ->
-            val separator = line.indexOf('=')
-            if (separator <= 0) {
-                throw RequestException("Invalid IndexedDB model metadata entry: $line")
-            }
-            line.substring(0, separator).toUInt() to line.substring(separator + 1)
-        }
-        .orEmpty()
-        .let { legacySignatures ->
-            val conversionContext = StoredModelDefinitionsContext()
-            // The native key-range API includes its upper bound.
-            val sourceIds = getAllKeys("meta", startKey = ModelDefinitionMetadataPrefix, endKey = ModelDependentsMetadataPrefix)
-                .filterNot { it.contentEquals(ModelDependentsMetadataPrefix) }
-                .map { it.readModelMetadataId() }
-            val storedModels = readStartupModelDefinitions((sourceIds + dataModelsById.keys).toSet(), conversionContext)
+    val conversionContext = StoredModelDefinitionsContext()
+    // The native key-range API includes its upper bound.
+    val sourceIds = getAllKeys("meta", startKey = ModelDefinitionMetadataPrefix, endKey = ModelDependentsMetadataPrefix)
+        .filterNot { it.contentEquals(ModelDependentsMetadataPrefix) }
+        .map { it.readModelMetadataId() }
+    readStartupModelDefinitions((sourceIds + dataModelsById.keys).toSet(), conversionContext)
+        .let { storedModels ->
             val initializations = validateModelInventory(storedModels, dataModelsById, verifiedEmptyModelIds)
             val statuses = dataModelsById.mapNotNull { (id, model) ->
                 storedModels[id]?.let { id to model.isMigrationNeeded(it) }
@@ -461,7 +490,7 @@ private suspend fun IndexedDbByteStore.initializeModelDefinition(
 private const val InitializationDigestSize = 32
 
 private suspend fun initializationIdentity(model: IsRootDataModel) =
-    model.Meta.name.encodeToByteArray() + migrationTargetIdentity(model)
+    model.Meta.name.encodeToByteArray(throwOnInvalidSequence = true) + migrationTargetIdentity(model)
 
 private fun ByteArray.readModelMetadataId(): UInt {
     if (size != 5) throw MigrationException("Invalid IndexedDB model metadata key")

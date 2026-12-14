@@ -90,6 +90,17 @@ class QueryTextParserTest {
     }
 
     @Test
+    fun filterTextCannotSilentlyIgnoreAnotherYamlValue() {
+        for (raw in listOf(
+            "!Equals { details.first: Ada }\n!Equals { details.first: Bob }",
+            "!Equals { details.first: Ada }\nother: ignored",
+            "!Equals { details.first: Ada }\n- trailing",
+        )) {
+            assertTrue(runCatching { QueryTextParser.parseFilter(SelectionRecord, raw) }.isFailure, raw)
+        }
+    }
+
+    @Test
     fun toolsSharePrimaryKeyOrdering() {
         assertEquals(Order.ascending, QueryTextParser.parseOrder(SelectionRecord, listOf("\$key")))
         assertEquals(Order.descending, QueryTextParser.parseOrder(SelectionRecord, listOf("-\$key")))

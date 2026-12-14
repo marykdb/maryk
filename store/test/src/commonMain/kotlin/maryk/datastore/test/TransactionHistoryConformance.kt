@@ -44,6 +44,25 @@ private fun acceptsHistory(committed: List<Observation>, finalRows: List<Int>): 
     return replay(committed, emptyList())
 }
 
+/** All 6! / 2^3 orders in which each of the three actors starts before it commits. */
+suspend fun assertAllTransactionHistories(first: IsDataStore, second: IsDataStore) {
+    var schedules = listOf(emptyList<Int>())
+    repeat(6) {
+        schedules = schedules.flatMap { prefix ->
+            (1..3).mapNotNull { actor ->
+                when {
+                    -actor in prefix -> null
+                    actor in prefix -> prefix + (-actor)
+                    else -> prefix + actor
+                }
+            }
+        }
+    }
+    assertEquals(90, schedules.size)
+    assertEquals(90, schedules.toSet().size)
+    for (schedule in schedules) checkTransactionHistory(first, second, schedule)
+}
+
 /** Positive steps open and stage an attempt. Negative steps submit its commit. */
 suspend fun assertTransactionHistories(first: IsDataStore, second: IsDataStore, seedCount: Int = 0) {
     val fixed = listOf(
@@ -116,8 +135,13 @@ private suspend fun checkTransactionHistory(
                 val read = tx.execute(query).response.values.map { it.values[firstName]!!.toInt() }
                 assertEquals(visible, read, "$context step=$step predicate snapshot")
                 if (read.isEmpty()) {
-                    tx.execute(Person.add(keys.getValue(step) to people.getValue(step)))
-                    tx.execute(SimpleMarykModel.add(markerKeys.getValue(step) to markers.getValue(step)))
+                    val person = Person.add(keys.getValue(step) to people.getValue(step))
+                    val marker = SimpleMarykModel.add(markerKeys.getValue(step) to markers.getValue(step))
+                    when (step) {
+                        1 -> { tx.execute(person); tx.execute(marker) }
+                        2 -> tx.executeBatch(listOf(person, marker))
+                        3 -> { tx.stage(person); tx.stage(marker) }
+                    }
                     assertEquals(listOf(step), tx.execute(query).response.values.map { it.values[firstName]!!.toInt() }, context)
                 }
                 attempts[step] = Attempt(ordinal, read, tx)
@@ -132,6 +156,11 @@ private suspend fun checkTransactionHistory(
                     assertEquals(attempt.transaction, lost, context)
                     original.status
                 } else response.status
+                // This fixture has one writer. Only contenders that saw the empty
+                // predicate before that write can or should lose their revision.
+                val stale = attempt.read.isEmpty() && visible.isNotEmpty()
+                assertEquals(if (stale) TransactionStatus.Aborted else TransactionStatus.Committed, status,
+                    "$context step=$step revision outcome")
                 when (status) {
                     TransactionStatus.Committed -> {
                         val wrote = attempt.read.isEmpty()

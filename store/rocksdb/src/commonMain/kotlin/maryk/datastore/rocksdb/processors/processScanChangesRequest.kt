@@ -28,7 +28,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanChangesRequest(
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
     val scanRequest = storeAction.request
-    val objectChanges = ArrayList<DataObjectVersionedChange<DM>>(scanRequest.limit.toInt().coerceAtLeast(4))
+    val objectChanges = ArrayList<DataObjectVersionedChange<DM>>(scanRequest.limit.coerceIn(4u, 256u).toInt())
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
 

@@ -11,6 +11,51 @@ import kotlin.test.assertFailsWith
 
 class TypesTest {
     @Test
+    fun numericRootScalarsHaveTheSameTypeAsCollectionValues() {
+        for ((text, expected) in listOf(".nan" to Double.NaN, ".inf" to Double.POSITIVE_INFINITY, ".5" to 0.5)) {
+            createYamlReader(text).apply {
+                assertValue(expected, ValueType.Float)
+                assertEndDocument()
+            }
+            createYamlReader("'$text'").assertValue(text, ValueType.String)
+        }
+    }
+
+    @Test
+    fun binaryAndHexIntegersUseTheFullSignedLongRange() {
+        for (magnitude in listOf("0b1" + "0".repeat(63), "0x8000_0000_0000_0000")) {
+            for (tag in listOf("", "!!int ")) {
+                createYamlReader("$tag-$magnitude").assertValue(Long.MIN_VALUE, ValueType.Int)
+                createYamlReader("$tag$magnitude").assertInvalidYaml()
+                createYamlReader("$tag-" + magnitude.dropLast(1) + "1").assertInvalidYaml()
+            }
+        }
+    }
+
+    @Test
+    fun invalidExplicitScalarsFailWithoutChangingTypeOrDroppingCharacters() {
+        for (input in listOf("!!timestamp text", "!!timestamp 123", "!!binary 'X'", "!!binary 'SGVs#bG8='")) {
+            createYamlReader(input).assertInvalidYaml()
+        }
+        createYamlReader("!!binary |\n  SGVs\n  bG8=\n").assertByteArrayValue("Hello".encodeToByteArray(), Binary)
+    }
+
+    @Test
+    fun taggedFinalBlockReturnsOneValueAtEndOfInput() {
+        for (marker in listOf("|", ">")) {
+            for (ending in listOf("", "\n")) {
+                createYamlReader("note: !!str $marker-\n  kept$ending").apply {
+                    assertStartObject()
+                    assertFieldName("note")
+                    assertValue("kept", ValueType.String)
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+    }
+
+    @Test
     fun readsYaml11IntegerUnderscoresAtDigitBoundaries() {
         createYamlReader("!!int 0x_0A_74_AE").apply {
             assertValue(685230, ValueType.Int)
@@ -83,6 +128,37 @@ class TypesTest {
     @Test
     fun rejectsOverflowingBase60Integer() {
         createYamlReader("999999999999999999:59").assertInvalidYaml()
+    }
+
+    @Test
+    fun timestampOffsetsRespectYamlSpacingAndPreserveLocalPrecision() {
+        val previousDay = LocalDateTime(2001, 12, 14, 21, 29, 43, 123456789)
+        val nextDay = LocalDateTime(2024, 3, 1, 0, 15, 0)
+        for ((value, expected) in listOf(
+            "2001-12-15 2:59:43.123456789 +5:30" to previousDay,
+            "2001-12-15T02:59:43.123456789+05:30" to previousDay,
+            "2024-2-29 23:45:00\t-00:30" to nextDay,
+            "2024-02-29 19:15:00 -5" to nextDay,
+            "2024-03-01 0:15:00 Z" to nextDay,
+            "2024-2-29" to LocalDateTime(2024, 2, 29, 0, 0),
+        )) {
+            for (tag in listOf("", "!!timestamp ")) {
+                createYamlReader("$tag$value").apply {
+                    assertValue(expected, TimeStamp)
+                    assertEndDocument()
+                }
+            }
+            val quoted = buildString { YamlWriter(::append).writeString(value) }
+            createYamlReader(quoted).assertValue(value, ValueType.String)
+        }
+    }
+
+    @Test
+    fun taggedTimestampsRejectInvalidCalendarAndOffsetComponents() {
+        createYamlReader("!!timestamp 2023-2-29").assertInvalidYaml()
+        for (zone in listOf(":15", "-17:60", "+18:01", "+19", "+00:00Z")) {
+            createYamlReader("!!timestamp 2024-02-29 12:00:00$zone").assertInvalidYaml()
+        }
     }
 
     @Test

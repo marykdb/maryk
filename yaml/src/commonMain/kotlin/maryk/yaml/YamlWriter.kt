@@ -24,7 +24,7 @@ private val flowStructureRegex = Regex(".*[\\[\\]{},?].*")
 private val trueValues = setOf("True", "TRUE", "true", "yes", "Yes", "YES", "on", "On", "ON", "y", "Y")
 private val falseValues = setOf("False", "FALSE", "false", "no", "No", "NO", "off", "Off", "OFF", "n", "N")
 private val nullValues = setOf("~", "Null", "null", "NULL")
-private val nanValues = setOf(".nan", ".NAN", ".Nan")
+private val nanValues = setOf(".nan", ".NAN", ".Nan", ".NaN")
 private val infinityRegEx = Regex("^([-+]?)(\\.inf|\\.Inf|\\.INF)$")
 private val base2RegEx = Regex("^[-+]?0b([0-1_]+)$")
 private val base8RegEx = Regex("^[-+]?0o?([0-7_]+)$")
@@ -33,16 +33,6 @@ private val base16RegEx = Regex("^[-+]?0x([0-9a-fA-F_]+)$")
 private val base60RegEx = Regex("^[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+(\\.[0-9_]*)?$")
 private val floatRegEx = Regex("^[-+]?(\\.[0-9][0-9_]*|[0-9][0-9_]*(\\.[0-9_]*)?)([eE][-+]?[0-9]+)?$")
 private val indicatorStartChars = setOf('*', '&', '!', '|', '>', '%', '@', '`', '\'', '"', '#', ',', '[', ']', '{', '}')
-private val timestampRegex = Regex(
-    "^([0-9][0-9][0-9][0-9])" + // year
-        "-([0-9][0-9]?)" + // month
-        "-([0-9][0-9]?)" + // day
-        "(([Tt]|[ \\t]+)([0-9][0-9]?)" + // hour
-        ":([0-9][0-9])" + // minute
-        ":([0-9][0-9])" + // second
-        "(\\.([0-9]*))?" + // fraction
-        "(([ \\t]*)Z|([-+][0-9][0-9])?(:([0-9][0-9]))?)?)?$"  // time zone
-)
 
 /** A Yaml writer which writes to [writer] */
 class YamlWriter(
@@ -84,22 +74,32 @@ class YamlWriter(
         }
     }
 
+    private fun checkRootValueAllowed() {
+        if (typeStack.isEmpty() && lastType != START && lastType != TAG) {
+            throw IllegalJsonOperation("Multiple YAML root values are not allowed")
+        }
+    }
+
     override fun writeStartObject(isCompact: Boolean) {
+        checkRootValueAllowed()
+        val lastType = this.lastType
+        val lastEmbedType = typeStack.lastOrNull()
+        val parentCompact = lastIsCompact
+        super.writeStartObject(isCompact)
         writePendingObjectStart()
-        if (isCompact || this.lastIsCompact) {
-            if (this.lastType == FIELD_NAME
-                || this.lastType == TAG
-                || this.lastType == COMPLEX_FIELD_NAME_END
+        if (isCompact || parentCompact) {
+            if (lastType == FIELD_NAME
+                || lastType == TAG
+                || lastType == COMPLEX_FIELD_NAME_END
             ) {
                 writer(" ")
-            } else if (this.typeStack.lastOrNull() is JsonEmbedType.Array &&
-                this.lastType in arrayOf(ARRAY_VALUE, END_OBJ, END_ARRAY)
-            ) {
-                writer(", ")
+            } else if (lastEmbedType is JsonEmbedType.Array) {
+                // The parent sequence determines the entry marker, even when
+                // this particular mapping uses flow style.
+                if (!parentCompact) writer("$prefixToWrite$arraySpacing")
+                else if (lastType != START_ARRAY) writer(", ")
             }
             writer("{")
-
-            super.writeStartObject(isCompact)
 
             if (this.compactStartedAtLevel == null) this.compactStartedAtLevel = this.typeStack.size
         } else {
@@ -112,15 +112,11 @@ class YamlWriter(
                 writer(" ")
             }
 
-            val lastEmbedType = this.typeStack.lastOrNull()
-
             // If starting object within array then add array field
             if (lastEmbedType is JsonEmbedType.Array && (!prefixWasWrittenBefore || lastType == START_ARRAY)) {
                 writer("$prefixToWrite$arraySpacing")
                 this.prefixWasWritten = true
             }
-
-            super.writeStartObject(isCompact)
 
             if (lastEmbedType != null && lastEmbedType != ComplexField) {
                 prefix += spacing
@@ -130,8 +126,8 @@ class YamlWriter(
 
     override fun writeEndObject() {
         if (this.lastIsCompact) {
-            writer("}")
             super.writeEndObject()
+            writer("}")
             if (!this.lastIsCompact) {
                 writer("\n")
                 this.prefixWasWritten = false
@@ -160,14 +156,19 @@ class YamlWriter(
     }
 
     override fun writeStartArray(isCompact: Boolean) {
+        checkRootValueAllowed()
+        val lastType = this.lastType
+        val parent = typeStack.lastOrNull()
+        val parentCompact = lastIsCompact
+        super.writeStartArray(isCompact)
         arrayPrefixes += prefix
         writePendingObjectStart()
-        if (!this.lastIsCompact) {
+        if (!parentCompact) {
             when (lastType) {
                 TAG -> {
                     if (!isCompact) {
                         writer("\n")
-                        if (typeStack.last() is JsonEmbedType.Array) {
+                        if (parent is JsonEmbedType.Array) {
                             this.prefix += "  "
                         }
                         this.prefixWasWritten = false
@@ -184,7 +185,7 @@ class YamlWriter(
                     }
                 }
                 START_ARRAY, ARRAY_VALUE, END_OBJ, END_ARRAY -> {
-                    if (typeStack.lastOrNull() is JsonEmbedType.Array) {
+                    if (parent is JsonEmbedType.Array) {
                         writer("$prefixToWrite- ")
                         this.prefixWasWritten = true
                         prefix += spacing
@@ -194,27 +195,25 @@ class YamlWriter(
             }
         } else if (lastType == TAG || lastType == FIELD_NAME || lastType == COMPLEX_FIELD_NAME_END) {
             writer(" ")
-        } else if (typeStack.lastOrNull() is JsonEmbedType.Array &&
+        } else if (parent is JsonEmbedType.Array &&
             lastType in arrayOf(ARRAY_VALUE, END_OBJ, END_ARRAY)
         ) {
             writer(",")
         }
 
-        if (isCompact || this.lastIsCompact) {
+        if (isCompact || parentCompact) {
             writer("[")
             if (this.compactStartedAtLevel == null) {
-                this.compactStartedAtLevel = this.typeStack.size + 1 // is written later so + 1
+                this.compactStartedAtLevel = this.typeStack.size
             }
             this.prefixWasWritten = false
         }
-
-        super.writeStartArray(isCompact)
     }
 
     override fun writeEndArray() {
         if (this.lastIsCompact) {
-            writer("]")
             super.writeEndArray()
+            writer("]")
             if (!this.lastIsCompact) {
                 writer("\n")
                 this.prefixWasWritten = false
@@ -240,11 +239,12 @@ class YamlWriter(
 
     private fun writeFieldName(name: String, preserveStringType: Boolean) {
         name.requirePairedSurrogates()
+        val lastType = this.lastType
+        super.writeFieldName(name)
         writePendingObjectStart()
         val isCompact = this.lastIsCompact
         val quote = shouldQuoteFieldName(name, isCompact) || (preserveStringType && hasImplicitScalarType(name))
         val renderedName = renderScalar(name, quote, escapeLineBreaks = true)
-        val lastType = this.lastType
 
         if (isCompact) {
             if (lastType != START_OBJ) {
@@ -254,7 +254,6 @@ class YamlWriter(
         } else {
             writer("$prefixToWrite$renderedName:")
         }
-        super.writeFieldName(name)
     }
 
     /** Writes a string [value] including quotes */
@@ -283,8 +282,8 @@ class YamlWriter(
 
     private fun writeValueInternal(value: String, quoteStrings: Boolean) {
         value.requirePairedSurrogates()
-        writePendingObjectStart()
-        val renderedValue = if (quoteStrings) {
+        val multiline = typeStack.isNotEmpty() && !lastIsCompact && '\n' in value && !requiresEscapedScalar(value)
+        val renderedValue = if (quoteStrings && !multiline) {
             sanitizeValue(value, quoteFlowDelimiters = this.lastIsCompact)
         } else {
             value
@@ -306,7 +305,7 @@ class YamlWriter(
                     if (this.lastIsCompact) {
                         writer(renderedValue)
                     } else {
-                        if (value.contains('\n') && !requiresEscapedScalar(value)) {
+                        if (multiline) {
                             writeMultilineValue(value, lastTypeBeforeOperation)
                         } else {
                             writer("$renderedValue\n")
@@ -324,7 +323,7 @@ class YamlWriter(
                         }
                         writer(renderedValue)
                     } else {
-                        if (value.contains('\n') && !requiresEscapedScalar(value)) {
+                        if (multiline) {
                             writeMultilineValue(value, lastTypeBeforeOperation)
                         } else {
                             if (lastTypeBeforeOperation == TAG) {
@@ -342,34 +341,28 @@ class YamlWriter(
                 }
             }
         } else {
-            if (this.lastType == TAG) {
-                writer(" ")
-            }
+            val tagged = lastType == TAG
+            checkTypeIsAllowed(OBJ_VALUE, arrayOf(START, TAG))
+            if (tagged) writer(" ")
             writer(renderedValue)
         }
     }
 
     private fun writeMultilineValue(value: String, lastTypeBeforeOperation: JsonType) {
-        val trailingNewlines = value.takeLastWhile { it == '\n' }.length
-        val lines = value.split("\n").dropLast(if (trailingNewlines > 1) 1 else 0)
-        val chompIndicator = when (trailingNewlines) {
-            0 -> "-"
-            1 -> ""
-            else -> "+"
+        val chompIndicator = when {
+            value.endsWith("\n\n") -> "+"
+            value.endsWith('\n') -> ""
+            else -> "-"
         }
-        val firstContentIndex = lines.indexOfFirst { line -> line.any { it != ' ' } }
-        // With inferred indentation, leading blank lines cannot be wider than the first content line.
-        val needsExplicitIndent = firstContentIndex < 0 || lines[firstContentIndex].startsWith(' ') ||
-            lines.subList(0, firstContentIndex).any { it.isNotEmpty() }
+        // A space on a leading blank line or at the start of the first content
+        // line is data and must not be consumed as indentation.
+        val first = value.indexOfFirst { it != '\n' }
+        val needsExplicitIndent = first < 0 || value[first] == ' '
         val indentationIndicator = if (needsExplicitIndent) "2" else ""
         when (typeStack.last()) {
             is Object -> {
                 writer("|$chompIndicator$indentationIndicator")
                 writer("\n")
-                lines.forEach { line ->
-                    writer("$prefix$spacing$line\n")
-                }
-                this.prefixWasWritten = false
             }
             is JsonEmbedType.Array -> {
                 if (lastTypeBeforeOperation == TAG) {
@@ -377,20 +370,40 @@ class YamlWriter(
                 } else {
                     writer("$prefixToWrite$arraySpacing|$chompIndicator$indentationIndicator\n")
                 }
-                lines.forEach { line ->
-                    writer("$prefix$spacing$line\n")
-                }
-                this.prefixWasWritten = false
             }
             is ComplexField -> {
                 throw IllegalJsonOperation("Complex fields cannot contain values directly, start an array or object before adding them")
             }
         }
+        // Keep one final blank line for clip, but omit the split sentinel for keep.
+        val indentation = prefix + spacing
+        val lastStart = if (chompIndicator == "+") value.lastIndex else value.length
+        val block = StringBuilder()
+        var start = 0
+        while (start <= lastStart) {
+            val newline = value.indexOf('\n', start)
+            val end = if (newline < 0) value.length else newline
+            block.append(indentation).appendRange(value, start, end).append('\n')
+            if (block.length >= 8192) {
+                writer(block.toString())
+                block.clear()
+            }
+            if (newline < 0) break
+            start = end + 1
+        }
+        if (block.isNotEmpty()) writer(block.toString())
+        prefixWasWritten = false
     }
 
     /** Writes a [tag] to YAML output */
     fun writeTag(tag: String) {
         tag.requirePairedSurrogates()
+        if (typeStack.isEmpty() && lastType != START) {
+            throw IllegalJsonOperation("A YAML tag must precede its value")
+        }
+        if (typeStack.lastOrNull() is Object && lastType != FIELD_NAME && lastType != COMPLEX_FIELD_NAME_END) {
+            throw IllegalJsonOperation("Tagged object values require a field name")
+        }
         writePendingObjectStart()
         if (this.lastType == FIELD_NAME || this.lastType == COMPLEX_FIELD_NAME_END) {
             writer(" ")
@@ -437,6 +450,7 @@ class YamlWriter(
     }
 
     fun writeStartComplexField() {
+        if (typeStack.isEmpty()) throw IllegalJsonOperation("Complex fields require an enclosing collection")
         writePendingObjectStart()
         checkTypeIsAllowed(
             COMPLEX_FIELD_NAME_START,
@@ -452,6 +466,7 @@ class YamlWriter(
     }
 
     fun writeEndComplexField() {
+        if (typeStack.lastOrNull() !== ComplexField) throw IllegalJsonOperation("There is no complex field to close")
         writePendingObjectStart()
         checkTypeIsAllowed(
             COMPLEX_FIELD_NAME_END,
@@ -460,9 +475,6 @@ class YamlWriter(
 
         prefix = prefix.removeSuffix(spacing)
 
-        if (typeStack.isEmpty() || typeStack.last() !== ComplexField) {
-            throw IllegalJsonOperation("There is no complex field to close")
-        }
         typeStack.removeAt(typeStack.lastIndex)
 
         writer("$prefixToWrite:")
@@ -477,29 +489,30 @@ class YamlWriter(
         requiresEscapedScalar(value) || (escapeLineBreaks && '\n' in value) -> buildString {
             append('"')
             value.forEach { character ->
-                append(
-                    when (character) {
-                        '\u0000' -> "\\0"
-                        '\u0007' -> "\\a"
-                        '\b' -> "\\b"
-                        '\t' -> "\\t"
-                        '\n' -> "\\n"
-                        '\u000B' -> "\\v"
-                        '\u000C' -> "\\f"
-                        '\r' -> "\\r"
-                        '\u001B' -> "\\e"
-                        '\u2028' -> "\\L"
-                        '\u2029' -> "\\P"
-                        '\uFEFF' -> "\\uFEFF"
-                        '"' -> "\\\""
-                        '\\' -> "\\\\"
-                        else -> if (character.code in 0x00..0x1F || character.code in 0x7F..0x9F) {
-                            "\\x${character.code.toString(16).padStart(2, '0')}"
-                        } else {
-                            character.toString()
-                        }
+                val escaped = when (character) {
+                    '\u0000' -> "\\0"
+                    '\u0007' -> "\\a"
+                    '\b' -> "\\b"
+                    '\t' -> "\\t"
+                    '\n' -> "\\n"
+                    '\u000B' -> "\\v"
+                    '\u000C' -> "\\f"
+                    '\r' -> "\\r"
+                    '\u001B' -> "\\e"
+                    '\u2028' -> "\\L"
+                    '\u2029' -> "\\P"
+                    '\uFEFF' -> "\\uFEFF"
+                    '\uFFFE' -> "\\uFFFE"
+                    '\uFFFF' -> "\\uFFFF"
+                    '"' -> "\\\""
+                    '\\' -> "\\\\"
+                    else -> if (character.code in 0x00..0x1F || character.code in 0x7F..0x9F) {
+                        "\\x${character.code.toString(16).padStart(2, '0')}"
+                    } else {
+                        null
                     }
-                )
+                }
+                if (escaped == null) append(character) else append(escaped)
             }
             append('"')
         }
@@ -510,7 +523,7 @@ class YamlWriter(
     // The default literal-block chomping drops a newline when the scalar has no content.
     private fun requiresEscapedScalar(value: String) = value == "\n" || value.any {
         it.code in 0x00..0x09 || it.code in 0x0B..0x1F || it.code in 0x7F..0x9F ||
-            it == '\u2028' || it == '\u2029' || it == '\uFEFF'
+            it == '\u2028' || it == '\u2029' || it == '\uFEFF' || it == '\uFFFE' || it == '\uFFFF'
     }
 
     private fun String.requirePairedSurrogates() {
@@ -545,14 +558,15 @@ class YamlWriter(
 
     private fun hasImplicitScalarType(value: String): Boolean {
         if (value in nullValues || value in trueValues || value in falseValues || value in nanValues || value == "<<" || value == "=") return true
-        if (infinityRegEx.matches(value)) return true
+        // Some readers accept underscores immediately after a decimal point.
+        if (value.startsWith("._") || value.startsWith("+._") || value.startsWith("-._") || infinityRegEx.matches(value)) return true
         if (base2RegEx.matches(value)
             || base8RegEx.matches(value)
             || base10RegEx.matches(value)
             || base16RegEx.matches(value)
             || base60RegEx.matches(value)
             || floatRegEx.matches(value)
-            || timestampRegex.matches(value)
+            || yamlTimestampPattern.matches(value)
         ) {
             return true
         }

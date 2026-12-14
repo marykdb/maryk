@@ -4,6 +4,70 @@ import kotlin.test.Test
 
 class PlainStringReaderTest {
     @Test
+    fun commentLineEndsPlainScalarInsteadOfFoldingIntoIt() {
+        createYamlReader("first\n# comment\n second").apply {
+            assertValue("first")
+            assertInvalidYaml()
+        }
+        createYamlReader("k: first\n  # comment\n  second").apply {
+            assertStartObject()
+            assertFieldName("k")
+            assertValue("first")
+            assertEndObject()
+            assertInvalidYaml()
+        }
+        createYamlReader("k: first\n  # comment\nnext: true").apply {
+            assertStartObject()
+            assertFieldName("k")
+            assertValue("first")
+            assertFieldName("next")
+            assertValue(true)
+            assertEndObject()
+            assertEndDocument()
+        }
+    }
+
+    @Test
+    fun plainParagraphsKeepInternalBreaksOnly() {
+        for (breakText in listOf("\n", "\r\n", "\r")) {
+            val text = "one\n  two\n  \n   three\n\n\n   four\n\n  ".replace("\n", breakText)
+            for (reader in listOf(YamlReader(text), createYamlReader(text))) {
+                reader.assertValue("one two\nthree\n\nfour")
+                reader.assertEndDocument()
+            }
+            createYamlReader("[$text]").apply {
+                assertStartArray()
+                assertValue("one two\nthree\n\nfour")
+                assertEndArray()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
+    fun commentsEndScalarsWithoutConsumingTheFollowingField() {
+        for (space in listOf(" ", "\t")) {
+            val text = "items:\n- name: abc#123$space# first\n# second\n  id: !!str 123\nnext: true\n"
+            createYamlReader(text).apply {
+                assertStartObject()
+                assertFieldName("items")
+                assertStartArray()
+                assertStartObject()
+                assertFieldName("name")
+                assertValue("abc#123")
+                assertFieldName("id")
+                assertValue("123")
+                assertEndObject()
+                assertEndArray()
+                assertFieldName("next")
+                assertValue(true)
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun readLongPlainString() {
         val value = "a".repeat(100_000)
 

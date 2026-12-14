@@ -17,6 +17,73 @@ import kotlin.test.expect
 
 internal class JsonReaderTest {
     @Test
+    fun skippingPartialCopiesPreservesResumptionAndCompletedTokens() {
+        val source = "{\"key\\u0031\":\"long\\uD83C\\uDF4Btext\",\"value\":123456789}"
+        fun read(capture: Boolean): List<JsonToken> {
+            var available = 0
+            var index = 0
+            val reader = JsonReader(capturePartialValues = capture) {
+                if (index < available) source[index++] else null
+            }
+            val tokens = mutableListOf<JsonToken>()
+            for (end in 1..source.length) {
+                available = end
+                while (true) {
+                    val token = reader.nextToken()
+                    if (token is Suspended) {
+                        if (!capture) assertTrue(token.storedValue.isNullOrEmpty())
+                        reader.completedTokenBeforeSuspension?.let { tokens.add(it) }
+                        assertIs<Suspended>(reader.nextToken())
+                        assertEquals(null, reader.completedTokenBeforeSuspension)
+                        break
+                    }
+                    tokens.add(token)
+                    if (token == JsonToken.EndDocument) return tokens
+                }
+            }
+            error("Reader did not complete")
+        }
+        val actual = read(false)
+        assertEquals(read(true).map { it.toString() }, actual.map { it.toString() })
+        assertEquals(listOf("key1", "value"), actual.filterIsInstance<FieldName>().map { it.value })
+        assertEquals(listOf("long🍋text", 123456789L), actual.filterIsInstance<JsonToken.Value<*>>().map { it.value })
+    }
+
+    @Test
+    fun documentInputPreservesParserCausesAndPropagatesOtherErrors() {
+        val failure = assertFailsWith<IllegalArgumentException> { parseDocumentInput { JsonReader("@").nextToken() } }
+        assertIs<InvalidJsonContent>(failure.cause)
+        val eof = assertFailsWith<IllegalArgumentException> { parseDocumentInput { throw ExceptionWhileReadingJson() } }
+        assertIs<ExceptionWhileReadingJson>(eof.cause)
+        val unrelated = Error("other")
+        assertTrue(assertFailsWith<Error> { parseDocumentInput { throw unrelated } } === unrelated)
+    }
+
+    @Test
+    fun rejectsTruncatedUnicodeEscapesInValuesAndFieldNames() {
+        for (digits in listOf("", "0", "00", "004")) {
+            val partial = "\"before\\u$digits"
+            for (input in listOf("$partial\"", "{$partial\":1}", "[$partial\"]")) {
+                assertFailsWith<InvalidJsonContent>(input) { collectTokenKeys(JsonReader(input)) }
+            }
+            var input = partial
+            var index = 0
+            val reader = JsonReader { input.getOrNull(index)?.also { index++ } }
+            assertIs<Suspended>(reader.nextToken())
+            input += '"'
+            assertFailsWith<InvalidJsonContent> { reader.nextToken() }
+        }
+    }
+
+    @Test
+    fun numericTokensOnlyAcceptAsciiDigits() {
+        for (input in listOf("٠", "1１", "[-٢]", "1.３", "1e٢", "[1٠]")) {
+            assertFailsWith<InvalidJsonContent>(input) { collectTokenKeys(JsonReader(input)) }
+        }
+        assertRootValue("\"١２\"", "١２", ValueType.String)
+    }
+
+    @Test
     fun rejectsExcessiveStructureNesting() {
         val input = "[".repeat(129) + "0" + "]".repeat(129)
         val reader = createJsonReader(input)
@@ -180,6 +247,31 @@ internal class JsonReaderTest {
 
         expect(2) { reader.lineNumber }
         expect(8) { reader.columnNumber }
+    }
+
+    @Test
+    fun errorPositionsCountCrLfOnceAcrossChunkBoundaries() {
+        fun checkPosition(reader: JsonReader) {
+            val error = assertFailsWith<InvalidJsonContent> { collectTokenKeys(reader) }
+            assertEquals(3, error.lineNumber)
+            assertEquals(2, error.columnNumber)
+            assertEquals(error.lineNumber, reader.lineNumber)
+            assertEquals(error.columnNumber, reader.columnNumber)
+        }
+
+        for (breaks in listOf("\r\n\r\n", "\n\n", "\r\r", "\n\r", "\r\n\n")) {
+            val input = "[true,$breaks !]"
+            checkPosition(JsonReader(input))
+            for (split in 0..input.indexOf('!')) {
+                var limit = split
+                var index = 0
+                val reader = JsonReader { if (index < limit) input[index++] else null }
+                collectTokenKeys(reader)
+                assertIs<Suspended>(reader.currentToken)
+                limit = input.length
+                checkPosition(reader)
+            }
+        }
     }
 
     @Test
@@ -461,6 +553,22 @@ internal class JsonReaderTest {
     }
 
     @Test
+    fun repeatedValuesAreDeliveredOnceAcrossSuspensionAndEmptyRetries() {
+        val json = """{"values":[null,null,true,true,"a","a",1 ,1 ,[],[]],"more":{"a":1}}"""
+        val expected = collectTokenKeys(JsonReader(json))
+        var available = 0
+        var index = 0
+        val reader = JsonReader { if (index < available) json[index++] else null }
+        val actual = mutableListOf<String>()
+        while (available < json.length) {
+            available++
+            collectUntilStopped(reader, actual)
+            if (reader.currentToken is Suspended) collectUntilStopped(reader, actual)
+        }
+        assertEquals(expected, actual)
+    }
+
+    @Test
     fun resumesStringAcrossMultipleChunks() {
         var input = "[\"a"
         var index = 0
@@ -661,16 +769,7 @@ internal class JsonReaderTest {
         while (true) {
             when (val token = reader.nextToken()) {
                 is Suspended -> {
-                    val committedToken = token.lastToken
-                    if (
-                        committedToken !in setOf(
-                            JsonToken.StartDocument,
-                            JsonToken.ObjectSeparator,
-                            JsonToken.ArraySeparator,
-                        ) && tokens.lastOrNull() != tokenKey(committedToken)
-                    ) {
-                        tokens += tokenKey(committedToken)
-                    }
+                    reader.completedTokenBeforeSuspension?.let { tokens += tokenKey(it) }
                     return
                 }
                 is JsonToken.EndDocument -> {

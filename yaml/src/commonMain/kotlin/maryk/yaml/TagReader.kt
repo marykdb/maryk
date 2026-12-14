@@ -67,6 +67,8 @@ internal fun IsYamlCharReader.tagReader(onDone: (tag: TokenType) -> JsonToken): 
     return try {
         onDone(tag)
     } catch (e: ExceptionWhileReadingJson) {
+        // A child reader (for example a block scalar) owns any data accumulated before EOF.
+        if (currentReader !== this) throw e
         this.yamlReader.hasException = true
         createTokensFittingTag(tag)
     }

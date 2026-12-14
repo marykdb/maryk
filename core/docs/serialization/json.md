@@ -1,53 +1,51 @@
 # JSON Serialization
 
-JSON is widely supported and easy to integrate with external services, tools, and browsers. Maryk supports JSON for both models and data.
-
-## What You Can Serialize
-
-| Payload | Use |
-| --- | --- |
-| Models | define and exchange DataModels in JSON. |
-| Data | serialize/deserialize values for any model. |
-| Requests & Responses | encode `Requests` envelopes and typed responses (e.g., `ValuesResponse`) to interact with stores. |
-
-## Why JSON
-
-- Broad interoperability across languages and platforms.
-- Human‑readable with optional pretty printing.
-
-## Parsers and Writers
-
-- Maryk ships a streaming JSON module (Kotlin Multiplatform) to avoid large intermediate trees and ensure consistent behavior.
-  - Writer: `maryk.json.JsonWriter`
-  - Reader: `maryk.json.JsonReader`
-  - Module docs: [JSON module](../../../json/README.md)
+Use JSON for API payloads or data that you want to inspect with standard tools.
+These examples use the `User` model and `userValues` from the
+[serialization example](README.md#round-trip-the-same-user-in-three-formats).
+For a complete string, use `User.Serializer.writeJson(userValues)` and
+`User.Serializer.readJson(jsonString)`. For streaming, use the
+[JSON module](../../../json/README.md) as shown below.
 
 ## Model Definition Example
+
+This is the schema. It defines which fields each user can have.
+
 ```json
 {
   "name": "User",
+  "version": "1.0",
+  "key": ["UUIDv4", {}],
   "properties": [
     { "index": 1, "name": "username", "definition": ["String", { "required": true, "final": true, "unique": true }] },
-    { "index": 2, "name": "email",    "definition": ["String", { "required": true, "unique": true }] }
+    { "index": 2, "name": "email", "definition": ["String", { "required": true, "final": false, "unique": true }] }
   ]
 }
 ```
 
 ## Data Example
+
+The values for one user contain only the field names and their values.
+
 ```json
-{ "username": "john.smith", "email": "john.smith@gmail.com" }
+{ "username": "john.smith", "email": "john.smith@example.org" }
 ```
 
 ## Serialize Values to JSON (Pretty)
 ```kotlin
+import maryk.json.JsonWriter
+
 val out = StringBuilder()
 User.Serializer.writeJson(userValues, JsonWriter(pretty = true) { out.append(it) })
 ```
 
 ## Deserialize Values from JSON
 ```kotlin
-val it = jsonString.iterator()
-val reader = JsonReader { if (it.hasNext()) it.nextChar() else null }
+import maryk.json.JsonReader
+
+val jsonString = out.toString()
+var position = 0
+val reader = JsonReader { jsonString.getOrNull(position++) }
 val values = User.Serializer.readJson(reader)
 ```
 
@@ -76,7 +74,18 @@ unknown fields are skipped using the same rules as other models.
 JSON can also carry store requests and responses. Wrap operations in `Requests` and pass a `RequestContext` for parsing/writing.
 
 ### Example: Serialize a Scan request
+
+Use the `User` model above. Put the imports at the top of the file.
+
 ```kotlin
+import maryk.core.models.graph
+import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.RequestContext
+import maryk.core.query.requests.Requests
+import maryk.core.query.requests.scan
+import maryk.json.JsonWriter
+
 // Build a scan that selects only username and filters soft deletes
 val req = Requests(
     User.scan(select = User.graph { listOf(username) }, filterSoftDeleted = true)
@@ -94,7 +103,14 @@ Requests.Serializer.writeObjectAsJson(req, JsonWriter(pretty = true) { out.appen
 ```
 
 ### Example: Read a ValuesResponse from JSON
+
+Decode the response from the store in a separate function. Use the context
+imports from the request example and supply the response as `jsonString`.
+
 ```kotlin
+import maryk.core.query.responses.ValuesResponse
+import maryk.json.JsonReader
+
 val it = jsonString.iterator()
 val reader = JsonReader { if (it.hasNext()) it.nextChar() else null }
 val ctx = RequestContext(DefinitionsContext(mutableMapOf("User" to DataModelReference(User))))
@@ -103,10 +119,7 @@ val ctx = RequestContext(DefinitionsContext(mutableMapOf("User" to DataModelRefe
 val response = ValuesResponse.Serializer.readJson(reader, ctx).toDataObject()
 ```
 
-Notes
-- Batched requests run in order and stop at the first failure; they are not atomic. Use an explicit [write boundary](../query.md#choosing-a-write-boundary) when all writes must commit together.
-- Use a `RequestContext` for requests/responses to resolve model names and references.
-- Combine multiple operations (Get/Scan/Add/Change/Delete/Collect) inside one `Requests` payload.
+Batched requests run in order and stop at the first failure. Earlier writes can remain committed. Use an explicit [write boundary](../query.md#choosing-a-write-boundary) when all writes must commit together.
 
 ## Floating-point text identity
 

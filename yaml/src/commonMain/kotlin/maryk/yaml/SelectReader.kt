@@ -50,22 +50,11 @@ internal fun IsYamlCharWithIndentsReader.selectReaderAndRead(
         '[' -> this.flowSequenceReader(tag, 1)
         '{' -> this.flowMapReader(tag, 1)
         ',' -> throw InvalidYamlContent("Invalid char $lastChar at this position")
-        '|' -> {
-            return LiteralStringReader(
+        '|', '>' -> {
+            return BlockScalarReader(
                 this.yamlReader,
-                this
-            ) {
-                jsonTokenCreator(it, false, tag, 0)
-            }.let {
-                this.currentReader = it
-                read()
-                it.readUntilToken(0)
-            }
-        }
-        '>' -> {
-            return FoldedStringReader(
-                this.yamlReader,
-                this
+                this,
+                folded = lastChar == '>'
             ) {
                 jsonTokenCreator(it, false, tag, 0)
             }.let {

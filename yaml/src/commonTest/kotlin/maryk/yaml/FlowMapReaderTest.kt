@@ -136,7 +136,7 @@ class FlowMapReaderTest {
             assertFieldName("key1")
             assertValue("value1")
             assertFieldName("key2")
-            assertValue("value2 and longer and longer")
+            assertValue("value2 and longer\nand longer")
             assertEndObject()
             assertEndArray()
             assertEndDocument()

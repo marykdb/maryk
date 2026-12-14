@@ -116,6 +116,27 @@ internal class JsonWriterTest {
     }
 
     @Test
+    fun rejectedFieldsAndClosuresLeaveTheSinkAndNestingIntact() {
+        val output = StringBuilder()
+        val writer = JsonWriter { output.append(it) }
+        writer.writeStartArray()
+        assertFailsWith<IllegalJsonOperation> { writer.writeFieldName("outside") }
+        writer.writeStartObject()
+        writer.writeFieldName("first")
+        writer.writeInt(1)
+        val high = charArrayOf(0xd800.toChar()).concatToString()
+        assertFailsWith<IllegalJsonOperation> { writer.writeFieldName(high) }
+        assertEquals("[{\"first\":1", output.toString())
+        writer.writeFieldName("next")
+        assertFailsWith<IllegalJsonOperation> { writer.writeEndObject() }
+        assertFailsWith<IllegalJsonOperation> { writer.writeFieldName("extra") }
+        writer.writeString("🔥\u0000\u001f\"\\\nZ")
+        writer.writeEndObject()
+        writer.writeEndArray()
+        assertEquals("""[{"first":1,"next":"🔥\u0000\u001f\"\\\nZ"}]""", output.toString())
+    }
+
+    @Test
     fun rejectsNonFiniteNumbers() {
         val writer = JsonWriter {}
 

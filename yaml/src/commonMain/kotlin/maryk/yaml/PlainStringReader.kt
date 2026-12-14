@@ -36,7 +36,7 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
     }
 
     fun createToken(): JsonToken {
-        val value = storedValue.toString().trim(Char::isSpacing)
+        val value = storedValue.toString().trim(Char::isYamlSeparation)
         validateYamlScalar(value)
         return jsonTokenCreator(value, true, tag, extraIndent)
     }
@@ -49,28 +49,38 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
                         storedValue.deleteAt(storedValue.lastIndex)
                     }
 
-                    val currentIndentCount = this.yamlReader.skipEmptyLinesAndCommentsAndCountIndents()
-                    val readerIndentCount = this.indentCount() + extraIndent + if (this is MapItemsReader<*>) 1 else 0
+                    val endLine = yamlReader.lineNumber
+                    var passedComment = false
+                    val currentIndentCount = this.yamlReader.skipEmptyLinesAndCommentsAndCountIndents {
+                        passedComment = true
+                    }
+                    val readerIndentCount = when {
+                        flowMode != PlainStyleMode.NORMAL ->
+                            indentCount() + extraIndent + if (this is MapItemsReader<*>) 1 else 0
+                        this is MapItemsReader<*> -> plainContinuationIndent(extraIndent)
+                        this is SequenceItemsReader<*> -> indentCount() + 1
+                        else -> indentCount() + extraIndent
+                    }
 
-                    if (currentIndentCount < readerIndentCount) {
-                        return this.endIndentLevel(currentIndentCount, tag) {
+                    if (currentIndentCount < readerIndentCount || passedComment) {
+                        // The scalar consumes its own tag. Passing it to the parent
+                        // would also emit an empty tagged value while unwinding.
+                        return this.endIndentLevel(currentIndentCount, null) {
                             createToken()
                         }
                     }
 
                     if (this is DocumentReader && this.yamlReader.isAtDocumentMarker()) return createToken()
-                    storedValue.append(' ')
+                    val emptyLines = yamlReader.lineNumber - endLine - 1
+                    if (emptyLines == 0) storedValue.append(' ')
+                    else repeat(emptyLines) { storedValue.append('\n') }
                 }
                 ':' -> {
-                    read()
-                    if (this.lastChar.isYamlSeparation()) {
+                    if (yamlReader.consumeMappingSeparator()) {
                         // Only override token creators with non flow maps
                         if (flowMode != FLOW_MAP) {
-                            if (!this.lastChar.isLineBreak()) {
-                                read()
-                            }
-
                             val fieldName = storedValue.toString().trim(Char::isSpacing)
+                            validateYamlScalar(fieldName)
                             // If new map return Object Start and push new token
                             this.foundMap(tag, extraIndent)?.let {
                                 this.yamlReader.pushToken(
@@ -85,19 +95,13 @@ internal fun IsYamlCharWithIndentsReader.plainStringReader(
                         // Else return specific token
                         return createToken()
                     }
-                    storedValue.append(':').append(lastChar)
-                    read()
+                    storedValue.append(':')
                 }
                 '#' -> {
-                    if (this is DocumentReader && storedValue.lastOrNull()?.isSpacing() == true) {
+                    if (storedValue.lastOrNull()?.isSpacing() == true) {
+                        while (!lastChar.isLineBreak()) read()
                         return createToken()
                     }
-                    if (storedValue.last() == ' ') {
-                        this.commentReader {
-                            this.readUntilToken(0, tag)
-                        }
-                    }
-
                     storeCharAndProceed()
                 }
                 else -> {

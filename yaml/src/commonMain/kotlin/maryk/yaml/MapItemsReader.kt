@@ -119,17 +119,12 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
         tag: TokenType?,
         extraIndent: Int
     ): JsonToken {
-        while (this.lastChar.isSpacing() && !this.yamlReader.hasException) {
-            read()
+        while (lastChar.isSpacing()) {
+            if (!yamlReader.readIfAvailable()) break
         }
 
-        if (this.lastChar == ':' && !this.yamlReader.hasUnclaimedIndenting()) {
-            read()
-            if (this.lastChar.isYamlSeparation()) {
-                if (!this.lastChar.isLineBreak()) {
-                    read()
-                }
-
+        if (lastChar == ':' && !yamlReader.hasException && !yamlReader.hasUnclaimedIndenting()) {
+            if (yamlReader.consumeMappingSeparator()) {
                 return this.foundMap(tag, extraIndent)?.let {
                     this.yamlReader.pushToken(
                         (this.currentReader as IsYamlCharWithIndentsReader).checkAndCreateFieldName(value, isPlainStringReader)
@@ -150,6 +145,10 @@ internal class MapItemsReader<out P : IsYamlCharWithIndentsReader>(
     }
 
     override fun indentCount(): Int = this.indentToAdd + this.parentReader.indentCount()
+
+    /** A value may fold at one column past its mapping key, even if its first line was deeper. */
+    internal fun plainContinuationIndent(extraIndent: Int): Int =
+        indentCount() + if (state == KEY_FOUND) 1 else extraIndent + 1
 
     override fun endIndentLevel(
         indentCount: Int,

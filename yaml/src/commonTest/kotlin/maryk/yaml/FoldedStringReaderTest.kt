@@ -4,6 +4,22 @@ import kotlin.test.Test
 
 class FoldedStringReaderTest {
     @Test
+    fun foldsOnlyBetweenOrdinaryNonEmptyLines() {
+        for (lineBreak in listOf("\n", "\r", "\r\n")) {
+            val text = "body: >-\n  one\n  \n  two\n  \tcode\n  three\n  four\n  \nnext: true\n"
+            createYamlReader(text.replace("\n", lineBreak)).apply {
+                assertStartObject()
+                assertFieldName("body")
+                assertValue("one\ntwo\n\tcode\nthree four")
+                assertFieldName("next")
+                assertValue(true)
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun rejectsUnpairedSurrogates() {
         val surrogate = charArrayOf(0xD800.toChar()).concatToString()
         createYamlReader(">\n $surrogate").assertInvalidYaml()

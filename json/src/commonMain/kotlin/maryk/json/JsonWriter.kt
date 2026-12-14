@@ -42,16 +42,18 @@ class JsonWriter(
 
     /** Writes the field name for an object */
     override fun writeFieldName(name: String) {
-        if (lastType != START_OBJ) {
+        val field = quoted(name, colonSpace)
+        val needsComma = lastType != START_OBJ
+        super.writeFieldName(name)
+        if (needsComma) {
             writer(",")
             makePretty()
         }
-        super.writeFieldName(name)
-        writer("\"${escapeJson(name)}\"$colonSpace")
+        writer(field)
     }
 
     /** Writes a string value including quotes */
-    override fun writeString(value: String) = writeValue("\"${escapeJson(value)}\"")
+    override fun writeString(value: String) = writeValue(quoted(value))
 
     override fun writeDouble(double: Double) {
         requireFinite(double)
@@ -114,40 +116,43 @@ class JsonWriter(
         }
     }
 
-    private fun escapeJson(value: String): String {
-        if (value.isEmpty()) return value
-        val builder = StringBuilder(value.length + 8)
+    /** Validate first and emit one complete token, including delimiters, to the sink. */
+    private fun quoted(value: String, suffix: String = "") = buildString(value.length + suffix.length + 2) {
+        append('"')
+        var start = 0
         var index = 0
         while (index < value.length) {
             val char = value[index]
-            when (char) {
-                '\\' -> builder.append("\\\\")
-                '"' -> builder.append("\\\"")
-                '\b' -> builder.append("\\b")
-                '\u000C' -> builder.append("\\f")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                else -> {
-                    if (char.isHighSurrogate()) {
-                        if (value.getOrNull(index + 1)?.isLowSurrogate() != true) {
-                            throw IllegalJsonOperation("JSON strings cannot contain lone UTF-16 surrogates")
-                        }
-                        builder.append(char)
-                        builder.append(value[++index])
-                    } else if (char.isLowSurrogate()) {
-                        throw IllegalJsonOperation("JSON strings cannot contain lone UTF-16 surrogates")
-                    } else if (char < ' ') {
-                        builder.append("\\u")
-                        val hex = char.code.toString(16).padStart(4, '0')
-                        builder.append(hex)
-                    } else {
-                        builder.append(char)
+            if (char.isHighSurrogate()) {
+                if (value.getOrNull(index + 1)?.isLowSurrogate() != true) {
+                    throw IllegalJsonOperation("JSON strings cannot contain lone UTF-16 surrogates")
+                }
+                index += 2
+                continue
+            }
+            if (char.isLowSurrogate()) throw IllegalJsonOperation("JSON strings cannot contain lone UTF-16 surrogates")
+            if (char < ' ' || char == '\\' || char == '"') {
+                appendRange(value, start, index)
+                when (char) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> {
+                        append("\\u00")
+                        append("0123456789abcdef"[char.code shr 4])
+                        append("0123456789abcdef"[char.code and 15])
                     }
                 }
+                start = index + 1
             }
             index++
         }
-        return builder.toString()
+        appendRange(value, start, value.length)
+        append('"')
+        append(suffix)
     }
 }

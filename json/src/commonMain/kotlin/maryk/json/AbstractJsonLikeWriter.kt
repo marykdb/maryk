@@ -34,6 +34,15 @@ sealed class JsonEmbedType(val isSimple: Boolean) {
     object ComplexField : JsonEmbedType(false)
 }
 
+// Shared for the validation of every token. These arrays never leave the writer checks.
+private val beforeContainer = arrayOf(
+    START, FIELD_NAME, ARRAY_VALUE, START_ARRAY, END_OBJ, END_ARRAY, TAG,
+    COMPLEX_FIELD_NAME_START, COMPLEX_FIELD_NAME_END,
+)
+private val afterObjectValueOrStart = arrayOf(START_OBJ, OBJ_VALUE, END_OBJ, END_ARRAY)
+private val afterArrayElementOrStart = arrayOf(START_ARRAY, ARRAY_VALUE, END_ARRAY, END_OBJ, TAG)
+private val beforeObjectValue = arrayOf(FIELD_NAME, TAG, COMPLEX_FIELD_NAME_END)
+
 /** Class to implement code which is generic among JSON like writers */
 abstract class AbstractJsonLikeWriter : IsJsonLikeWriter {
     protected var lastType: JsonType = START
@@ -41,20 +50,7 @@ abstract class AbstractJsonLikeWriter : IsJsonLikeWriter {
 
     override fun writeStartObject(isCompact: Boolean) {
         checkContainerValueAllowed()
-        checkTypeIsAllowed(
-            START_OBJ,
-            arrayOf(
-                START,
-                FIELD_NAME,
-                ARRAY_VALUE,
-                START_ARRAY,
-                END_OBJ,
-                END_ARRAY,
-                TAG,
-                COMPLEX_FIELD_NAME_START,
-                COMPLEX_FIELD_NAME_END
-            )
-        )
+        checkTypeIsAllowed(START_OBJ, beforeContainer)
         typeStack.add(JsonEmbedType.Object(isCompact))
     }
 
@@ -62,29 +58,13 @@ abstract class AbstractJsonLikeWriter : IsJsonLikeWriter {
         if (typeStack.lastOrNull() !is JsonEmbedType.Object) {
             throw IllegalJsonOperation("There is no object to close")
         }
+        checkTypeIsAllowed(END_OBJ, afterObjectValueOrStart)
         typeStack.removeAt(typeStack.lastIndex)
-        checkTypeIsAllowed(
-            END_OBJ,
-            arrayOf(START_OBJ, OBJ_VALUE, END_OBJ, END_ARRAY)
-        )
     }
 
     override fun writeStartArray(isCompact: Boolean) {
         checkContainerValueAllowed()
-        checkTypeIsAllowed(
-            START_ARRAY,
-            arrayOf(
-                START,
-                FIELD_NAME,
-                START_ARRAY,
-                ARRAY_VALUE,
-                END_ARRAY,
-                END_OBJ,
-                TAG,
-                COMPLEX_FIELD_NAME_START,
-                COMPLEX_FIELD_NAME_END
-            )
-        )
+        checkTypeIsAllowed(START_ARRAY, beforeContainer)
         typeStack.add(JsonEmbedType.Array(isCompact))
     }
 
@@ -92,21 +72,15 @@ abstract class AbstractJsonLikeWriter : IsJsonLikeWriter {
         if (typeStack.lastOrNull() !is JsonEmbedType.Array) {
             throw IllegalJsonOperation("Json: There is no array to close")
         }
+        checkTypeIsAllowed(END_ARRAY, afterArrayElementOrStart)
         typeStack.removeAt(typeStack.lastIndex)
-        checkTypeIsAllowed(
-            END_ARRAY,
-            arrayOf(START_ARRAY, ARRAY_VALUE, END_ARRAY, END_OBJ, TAG)
-        )
     }
 
     override fun writeFieldName(name: String) {
         if (typeStack.lastOrNull() !is JsonEmbedType.Object) {
             throw IllegalJsonOperation("Field names can only be written inside objects")
         }
-        checkTypeIsAllowed(
-            FIELD_NAME,
-            arrayOf(START_OBJ, OBJ_VALUE, END_ARRAY, END_OBJ)
-        )
+        checkTypeIsAllowed(FIELD_NAME, afterObjectValueOrStart)
     }
 
     private fun checkContainerValueAllowed() {
@@ -126,17 +100,11 @@ abstract class AbstractJsonLikeWriter : IsJsonLikeWriter {
 
     /** For writing values in Objects */
     protected fun checkObjectValueAllowed() {
-        checkTypeIsAllowed(
-            OBJ_VALUE,
-            arrayOf(FIELD_NAME, TAG, COMPLEX_FIELD_NAME_END)
-        )
+        checkTypeIsAllowed(OBJ_VALUE, beforeObjectValue)
     }
 
     /** For writing values in Arrays */
     protected fun checkArrayValueAllowed() {
-        checkTypeIsAllowed(
-            ARRAY_VALUE,
-            arrayOf(START_ARRAY, ARRAY_VALUE, TAG, END_OBJ, END_ARRAY)
-        )
+        checkTypeIsAllowed(ARRAY_VALUE, afterArrayElementOrStart)
     }
 }

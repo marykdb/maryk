@@ -86,13 +86,13 @@ internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
     }
 
     override fun continueIndentLevel(extraIndent: Int, tag: TokenType?): JsonToken {
-        if (this.lastChar != '-' && this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
+        if (this.yamlReader.isAtDocumentMarker()) return this.handleReaderInterrupt()
         if (this.expectValueAfter == this.yamlReader.currentToken && extraIndent == 0) {
             this.yamlReader.setUnclaimedIndenting(this.indentCount())
             return returnExpectedNullValue(tag)
         }
 
-        if (this.lastChar != '-') {
+        if (!this.yamlReader.isAtSequenceIndicator()) {
             val indentCount = this.indentCount()
             if (this.parentReader is MapItemsReader<*> && this.parentReader.indentCount() == indentCount) {
                 this.yamlReader.setUnclaimedIndenting(indentCount)
@@ -105,16 +105,8 @@ internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
             }
             throwSequenceException()
         }
-        val previousItem = this.expectValueAfter
         this.expectValueAfter = this.yamlReader.currentToken
         read()
-        if (this.lastChar == '-' && this.yamlReader.rewindDocumentStartMarker()) {
-            this.expectValueAfter = previousItem
-            return this.handleReaderInterrupt()
-        }
-        if (!this.lastChar.isYamlSeparation()) {
-            throwSequenceException()
-        }
 
         if (this.lastChar.isLineBreak()) {
             return this.readIndentsAndContinue(tag) {
@@ -204,6 +196,6 @@ internal class SequenceItemsReader<out P : IsYamlCharWithIndentsReader>(
     }
 
     private fun throwSequenceException() {
-        throw InvalidYamlContent("Sequence was started on this indentation level, this is not an Sequence entry")
+        throw InvalidYamlContent("Expected a sequence entry at this indentation level")
     }
 }

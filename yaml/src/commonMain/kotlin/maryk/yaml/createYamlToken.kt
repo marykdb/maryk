@@ -1,9 +1,9 @@
 package maryk.yaml
 
-import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.atStartOfDayIn
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import maryk.json.JsonToken
 import maryk.json.JsonToken.FieldName
@@ -17,8 +17,6 @@ import maryk.json.ValueType.IsNullValueType
 import maryk.yaml.YamlValueType.Binary
 import maryk.yaml.YamlValueType.TimeStamp
 import kotlin.io.encoding.Base64
-import kotlin.math.pow
-import kotlin.time.Instant
 
 private val trueValues = setOf("True", "TRUE", "true")
 private val falseValues = setOf("False", "FALSE", "false")
@@ -35,15 +33,10 @@ private val base10RegEx = Regex("^[-+]?(0|[1-9][0-9_]*)$")
 private val base16RegEx = Regex("^[-+]?0x($hexadecimalDigits)$")
 private val base60RegEx = Regex("^[-+]?[1-9][0-9_]*(:[0-5]?[0-9])+$")
 private val floatRegEx = Regex("^[-+]?(\\.[0-9]+|[0-9]+(\\.[0-9]*)?)([eE][-+]?[0-9]+)?$")
-private val timestampRegex = Regex(
-    "^([0-9][0-9][0-9][0-9])" + // year
-            "-([0-9][0-9]?)" + // month
-            "-([0-9][0-9]?)" + // day
-            "(([Tt]|[ \\t]+)([0-9][0-9]?)" + // hour
-            ":([0-9][0-9])" + // minute
-            ":([0-9][0-9])" + // second
-            "(\\.([0-9]+))?" + // fraction
-            "(([ \\t]*)Z|([-+][0-9][0-9])?(:([0-9][0-9]))?)?)?$"  // time zone
+internal val yamlTimestampPattern = Regex(
+    "([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})" +
+        "(?:(?:[Tt]|[ \\t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\\.([0-9]+))?" +
+        "(?:[ \\t]*(?:Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)?"
 )
 
 internal typealias JsonTokenCreator = (value: String?, isPlainStringReader: Boolean, tag: TokenType?, extraIndentAtStart: Int) -> JsonToken
@@ -107,10 +100,17 @@ internal fun createYamlValueToken(
                 findInt(value!!)?.let<Value<Long>, Value<Long>> { return it }
                     ?: throw InvalidYamlContent("Not an integer: $value")
             is Binary -> {
-                Value(Base64.Mime.decode(value!!), tokenType)
+                // YAML permits whitespace within the base64 data. MIME decoding
+                // would also silently discard unrelated punctuation.
+                val encoded = value!!.filterNot { it.isYamlSeparation() }
+                try {
+                    Value(Base64.decode(encoded), tokenType)
+                } catch (_: IllegalArgumentException) {
+                    throw InvalidYamlContent("Invalid base64 data in !!binary value")
+                }
             }
             is TimeStamp -> {
-                findTimestamp(value!!)
+                findTimestamp(value!!) ?: throw InvalidYamlContent("Invalid timestamp: $value")
             }
             else -> Value(value, tokenType)
         }
@@ -156,15 +156,7 @@ private fun findInt(value: String): Value<Long>? {
     } else {
         1
     }
-    base2RegEx.find(value)?.let {
-        val result = it.groupValues[1].replace("_", "").toLongOrNull(2)
-            ?: throw InvalidYamlContent("Integer value is out of range: $value")
-
-        return Value(
-            result.checkedMultiplySign(minus, value),
-            ValueType.Int
-        )
-    }
+    base2RegEx.find(value)?.let { return parsePrefixedInteger(value, it, 2) }
     base8RegEx.find(value)?.let {
         val result = value.replace("_", "").toLongOrNull(8)
             ?: throw InvalidYamlContent("Integer value is out of range: $value")
@@ -181,14 +173,7 @@ private fun findInt(value: String): Value<Long>? {
             ValueType.Int
         )
     }
-    base16RegEx.find(value)?.let {
-        val result = it.groupValues[1].replace("_", "").toLongOrNull(16)
-            ?: throw InvalidYamlContent("Integer value is out of range: $value")
-        return Value(
-            result.checkedMultiplySign(minus, value),
-            ValueType.Int
-        )
-    }
+    base16RegEx.find(value)?.let { return parsePrefixedInteger(value, it, 16) }
     base60RegEx.find(value)?.let {
         val segments = value.replace("_", "").split(':')
         var result = 0L
@@ -203,12 +188,12 @@ private fun findInt(value: String): Value<Long>? {
     return null
 }
 
-private fun Long.checkedMultiplySign(sign: Int, source: String): Long {
-    if (sign == 1) return this
-    if (this == Long.MIN_VALUE) {
-        throw InvalidYamlContent("Integer value is out of range: $source")
-    }
-    return -this
+private fun parsePrefixedInteger(source: String, match: MatchResult, radix: Int): Value<Long> {
+    // The magnitude of Long.MIN_VALUE cannot be represented as a positive Long.
+    val digits = match.groupValues[1].replace("_", "")
+    val signed = if (source.startsWith('-')) "-$digits" else digits
+    val result = signed.toLongOrNull(radix) ?: throw InvalidYamlContent("Integer value is out of range: $source")
+    return Value(result, ValueType.Int)
 }
 
 private fun Long.checkedAdd(other: Long, source: String): Long =
@@ -240,37 +225,34 @@ private fun findFloat(value: String): Value<Double>? {
     return null
 }
 
-/** Tries to find timestamp in [value] and returns a DateTime if found */
+/** A YAML timestamp can have a space before its offset and a single-digit hour. */
 private fun findTimestamp(value: String): Value<LocalDateTime>? =
-    timestampRegex.find(value)?.let { match ->
+    yamlTimestampPattern.matchEntire(value)?.let { match ->
         try {
-            val nanoseconds = parseNanoseconds(match.groups[10]?.value)
-            val dateTime = when {
-                match.groups[4] == null ->
-                    parseDate(value)
-                match.groups[11] == null || match.groups[11]!!.value == "Z" || match.groups[11]!!.value.isEmpty() ->
-                    parseLocalDateTime(match, nanoseconds)
-                else -> Instant.parse(value).toLocalDateTime(TimeZone.UTC)
-            }
+            val fields = match.groups
+            val local = LocalDateTime(
+                year = fields[1]!!.value.toInt(),
+                month = fields[2]!!.value.toInt(),
+                day = fields[3]!!.value.toInt(),
+                hour = fields[4]?.value?.toInt() ?: 0,
+                minute = fields[5]?.value?.toInt() ?: 0,
+                second = fields[6]?.value?.toInt() ?: 0,
+                nanosecond = parseNanoseconds(fields[7]?.value)
+            )
+            val dateTime = fields[8]?.let { sign ->
+                // Keep the sign separate so -00:30 remains west of UTC.
+                val direction = if (sign.value == "-") -1 else 1
+                val offset = UtcOffset(
+                    hours = direction * fields[9]!!.value.toInt(),
+                    minutes = direction * (fields[10]?.value?.toInt() ?: 0)
+                )
+                local.toInstant(offset).toLocalDateTime(TimeZone.UTC)
+            } ?: local
             Value(dateTime, TimeStamp)
         } catch (_: IllegalArgumentException) {
             throw InvalidYamlContent("Invalid timestamp: $value")
         }
     }
-
-private fun parseDate(value: String): LocalDateTime =
-    LocalDate.parse(value).atStartOfDayIn(TimeZone.UTC).toLocalDateTime(TimeZone.UTC)
-
-private fun parseLocalDateTime(match: MatchResult, nanoseconds: Int): LocalDateTime =
-    LocalDateTime(
-        year = match.groups[1]!!.value.toInt(),
-        month = match.groups[2]!!.value.toInt(),
-        day = match.groups[3]!!.value.toInt(),
-        hour = match.groups[6]!!.value.toInt(),
-        minute = match.groups[7]!!.value.toInt(),
-        second = match.groups[8]!!.value.toInt(),
-        nanosecond = nanoseconds
-    )
 
 private fun parseNanoseconds(value: String?): Int =
     value?.let {

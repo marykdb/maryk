@@ -4,9 +4,7 @@ import maryk.json.ExceptionWhileReadingJson
 import maryk.json.JsonToken
 import maryk.json.JsonToken.EndDocument
 import maryk.json.JsonToken.StartDocument
-import maryk.json.JsonToken.Value
 import maryk.json.TokenType
-import maryk.json.ValueType
 import maryk.lib.exceptions.ParseException
 import maryk.lib.extensions.isLineBreak
 import maryk.yaml.PlainStyleMode.NORMAL
@@ -62,13 +60,11 @@ internal class DocumentReader(
                 }
             }
             '-' -> {
+                checkAlreadyOnIndent()
                 this.readAfterSequenceIndicator()
 
                 when (this.lastChar) {
-                    '-' -> plainStringReader("-")
-                    ' ', '\n', '\r' -> {
-                        checkAlreadyOnIndent()
-
+                    ' ', '\t', '\n', '\r' -> {
                         SequenceItemsReader(
                             yamlReader = this.yamlReader,
                             parentReader = this
@@ -82,7 +78,6 @@ internal class DocumentReader(
                     }
                 }
             }
-            '.' -> plainStringReader("")
             '\t' -> throw InvalidYamlContent("Tabs cannot be used for indentation")
             ' ' -> {
                 val indentCount = this.yamlReader.skipEmptyLinesAndCommentsAndCountIndents()
@@ -168,14 +163,6 @@ internal class DocumentReader(
         this.finishedWithDirectives = null
         this.yamlReader.resetDocumentDirectives()
         return StartDocument
-    }
-
-    private fun plainStringReader(startWith: String): JsonToken {
-        checkAlreadyOnIndent()
-
-        return this.plainStringReader(startWith, null, NORMAL, 0) { value, _, _, _ ->
-            Value(value, ValueType.String)
-        }
     }
 
     /** Checks if indentation was not reset and thus reading on a lower indent than started */

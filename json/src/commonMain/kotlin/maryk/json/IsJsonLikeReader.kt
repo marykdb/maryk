@@ -82,6 +82,15 @@ interface IsJsonLikeReader {
 /** Exception during reading of JSON */
 class ExceptionWhileReadingJson : Error()
 
+/** Run a JSON or YAML document read with ordinary input exceptions at the application boundary. */
+inline fun <T> parseDocumentInput(read: () -> T): T = try {
+    read()
+} catch (error: InvalidJsonContent) {
+    throw IllegalArgumentException(error.toString(), error)
+} catch (error: ExceptionWhileReadingJson) {
+    throw IllegalArgumentException("Unexpected end of input.", error)
+}
+
 /** Exception for invalid JSON */
 open class InvalidJsonContent(
     description: String

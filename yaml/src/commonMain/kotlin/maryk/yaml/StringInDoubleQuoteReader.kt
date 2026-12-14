@@ -30,7 +30,7 @@ internal fun IsYamlCharReader.doubleQuoteString(
         read()
 
         var skipChar: SkipCharType = None
-        loop@ while (lastChar != '"' || skipChar == StartNewEscaped) {
+        loop@ while (lastChar != '"' || skipChar != None) {
             val escapedBreak = skipChar == StartNewEscaped && lastChar == '\n'
             if (escapedBreak || (skipChar == None && lastChar.isQuotedWhitespace())) {
                 readQuotedWhitespace(foundValue, escapedBreak)
@@ -42,7 +42,8 @@ internal fun IsYamlCharReader.doubleQuoteString(
                     '\\' -> StartNewEscaped
                     else -> {
                         validateRawYamlScalarCharacter(lastChar, allowQuotedNonC0 = true)
-                        addCharAndResetSkipChar("$lastChar")
+                        foundValue.append(lastChar)
+                        None
                     }
                 }
                 StartNewEscaped -> when (lastChar) {

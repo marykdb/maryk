@@ -27,7 +27,6 @@ class UnknownYamlTag(val name: String) : MapType, ValueType<Nothing>, ArrayType
 internal interface YamlCharSource {
     fun read(): Char
     fun peek(offset: Int): Char?
-    fun unread(value: Char)
 }
 
 private class LambdaYamlCharSource(
@@ -41,25 +40,12 @@ private class LambdaYamlCharSource(
         return reader().also { if (it == null) exhausted = true }
     }
 
-    override fun read(): Char {
-        val buffer = lookahead
-        if (buffer != null) {
-            val next = buffer.removeFirstOrNull()
-            if (buffer.isEmpty()) lookahead = null
-            if (next != null) return next
-        }
-        return readSource() ?: throw ExceptionWhileReadingJson()
-    }
+    override fun read(): Char = lookahead?.removeFirstOrNull() ?: readSource() ?: throw ExceptionWhileReadingJson()
 
     override fun peek(offset: Int): Char? {
         val buffer = lookahead ?: ArrayDeque<Char>(3).also { lookahead = it }
         while (buffer.size <= offset) buffer.addLast(readSource() ?: return null)
         return buffer[offset]
-    }
-
-    override fun unread(value: Char) {
-        val buffer = lookahead ?: ArrayDeque<Char>(3).also { lookahead = it }
-        buffer.addFirst(value)
     }
 }
 
@@ -76,11 +62,6 @@ private class StringYamlCharSource(
     }
 
     override fun peek(offset: Int): Char? = value.getOrNull(index + offset)
-
-    override fun unread(value: Char) {
-        check(index > 0 && this.value[index - 1] == value)
-        index--
-    }
 }
 
 @Suppress("FunctionName")
@@ -351,7 +332,7 @@ internal class YamlReaderImpl(
         }
     }
 
-    internal fun skipEmptyLinesAndCommentsAndCountIndents(): Int {
+    internal fun skipEmptyLinesAndCommentsAndCountIndents(onComment: () -> Unit = {}): Int {
         var currentIndentCount = 0
         while (this.lastChar.isYamlSeparation()) {
             if (this.lastChar == '\t') {
@@ -364,13 +345,34 @@ internal class YamlReaderImpl(
             }
             read()
 
-            if (this.lastChar == '#' && currentIndentCount != 0) {
+            if (this.lastChar == '#') {
+                onComment()
                 while (!this.lastChar.isLineBreak()) {
                     read()
                 }
             }
         }
         return currentIndentCount
+    }
+
+    /** A completed key or quoted value is still valid when its trailing whitespace reaches EOF. */
+    internal fun readIfAvailable(): Boolean {
+        if (hasException) return false
+        return try {
+            read()
+            true
+        } catch (_: ExceptionWhileReadingJson) {
+            hasException = true
+            false
+        }
+    }
+
+    /** On success the next character belongs to the value or to the next line. */
+    internal fun consumeMappingSeparator(): Boolean {
+        if (!readIfAvailable()) return true
+        if (!lastChar.isYamlSeparation()) return false
+        if (lastChar.isSpacing()) readIfAvailable()
+        return true
     }
 
     internal fun isAtDocumentMarker(): Boolean {
@@ -381,15 +383,8 @@ internal class YamlReaderImpl(
         return following == null || following.isYamlSeparation()
     }
 
-    /** A block sequence already reads past its dash. Only a complete start marker needs replay. */
-    internal fun rewindDocumentStartMarker(): Boolean {
-        if (columnNumber != 1 || lastChar != '-' || reader.peek(0) != '-') return false
-        val following = reader.peek(1)
-        if (following != null && !following.isYamlSeparation()) return false
-        reader.unread('-')
-        columnNumber = 0
-        return true
-    }
+    /** Leave the first character of a sibling mapping key such as "-1:" for its parent. */
+    internal fun isAtSequenceIndicator() = lastChar == '-' && reader.peek(0)?.isYamlSeparation() != false
 
     override fun skipUntilNextField(handleSkipToken: ((JsonToken) -> Unit)?) {
         val startDepth = this.tokenDepth

@@ -10,6 +10,32 @@ import kotlin.test.assertTrue
 
 internal class YamlWriterTest {
     @Test
+    fun largeBlocksPreserveIndentationChompingAndFollowingFields() {
+        for (ending in listOf("", "\n", "\n\n\n")) {
+            val value = "\n  \n" + "🍋 trailing  \n".repeat(1200) + "last" + ending
+            val output = buildString {
+                YamlWriter(::append).apply {
+                    writeStartObject()
+                    writeFieldName("block")
+                    writeString(value)
+                    writeFieldName("escaped")
+                    writeString("🍋\t\n")
+                    writeEndObject()
+                }
+            }
+            createYamlReader(output).apply {
+                assertStartObject()
+                assertFieldName("block")
+                assertValue(value)
+                assertFieldName("escaped")
+                assertValue("🍋\t\n")
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun preservesKeysAndValuesThatLookLikeYamlSyntax() {
         val keys = listOf("#note", "<<", ":prefix", "suffix:", "[item", "]item", "{item", "}item", ",item", "line\nbreak")
         val values = listOf("-", ",item", "]item", "}item", "?item", "<<", "=", "item\u2028more", "item\u2029more")
@@ -49,7 +75,7 @@ internal class YamlWriterTest {
 
     @Test
     fun quotesStringsThatAnIndependentYamlReaderWouldResolveAsNumbers() {
-        val values = listOf("1_0.1", "10.5_5", ".1_2", "1:02.5", "-2:00.0")
+        val values = listOf("1_0.1", "10.5_5", ".1_2", "1:02.5", "-2:00.0", ".NaN", "._7", ".__0", "._0e0", "+._", "-._1")
         for (value in values) {
             assertEquals("'$value'", buildString { YamlWriter(::append).writeString(value) })
             for (compact in listOf(false, true)) {
@@ -70,6 +96,27 @@ internal class YamlWriterTest {
                     assertEndDocument()
                 }
             }
+        }
+    }
+
+    @Test
+    fun escapesNonPrintableCodePointsInKeysAndValues() {
+        val text = "a\uFFFE\uFFFFb"
+        val output = buildString {
+            YamlWriter(::append).apply {
+                writeStartObject()
+                writeStringFieldName(text)
+                writeString(text)
+                writeEndObject()
+            }
+        }
+        assertEquals("\"a\\uFFFE\\uFFFFb\": \"a\\uFFFE\\uFFFFb\"\n", output)
+        createYamlReader(output).apply {
+            assertStartObject()
+            assertFieldName(text)
+            assertValue(text)
+            assertEndObject()
+            assertEndDocument()
         }
     }
 
@@ -215,6 +262,44 @@ internal class YamlWriterTest {
                 assertEndObject()
                 assertEndDocument()
             }
+        }
+    }
+
+    @Test
+    fun compactObjectsKeepTheirBlockSequenceEntryMarkers() {
+        val output = buildString {
+            YamlWriter(::append).apply {
+                writeStartArray()
+                writeStartObject(isCompact = true)
+                writeFieldName("name")
+                writeString("Ada")
+                writeEndObject()
+                writeString("middle")
+                writeStartObject(isCompact = true)
+                writeEndObject()
+                writeStartArray()
+                writeStartObject(isCompact = true)
+                writeEndObject()
+                writeEndArray()
+                writeEndArray()
+            }
+        }
+        assertEquals("- {name: Ada}\n- middle\n- {}\n- - {}\n", output)
+        createYamlReader(output).apply {
+            assertStartArray()
+            assertStartObject()
+            assertFieldName("name")
+            assertValue("Ada")
+            assertEndObject()
+            assertValue("middle")
+            assertStartObject()
+            assertEndObject()
+            assertStartArray()
+            assertStartObject()
+            assertEndObject()
+            assertEndArray()
+            assertEndArray()
+            assertEndDocument()
         }
     }
 
@@ -1468,6 +1553,48 @@ internal class YamlWriterTest {
             """.trimIndent(),
             output
         )
+    }
+
+    @Test
+    fun rejectsAdditionalRootValuesBeforeWritingFragments() {
+        for (root in listOf("scalar", "mapping", "sequence", "tagged")) {
+            val sink = StringBuilder()
+            val writer = YamlWriter { sink.append(it) }
+            when (root) {
+                "scalar" -> writer.writeInt(4)
+                "mapping" -> { writer.writeStartObject(); writer.writeEndObject() }
+                "sequence" -> { writer.writeStartArray(true); writer.writeEndArray() }
+                "tagged" -> { writer.writeTag("!!str"); writer.writeString("first") }
+            }
+            val first = sink.toString()
+            assertFailsWith<IllegalJsonOperation> { writer.writeInt(7) }
+            assertFailsWith<IllegalJsonOperation> { writer.writeStartArray() }
+            assertFailsWith<IllegalJsonOperation> { writer.writeStartObject(true) }
+            assertFailsWith<IllegalJsonOperation> { writer.writeTag("!!str") }
+            assertFailsWith<IllegalJsonOperation> { writer.writeFieldName("next") }
+            assertEquals(first, sink.toString(), root)
+        }
+    }
+
+    @Test
+    fun rejectedFieldsAndClosuresLeaveNestingAndOutputIntact() {
+        for (flow in listOf(false, true)) {
+            val output = StringBuilder()
+            val writer = YamlWriter { output.append(it) }
+            writer.writeStartObject(flow)
+            assertFailsWith<IllegalJsonOperation> { writer.writeStartArray(true) }
+            writer.writeFieldName("key")
+            assertFailsWith<IllegalJsonOperation> { writer.writeEndObject() }
+            assertFailsWith<IllegalJsonOperation> { writer.writeFieldName("other") }
+            writer.writeStartArray(true)
+            assertFailsWith<IllegalJsonOperation> { writer.writeFieldName("invalid") }
+            assertFailsWith<IllegalJsonOperation> { writer.writeEndObject() }
+            writer.writeInt(42)
+            writer.writeEndArray()
+            assertFailsWith<IllegalJsonOperation> { writer.writeTag("!!str") }
+            writer.writeEndObject()
+            assertEquals(if (flow) "{key: [42]}" else "key: [42]", output.toString().trimEnd())
+        }
     }
 
     @Test

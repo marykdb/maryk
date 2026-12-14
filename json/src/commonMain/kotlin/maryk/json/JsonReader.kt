@@ -91,13 +91,31 @@ private class JsonTypeStack(
 
 /** Reads JSON from the supplied [reader]. Return null to signal end of input. */
 class JsonReader private constructor(
-    private val reader: JsonCharReader
+    private val reader: JsonCharReader,
+    private val capturePartialValues: Boolean
 ) : IsJsonLikeReader {
-    constructor(reader: () -> Char?) : this(LambdaJsonCharReader(reader))
+    constructor(reader: () -> Char?) : this(LambdaJsonCharReader(reader), true)
 
-    constructor(json: String) : this(StringJsonCharReader(json))
+    /**
+     * Set [capturePartialValues] to false to avoid copying an unfinished field name,
+     * string or number into [Suspended.storedValue] at each input boundary.
+     * Resume the same reader and consume [completedTokenBeforeSuspension] as usual.
+     */
+    constructor(capturePartialValues: Boolean, reader: () -> Char?) :
+        this(LambdaJsonCharReader(reader), capturePartialValues)
+
+    constructor(json: String) : this(StringJsonCharReader(json), true)
 
     override var currentToken: JsonToken = StartDocument
+
+    /**
+     * The field name or scalar completed by the most recent [nextToken] call
+     * if it returned [Suspended] while looking for the following character.
+     * Read it once per suspension. Retrying without input clears it, even
+     * when [Suspended.lastToken] still describes the same token.
+     */
+    var completedTokenBeforeSuspension: JsonToken? = null
+        private set
 
     override var columnNumber = 0
     override var lineNumber = 1
@@ -156,6 +174,7 @@ class JsonReader private constructor(
     )
 
     override fun nextToken(): JsonToken {
+        completedTokenBeforeSuspension = null
         if (resumedFromSuspension) {
             resumedFromSuspension = false
         } else {
@@ -163,7 +182,7 @@ class JsonReader private constructor(
         }
         val state = captureState()
         val previousReadAttempt = readAttempt
-        readAttempt = StringBuilder()
+        readAttempt = null
         try {
             when (currentToken) {
                 StartDocument -> {
@@ -275,23 +294,21 @@ class JsonReader private constructor(
             val whitespaceRead = suspendedWhitespaceRead
             if (whitespaceRead != null) {
                 whitespaceRead.continuationToken = currentToken
-                val lastToken = whitespaceRead.lastToken ?: if (
+                val advancesPastToken =
                     whitespaceRead.resume == WhitespaceReadResume.NEXT_TOKEN ||
                     whitespaceRead.resume == WhitespaceReadResume.ROOT_SCALAR ||
                     whitespaceRead.resume == WhitespaceReadResume.NUMBER_TRAILING
+                if (whitespaceRead.lastToken == null && advancesPastToken &&
+                    (currentToken is Value<*> || currentToken is FieldName)
                 ) {
-                    currentToken
-                } else {
-                    lastResumableToken(state.currentToken)
+                    completedTokenBeforeSuspension = currentToken
                 }
+                val lastToken = whitespaceRead.lastToken ?: if (advancesPastToken) currentToken else lastResumableToken(state.currentToken)
                 whitespaceRead.lastToken = lastToken
                 currentToken = Suspended(lastToken, partialValue)
-            } else if (stringRead != null) {
-                // Preserve the public suspension snapshot while retaining the mutable buffer for resumption.
-                currentToken = Suspended(currentToken, stringRead.value.toString())
-            } else if (numberRead != null) {
-                // Preserve the public suspension snapshot while retaining the mutable buffer for resumption.
-                currentToken = Suspended(currentToken, numberRead.value.toString())
+            } else if (stringRead != null || numberRead != null) {
+                val snapshot = if (capturePartialValues) (stringRead?.value ?: numberRead!!.value).toString() else null
+                currentToken = Suspended(currentToken, snapshot)
             } else if (currentToken is FieldName && !fieldNameColonRead) {
                 suspendedFieldName = currentToken as FieldName
                 currentToken = Suspended(suspendedFieldNamePreviousToken ?: state.currentToken, partialValue)
@@ -300,6 +317,7 @@ class JsonReader private constructor(
                 (currentToken is Value<*> || (currentToken is FieldName && fieldNameColonRead))
             ) {
                 suspendedAfterToken = captureState()
+                completedTokenBeforeSuspension = currentToken
                 suspendedState = null
                 suspendedReadReplay = null
                 readReplay = null
@@ -309,7 +327,7 @@ class JsonReader private constructor(
                 val remainingReplay = readReplay?.let { it.substring(readReplayIndex) }.orEmpty()
                 restore(state)
                 suspendedState = state
-                suspendedReadReplay = readAttempt?.toString() + remainingReplay
+                suspendedReadReplay = readAttempt?.toString().orEmpty() + remainingReplay
                 readReplay = null
                 readReplayIndex = 0
                 currentToken = Suspended(state.currentToken, partialValue)
@@ -385,6 +403,7 @@ class JsonReader private constructor(
 
     private fun read() = try {
         val replay = readReplay
+        val previous = lastChar
         lastChar = if (replay != null && readReplayIndex < replay.length) {
             replay[readReplayIndex++].also {
                 if (readReplayIndex == replay.length) {
@@ -395,9 +414,9 @@ class JsonReader private constructor(
         } else {
             reader.read()
         }
-        readAttempt?.append(lastChar)
         if (lastChar.isLineBreak()) {
-            lineNumber += 1
+            // lastChar survives suspension, even when a chunk ends between CR and LF.
+            if (previous != '\r' || lastChar != '\n') lineNumber += 1
             columnNumber = 0
         } else {
             columnNumber += 1
@@ -505,7 +524,7 @@ class JsonReader private constructor(
             't' -> readTrue(currentTokenCreator)
             'f' -> readFalse(currentTokenCreator)
             else -> {
-                if (this.lastChar.isDigit()) {
+                if (lastChar in '0'..'9') {
                     readNumber(false)
                 } else {
                     throwJsonException()
@@ -553,7 +572,7 @@ class JsonReader private constructor(
                         numberRead.value.append(lastChar)
                         numberRead.stage = NumberReadStage.INTEGER_ZERO
                     }
-                    lastChar.isDigit() -> {
+                    lastChar in '0'..'9' -> {
                         numberRead.value.append(lastChar)
                         numberRead.stage = NumberReadStage.INTEGER
                     }
@@ -562,40 +581,40 @@ class JsonReader private constructor(
                 NumberReadStage.INTEGER_ZERO -> when (lastChar) {
                     '.' -> startFraction(numberRead)
                     'e', 'E' -> startExponent(numberRead)
-                    else -> if (lastChar.isDigit()) throwJsonException() else finishNumber()
+                    else -> if (lastChar in '0'..'9') throwJsonException() else finishNumber()
                 }
                 NumberReadStage.INTEGER -> when (lastChar) {
                     '.' -> startFraction(numberRead)
                     'e', 'E' -> startExponent(numberRead)
-                    else -> if (lastChar.isDigit()) numberRead.value.append(lastChar) else finishNumber()
+                    else -> if (lastChar in '0'..'9') numberRead.value.append(lastChar) else finishNumber()
                 }
                 NumberReadStage.FRACTION_REQUIRED -> {
-                    if (!lastChar.isDigit()) throwJsonException()
+                    if (lastChar !in '0'..'9') throwJsonException()
                     numberRead.value.append(lastChar)
                     numberRead.stage = NumberReadStage.FRACTION
                 }
                 NumberReadStage.FRACTION -> when (lastChar) {
                     'e', 'E' -> startExponent(numberRead)
-                    else -> if (lastChar.isDigit()) numberRead.value.append(lastChar) else finishNumber()
+                    else -> if (lastChar in '0'..'9') numberRead.value.append(lastChar) else finishNumber()
                 }
                 NumberReadStage.EXPONENT_SIGN_OR_DIGIT -> when {
-                    lastChar in arrayOf('+', '-') -> {
+                    lastChar == '+' || lastChar == '-' -> {
                         numberRead.value.append(lastChar)
                         numberRead.stage = NumberReadStage.EXPONENT_REQUIRED
                     }
-                    lastChar.isDigit() -> {
+                    lastChar in '0'..'9' -> {
                         numberRead.value.append(lastChar)
                         numberRead.stage = NumberReadStage.EXPONENT
                     }
                     else -> throwJsonException()
                 }
                 NumberReadStage.EXPONENT_REQUIRED -> {
-                    if (!lastChar.isDigit()) throwJsonException()
+                    if (lastChar !in '0'..'9') throwJsonException()
                     numberRead.value.append(lastChar)
                     numberRead.stage = NumberReadStage.EXPONENT
                 }
                 NumberReadStage.EXPONENT -> {
-                    if (lastChar.isDigit()) numberRead.value.append(lastChar) else finishNumber()
+                    if (lastChar in '0'..'9') numberRead.value.append(lastChar) else finishNumber()
                 }
             }
 
@@ -706,6 +725,10 @@ class JsonReader private constructor(
     private fun readKeywordCharacter() {
         try {
             read()
+            // Only a partial true/false/null needs replay. Strings, numbers and
+            // whitespace already retain their own continuation state.
+            if (readAttempt == null) readAttempt = StringBuilder(4)
+            readAttempt?.append(lastChar)
         } catch (error: ExceptionWhileReadingJson) {
             if (typeStack == null) {
                 throwJsonException()
@@ -766,7 +789,7 @@ class JsonReader private constructor(
 
     private fun continueStringRead() {
         val stringRead = suspendedStringRead ?: return
-        while (lastChar != '"' || stringRead.skipChar == SkipCharType.StartNewEscaped) {
+        while (lastChar != '"' || stringRead.skipChar != SkipCharType.None) {
             if (lastChar.isLineBreak()) {
                 throwJsonException()
             }
@@ -783,7 +806,10 @@ class JsonReader private constructor(
             stringRead.skipChar = when (skipChar) {
                 SkipCharType.None -> when (lastChar) {
                     '\\' -> SkipCharType.StartNewEscaped
-                    else -> addCharAndResetSkipChar("$lastChar")
+                    else -> {
+                        stringRead.value.append(lastChar)
+                        SkipCharType.None
+                    }
                 }
                 SkipCharType.StartNewEscaped -> when (lastChar) {
                     'b' -> addCharAndResetSkipChar("\b")

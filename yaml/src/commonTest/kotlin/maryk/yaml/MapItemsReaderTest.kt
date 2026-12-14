@@ -5,6 +5,38 @@ import kotlin.test.Test
 
 class MapItemsReaderTest {
     @Test
+    fun finalKeyWithoutValueIsRetainedAtEof() {
+        for (key in listOf("last", "'last'", "\"last\"")) {
+            for (trailing in listOf("", " ", "   ", "\n")) {
+                val source = "first: \"value\"\n$key:$trailing"
+                var index = 0
+                for (reader in listOf(YamlReader(source), YamlReader { source.getOrNull(index++) })) {
+                    reader.apply {
+                        assertStartObject()
+                        assertFieldName("first")
+                        assertValue("value")
+                        assertFieldName("last")
+                        assertValue(null, ValueType.Null)
+                        assertEndObject()
+                        assertEndDocument()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun trailingWhitespaceDoesNotReopenAQuotedValue() {
+        createYamlReader("value: \"finished\"   ").apply {
+            assertStartObject()
+            assertFieldName("value")
+            assertValue("finished")
+            assertEndObject()
+            assertEndDocument()
+        }
+    }
+
+    @Test
     fun quotedFirstKeysBelongToTheirNestedMapping() {
         for (key in listOf("''", "\"\"", "'same'", "\"same\"")) {
             val expected = if (key.length == 2) "" else "same"

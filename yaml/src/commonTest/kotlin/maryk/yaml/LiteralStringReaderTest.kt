@@ -4,10 +4,42 @@ import kotlin.test.Test
 
 class LiteralStringReaderTest {
     @Test
+    fun explicitIndentWithoutContentHasNoFinalBreakToClip() {
+        for (marker in listOf("|", ">")) {
+            for ((chomp, expected) in listOf("" to "", "-" to "", "+" to "\n\n")) {
+                createYamlReader("value: " + marker + "2" + chomp + "\n  \n \n").apply {
+                    assertStartObject()
+                    assertFieldName("value")
+                    assertValue(expected)
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun longBlockKeepsItsContentsAndFollowingField() {
+        val line = "small line of text ".repeat(20)
+        val body = ("  $line\n").repeat(128)
+        for ((marker, separator) in listOf("|" to "\n", ">" to " ")) {
+            YamlReader("value: $marker-\n" + body + "next: true\n").apply {
+                assertStartObject()
+                assertFieldName("value")
+                assertValue(List(128) { line }.joinToString(separator))
+                assertFieldName("next")
+                assertValue(true)
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun keepsSpacesBeyondExplicitIndentAtEndOfInput() {
         for (marker in listOf("|", ">")) {
             for (chomp in listOf("", "-", "+")) {
-                createYamlReader("${marker}2$chomp\n   ").assertValue(" ")
+                createYamlReader("${marker}2$chomp\n   ").assertValue("  ")
                 createYamlReader("text: ${marker}2$chomp\n   ").apply {
                     assertStartObject()
                     assertFieldName("text")

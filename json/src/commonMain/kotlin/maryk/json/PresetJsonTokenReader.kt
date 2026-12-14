@@ -5,6 +5,7 @@ import maryk.json.JsonToken.EndDocument
 import maryk.json.JsonToken.EndObject
 import maryk.json.JsonToken.FieldName
 import maryk.json.JsonToken.StartArray
+import maryk.json.JsonToken.StartComplexFieldName
 import maryk.json.JsonToken.StartObject
 import maryk.json.JsonToken.Stopped
 
@@ -36,11 +37,12 @@ class PresetJsonTokenReader(
 
     override fun skipUntilNextField(handleSkipToken: ((JsonToken) -> Unit)?) {
         val startDepth = typeStackCount
-        do {
-            nextToken()
+        nextToken()
+        while (currentToken !is Stopped) {
+            if (typeStackCount <= startDepth && (currentToken is FieldName || currentToken is StartComplexFieldName)) return
+            if (typeStackCount < startDepth && currentToken is EndObject) return
             handleSkipToken?.invoke(currentToken)
-        } while (!(isFieldOrEndObject() && typeStackCount <= startDepth) && currentToken !is Stopped)
+            nextToken()
+        }
     }
-
-    private fun isFieldOrEndObject() = currentToken is FieldName || currentToken is EndObject
 }

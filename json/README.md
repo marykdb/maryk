@@ -30,16 +30,17 @@ import maryk.json.JsonReader
 import maryk.json.JsonToken
 
 val input = """{"name":"Ada"}"""
-var index = 0
-val reader = JsonReader { input.getOrNull(index++) }
+val reader = JsonReader(input)
 while (reader.currentToken !is JsonToken.Stopped) {
     println(reader.nextToken())
 }
+check(reader.currentToken == JsonToken.EndDocument)
 ```
 
-A reader consumes one character at a time; return `null` when no input is
-available. `EndDocument` means completion, while `Suspended` means more input
-is needed. Invalid content raises a parsing error.
+For a character supplier, advance the input position only when a character
+is available. A `Suspended` result can carry progress on a completed field
+or scalar. See [input boundaries](docs/streaming.md#input-boundaries-and-limits)
+for how to resume without losing repeated values.
 
 See the [streaming API guide](docs/streaming.md) for tokens, numeric types,
 writer methods, skipping fields and position tracking.

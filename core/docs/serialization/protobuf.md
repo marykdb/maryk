@@ -1,6 +1,8 @@
 # ProtoBuf Transport
 
-Maryk uses the [ProtoBuf v3](https://developers.google.com/protocol-buffers/) encoding for compact, fast, binary transport of data values. You don’t need `.proto` files: encoding is implemented directly against your Maryk models with stable property indexes.
+Maryk encodes binary messages directly from the property numbers in a model.
+Start with the [complete Kotlin example](README.md#round-trip-the-same-user-in-three-formats)
+to see the same user encoded as JSON, YAML and ProtoBuf.
 
 ## What You Can Serialize
 
@@ -8,7 +10,7 @@ Maryk uses the [ProtoBuf v3](https://developers.google.com/protocol-buffers/) en
 | --- | --- |
 | Data | values for any RootDataModel. |
 | Requests & Responses | compactly encode `Requests` envelopes and typed responses for store interactions. |
-| Models | use YAML/JSON to exchange model definitions. The [generator](../../../generator/README.md) can export Proto3 schemas for interoperability; Maryk-to-Maryk encoding does not require generated `.proto` files. See [Serialization Overview](README.md). |
+| Models | Maryk can encode a root model with `RootDataModel.Model` and `DefinitionsConversionContext`. Use the [generator](../../../generator/README.md) for a Proto3 schema that other tools can read. |
 
 ## When to Use
 - Service‑to‑service or store transport where both ends are Maryk‑aware.
@@ -46,16 +48,24 @@ entries, and typed values can each add a frame.
 - Write directly to a byte sink.
 
 ### Example: Serialize to Bytes
+Use the `userValues` from the [serialization overview](README.md). The length
+and write calls must share a cache and operate on the same values.
+
 ```kotlin
+import maryk.core.protobuf.WriteCache
+
 val cache = WriteCache()
 val byteLength = User.Serializer.calculateProtoBufLength(userValues, cache)
-// Reserve a buffer of byteLength if needed
-User.Serializer.writeProtoBuf(userValues, cache, byteSink::write)
+val bytes = ByteArray(byteLength)
+var offset = 0
+User.Serializer.writeProtoBuf(userValues, cache, { bytes[offset++] = it })
 ```
 
 ### Example: Deserialize from Bytes
 ```kotlin
-val values = User.Serializer.readProtoBuf(byteLength, byteSource::read)
+offset = 0
+val values = User.Serializer.readProtoBuf(byteLength, { bytes[offset++] })
+check(values == userValues)
 ```
 
 ## Compatibility and Versioning
@@ -93,10 +103,21 @@ before exchanging empty values or collection-valued incrementing-map commands.
 
 ## Requests & Responses
 
-Requests and responses are first‑class ProtoBuf citizens. Use the `Requests` envelope to batch operations, and provide a `RequestContext` to compute sizes and serialize correctly (it also injects additional metadata where ProtoBuf requires it).
+Use a `Requests` envelope and a shared `RequestContext` to compute the
+payload size and write a batch. The example uses the key from a successful
+add as `userKey` and writes each byte to `byteSink.write(Byte)`.
 
 ### Example: Serialize a batched Requests payload
 ```kotlin
+import maryk.core.models.graph
+import maryk.core.properties.definitions.contextual.DataModelReference
+import maryk.core.protobuf.WriteCache
+import maryk.core.query.DefinitionsContext
+import maryk.core.query.RequestContext
+import maryk.core.query.requests.Requests
+import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
+
 val req = Requests(
     User.get(userKey, select = User.graph { listOf(username) }),
     User.scan(select = User.graph { listOf(username) })
@@ -112,11 +133,19 @@ Requests.Serializer.writeObjectProtoBuf(req, cache, byteSink::write, ctx)
 ```
 
 ### Example: Deserialize a ValuesResponse
+
+Read a single values response in a separate function. Use the response
+length for `byteLength`, a `byteSource.read()` that returns the next byte
+and the context imports above.
+
 ```kotlin
+import maryk.core.query.responses.ValuesResponse
+
 val ctx = RequestContext(DefinitionsContext(mutableMapOf("User" to DataModelReference(User))))
 val resp = ValuesResponse.Serializer.readProtoBuf(byteLength, byteSource::read, ctx).toDataObject()
 ```
 
-Notes
-- Batched requests run in order and stop at the first failure; they are not atomic. Use an explicit [write boundary](../query.md#choosing-a-write-boundary) when all writes must commit together.
-- For batched requests, ProtoBuf encodes “injectables” at the envelope level; `RequestContext` ensures they are computed and written.
+Batched requests run in order and stop at the first failure. Earlier writes can remain committed. Use an explicit [write boundary](../query.md#choosing-a-write-boundary) when all writes must commit together.
+
+For batched requests, ProtoBuf encodes injected references at the envelope level.
+`RequestContext` records them while the serializer computes the payload size.

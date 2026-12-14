@@ -5,6 +5,38 @@ import kotlin.test.Test
 
 class SequenceItemsReaderTest {
     @Test
+    fun tabAfterAnEntryMarkerIsSeparation() {
+        createYamlReader("-\tone\n-\ttwo\n").apply {
+            assertStartArray()
+            assertValue("one")
+            assertValue("two")
+            assertEndArray()
+            assertEndDocument()
+        }
+    }
+
+    @Test
+    fun dashPrefixedKeyClosesAnIndentlessSequence() {
+        for (key in listOf("-1", "-comment", "--", "---key")) {
+            val text = "items:\n- one\n$key: two\n"
+            var index = 0
+            for (reader in listOf(YamlReader(text), YamlReader { text.getOrNull(index++) })) {
+                reader.apply {
+                    assertStartObject()
+                    assertFieldName("items")
+                    assertStartArray()
+                    assertValue("one")
+                    assertEndArray()
+                    assertFieldName(key)
+                    assertValue("two")
+                    assertEndObject()
+                    assertEndDocument()
+                }
+            }
+        }
+    }
+
+    @Test
     fun readSequenceItems() {
         createYamlReader("""
             |     - 'test'

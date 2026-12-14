@@ -4,6 +4,17 @@ import kotlin.test.Test
 
 class StringInDoubleQuoteReaderTest {
     @Test
+    fun closingQuoteCannotTerminateAnIncompleteEscape() {
+        for ((prefix, width) in listOf('x' to 2, 'u' to 4, 'U' to 8)) {
+            for (length in 0 until width) {
+                val value = "\"before\\$prefix${"0".repeat(length)}\""
+                createYamlReader(value).assertInvalidYaml()
+                createYamlReader("$value: 1").assertInvalidYaml()
+            }
+        }
+    }
+
+    @Test
     fun escapedRawLineBreaksRemainContinuations() {
         listOf("\n", "\r\n", "\r").forEach { lineBreak ->
             createYamlReader("\"first\\${lineBreak}  \tsecond\"").apply {

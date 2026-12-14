@@ -26,8 +26,11 @@ only when the caller deliberately controls the YAML representation.
 For example, `writeString("true")` preserves a string, whereas
 `writeBoolean(true)` emits a boolean. Unlike JSON, YAML numeric methods support
 non-finite values: `writeDouble` and `writeFloat` emit `.nan`, `.inf` or `-.inf`.
-Text methods reject lone UTF-16 surrogates. Invalid collection/field ordering
-raises `IllegalJsonOperation`; create a new writer for each output document.
+Text methods reject lone UTF-16 surrogates. Invalid collection or field
+ordering and a second root value raise `IllegalJsonOperation`. To write
+several records into one document, open a sequence, write each record, then
+close the sequence. Use a fresh writer for each document. If the output sink
+fails, discard the partial document.
 
 For example, write a nested sequence:
 
@@ -108,12 +111,42 @@ while (reader.currentToken !is JsonToken.Stopped) {
 check(reader.currentToken == JsonToken.EndDocument) { "Incomplete YAML document" }
 ```
 
+For compatibility, the reader may emit another root token when input places a
+second value after a complete root without a `---` marker. Callers that expect
+one value must check that the next token is `EndDocument` immediately after
+decoding it. The data importer makes this check before writing records.
+
 ## Tags and scalar types
 
 Plain scalars are resolved by the YAML reader, rather than treated as JSON
 strings. Quote ambiguous text or use `!!str` when a string is required.
 For example, `true` becomes a boolean while `'true'` remains a string.
 Standard tags such as `!!int`, `!!binary` and `!!timestamp` select typed values.
+Invalid explicit timestamps and malformed Base64 in binary values raise
+`InvalidYamlContent`. Spaces, tabs and line breaks may separate Base64 groups.
+
+A timestamp with an offset is converted to UTC and returned as a
+`LocalDateTime`. For example, `2001-12-15 2:59:43.1 +5:30` becomes
+`2001-12-14T21:29:43.100`. Without an offset the clock fields stay as written.
+A date alone starts at midnight. Fractions can have up to nine digits.
+Quote the input to preserve its original text and offset.
+
+Use `|` to keep line breaks or `>` to fold ordinary adjacent lines into a
+single line. A blank line separates paragraphs. Lines beginning with extra
+spaces or a tab keep their surrounding breaks. Use `-` after the indicator
+to remove the final breaks and `+` to keep them all. For example, the following
+values decode to `"one\ntwo"` and `"one two\nthree"`.
+
+```yaml
+literal: |-
+  one
+  two
+folded: >-
+  one
+  two
+
+  three
+```
 
 Application tags use the supplied namespace and token types. For example,
 map a local `!Person` mapping to an application-defined type:
@@ -153,8 +186,12 @@ stops a token loop but means that more input is needed. Explicit flow maps and
 sequences require closing `}` or `]`, including after tags or anchors. Implicit
 block collections retain their normal end-of-input behavior. Invalid input
 raises `InvalidYamlContent`, which extends `InvalidJsonContent` and includes
-line/column information; catch the exception rather than waiting for an error
-token.
+line/column information. These parser failures extend Kotlin `Error` for
+compatibility, so catch the specific type or use `runCatching`; a generic
+`catch (Exception)` does not catch them. Truncated input can also raise the
+shared `ExceptionWhileReadingJson` end-of-input signal.
+At an application boundary, `maryk.json.parseDocumentInput { ... }` converts
+both failures to `IllegalArgumentException` and preserves the original cause.
 
 The reader also recognizes `---` document separators and `...` stream endings.
 Another `StartDocument` can appear between documents; a simple loop over tokens

@@ -18,6 +18,7 @@ import maryk.datastore.shared.recoverNonFatal
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.RocksDBWriteDurability
 import maryk.datastore.rocksdb.model.inspectStoredRocksDbCatalog
 import maryk.file.File
 
@@ -65,7 +66,7 @@ class ConnectCommand(
                     add("Unknown store type `$storeToken`.")
                     add("Supported stores: rocksdb (local embedded), foundationdb.")
                     add("Run `connect` without arguments for an interactive setup.")
-                    add("Usage: connect rocksdb --dir <directory>")
+                    add("Usage: connect rocksdb --dir <directory> [--sync-wal]")
                 },
                 isError = true,
             )
@@ -85,7 +86,7 @@ class ConnectCommand(
                 ),
                 isError = true,
             )
-            is ParseDirectoryResult.Success -> when (val result = connectToRocksDb(context, parseResult.rawDirectory)) {
+            is ParseDirectoryResult.Success -> when (val result = connectToRocksDb(context, parseResult.rawDirectory, parseResult.syncWal)) {
                 is RocksDbConnectResult.Success -> CommandResult(lines = result.lines)
                 is RocksDbConnectResult.Error -> CommandResult(lines = result.lines, isError = true)
             }
@@ -128,6 +129,7 @@ class ConnectCommand(
     private fun connectToRocksDb(
         context: CommandContext,
         rawDirectory: String,
+        syncWal: Boolean = false,
     ): RocksDbConnectResult {
         return when (val resolution = context.environment.resolveDirectory(rawDirectory)) {
             is DirectoryResolution.Failure -> RocksDbConnectResult.Error(
@@ -138,15 +140,16 @@ class ConnectCommand(
             )
             is DirectoryResolution.Success -> {
                 val normalized = resolution.normalizedPath
-                when (val outcome = rocksDbConnector.connect(normalized)) {
+                when (val outcome = rocksDbConnector.openRocksDb(normalized, syncWal)) {
                     is RocksDbConnectionOutcome.Success -> {
                         context.state.replaceConnection(outcome.connection)?.close()
                         RocksDbConnectResult.Success(
-                            listOf(
-                                "Store type: ${StoreType.ROCKS_DB.displayName}",
-                                "Directory: $normalized",
-                                "Status: connected",
-                            ),
+                            buildList {
+                                add("Store type: ${StoreType.ROCKS_DB.displayName}")
+                                add("Directory: $normalized")
+                                if (syncWal) add("Write-ahead log: sync on commit")
+                                add("Status: connected")
+                            },
                         )
                     }
                     is RocksDbConnectionOutcome.Error -> RocksDbConnectResult.Error(
@@ -189,7 +192,7 @@ class ConnectCommand(
     }
 
     private sealed class ParseDirectoryResult {
-        data class Success(val rawDirectory: String) : ParseDirectoryResult()
+        data class Success(val rawDirectory: String, val syncWal: Boolean) : ParseDirectoryResult()
         data class Error(val reason: String) : ParseDirectoryResult()
     }
 
@@ -229,10 +232,15 @@ class ConnectCommand(
         }
 
         var directory: String? = null
+        var syncWal = false
         var index = 0
         while (index < arguments.size) {
             val token = arguments[index]
             when {
+                token == "--sync-wal" -> {
+                    if (syncWal) return ParseDirectoryResult.Error("Duplicate --sync-wal option.")
+                    syncWal = true
+                }
                 token.startsWith("--dir=") -> {
                     if (directory != null) {
                         return ParseDirectoryResult.Error("Directory provided multiple times.")
@@ -246,7 +254,7 @@ class ConnectCommand(
                     if (directory != null) {
                         return ParseDirectoryResult.Error("Directory provided multiple times.")
                     }
-                    if (index + 1 >= arguments.size) {
+                    if (index + 1 >= arguments.size || arguments[index + 1] == "--sync-wal") {
                         return ParseDirectoryResult.Error("`--dir` requires a value.")
                     }
                     directory = arguments[index + 1]
@@ -269,7 +277,7 @@ class ConnectCommand(
         return if (finalDirectory == null) {
             ParseDirectoryResult.Error("Directory is required.")
         } else {
-            ParseDirectoryResult.Success(finalDirectory)
+            ParseDirectoryResult.Success(finalDirectory, syncWal)
         }
     }
 
@@ -447,10 +455,21 @@ internal fun defaultFoundationDbClusterFile(): String? {
 
 fun interface RocksDbConnector {
     fun connect(path: String): ConnectCommand.RocksDbConnectionOutcome
+
+    /** A connector that cannot request a log sync must not silently open in default mode. */
+    fun connectWithSyncWal(path: String): ConnectCommand.RocksDbConnectionOutcome =
+        ConnectCommand.RocksDbConnectionOutcome.Error("This connector does not support --sync-wal.")
 }
 
+internal fun RocksDbConnector.openRocksDb(path: String, syncWal: Boolean) =
+    if (syncWal) connectWithSyncWal(path) else connect(path)
+
 object DefaultRocksDbConnector : RocksDbConnector {
-    override fun connect(path: String): ConnectCommand.RocksDbConnectionOutcome {
+    override fun connect(path: String) = open(path, RocksDBWriteDurability.AsyncWal)
+
+    override fun connectWithSyncWal(path: String) = open(path, RocksDBWriteDurability.SyncWal)
+
+    private fun open(path: String, durability: RocksDBWriteDurability): ConnectCommand.RocksDbConnectionOutcome {
         return recoverNonFatal(
             block = {
                 val catalog = inspectStoredRocksDbCatalog(path)
@@ -462,6 +481,7 @@ object DefaultRocksDbConnector : RocksDbConnector {
                 val keepUpdateIndex = usesLayoutOption(modelsById.keys, catalog.modelsWithUpdateHistoryIndex, "the update-history index")
                 val dataStore = runBlocking {
                     RocksDBDataStore.open(
+                        writeDurability = durability,
                         keepAllVersions = keepHistory,
                         keepUpdateHistoryIndex = keepUpdateIndex,
                         relativePath = path,

@@ -16,6 +16,21 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ConnectCommandTest {
+    @Test
+    fun syncRequiresAnExplicitlySupportingRocksDbConnector() {
+        val command = ConnectCommand(RocksDbConnector { error("Do not fall back to a normal open") })
+        val context = buildContext(CliState(), BasicCliEnvironment)
+        for (arguments in listOf(
+            listOf("rocksdb", "--dir", "/data", "--sync-wal"),
+            listOf("rocksdb", "--sync-wal", "--dir=/data", "--sync-wal"),
+            listOf("rocksdb", "--dir", "--sync-wal"),
+            listOf("foundationdb", "--dir", "/data", "--sync-wal"),
+        )) {
+            assertTrue(command.execute(context, arguments).isError)
+            assertNull(context.state.currentConnection)
+        }
+    }
+
     private fun buildContext(
         state: CliState,
         environment: CliEnvironment,

@@ -12,32 +12,17 @@ import platform.posix.errno
 import platform.posix.read
 import platform.posix.strerror
 
-internal actual fun readStdinBytes(maxBytes: Int): ByteArray {
-    val chunks = mutableListOf<ByteArray>()
-    var totalSize = 0
-    val buffer = ByteArray(4096)
-    while (true) {
+internal actual fun readStdinBytes(maxBytes: Int): ByteArray =
+    readBoundedInput(maxBytes) { buffer, offset, count ->
         val readCount = buffer.usePinned { pinned ->
-            read(STDIN_FILENO, pinned.addressOf(0), buffer.size.toULong())
+            read(STDIN_FILENO, pinned.addressOf(offset), count.toULong())
         }.toInt()
-        if (readCount < 0 && errno == EINTR) continue
-        if (readCount < 0) {
-            throw IllegalStateException("Could not read stdin: ${errnoMessage()}")
+        when {
+            readCount < 0 && errno == EINTR -> 0
+            readCount < 0 -> throw IllegalStateException("Could not read stdin: ${errnoMessage()}")
+            readCount == 0 -> -1
+            else -> readCount
         }
-        if (readCount == 0) break
-        if (readCount > maxBytes - totalSize) {
-            throw IllegalArgumentException("stdin payload exceeds max size: $maxBytes bytes")
-        }
-        chunks += buffer.copyOf(readCount)
-        totalSize += readCount
     }
-    val output = ByteArray(totalSize)
-    var offset = 0
-    chunks.forEach { chunk ->
-        chunk.copyInto(output, offset)
-        offset += chunk.size
-    }
-    return output
-}
 
 private fun errnoMessage(): String = strerror(errno)?.toKString() ?: "errno $errno"

@@ -12,6 +12,8 @@ import io.maryk.cli.sameFilesystemEntry
 import maryk.datastore.remote.RemoteStoreServer
 import maryk.datastore.remote.RemoteStoreServerConfig
 import maryk.datastore.remote.validateRemoteStoreServerBinding
+import maryk.datastore.rocksdb.RocksDBDataStore
+import maryk.datastore.rocksdb.RocksDBWriteDurability
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
 import maryk.file.File
@@ -40,7 +42,7 @@ class ServeCommand(
             is ServeParseResult.Error -> return CommandResult(
                 lines = listOf(
                     "Serve configuration error: ${parseResult.reason}",
-                    "Usage: serve rocksdb --dir <path> [--host <host>] [--port <port>] [--bearer-token-env <name>|--bearer-token-file <path>|--bearer-token-stdin]",
+                    "Usage: serve rocksdb --dir <path> [--sync-wal] [--host <host>] [--port <port>] [--bearer-token-env <name>|--bearer-token-file <path>|--bearer-token-stdin]",
                     "       serve foundationdb --dir <dir> [--cluster <file>] [--host <host>] [--port <port>] [--bearer-token-env <name>|--bearer-token-file <path>|--bearer-token-stdin]",
                     "       serve --config <file>",
                 ),
@@ -50,8 +52,16 @@ class ServeCommand(
         }
 
         val activeConnection = context.state.currentConnection?.takeIf { it.matches(options.store) }
+        if (activeConnection != null && options.store is ServeStore.RocksDb && options.store.syncWal &&
+            (activeConnection.dataStore as? RocksDBDataStore)?.writeDurability != RocksDBWriteDurability.SyncWal
+        ) {
+            return CommandResult(
+                lines = listOf("The active connection cannot confirm --sync-wal. Disconnect and run serve again with --sync-wal."),
+                isError = true,
+            )
+        }
         val connection = activeConnection ?: when (options.store) {
-            is ServeStore.RocksDb -> when (val outcome = rocksDbConnector.connect(options.store.directory)) {
+            is ServeStore.RocksDb -> when (val outcome = rocksDbConnector.openRocksDb(options.store.directory, options.store.syncWal)) {
                 is ConnectCommand.RocksDbConnectionOutcome.Success -> outcome.connection
                 is ConnectCommand.RocksDbConnectionOutcome.Error -> return CommandResult(
                     lines = listOf("Failed to open RocksDB store: ${outcome.reason}"),
@@ -73,6 +83,9 @@ class ServeCommand(
         val urlHost = if (':' in options.host) "[${options.host}]" else options.host
         val notices = buildList {
             add("Starting ${options.store.displayName()} server at http://$urlHost:${options.port}")
+            if ((dataStore as? RocksDBDataStore)?.writeDurability == RocksDBWriteDurability.SyncWal) {
+                add("Write-ahead log: sync on commit")
+            }
             if (options.warnBearerTokenInArguments) {
                 add("Warning: --bearer-token exposes its secret in command input and, in one-shot use, process arguments; use --bearer-token-env, --bearer-token-file, or --bearer-token-stdin.")
             }
@@ -146,7 +159,7 @@ internal sealed class BearerTokenSource {
 }
 
 internal sealed class ServeStore {
-    data class RocksDb(val directory: String) : ServeStore()
+    data class RocksDb(val directory: String, val syncWal: Boolean = false) : ServeStore()
     data class FoundationDb(val options: ConnectCommand.FoundationOptions) : ServeStore()
 
     fun displayName(): String = when (this) {
@@ -163,6 +176,7 @@ internal data class ServeConfigInput(
     val port: Int? = null,
     val bearerTokenSource: BearerTokenSource? = null,
     val allowInsecureRemoteBinding: Boolean? = null,
+    val syncWal: Boolean? = null,
 ) {
     fun merge(override: ServeConfigInput): ServeConfigInput = ServeConfigInput(
         storeType = override.storeType ?: storeType,
@@ -172,6 +186,7 @@ internal data class ServeConfigInput(
         port = override.port ?: port,
         bearerTokenSource = override.bearerTokenSource ?: bearerTokenSource,
         allowInsecureRemoteBinding = override.allowInsecureRemoteBinding ?: allowInsecureRemoteBinding,
+        syncWal = override.syncWal ?: syncWal,
     )
 }
 
@@ -207,6 +222,9 @@ internal fun parseServeOptions(
     val directory = merged.directory ?: return ServeParseResult.Error("Store directory is required.")
     if (storeType == StoreType.ROCKS_DB && merged.clusterFile != null) {
         return ServeParseResult.Error("Cluster files are only supported for FoundationDB.")
+    }
+    if (storeType != StoreType.ROCKS_DB && merged.syncWal != null) {
+        return ServeParseResult.Error("--sync-wal is only supported for RocksDB.")
     }
     val configuredHost = merged.host?.ifBlank { defaultHost } ?: defaultHost
     val host = if (':' in configuredHost) configuredHost.removeSurrounding("[", "]") else configuredHost
@@ -254,7 +272,7 @@ internal fun parseServeOptions(
             is DirectoryResolution.Failure -> ServeParseResult.Error(resolution.message)
             is DirectoryResolution.Success -> ServeParseResult.Success(
                 ServeOptions(
-                    store = ServeStore.RocksDb(resolution.normalizedPath),
+                    store = ServeStore.RocksDb(resolution.normalizedPath, merged.syncWal == true),
                     host = host,
                     port = port,
                     bearerToken = bearerToken,
@@ -325,6 +343,7 @@ private fun parseServeArguments(arguments: List<String>): CliParseResult {
     if (arguments.isEmpty()) return CliParseResult.Error("No arguments supplied.")
 
     var configPath: String? = null
+    var syncWal: Boolean? = null
     var storeType: StoreType? = null
     var directory: String? = null
     var clusterFile: String? = null
@@ -337,6 +356,10 @@ private fun parseServeArguments(arguments: List<String>): CliParseResult {
     while (index < arguments.size) {
         val token = arguments[index]
         when {
+            token == "--sync-wal" -> {
+                if (syncWal != null) return CliParseResult.Error("Duplicate --sync-wal option.")
+                syncWal = true
+            }
             token == "--config" -> {
                 if (configPath != null) return CliParseResult.Error("Config path provided multiple times.")
                 if (index + 1 >= arguments.size) return CliParseResult.Error("`--config` requires a value.")
@@ -360,7 +383,9 @@ private fun parseServeArguments(arguments: List<String>): CliParseResult {
             }
             token == "--dir" -> {
                 if (directory != null) return CliParseResult.Error("Directory provided multiple times.")
-                if (index + 1 >= arguments.size) return CliParseResult.Error("`--dir` requires a value.")
+                if (index + 1 >= arguments.size || arguments[index + 1] == "--sync-wal") {
+                    return CliParseResult.Error("`--dir` requires a value.")
+                }
                 directory = arguments[++index]
             }
             token.startsWith("--cluster=") -> {
@@ -442,6 +467,7 @@ private fun parseServeArguments(arguments: List<String>): CliParseResult {
         ServeCliInput(
             input = ServeConfigInput(
                 storeType = storeType,
+                syncWal = syncWal,
                 directory = directory,
                 clusterFile = clusterFile,
                 host = host,
@@ -462,6 +488,7 @@ internal sealed class ConfigParseResult {
 
 internal fun parseServeConfig(contents: String): ConfigParseResult {
     var storeType: StoreType? = null
+    var syncWal: Boolean? = null
     var directory: String? = null
     var clusterFile: String? = null
     var host: String? = null
@@ -494,6 +521,7 @@ internal fun parseServeConfig(contents: String): ConfigParseResult {
             "store", "type" -> "store"
             "dir", "directory", "path" -> "directory"
             "cluster", "clusterfile" -> "cluster"
+            "syncwal", "sync-wal" -> "sync-wal"
             "bearertoken", "bearer-token", "bearertokenenv", "bearer-token-env", "bearertokenfile", "bearer-token-file", "bearertokenstdin", "bearer-token-stdin" -> "bearer-token-source"
             "allowinsecureremotebinding", "allow-insecure-remote-binding" -> "allow-insecure-remote-binding"
             else -> key
@@ -507,6 +535,8 @@ internal fun parseServeConfig(contents: String): ConfigParseResult {
                 ?: return ConfigParseResult.Error("Unknown store type on line ${index + 1}")
             "dir", "directory", "path" -> directory = value
             "cluster", "clusterfile" -> clusterFile = value
+            "syncwal", "sync-wal" -> syncWal = value.toBooleanStrictOrNull()
+                ?: return ConfigParseResult.Error("Invalid sync-wal boolean on line ${index + 1}")
             "host" -> host = value
             "port" -> port = value.toIntOrNull() ?: return ConfigParseResult.Error("Invalid port on line ${index + 1}")
             "bearertoken", "bearer-token" -> bearerTokenSource = BearerTokenSource.Literal(value)
@@ -527,6 +557,7 @@ internal fun parseServeConfig(contents: String): ConfigParseResult {
     return ConfigParseResult.Success(
         ServeConfigInput(
             storeType = storeType,
+            syncWal = syncWal,
             directory = directory,
             clusterFile = clusterFile,
             host = host,

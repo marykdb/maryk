@@ -2,6 +2,10 @@
 title: "CLI commands"
 ---
 
+Use `maryk` interactively to browse records, or pass `--exec` to run a
+single command from the shell. Run `help <command>` for the options
+available in your installed version.
+
 ## Global commands
 
 | Command | Action |
@@ -23,17 +27,25 @@ title: "CLI commands"
 
 ## Quick example
 
+After running the [first store tutorial](../../tutorials/first-store/#keep-the-records-on-disk)
+with RocksDB, close any process using the directory. Start `maryk` from
+the project and enter the following commands at its prompt.
+
 ```text
-connect rocksdb --dir ./data
+connect rocksdb --dir ./people.db
 list
-scan Client --show info.name.firstNames,info.name.familyName --order -info.name.familyName
+scan Person --show firstName,lastName --limit 10
 ```
+
+The scan shows the current name, Jane Lee. Use the key in that row with
+`changes Person <key>` to see the earlier name, Jane Doe.
 
 ## One-shot mode
 
-Run a single command without the interactive UI:
+These shell examples use a separate store at `./data` with a `Client`
+model. The `add` example writes a record to that store.
 
-```text
+```bash
 maryk --connect rocksdb --dir ./data --exec "list"
 maryk --connect rocksdb --dir ./data --exec "model Client"
 maryk --connect rocksdb --dir ./data --exec "add Client ./client.yaml"
@@ -95,11 +107,23 @@ including catalog discovery, windows and collection expansion, and the
 ## Connect
 
 ```text
-connect rocksdb --dir /path/to/rocksdb
+connect rocksdb --dir /path/to/rocksdb [--sync-wal]
 connect foundationdb --dir maryk/app/store [--cluster /path/to/fdb.cluster]
 ```
 
 Both commands require an existing Maryk store with stored model definitions.
+
+RocksDB defaults to an asynchronous write-ahead log. Add `--sync-wal` to wait
+for a log sync before each commit succeeds. This adds latency and applies
+only to that open connection. Use the same option each time you connect,
+including in one-shot mode.
+
+```text
+maryk --connect rocksdb --dir ./data --sync-wal --exec "add Client ./client.yaml"
+```
+
+See [write acknowledgements](../../stores/rocksdb/configuration/#write-acknowledgements)
+for the limits of this guarantee.
 
 For FoundationDB, `--cluster` takes precedence over `FDB_CLUSTER_FILE`.
 When neither is set, the CLI uses `store/foundationdb/fdb.cluster` if it exists
@@ -134,6 +158,11 @@ bearer-token-env: MARYK_BEARER_TOKEN
 ```text
 serve --config ./serve.conf
 ```
+
+Use `serve rocksdb --dir ./data --sync-wal` or add `sync-wal: true` to the
+RocksDB configuration file to require a synced log. If the CLI already has
+that database open in asynchronous mode, disconnect before starting the
+server. Serving an existing connection keeps its write settings.
 
 Save configuration files and bearer token files as UTF-8. Configuration files
 may start with a UTF-8 byte order mark. Use matching single or double quotes
@@ -175,6 +204,13 @@ When the output viewer is shown, `save` supports YAML/JSON/PROTO, plus Kotlin ou
 Multi-file saves (Kotlin or `--meta`) publish a complete revision under
 `<dir>/.maryk-export/` by default. Use `--legacy-direct` only for consumers
 that require files directly in `<dir>`.
+
+When you load a file under `.maryk-export/revisions/<id>/`, the CLI checks
+the bytes against that revision's `manifest.sha256` before applying any values.
+This also covers the metadata file and model definitions supplied for legacy
+ProtoBuf input. If the check fails, use an intact copy. To edit an exported
+record intentionally, copy it outside the revision directory and edit the
+copy. Standalone files and standard input have no manifest check.
 
 ## Migrations
 
@@ -271,6 +307,7 @@ Notes:
 - Strings do not require quotes, but quoting is recommended for spaces or YAML special characters.
 - Use `--` before a value beginning with `--`, for example `set info.name.nickname -- --example`.
 - Edits, loads, deletes, and restores check the revision read by `get`. If it changed, reopen the record and review the current values before retrying.
+- If the CLI reports an unknown write outcome, check the record with `get <model> <key> --include-deleted` and inspect `changes <model> <key>` before repeating the command. The first attempt may have taken effect.
 - `--if-version` checks the specified revision. Without this option, `load --meta` checks the revision from the saved metadata when present.
 - `load` applies supplied fields and creates missing embedded records. It can switch
   the active type when the schema allows it. Omit a field to leave it unchanged.

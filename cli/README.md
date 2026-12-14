@@ -1,6 +1,9 @@
 # Maryk CLI
 
-The Maryk CLI is an interactive terminal client that communicates with Maryk stores. It is built with the [Kotter](https://github.com/varabyte/kotter) terminal UI library to provide a block-oriented command experience. It can connect to both RocksDB and FoundationDB stores.
+Use the Maryk CLI to browse or edit a RocksDB or FoundationDB store, run a
+single command from a shell, or serve a store over HTTP. For an existing
+Maryk HTTP endpoint, use the [desktop browser](../app/docs/README.md)
+or a [Kotlin client](../store/remote/docs/client.md).
 
 ## Status
 
@@ -22,7 +25,7 @@ Build the JVM launcher from the project root, then run it directly in your termi
 
 On Windows, run `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
 
-For a native executable, extract the release ZIP for Linux x64 or macOS ARM64
+For a native executable, extract the [release ZIP](https://github.com/marykdb/maryk/releases) for Linux x64 or macOS ARM64
 (Apple Silicon) and run `bin/maryk`. To smoke-test a local build, run the Gradle
 task for your host:
 
@@ -39,6 +42,10 @@ Once running interactively, type `help` to see the available commands, or `help 
 
 - RocksDB: `connect rocksdb --dir /path/to/rocksdb`
 - FoundationDB: `connect foundationdb --dir maryk/app/store [--cluster /path/to/fdb.cluster]`
+
+For RocksDB, add `--sync-wal` to `connect`, `--connect` or `serve` if each
+commit must wait for a write-ahead log sync. This applies to the current
+connection. See [RocksDB write acknowledgements](../store/rocksdb/documentation/configuration.md#write-acknowledgements).
 
 ### Serving a store over HTTP
 
@@ -61,15 +68,19 @@ for authentication, configuration files and remote-binding options.
 Run `help` or `help <command>` for usage. The [command reference](docs/commands.md)
 covers connections, schema inspection, records, SQL and migrations.
 
-Example session:
+For the [first store tutorial](https://maryk.io/tutorials/first-store/#keep-the-records-on-disk),
+close the tutorial program and any other process using the RocksDB directory.
+Start `maryk` in the project directory and run these commands interactively.
 
 ```text
-connect rocksdb --dir ./data
+connect rocksdb --dir ./people.db
 list
-scan Client --show info.name.firstNames,info.name.familyName
+scan Person --show firstName,lastName --limit 10
 ```
 
 ### Adding records
+
+For a store that defines a `Client` model, supply the data in a YAML file.
 
 ```text
 add Client ./client.yaml
@@ -79,8 +90,11 @@ See [add](docs/commands.md#add) for metadata, explicit keys, batches and stdin.
 
 ## One-shot mode
 
-```text
-maryk --connect rocksdb --dir ./data --exec "list"
+After closing the interactive session, run a single command from your shell.
+
+```bash
+maryk --connect rocksdb --dir ./people.db --exec "list"
+maryk --connect rocksdb --dir ./people.db --exec "sql SELECT firstName, lastName FROM Person LIMIT 10"
 ```
 
 See [one-shot mode](docs/commands.md#one-shot-mode) for supported commands and viewer restrictions.

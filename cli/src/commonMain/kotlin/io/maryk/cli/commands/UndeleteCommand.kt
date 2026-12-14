@@ -2,6 +2,8 @@ package io.maryk.cli.commands
 
 import io.maryk.cli.VersionGuardOptionsResult
 import io.maryk.cli.parseVersionGuardOptions
+import io.maryk.cli.recordFailureDetails
+import io.maryk.cli.unconfirmedWrite
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
@@ -78,21 +80,16 @@ class UndeleteCommand : Command {
                 isError = true,
             )
         }
-        val status = response.statuses.firstOrNull()
+        val status = response.statuses.singleOrNull()
             ?: return CommandResult(
-                lines = listOf("Undelete failed: no response status for ${dataModel.Meta.name}."),
+                lines = listOf(unconfirmedWrite("Undelete", "${dataModel.Meta.name} $keyToken", response.statuses.size)),
                 isError = true,
             )
 
         val line = when (status) {
             is ChangeSuccess -> "Restored ${dataModel.Meta.name} $keyToken (version ${status.version})."
             is DoesNotExist -> "Undelete failed: ${dataModel.Meta.name} $keyToken does not exist."
-            is ValidationFail -> {
-                val details = status.exceptions.joinToString("; ") { exception ->
-                    exception.message ?: exception.toString()
-                }
-                "Undelete failed: $details"
-            }
+            is ValidationFail -> "Undelete failed: ${status.recordFailureDetails()}"
             is ServerFail -> "Undelete failed: ${status.reason}"
             else -> "Undelete failed: ${status.statusType}"
         }

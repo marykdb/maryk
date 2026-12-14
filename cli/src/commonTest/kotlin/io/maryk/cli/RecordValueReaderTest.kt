@@ -19,12 +19,47 @@ import maryk.yaml.YamlWriter
 import kotlinx.coroutines.runBlocking
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class RecordValueReaderTest {
+    @Test
+    fun boundedInputHandlesEmptyPartialAndExactChunksAndRejectsExtraBytes() {
+        for (size in listOf(0, 1, 4095, 4096, 4097, 12288, 130000)) {
+            val bytes = ByteArray(size) { it.toByte() }
+            fun read(limit: Int): ByteArray {
+                var offset = 0
+                var retry = true
+                return readBoundedInput(limit) { buffer, start, count ->
+                    if (retry) {
+                        retry = false
+                        return@readBoundedInput 0
+                    }
+                    if (offset == size) return@readBoundedInput -1
+                    val length = minOf(count, size - offset, 17)
+                    bytes.copyInto(buffer, start, offset, offset + length)
+                    offset += length
+                    length
+                }
+            }
+            assertContentEquals(bytes, read(size))
+            assertContentEquals(bytes, read(Int.MAX_VALUE))
+            if (size > 0) assertFailsWith<IllegalArgumentException> { read(size - 1) }
+        }
+    }
+
+    @Test
+    fun protoPayloadCountsOnlyTheBytesAfterTheHeader() {
+        val bytes = byteArrayOf(99, 98, 1, 2)
+        assertEquals(3, readProtoInputPayload(bytes, "record", 2) { it() + it() })
+        val error = assertFailsWith<IllegalArgumentException> { readProtoInputPayload(bytes, "record", 2) { it() } }
+        assertEquals("Invalid proto record: consumed 1 of 2 bytes.", error.message)
+        assertFailsWith<IllegalArgumentException> { readProtoInputPayload(bytes, "record", 4) { it() } }
+    }
+
     @Test
     fun legacyProtoAcceptsAnExportedSchemaWithIndexesAndCollections() {
         val model = IndexedRecordInputModel

@@ -16,6 +16,8 @@ import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.core.query.responses.statuses.ServerFail
+import maryk.core.query.responses.statuses.ValidationFail
+import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.properties.types.Key
 import maryk.core.values.Values
 import maryk.test.models.SimpleMarykModel
@@ -220,7 +222,40 @@ class GetCommandTest {
         }
 
         assertTrue(result.isError)
-        assertTrue(result.lines.single().startsWith("Delete failed: no response status"))
+        assertTrue(result.lines.single().startsWith("Delete outcome unknown"))
+        assertTrue("no response status" in result.lines.single())
+    }
+
+    @Test
+    fun deleteRejectsAnUnexpectedGetKeyBeforeIssuingTheWrite() {
+        var submitted = false
+        val result = executeDelete(
+            getKey = { key -> Key(key.bytes.apply { this[0] = (this[0] + 1).toByte() }) },
+            onDelete = { submitted = true },
+        ) { DeleteResponse(SimpleMarykModel, listOf(DeleteSuccess(2uL))) }
+        assertTrue(result.isError)
+        assertTrue(result.lines.single().startsWith("Get failed"))
+        assertFalse(submitted)
+    }
+
+    @Test
+    fun deleteDoesNotTreatTheFirstOfSeveralStatusesAsConfirmation() {
+        val result = executeDelete {
+            DeleteResponse(SimpleMarykModel, listOf(DeleteSuccess(2uL), DeleteSuccess(3uL)))
+        }
+        assertTrue(result.isError)
+        assertTrue("Delete outcome unknown" in result.lines.single())
+        assertTrue("Check the record before retrying" in result.lines.single())
+    }
+
+    @Test
+    fun deleteShowsTheReportedVersionsAndRecommendsReviewAfterAConflict() {
+        val result = executeDelete {
+            DeleteResponse(SimpleMarykModel, listOf(ValidationFail(VersionMismatch(1uL, 3uL), "legacy message")))
+        }
+        assertTrue(result.isError)
+        assertTrue("Expected version 1, found 3." in result.lines.single())
+        assertTrue("Reopen the record" in result.lines.single())
     }
 
     @Test
@@ -302,6 +337,7 @@ class GetCommandTest {
 
     private fun executeDelete(
         vararg options: String,
+        getKey: (Key<SimpleMarykModel>) -> Key<SimpleMarykModel> = { it },
         onDelete: (DeleteRequest<*>) -> Unit = {},
         deleteResponse: (Key<SimpleMarykModel>) -> DeleteResponse<SimpleMarykModel>,
     ): CommandResult {
@@ -312,7 +348,7 @@ class GetCommandTest {
             override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP = when (request) {
                 is GetRequest<*> -> ValuesResponse(
                     dataModel = SimpleMarykModel,
-                    values = listOf(ValuesWithMetaData(key, values, 1uL, 1uL, false)),
+                    values = listOf(ValuesWithMetaData(getKey(key), values, 1uL, 1uL, false)),
                 ) as RP
                 is DeleteRequest<*> -> {
                     onDelete(request)

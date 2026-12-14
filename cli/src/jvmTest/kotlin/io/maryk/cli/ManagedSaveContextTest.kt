@@ -2,10 +2,59 @@ package io.maryk.cli
 
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.text.CharacterCodingException
 
 class ManagedSaveContextTest {
+    @Test
+    fun malformedTextCannotPublishARevisionOrPartiallyReplaceKotlinFiles() {
+        val directory = Files.createTempDirectory("maryk-cli-invalid-text-")
+        try {
+            val path = directory.toString()
+            context().save(path, SaveFormat.YAML, includeMeta = true)
+            val pointer = directory.resolve(".maryk-export/current")
+            val original = Files.readString(pointer)
+            val invalid = "broken\uD800"
+            val saved = context { KotlinSaveResult(mapOf("One.kt" to "changed", "Two.kt" to invalid)) }
+                .copy(metaYaml = invalid, dataJson = invalid)
+            for (format in listOf(SaveFormat.YAML, SaveFormat.JSON, SaveFormat.KOTLIN)) {
+                assertFailsWith<CharacterCodingException> { saved.save(path, format, true, "test") }
+                assertEquals(original, Files.readString(pointer))
+            }
+            assertFailsWith<CharacterCodingException> {
+                saved.save(path, SaveFormat.KOTLIN, false, "test", noDeps = false, legacyDirect = true)
+            }
+            assertFalse(Files.exists(directory.resolve("One.kt")))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun managedInputsVerifyBothDataAndMetadataBeforeParsing() {
+        val directory = Files.createTempDirectory("maryk-cli-read-")
+        try {
+            val saved = context()
+            saved.save(directory.toString(), SaveFormat.YAML, includeMeta = true)
+            val root = directory.resolve(".maryk-export")
+            val revision = Files.readString(root.resolve("current")).trim()
+            for ((file, contents) in mapOf("record.yaml" to saved.dataYaml, "record.meta.yaml" to saved.metaYaml)) {
+                val path = root.resolve("revisions/$revision/$file")
+                assertEquals(contents, readBytesInput(path.toString()).decodeToString())
+                Files.writeString(path, "value: edited\n")
+                val error = assertFailsWith<IllegalArgumentException> { readBytesInput(path.toString()) }
+                assertTrue(error.message.orEmpty().contains("checksum"))
+                val copy = Files.copy(path, directory.resolve(file))
+                assertEquals("value: edited\n", readBytesInput(copy.toString()).decodeToString())
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     @Test
     fun preservesFiveArgumentSaveJvmSignature() {
         SaveContext::class.java.getMethod(

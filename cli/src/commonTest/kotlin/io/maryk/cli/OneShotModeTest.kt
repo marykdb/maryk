@@ -46,10 +46,10 @@ class OneShotModeTest {
 
     @Test
     fun parseCollectsConnectArgsAndExecCommand() {
-        val result = parseOneShotArgs(arrayOf("--connect", "rocksdb", "--dir", "/data", "--exec", "list"))
+        val result = parseOneShotArgs(arrayOf("--connect", "rocksdb", "--dir", "/data", "--sync-wal", "--exec", "list"))
         val options = requireNotNull(result as? OneShotParseResult.Success).options
         assertEquals("rocksdb", options.store)
-        assertEquals(listOf("--dir", "/data"), options.connectArgs)
+        assertEquals(listOf("--dir", "/data", "--sync-wal"), options.connectArgs)
         assertEquals("list", options.commandLine)
     }
 

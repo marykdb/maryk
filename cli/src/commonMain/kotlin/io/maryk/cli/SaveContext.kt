@@ -6,7 +6,6 @@ import maryk.file.publishManagedRevision
 import maryk.file.resolveFilePath
 import maryk.file.sha256Hex
 import maryk.file.writeBytesViaTemporaryFile
-import maryk.file.writeTextViaTemporaryFile
 
 enum class SaveFormat(val extension: String) {
     YAML("yaml"),
@@ -101,15 +100,18 @@ data class SaveContext(
             }
             val names = safeFiles.keys.sorted()
             val summary = names.joinToString(", ")
+            val files = safeFiles.map { (fileName, content) ->
+                ManagedExportFile(fileName, content.encodeToByteArray(throwOnInvalidSequence = true))
+            }
             if (!legacyDirect) {
                 val revision = publishManagedRevision(
                     outputDirectory = directory,
-                    files = safeFiles.map { (fileName, content) -> ManagedExportFile(fileName, content.encodeToByteArray()) },
+                    files = files,
                 )
                 return "Saved managed Kotlin revision ${revision.id} via ${managedExportCurrentPath(directory)} (${names.size}): $summary"
             }
-            safeFiles.forEach { (fileName, content) ->
-                File.writeTextViaTemporaryFile(resolveFilePath(directory, fileName), content)
+            files.forEach { (fileName, content) ->
+                File.writeBytesViaTemporaryFile(resolveFilePath(directory, fileName), content)
             }
             return "Saved Kotlin files to $directory (${names.size}): $summary"
         }
@@ -121,8 +123,8 @@ data class SaveContext(
     }
 
     private fun serialized(format: SaveFormat, metadata: Boolean, noDeps: Boolean): ByteArray? = when (format) {
-        SaveFormat.YAML -> (if (noDeps) noDepsYaml else if (metadata) metaYaml else dataYaml)?.encodeToByteArray()
-        SaveFormat.JSON -> (if (noDeps) noDepsJson else if (metadata) metaJson else dataJson)?.encodeToByteArray()
+        SaveFormat.YAML -> (if (noDeps) noDepsYaml else if (metadata) metaYaml else dataYaml)?.encodeToByteArray(throwOnInvalidSequence = true)
+        SaveFormat.JSON -> (if (noDeps) noDepsJson else if (metadata) metaJson else dataJson)?.encodeToByteArray(throwOnInvalidSequence = true)
         SaveFormat.PROTO -> if (noDeps) noDepsProto else if (metadata) metaProto else dataProto
         SaveFormat.KOTLIN -> error("Kotlin output is generated as a file set.")
     }
@@ -201,7 +203,7 @@ internal fun writeSavedOutput(
 internal fun LoadContext.exportFileStem(asOfVersion: ULong? = null): String {
     val modelName = dataModel.Meta.name
     val encodedKey = key.toString()
-    val digest = sha256Hex("$modelName\u0000$encodedKey".encodeToByteArray())
+    val digest = sha256Hex("$modelName\u0000$encodedKey".encodeToByteArray(throwOnInvalidSequence = true))
     val label = sanitizeSaveFileName(modelName).take(64)
     return "$label.${encodedKey.take(32)}~$digest${exportVersionSuffix(asOfVersion)}"
 }

@@ -422,19 +422,16 @@ class ScanViewerInteraction(
             statusMessage = "Restore failed: ${e.message ?: e::class.simpleName}"
             return InteractionResult.Stay(lines = statusLines())
         }
-        val status = response.statuses.firstOrNull()
+        val status = response.statuses.singleOrNull()
         statusMessage = when (status) {
             is ChangeSuccess -> listOfNotNull(
                 "Restored $label (version ${status.version}).",
                 refreshAfterRecordChange(),
             ).joinToString(" ")
             is DoesNotExist -> "Restore failed: $label does not exist."
-            is ValidationFail -> status.exceptions.joinToString(
-                prefix = "Restore failed: ",
-                separator = "; "
-            ) { it.message ?: it.toString() }
+            is ValidationFail -> "Restore failed: ${status.recordFailureDetails()}"
             is ServerFail -> "Restore failed: ${status.reason}"
-            null -> "Restore failed: no response status for $label."
+            null -> unconfirmedWrite("Restore", label, response.statuses.size)
             else -> "Restore failed: ${status.statusType}"
         }
         return InteractionResult.Stay(lines = statusLines())

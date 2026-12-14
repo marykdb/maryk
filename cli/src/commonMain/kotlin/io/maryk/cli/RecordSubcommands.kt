@@ -25,6 +25,7 @@ import maryk.core.query.changes.SetChange
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.IsReferenceValueOrNullPair
 import maryk.core.query.pairs.with
+import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 
 internal data class SaveOptions(
@@ -78,6 +79,17 @@ internal sealed class DeleteOptionsResult {
 internal data class VersionGuardOptions(
     val ifVersion: ULong?,
 )
+
+internal fun ValidationFail<*>.recordFailureDetails(): String {
+    val mismatch = versionMismatch ?: return exceptions.joinToString("; ") { it.message ?: it.toString() }
+    return "Expected version ${mismatch.expectedVersion}, found ${mismatch.actualVersion}. " +
+        "Reopen the record and review the current values before retrying."
+}
+
+internal fun unconfirmedWrite(action: String, label: String, count: Int): String {
+    val received = if (count == 0) "no response status" else "$count response statuses"
+    return "$action outcome unknown for $label. The store returned $received. Check the record before retrying."
+}
 
 internal sealed class VersionGuardOptionsResult {
     data class Success(val options: VersionGuardOptions) : VersionGuardOptionsResult()

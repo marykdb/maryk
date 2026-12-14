@@ -15,8 +15,8 @@ import maryk.core.yaml.MarykYamlReader
 import maryk.core.yaml.marykYamlDocumentBody
 import maryk.core.yaml.splitMarykYamlDocuments
 import maryk.file.File
-import maryk.json.ExceptionWhileReadingJson
-import maryk.json.InvalidJsonContent
+import maryk.file.verifyManagedExportFile
+import maryk.json.parseDocumentInput
 import maryk.json.IsJsonLikeReader
 import maryk.json.JsonToken
 import maryk.json.JsonReader
@@ -36,13 +36,7 @@ internal sealed class ParsedRecordValues {
     data class Multi(val values: List<Values<IsRootDataModel>>) : ParsedRecordValues()
 }
 
-internal inline fun <T> parseStructuredInput(read: () -> T): T = try {
-    read()
-} catch (error: InvalidJsonContent) {
-    throw IllegalArgumentException(error.toString(), error)
-} catch (error: ExceptionWhileReadingJson) {
-    throw IllegalArgumentException("Unexpected end of input.", error)
-}
+internal inline fun <T> parseStructuredInput(read: () -> T): T = parseDocumentInput(read)
 
 internal fun readRecordValues(
     dataModel: IsRootDataModel,
@@ -131,9 +125,8 @@ private fun readRecordDataValues(
             serializer.readJson(reader, context).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.PROTO -> {
-            val bytes = readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecordValues, legacyProtoSchemaPath)
-            readProtoInputPayload(bytes, "record") { reader ->
-                serializer.readProtoBuf(bytes.size, reader = reader, context = context)
+            readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecordValues, legacyProtoSchemaPath, "record") { size, reader ->
+                serializer.readProtoBuf(size, reader = reader, context = context)
             }
         }
         SaveFormat.KOTLIN -> throw IllegalArgumentException("Kotlin input is not supported.")
@@ -222,9 +215,8 @@ private fun readRecordMetaValues(
             ValuesWithMetaData.Serializer.readJson(reader, requestContext).also { ensureJsonInputEnded(reader) }
         }
         SaveFormat.PROTO -> {
-            val bytes = readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecord, legacyProtoSchemaPath)
-            readProtoInputPayload(bytes, "record metadata") { reader ->
-                ValuesWithMetaData.Serializer.readProtoBuf(bytes.size, reader = reader, context = requestContext)
+            readBoundRecordProto(dataModel, path, ModelBoundProtoKind.SingleRecord, legacyProtoSchemaPath, "record metadata") { size, reader ->
+                ValuesWithMetaData.Serializer.readProtoBuf(size, reader = reader, context = requestContext)
             }
         }
         SaveFormat.KOTLIN -> throw IllegalArgumentException("Kotlin input is not supported.")
@@ -241,12 +233,14 @@ private fun IsRootDataModel.createRecordInputContext() = createRequestContext().
 
 private fun readTextInput(path: String): String = readBytesInput(path).decodeToString(throwOnInvalidSequence = true)
 
-private fun readBoundRecordProto(
+private fun <T> readBoundRecordProto(
     model: IsRootDataModel,
     path: String,
     kind: ModelBoundProtoKind,
     legacyProtoSchemaPath: String?,
-): ByteArray {
+    label: String,
+    read: (Int, () -> Byte) -> T,
+): T {
     val bytes = readBytesInput(path)
     val header = bytes.readModelBoundProtoHeader()
     val sourceIdentity = if (header != null) {
@@ -267,7 +261,8 @@ private fun readBoundRecordProto(
     require(runBlocking { matchesDataExportSchemaIdentity(model, sourceIdentity) }) {
         "Maryk Protobuf source schema does not match ${model.Meta.name}."
     }
-    return if (header == null) bytes else bytes.copyOfRange(header.payloadOffset, bytes.size)
+    val start = header?.payloadOffset ?: 0
+    return readProtoInputPayload(bytes, label, start) { reader -> read(bytes.size - start, reader) }
 }
 
 internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): ByteArray {
@@ -276,6 +271,7 @@ internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): Byte
     } else {
         val bytes = File.readBytes(path, maxBytes)
         if (bytes != null) {
+            verifyManagedExportFile(path, bytes)
             bytes
         } else {
             val size = File.size(path) ?: throw IllegalArgumentException("File not found: $path")
@@ -290,13 +286,16 @@ internal fun readBytesInput(path: String, maxBytes: Int = MAX_STDIN_BYTES): Byte
 internal inline fun <T> readProtoInputPayload(
     bytes: ByteArray,
     label: String,
+    start: Int = 0,
     read: (() -> Byte) -> T,
 ): T {
-    var index = 0
+    require(start in 0..bytes.size)
+    val length = bytes.size - start
+    var index = start
     val value = try {
         read {
             if (index >= bytes.size) {
-                throw IllegalArgumentException("Invalid proto $label: attempted to read past ${bytes.size} bytes.")
+                throw IllegalArgumentException("Invalid proto $label: attempted to read past $length bytes.")
             }
             bytes[index++]
         }
@@ -305,7 +304,7 @@ internal inline fun <T> readProtoInputPayload(
         throw IllegalArgumentException("Invalid proto $label.", error)
     }
     if (index != bytes.size) {
-        throw IllegalArgumentException("Invalid proto $label: consumed $index of ${bytes.size} bytes.")
+        throw IllegalArgumentException("Invalid proto $label: consumed ${index - start} of $length bytes.")
     }
     return value
 }

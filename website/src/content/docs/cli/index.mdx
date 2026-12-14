@@ -3,11 +3,15 @@ title: CLI
 description: Interactive terminal client for browsing and editing Maryk stores.
 ---
 
-Maryk ships with an interactive CLI for exploring data models and records. It connects to RocksDB and FoundationDB stores and provides scrolling viewers for `get` and `scan`.
+Use the CLI to browse and edit a RocksDB or FoundationDB store, or serve it over HTTP.
+For an already running HTTP endpoint, connect with the [desktop browser](../app/)
+or a [Kotlin client](../stores/remote/client/).
 
 ## Run
 
-Build the JVM launcher from the repo root, then run it in your terminal:
+Download a native CLI archive from [Maryk releases](https://github.com/marykdb/maryk/releases)
+for Linux x64 or macOS ARM64. Extract it and run `bin/maryk`.
+To build the JVM launcher from source, run these commands from the repository root.
 
 ```bash
 ./gradlew :cli:installJvmDist
@@ -15,25 +19,34 @@ Build the JVM launcher from the repo root, then run it in your terminal:
 ```
 
 On Windows, use `cli\build\install\cli-jvm\bin\maryk.bat` after installing the JVM distribution.
-For a native executable, extract the release ZIP for Linux x64 or macOS ARM64
-(Apple Silicon) and run `bin/maryk`. For a non-interactive smoke check, run the
-Gradle task for your host:
+Start `maryk` without arguments for an interactive session. For one command
+from your shell, pass the connection settings and `--exec` together.
 
 ```bash
-./gradlew :cli:runReleaseExecutableLinuxX64
-./gradlew :cli:runReleaseExecutableMacosArm64
+maryk --connect rocksdb --dir ./people.db --exec "list"
 ```
 
+This example uses the database from the [First Store Tutorial](../tutorials/first-store/#keep-the-records-on-disk).
+Close any other process using the same RocksDB directory first. See
+[In Practice](../in-practice/#cli-workflow) for sample results and SQL.
+
 ## Connect
+
+In the interactive prompt, run one of these commands. Replace the paths with your own.
 
 ```text
 connect rocksdb --dir /path/to/rocksdb
 connect foundationdb --dir maryk/app/store [--cluster /path/to/fdb.cluster]
 ```
 
+For RocksDB, use `--sync-wal` on `connect`, `--connect` or `serve` when you
+need to wait for a log sync before each commit succeeds. See
+[write acknowledgements](../stores/rocksdb/configuration/#write-acknowledgements)
+for the cost and scope of this setting.
+
 ## Serve
 
-Expose a local store over HTTP:
+Start a server for a local store. Run one of these commands in the interactive prompt or pass it to `maryk --exec` without `--connect`.
 
 ```text
 serve rocksdb --dir ./data --host 127.0.0.1 --port 8210
@@ -49,7 +62,7 @@ expose the secret. Interactive commands do not expand shell variables.
 
 Loopback serving needs no authentication. Non-loopback plaintext binds require the explicit unsafe
 `--allow-insecure-remote-binding` opt-in even with bearer authentication.
-Bearer authentication does not encrypt traffic; use TLS termination or SSH
+Bearer authentication does not encrypt traffic. Use TLS termination or SSH
 tunneling outside localhost.
 
 ## Browse

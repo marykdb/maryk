@@ -21,7 +21,6 @@ import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.change
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
-import maryk.core.query.requests.get
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.DoesNotExist
@@ -29,6 +28,7 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.getOrNull
 import maryk.datastore.shared.rethrowIfFatal
 import maryk.datastore.shared.runCatchingNonFatal
 
@@ -244,8 +244,8 @@ data class LoadContext(
     }
 
     internal fun readRecord(toVersion: ULong?): ValuesWithMetaData<IsRootDataModel>? = runBlocking {
-        dataStore.execute(dataModel.get(key, toVersion = toVersion, filterSoftDeleted = !includeDeleted))
-    }.values.firstOrNull()
+        dataStore.getOrNull(dataModel, key, toVersion = toVersion, filterSoftDeleted = !includeDeleted)
+    }
 
     fun refreshView(): RefreshResult {
         val valuesWithMetaData = try {
@@ -290,8 +290,8 @@ data class LoadContext(
             "Updated" -> "Update"
             else -> action
         }
-        val status = response.statuses.firstOrNull()
-            ?: return ApplyResult("$failureAction failed: no response status for $label.", success = false)
+        val status = response.statuses.singleOrNull()
+            ?: return ApplyResult(unconfirmedWrite(failureAction, label, response.statuses.size), success = false)
         val targetLabel = target?.let { " from $it" }.orEmpty()
         return when (status) {
             is ChangeSuccess -> ApplyResult(
@@ -302,12 +302,7 @@ data class LoadContext(
                 "$failureAction failed: $label does not exist.",
                 success = false,
             )
-            is ValidationFail -> {
-                val details = status.exceptions.joinToString(separator = "; ") { exception ->
-                    exception.message ?: exception.toString()
-                }
-                ApplyResult("$failureAction failed: $details", success = false)
-            }
+            is ValidationFail -> ApplyResult("$failureAction failed: ${status.recordFailureDetails()}", success = false)
             is ServerFail -> ApplyResult("$failureAction failed: ${status.reason}", success = false)
             else -> ApplyResult("$failureAction failed: ${status.statusType}", success = false)
         }

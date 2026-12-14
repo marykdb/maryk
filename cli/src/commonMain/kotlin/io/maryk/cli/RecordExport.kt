@@ -98,8 +98,8 @@ internal class RecordExport(
     }
 
     private fun serialize(format: SaveFormat, metadata: Boolean): ByteArray = when (format) {
-        SaveFormat.YAML -> yaml(metadata).encodeToByteArray()
-        SaveFormat.JSON -> json(metadata).encodeToByteArray()
+        SaveFormat.YAML -> yaml(metadata).encodeToByteArray(throwOnInvalidSequence = true)
+        SaveFormat.JSON -> json(metadata).encodeToByteArray(throwOnInvalidSequence = true)
         SaveFormat.PROTO -> proto(metadata)
         SaveFormat.KOTLIN -> error("Kotlin output is not available for a record.")
     }

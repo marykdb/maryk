@@ -65,7 +65,10 @@ class CliInputCompleter(
 
     private fun completeConnectToken(tokens: List<String>, endsWithSpace: Boolean, currentToken: String): String? {
         val storeTypes = listOf("rocksdb", "foundationdb")
-        val options = listOf("--dir", "--cluster")
+        val options = when (tokens.getOrNull(1)?.lowercase()) {
+            "rocksdb", "rocks" -> listOf("--dir", "--sync-wal")
+            else -> listOf("--dir", "--cluster")
+        }
 
         if (tokens.size == 1 && endsWithSpace) {
             return completeToken("", storeTypes)

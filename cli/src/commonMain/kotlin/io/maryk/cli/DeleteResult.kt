@@ -17,9 +17,9 @@ internal fun <DM : IsRootDataModel> formatDeleteResult(
     label: String,
     hardDelete: Boolean,
 ): DeleteResult {
-    val status = response.statuses.firstOrNull()
+    val status = response.statuses.singleOrNull()
         ?: return DeleteResult(
-            lines = listOf("Delete failed: no response status for $label."),
+            lines = listOf(unconfirmedWrite("Delete", label, response.statuses.size)),
             isError = true,
         )
     return when (status) {
@@ -35,10 +35,7 @@ internal fun <DM : IsRootDataModel> formatDeleteResult(
             lines = listOf("Delete failed: ${status.reason}"),
             isError = true,
         )
-        is ValidationFail -> {
-            val details = status.exceptions.joinToString("; ") { it.message ?: it.toString() }
-            DeleteResult(lines = listOf("Delete failed: $details"), isError = true)
-        }
+        is ValidationFail -> DeleteResult(lines = listOf("Delete failed: ${status.recordFailureDetails()}"), isError = true)
         else -> DeleteResult(
             lines = listOf("Delete failed: ${status.statusType}"),
             isError = true,

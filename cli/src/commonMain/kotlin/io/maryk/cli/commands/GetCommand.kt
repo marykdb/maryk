@@ -7,9 +7,8 @@ import io.maryk.cli.runRecordSubcommand
 import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
-import maryk.core.query.requests.GetRequest
-import maryk.core.query.requests.get
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.getOrNull
 import maryk.datastore.shared.rethrowIfFatal
 
 class GetCommand : Command {
@@ -57,10 +56,9 @@ class GetCommand : Command {
         }
 
         val (includeDeleted, subcommandTokens) = parseOptions(arguments.drop(2))
-        val request: GetRequest<IsRootDataModel> = dataModel.get(key, filterSoftDeleted = !includeDeleted)
-        val response = try {
+        val valuesWithMetaData = try {
             runBlocking {
-                dataStore.execute(request)
+                dataStore.getOrNull(dataModel, key, filterSoftDeleted = !includeDeleted)
             }
         } catch (e: Throwable) {
             e.rethrowIfFatal()
@@ -68,13 +66,10 @@ class GetCommand : Command {
                 lines = listOf("Get failed: ${e.message ?: e::class.simpleName}"),
                 isError = true,
             )
-        }
-
-        val valuesWithMetaData = response.values.firstOrNull()
-            ?: return CommandResult(
-                lines = listOf("No data found for key $keyToken in ${dataModel.Meta.name}."),
-                isError = true,
-            )
+        } ?: return CommandResult(
+            lines = listOf("No data found for key $keyToken in ${dataModel.Meta.name}."),
+            isError = true,
+        )
 
         val subcommandName = subcommandTokens.firstOrNull()?.lowercase()
         val loadContext = LoadContext(

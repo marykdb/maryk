@@ -14,6 +14,34 @@ import kotlin.uuid.Uuid
 
 class ServeCommandTest {
     @Test
+    fun walSyncIsOptInAndAppliesOnlyToRocksDb() {
+        fun options(vararg arguments: String) = parseServeOptions(TestServeEnvironment, arguments.toList())
+        fun sync(vararg arguments: String) = assertIs<ServeStore.RocksDb>(
+            assertIs<ServeParseResult.Success>(options(*arguments)).options.store
+        ).syncWal
+
+        assertFalse(sync("rocksdb", "--dir", "/data"))
+        assertTrue(sync("--sync-wal", "rocksdb", "--dir=/data"))
+        assertIs<ServeParseResult.Error>(options("foundationdb", "--dir", "/data", "--sync-wal"))
+        assertIs<ServeParseResult.Error>(options("rocksdb", "/data", "--sync-wal", "--sync-wal"))
+        assertIs<ServeParseResult.Error>(options("rocksdb", "--dir", "--sync-wal"))
+        assertIs<ConfigParseResult.Error>(parseServeConfig("sync-wal=maybe"))
+        assertIs<ConfigParseResult.Error>(parseServeConfig("syncWal=true\nsync-wal=false"))
+
+        val config = "build/tmp/sync-${Uuid.random()}.conf"
+        try {
+            File.writeText(config, "store: rocksdb\ndir: /data\nsync-wal: true")
+            assertTrue(sync("--config", config))
+            assertIs<ServeParseResult.Error>(options("--config", config, "foundationdb"))
+            File.writeText(config, "store: rocksdb\ndir: /data\nsync-wal: false")
+            assertFalse(sync("--config", config))
+            assertTrue(sync("--config", config, "--sync-wal"))
+        } finally {
+            File.delete(config)
+        }
+    }
+
+    @Test
     fun interactiveServeRejectsStdinFromFlagsOrConfiguration() {
         val direct = assertIs<ServeParseResult.Error>(
             parseServeOptions(TestServeEnvironment, listOf("rocksdb", "--dir", "/data", "--bearer-token-stdin"), allowStdin = false),

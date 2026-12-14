@@ -200,7 +200,18 @@ data class IndexPartialToBeOneOf(
             if (partialMatch) {
                 toBeOneOf.any { bytes.matchesRangePart(offset + byteIndex, it, size, length = it.size) }
             } else {
-                toBeOneOf.any { bytes.matchesRange(offset + byteIndex, it, size) }
+                toBeOneOf.binarySearch { it.compareToRange(bytes, offset + byteIndex, size) } >= 0
             }
-        } ?: toBeOneOf.any { bytes.matchesRangePart(offset + getByteIndex(bytes, offset, sourceEnd), it, length) }
+        } ?: run {
+            // Primary-key components have fixed width. Do not compare the
+            // remaining components of the key against the selected value.
+            val componentOffset = getByteIndex(bytes, offset, sourceEnd)
+            val size = toBeOneOf.firstOrNull()?.size
+            if (partialMatch) {
+                toBeOneOf.any { bytes.matchesRangePart(offset + componentOffset, it, length - componentOffset) }
+            } else {
+                size != null && size <= length - componentOffset &&
+                    toBeOneOf.binarySearch { it.compareToRange(bytes, offset + componentOffset, size) } >= 0
+            }
+        }
 }

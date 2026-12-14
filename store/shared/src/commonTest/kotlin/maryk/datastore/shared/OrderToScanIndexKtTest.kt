@@ -53,6 +53,29 @@ class OrderToScanIndexKtTest {
     }
 
     @Test
+    fun singlePropertyOrderCanFollowAnEqualityBoundPrefix() {
+        TestMarykModel.run {
+            val fixed = listOf(uint.ref() with 5u)
+            expect(TableScan(ASC)) { orderToScanType(bool.ref().ascending(), fixed) }
+            expect(TableScan(DESC)) { orderToScanType(Orders(bool.ref().descending()), fixed) }
+            // The declared int index already serves this query. Its tie order
+            // must not change when a preceding composite index also qualifies.
+            expect(IndexScan(int.ref(), ASC)) {
+                orderToScanType(int.ref().ascending(), listOf(
+                    dateTime.ref() with LocalDateTime(2026, 1, 1, 0, 0),
+                    enum.ref() with V1,
+                ))
+            }
+        }
+        DescendingStorageModel.run {
+            val index = Meta.indexes!!.first()
+            val fixed = listOf(price.ref() with 7.toDecimal())
+            expect(IndexScan(index, ASC)) { orderToScanType(quantity.ref().ascending(), fixed) }
+            expect(IndexScan(index, DESC)) { orderToScanType(Orders(quantity.ref().descending()), fixed) }
+        }
+    }
+
+    @Test
     fun distinguishesPhysicalOrderFromReversedPropertyOrder() = DescendingStorageModel.run {
         val index = Meta.indexes!!.first()
         expect(TableScan(ASC)) { orderToScanType(ascending, emptyList()) }

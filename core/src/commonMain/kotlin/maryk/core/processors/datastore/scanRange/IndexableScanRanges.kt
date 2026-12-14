@@ -4,6 +4,7 @@ import maryk.core.processors.datastore.matchers.IndexPartialToMatch
 import maryk.core.processors.datastore.matchers.IndexPartialToBeOneOf
 import maryk.core.processors.datastore.matchers.IndexPartialSizeToMatch
 import maryk.core.processors.datastore.matchers.IsIndexPartialToMatch
+import maryk.lib.extensions.compare.matchesRange
 import maryk.lib.extensions.compare.matchesRangePart
 
 /**
@@ -15,7 +16,12 @@ data class IndexableScanRanges internal constructor(
     val keyScanRange: KeyScanRanges,
     val valueMatches: List<IndexValueMatch> = emptyList()
 ): ScanRanges {
-    private data class AnchoredPart(val index: Int, val size: Int?, val alternatives: IndexPartialToBeOneOf?)
+    private data class AnchoredPart(
+        val index: Int,
+        val size: Int?,
+        val alternatives: IndexPartialToBeOneOf?,
+        val prefix: ByteArray?,
+    )
 
     private val anchoredParts by lazy {
         val sizes = partialMatches.orEmpty().filterIsInstance<IndexPartialSizeToMatch>()
@@ -23,8 +29,10 @@ data class IndexableScanRanges internal constructor(
         val alternatives = partialMatches.orEmpty().filterIsInstance<IndexPartialToBeOneOf>()
             .filterNot { it.partialMatch }
             .associateBy { it.indexableIndex }
-        (sizes.keys + alternatives.keys).sorted().map { index ->
-            AnchoredPart(index, sizes[index]?.size, alternatives[index])
+        val prefixes = partialMatches.orEmpty().filterIsInstance<IndexPartialToMatch>()
+            .filter { it.partialMatch }.distinctBy { it.indexableIndex }.associateBy { it.indexableIndex }
+        (sizes.keys + alternatives.keys + prefixes.keys).sorted().map { index ->
+            AnchoredPart(index, sizes[index]?.size, alternatives[index], prefixes[index]?.toMatch)
         }
     }
 
@@ -41,11 +49,11 @@ data class IndexableScanRanges internal constructor(
         }
 
         var hasExactPrefix = false
-        for (range in ranges) {
+        ranges.forCandidates(key, offset, length) { range ->
             val start = range.start
             if (!range.isExactInclusiveRange() ||
                 !key.matchesRangePart(offset, start, sourceLength = length, length = start.size)
-            ) continue
+            ) return@forCandidates
 
             if (start.size == length || hasExactPrefixExpansion(start) ||
                 hasAnchoredExactPrefix(start, key, offset, sourceEnd)
@@ -53,6 +61,15 @@ data class IndexableScanRanges internal constructor(
             hasExactPrefix = true
         }
         return !hasExactPrefix
+    }
+
+    /** Test the encoded index value, excluding length suffixes, the primary key and any historic version. */
+    fun containsIndexValue(key: ByteArray, valueSize: Int, offset: Int = 0): Boolean {
+        ranges.forCandidates(key, offset, valueSize) { range ->
+            val length = rangeLength(range, valueSize)
+            if (!range.keyBeforeStart(key, offset, length) && !range.keyOutOfRange(key, offset, length)) return true
+        }
+        return false
     }
 
     private fun hasExactPrefixExpansion(rangeStart: ByteArray) =
@@ -78,6 +95,13 @@ data class IndexableScanRanges internal constructor(
             // before accepting a byte sequence that could match two layouts.
             if (part.index != expectedIndex) return rangeStart.size in offsets
             val size = part.size
+            // After complete equality or membership components, a text prefix
+            // consumes the rest of the seek bound, not the rest of the row.
+            if (size == null && part.prefix != null) {
+                return offsets.any { offset ->
+                    rangeStart.matchesRange(offset, part.prefix, sourceLength = rangeStart.size - offset)
+                }
+            }
             val nextOffsets = buildSet {
                 for (offset in offsets) {
                     if (size != null) {

@@ -22,6 +22,10 @@ data class KeyScanRanges internal constructor(
             return false
         }
 
+        // All generated primary-key ranges have the same fixed-width bounds.
+        // The exactness of their suffix is independent of the chosen prefix.
+        if (ranges is OrderedScanRanges) return length == keySize || !ranges.first().isExactInclusiveRange()
+
         var hasExactRange = false
         for (range in ranges) {
             if (!range.isExactInclusiveRange()) continue
@@ -31,11 +35,13 @@ data class KeyScanRanges internal constructor(
         return !hasExactRange
     }
 
-    override fun keyWithinRanges(key: ByteArray, keyIndex: Int): Boolean =
-        ranges.any { range ->
+    override fun keyWithinRanges(key: ByteArray, keyIndex: Int): Boolean {
+        ranges.forCandidates(key, keyIndex, keySize) { range ->
             val rangeLength = if (range.isExactInclusiveRange()) keySize else key.size - keyIndex
-            !range.keyBeforeStart(key, keyIndex, rangeLength) && !range.keyOutOfRange(key, keyIndex, rangeLength)
+            if (!range.keyBeforeStart(key, keyIndex, rangeLength) && !range.keyOutOfRange(key, keyIndex, rangeLength)) return true
         }
+        return false
+    }
 
     fun keyBeforeStart(key: ByteArray, offset: Int = 0) =
         startKey?.compareDefinedRange(key, offset, keySize)?.let {

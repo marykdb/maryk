@@ -1,6 +1,5 @@
 package maryk.core.processors.datastore.scanRange
 
-import maryk.core.extensions.bytes.MAX_BYTE
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.matchers.IndexPartialSizeToMatch
 import maryk.core.processors.datastore.matchers.IndexPartialToBeBigger
@@ -51,148 +50,55 @@ private fun <DM : IsRootDataModel> DM.createScanRangeFromParts(
     equalPairs: List<ReferenceValuePair<Any>>,
     uniqueFilters: List<UniqueToMatch>
 ): KeyScanRanges {
-    val start: MutableList<MutableList<Byte>> = mutableListOf(ArrayList<Byte>(this.Meta.keyByteSize))
-    val end: MutableList<MutableList<Byte>> = mutableListOf(ArrayList<Byte>(this.Meta.keyByteSize))
-
-    var startShouldContinue = true
-    var endShouldContinue = true
-    var keyIndex = -1
-    var rangePartIndex: Int? = null
-    val anchoredIndexParts = mutableSetOf<Int>()
-    var startInclusive = true
-    var endInclusive = true
-    var equalBytes = 0u
-
+    val bounds = ScanRangeBuilder()
+    var nextPart = 0
+    var rangePart: Int? = null
     val toRemove = mutableListOf<IsIndexPartialToMatch>()
-    for (keyPart in keyParts) {
-        if (rangePartIndex?.let { keyPart.indexableIndex > it } == true) break
-        if (keyPart.indexableIndex in anchoredIndexParts) continue
-        if (keyIndex + 1 == keyPart.indexableIndex) {
-            keyIndex++ // continue to next indexable
-        } else if (keyIndex != keyPart.indexableIndex) {
-            break // Break loop since keyIndex is larger than expected or smaller which should never happen
-        } else if (!startInclusive && !endInclusive) {
-            break // Break loop finding parts since no inclusive scan parts are possible
-        }
-
-        startShouldContinue = startShouldContinue && startInclusive
-        endShouldContinue = endShouldContinue && endInclusive
-
-        when (keyPart) {
+    for (part in keyParts) {
+        // Only a contiguous prefix can be sought. Once a range begins, only
+        // the opposite bound on that component may still affect the seek.
+        if (part.indexableIndex > nextPart || rangePart?.let { part.indexableIndex > it } == true) break
+        if (part.indexableIndex < nextPart) continue
+        when (part) {
             is IndexPartialToMatch -> {
-                anchoredIndexParts += keyPart.indexableIndex
-                keyPart.toMatch.forEach {
-                    if (startShouldContinue) addByte(start, it)
-                    if (endShouldContinue) addByte(end, it)
-                }
-                toRemove.add(keyPart)
+                bounds.append(part.toMatch)
+                nextPart++
+                toRemove += part
+            }
+            is IndexPartialToBeOneOf -> {
+                bounds.append(part.toBeOneOf)
+                nextPart++
             }
             is IndexPartialToBeBigger -> {
-                rangePartIndex = keyPart.indexableIndex
-                if (startShouldContinue) {
-                    keyPart.toBeSmaller.forEach {
-                        addByte(start, it)
-                    }
-                    startInclusive = keyPart.inclusive
-                    startShouldContinue = false
-                    toRemove.add(keyPart)
+                rangePart = nextPart
+                if (bounds.lower.isEmpty()) {
+                    bounds.lower = part.toBeSmaller
+                    bounds.startInclusive = part.inclusive
+                    toRemove += part
                 }
             }
             is IndexPartialToBeSmaller -> {
-                rangePartIndex = keyPart.indexableIndex
-                if (endShouldContinue) {
-                    keyPart.toBeBigger.forEach {
-                        addByte(end, it)
-                    }
-                    endInclusive = keyPart.inclusive
-                    endShouldContinue = false
-                    toRemove.add(keyPart)
+                rangePart = nextPart
+                if (bounds.upper.isEmpty()) {
+                    bounds.upper = part.toBeBigger
+                    bounds.endInclusive = part.inclusive
+                    toRemove += part
                 }
             }
-            is IndexPartialToBeOneOf -> {
-                anchoredIndexParts += keyPart.indexableIndex
-                if (keyPart.toBeOneOf.isEmpty()) {
-                    return KeyScanRanges(
-                        ranges = emptyList(),
-                        partialMatches = keyParts,
-                        equalPairs = equalPairs,
-                        uniques = uniqueFilters,
-                        startKey = startKey,
-                        includeStart = includeStart,
-                        keySize = this.Meta.keyByteSize,
-                        equalBytes = 0u,
-                    )
-                }
-                val startSizeBefore = start.size
-                val endSizeBefore = end.size
-
-                multiplyList(start, end, keyPart.toBeOneOf.size)
-
-                for ((oneOfIndex, oneOfBytes) in keyPart.toBeOneOf.withIndex()) {
-                    oneOfBytes.forEach { oneOfByte ->
-                        if (startShouldContinue) {
-                            for (copiesIndex in (0 until startSizeBefore)) {
-                                start[oneOfIndex * startSizeBefore + copiesIndex].add(oneOfByte)
-                            }
-                        }
-
-                        if (endShouldContinue) {
-                            for (copiesIndex in (0 until endSizeBefore)) {
-                                end[oneOfIndex * endSizeBefore + copiesIndex].add(oneOfByte)
-                            }
-                        }
-                    }
-                }
-            }
-            is IndexPartialToRegexMatch -> {
-                // Only used in indexes since String is not possible in Key
-            }
-            is IndexPartialSizeToMatch -> {
-                // Only used in indexes since key cannot hold flexible size key parts
-            }
+            is IndexPartialToRegexMatch, is IndexPartialSizeToMatch -> Unit
         }
     }
 
     keyParts.removeAll(toRemove)
-
-    // Fill start key with MAX bytes so it properly goes to the end
-    repeat(this.Meta.keyByteSize - start.first().size) {
-        addByte(start, if (startInclusive) 0 else MAX_BYTE)
-    }
-
-    // Fill end key with MAX bytes so it properly goes to the end
-    repeat(this.Meta.keyByteSize - end.first().size) {
-        addByte(end, if (endInclusive) MAX_BYTE else 0)
-    }
-
-    // Find all matching bytes
-    val keyLength = minOf(start.first().size, end.first().size)
-    for (byteIndex in 0 until keyLength) {
-        val expected = start[0].getOrNull(byteIndex) ?: break
-        var allEqual = true
-        for (index in start.indices) {
-            val startByte = start[index].getOrNull(byteIndex)
-            val endByte = end[index].getOrNull(byteIndex)
-            if (startByte != expected || endByte != expected) {
-                allEqual = false
-                break
-            }
-        }
-        if (allEqual) {
-            equalBytes++
-        } else {
-            break
-        }
-    }
-
+    val ranges = bounds.build(keySize = Meta.keyByteSize)
     return KeyScanRanges(
-        ranges = createRanges(start, end, startInclusive, endInclusive),
+        ranges = ranges,
         partialMatches = keyParts,
         equalPairs = equalPairs,
         uniques = uniqueFilters,
-        keySize = this.Meta.keyByteSize,
+        keySize = Meta.keyByteSize,
         startKey = startKey,
         includeStart = includeStart,
-        equalBytes = equalBytes,
+        equalBytes = bounds.equalBytes,
     )
 }

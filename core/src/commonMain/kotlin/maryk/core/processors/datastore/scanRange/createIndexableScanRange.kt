@@ -15,7 +15,6 @@ import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.Matches
 import maryk.core.query.filters.MatchesPrefix
 import maryk.core.query.filters.MatchesRegEx
-import maryk.lib.extensions.compare.nextByteInSameLength
 
 /** Create a scan range with [filter] and [keyScanRange] */
 fun IsIndexable.createScanRange(filter: IsFilter?, keyScanRange: KeyScanRanges, startIndexKey: ByteArray? = null): IndexableScanRanges {
@@ -65,157 +64,70 @@ private fun createScanRangeFromParts(
     startIndexKey: ByteArray?,
     isAnyOf: Boolean
 ): IndexableScanRanges {
-    val start = mutableListOf(mutableListOf<Byte>())
-    val end = mutableListOf(mutableListOf<Byte>())
-
-    var startShouldContinue = true
-    var endShouldContinue = true
-
-    var keyIndex = -1
-    var rangePartIndex: Int? = null
-
-    var startInclusive = true
-    var endInclusive = true
-
-    val anchoredIndexParts = mutableSetOf<Int>()
+    val bounds = ScanRangeBuilder()
+    var nextPart = 0
+    var rangePart: Int? = null
     val valueMatches = mutableListOf<IndexValueMatch>()
-    val toAdd = mutableListOf<IsIndexPartialToMatch>()
+    val toAdd = mutableListOf<IndexPartialSizeToMatch>()
     val toRemove = mutableListOf<IsIndexPartialToMatch>()
 
-    for (keyPart in listOfParts) {
-        // Residual matchers contribute no bytes to the contiguous seek prefix.
-        if (keyPart is IndexPartialToRegexMatch || keyPart is IndexPartialSizeToMatch) continue
-
-        if (keyPart.indexableIndex in anchoredIndexParts) {
-            if (isAnyOf && keyPart is IndexPartialToMatch) {
-                valueMatches += IndexValueMatch(keyPart.toMatch, keyPart.partialMatch)
-                toRemove += keyPart
+    for (part in listOfParts) {
+        if (part.indexableIndex > nextPart || rangePart?.let { part.indexableIndex > it } == true) break
+        if (part.indexableIndex < nextPart) {
+            if (isAnyOf && part is IndexPartialToMatch) {
+                valueMatches += IndexValueMatch(part.toMatch, part.partialMatch)
+                toRemove += part
             }
             continue
         }
-        // A range part ends the contiguous prefix. Later index fields remain
-        // residual predicates; the opposite bound may still use this same part.
-        if (rangePartIndex?.let { keyPart.indexableIndex > it } == true) break
-        if (keyIndex + 1 == keyPart.indexableIndex) {
-            keyIndex++ // continue to next indexable
-        } else if (keyIndex != keyPart.indexableIndex) {
-            break // Break loop since keyIndex is larger than expected or smaller which should never happen
-        } else if (!startInclusive && !endInclusive) {
-            break // Break loop finding parts since no inclusive scan parts are possible
-        }
-
-        startShouldContinue = startShouldContinue && startInclusive
-        endShouldContinue = endShouldContinue && endInclusive
-
-        when (keyPart) {
+        when (part) {
             is IndexPartialToMatch -> {
-                val appliedToRange = startShouldContinue || endShouldContinue
-                keyPart.toMatch.forEach { byte ->
-                    if (startShouldContinue) addByte(start, byte)
-                    if (endShouldContinue) addByte(end, byte)
-                }
-
-                // Partial matches can only happen on index since is string only
-                if (!keyPart.partialMatch) {
-                    // Add size checker for exact matches
+                bounds.append(part.toMatch)
+                nextPart++
+                if (part.partialMatch) {
+                    // A text prefix ends inside this component. Following predicates
+                    // stay residual. AnyOf still collects additional search terms.
+                    if (!isAnyOf) break
+                } else {
                     toAdd += IndexPartialSizeToMatch(
-                        keyIndex,
-                        null,
-                        keyPart.keySize,
-                        keyPart.indexPartCount,
-                        keyPart.toMatch.size
+                        part.indexableIndex, null, part.keySize, part.indexPartCount, part.toMatch.size,
                     )
-                }
-
-                if (keyPart.partialMatch && appliedToRange) {
-                    // Ensure no more parts are added with partial match by invalidating the keyIndex
-                    startShouldContinue = false
-                    endShouldContinue = false
-                }
-
-                if (appliedToRange) {
-                    anchoredIndexParts += keyPart.indexableIndex
-                    if (!keyPart.partialMatch) {
-                        toRemove += keyPart
-                    }
-                }
-            }
-            is IndexPartialToBeBigger -> {
-                rangePartIndex = keyPart.indexableIndex
-                if (startShouldContinue) {
-                    keyPart.toBeSmaller.forEach { addByte(start, it) }
-                    // Start at the prefix itself, then enforce strictness on the
-                    // actual part. Advancing a string prefix would skip longer values.
-                    startInclusive = true
-                    startShouldContinue = false
-                }
-            }
-            is IndexPartialToBeSmaller -> {
-                rangePartIndex = keyPart.indexableIndex
-                if (endShouldContinue) {
-                    keyPart.toBeBigger.forEach { addByte(end, it) }
-                    endInclusive = keyPart.inclusive
-                    endShouldContinue = false
-                    if (keyPart.inclusive) {
-                        // Include all trailing index fields at this boundary.
-                        // The residual matcher rejects longer variable-size values.
-                        end.forEach { bytes ->
-                            val bound = bytes.toByteArray()
-                            val successor = bound.nextByteInSameLength()
-                            bytes.clear()
-                            if (successor !== bound) bytes.addAll(successor.toList())
-                        }
-                        endInclusive = false
-                    }
+                    toRemove += part
                 }
             }
             is IndexPartialToBeOneOf -> {
-                anchoredIndexParts += keyPart.indexableIndex
-                if (keyPart.toBeOneOf.isEmpty()) {
-                    return IndexableScanRanges(
-                        ranges = emptyList(),
-                        partialMatches = listOfParts,
-                        keyScanRange = keyScanRange,
-                        valueMatches = valueMatches
-                    )
-                }
-                val startSizeBefore = start.size
-                val endSizeBefore = end.size
-                multiplyList(start, end, keyPart.toBeOneOf.size)
-                keyPart.toBeOneOf.forEachIndexed { oneOfIndex, oneOfBytes ->
-                    oneOfBytes.forEach { oneOfByte ->
-                        if (startShouldContinue) {
-                            repeat(startSizeBefore) { start[oneOfIndex * startSizeBefore + it] += oneOfByte }
-                        }
-                        if (endShouldContinue) {
-                            repeat(endSizeBefore) { end[oneOfIndex * endSizeBefore + it] += oneOfByte }
-                        }
-                    }
+                bounds.append(part.toBeOneOf)
+                nextPart++
+            }
+            is IndexPartialToBeBigger -> {
+                rangePart = nextPart
+                // Seek inclusively, then enforce strictness on the actual part.
+                // Advancing a string prefix would skip longer values.
+                if (bounds.lower.isEmpty()) bounds.lower = part.toBeSmaller
+            }
+            is IndexPartialToBeSmaller -> {
+                rangePart = nextPart
+                if (bounds.upper.isEmpty()) {
+                    bounds.upper = part.toBeBigger
+                    bounds.endInclusive = false
+                    // Include all trailing fields at an inclusive boundary.
+                    bounds.afterUpperPrefix = part.inclusive
                 }
             }
             is IndexPartialToRegexMatch, is IndexPartialSizeToMatch -> Unit
         }
     }
 
-    // A lower bound alone leaves the equality prefix as the upper boundary.
-    // Include its complete suffix, rather than comparing the prefix to full rows.
-    if (rangePartIndex != null && endShouldContinue && end.any { it.isNotEmpty() }) {
-        end.forEach { bytes ->
-            val bound = bytes.toByteArray()
-            val successor = bound.nextByteInSameLength()
-            bytes.clear()
-            if (successor !== bound) bytes.addAll(successor.toList())
-        }
-        endInclusive = false
+    // A lower bound alone leaves the complete equality prefix as the upper boundary.
+    if (rangePart != null && bounds.upper.isEmpty() && nextPart > 0) {
+        bounds.afterUpperPrefix = true
+        bounds.endInclusive = false
     }
 
-    listOfParts.apply {
-        removeAll(toRemove)
-        addAll(toAdd)
-    }
-
+    listOfParts.removeAll(toRemove)
+    listOfParts.addAll(toAdd)
     return IndexableScanRanges(
-        ranges = createRanges(start, end, startInclusive, endInclusive, startIndexKey),
+        ranges = bounds.build(startIndexKey),
         partialMatches = listOfParts,
         keyScanRange = keyScanRange,
         valueMatches = valueMatches

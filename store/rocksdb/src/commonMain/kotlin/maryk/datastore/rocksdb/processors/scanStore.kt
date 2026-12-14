@@ -4,6 +4,7 @@ import maryk.datastore.shared.ScanPageCapture
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
@@ -42,9 +43,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
         else readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, scanRequest.toVersion)
 
     dbAccessor.getIterator(defaultReadOptions, columnFamilies.keys).use { iterator ->
+        val ranges = scanRange.rangesForScan(direction, scanRange.startKey)
         when (direction) {
             ASC -> {
-                for (range in scanRange.ranges) {
+                for (range in ranges) {
                     val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
 
                     iterator.seek(startKey)
@@ -60,6 +62,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
                         if (range.keyOutOfRange(keyBytes)) {
+                            ranges.skipTo(keyBytes)
                             break
                         }
 
@@ -83,11 +86,11 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
 
                         iterator.next()
                     }
-                    if (currentSize == scanRequest.limit) break
+                    if (currentSize == scanRequest.limit || !iterator.isValid()) break
                 }
             }
             DESC -> {
-                for (range in scanRange.ranges.reversed()) {
+                for (range in ranges) {
                     // Keep the cursor bound intact; the row check applies exclusivity even at the minimum key.
                     val lastKey = range.getDescendingStartKey(scanRange.startKey)
 
@@ -109,6 +112,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
                         if (range.keyBeforeStart(keyBytes)) {
+                            ranges.skipTo(keyBytes)
                             break
                         }
 
@@ -132,7 +136,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
 
                         iterator.prev()
                     }
-                    if (currentSize == scanRequest.limit) break
+                    if (currentSize == scanRequest.limit || !iterator.isValid()) break
                 }
             }
         }

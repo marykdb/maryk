@@ -101,6 +101,19 @@ class IndexPartialToMatchTest {
     }
 
     @Test
+    fun membershipUsesUnsignedComponentOrderAndRespectsOffsets() {
+        val options = (0..255 step 2).map { byteArrayOf(it.toByte()) }
+        val key = IndexPartialToBeOneOf(1, 1, 3, 3, options)
+        val index = IndexPartialToBeOneOf(0, null, 2, 1, options)
+        for (byte in 0..255) {
+            val bytes = byteArrayOf(99, 7, byte.toByte(), 1, 0, 0, 88)
+            assertTrue(key.match(bytes, offset = 1, length = 3) == (byte % 2 == 0))
+            assertTrue(index.match(bytes, offset = 2, length = 1, sourceEnd = 6) == (byte % 2 == 0))
+        }
+        assertFalse(key.match(byteArrayOf(7, 0, 1), length = 1))
+    }
+
+    @Test
     fun dynamicGreaterThanTreatsLongerEqualPrefixAsBigger() {
         val bytes = dynamicIndexBytes("Jannes")
         assertTrue {

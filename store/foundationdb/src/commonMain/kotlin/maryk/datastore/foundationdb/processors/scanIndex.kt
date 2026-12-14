@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.IndexScanPositions
 import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.FdbFuture
 import maryk.foundationdb.KeyValue
@@ -15,8 +16,8 @@ import maryk.core.processors.datastore.findByteIndexAndSizeByPartIndex
 import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.IndexValueMatch
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
-import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.index.IsIndexable
@@ -49,6 +50,7 @@ import maryk.datastore.foundationdb.processors.helpers.concatArrays
 import maryk.datastore.foundationdb.processors.helpers.decodeZeroFreeUsing01OrNull
 import maryk.datastore.foundationdb.processors.helpers.encodeZeroFreeUsing01
 import maryk.datastore.foundationdb.processors.helpers.AdaptiveRangeBatch
+import maryk.datastore.foundationdb.processors.helpers.advanceAfterMiss
 import maryk.datastore.foundationdb.processors.helpers.forEachInRangeBatch
 import maryk.datastore.foundationdb.processors.helpers.getValue
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
@@ -207,14 +209,12 @@ internal fun <DM : IsRootDataModel> scanIndex(
         return responseFetchType
     }
 
-    data class Rec(val sort: ByteArray, val keyBytes: ByteArray, val created: ULong)
-
     if (!useHistoric) {
         val base = packKey(tableDirs.indexPrefix, indexReference)
         val baseEnd = Range.startsWith(base).end
-        val ranges = indexScanRange.ranges
+        val ranges = indexScanRange.rangesForScan(indexScan.direction, startIndexKey)
         var emitted = 0u
-        val seenKeys = mutableSetOf<Key<DM>>()
+        val seenKeys = IndexScanPositions<Key<DM>>(indexScan.direction, continuation?.orderKey)
         val additionalMatches = indexScanRange.valueMatches
         val continuationKey = continuation?.key?.bytes
         val filterQualifiers = filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
@@ -252,6 +252,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                     }
                     if (beginGteEnd) continue
 
+                    val before = emitted
                     var nextBegin = begin
                     while (emitted < scanRequest.limit) {
                         val result = transactionRunner.run { tr ->
@@ -271,7 +272,9 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                 if (scanRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
                                     return@forEachCurrentIndexBatch true
                                 }
+                                val key = scanRequest.dataModel.key(keyBytes)
                                 if (continuation != null) {
+                                    if (key in seenKeys) return@forEachCurrentIndexBatch true
                                     val getter = createIndexValuesGetter(
                                         tr = tr,
                                         tableDirs = tableDirs,
@@ -287,14 +290,10 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                         indexScanRange = indexScanRange,
                                         window = originalWindow,
                                     )
-                                    if (canonicalIndexValue == null ||
-                                        !indexKeyBytes.matchesRange(valueOffset, canonicalIndexValue, sourceLength = totalLen - valueOffset)
-                                    ) {
+                                    if (!seenKeys.matches(key, indexKeyBytes, valueOffset, canonicalIndexValue)) {
                                         return@forEachCurrentIndexBatch true
                                     }
                                 }
-
-                                val key = scanRequest.dataModel.key(keyBytes)
                                 if (!seenKeys.add(key)) return@forEachCurrentIndexBatch true
 
                                 val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
@@ -306,13 +305,13 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         if (result.completed || emitted >= scanRequest.limit) break
                         nextBegin = result.lastKey?.let { it + byteArrayOf(0) } ?: break
                     }
+                    if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, false, base, baseEnd)) break
                 }
             }
             DESC -> {
                 var startUpperBoundApplied = false
-                for (rangeIndex in ranges.indices.reversed()) {
+                for (range in ranges) {
                     if (emitted >= scanRequest.limit) break
-                    val range = ranges[rangeIndex]
 
                     if (!startUpperBoundApplied && startIndexKey != null &&
                         range.keyBeforeStart(startIndexKey, 0, startIndexKey.size)
@@ -345,6 +344,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                     }
                     if (beginGteEnd) continue
 
+                    val before = emitted
                     var nextEnd = end
                     while (emitted < scanRequest.limit) {
                         val result = transactionRunner.run { tr ->
@@ -364,7 +364,9 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                 if (scanRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index, filterRead)) {
                                     return@forEachCurrentIndexBatch true
                                 }
+                                val key = scanRequest.dataModel.key(keyBytes)
                                 if (continuation != null) {
+                                    if (key in seenKeys) return@forEachCurrentIndexBatch true
                                     val getter = createIndexValuesGetter(
                                         tr = tr,
                                         tableDirs = tableDirs,
@@ -380,13 +382,10 @@ internal fun <DM : IsRootDataModel> scanIndex(
                                         indexScanRange = indexScanRange,
                                         window = originalWindow,
                                     )
-                                    if (canonicalIndexValue == null ||
-                                        !indexKeyBytes.matchesRange(valueOffset, canonicalIndexValue, sourceLength = totalLen - valueOffset)
-                                    ) {
+                                    if (!seenKeys.matches(key, indexKeyBytes, valueOffset, canonicalIndexValue)) {
                                         return@forEachCurrentIndexBatch true
                                     }
                                 }
-                                val key = scanRequest.dataModel.key(keyBytes)
                                 if (!seenKeys.add(key)) return@forEachCurrentIndexBatch true
 
                                 val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
@@ -398,6 +397,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                         if (result.completed || emitted >= scanRequest.limit) break
                         nextEnd = result.lastKey ?: break
                     }
+                    if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, true, base, baseEnd)) break
                 }
             }
         }
@@ -405,211 +405,156 @@ internal fun <DM : IsRootDataModel> scanIndex(
         require(tableDirs is HistoricTableDirectories)
         val histBase = tableDirs.historicIndexPrefix
         val basePrefix = encodeZeroFreeUsing01(indexReference)
-        val baseEnd = Range.startsWith(packKey(histBase, basePrefix)).end
-        val versionFloor = scanRequest.toVersion!!.toReversedVersionBytes()
-        val toVersionBytes = versionFloor
-        val selectedByKey = mutableMapOf<ByteArrayKey, Rec>()
-        var descendingUpperBoundApplied = false
-        val ranges = indexScanRange.ranges
-        val singleAscendingRange = indexScan.direction == ASC && ranges.size == 1 && scanRequest.limit > 0u
-        val singleEntryIndex = (singleAscendingRange || continuation != null) &&
-            scanRequest.dataModel.requiredIndexReadSelection(indexScan.index) != null
-        // The zero-free encoding preserves qualifier order. Within one ascending
-        // range, the first admitted qualifier for a key is its canonical entry.
-        val seenKeys = if (singleAscendingRange && singleEntryIndex) HashSet<ByteArrayKey>() else null
-        var streamedCount = 0u
+        val base = packKey(histBase, basePrefix)
+        val baseEnd = Range.startsWith(base).end
+        val toVersion = checkNotNull(scanRequest.toVersion)
+        val versionFloor = toVersion.toReversedVersionBytes()
+        val reverse = indexScan.direction == DESC
+        val seenKeys = HashSet<ByteArrayKey>()
+        val continuationKey = continuation?.key?.bytes
+        var lastExamined: ByteArrayKey? = null
+        var emitted = 0u
 
-        // Choose the best entry per record in the original window. An entry after
-        // the page cut cannot stand in for a better entry before it.
-        val canSeekFromLastPage = continuation != null && singleEntryIndex
+        // A multi-entry record can have entries on both sides of the cursor.
+        // Revisit its original window so only its first entry in scan order counts.
+        val canSeekFromLastPage = continuation != null &&
+            scanRequest.dataModel.requiredIndexReadSelection(indexScan.index) != null
         val rangeBoundary = if (canSeekFromLastPage) startIndexKey
             else originalWindow?.orderKey?.bytes ?: startIndexKey.takeIf { continuation == null }
         val includeRangeBoundary = if (canSeekFromLastPage) keyScanRange.includeStart
             else originalWindow?.includeStart ?: keyScanRange.includeStart
-        for (range in ranges) {
-            if (indexScan.direction == DESC && rangeBoundary != null &&
-                range.keyBeforeStart(rangeBoundary, 0, rangeBoundary.size)
-            ) {
-                continue
+        val descendingEnd = if (reverse && rangeBoundary != null) {
+            val qualifier = encodeZeroFreeUsing01(concatArrays(indexReference, rangeBoundary))
+            // Revision keys start with the complete qualifier and a zero separator.
+            packKey(histBase, qualifier, byteArrayOf(if (includeRangeBoundary) 1 else 0))
+        } else null
+
+        fun visit(tr: Transaction, row: KeyValue): Boolean {
+            scanCapture?.visitIndexEntry()
+            if (!isHistoricIndexVisible(row.value)) return true
+            val qualifierLength = row.key.size - histBase.size - 1 - versionFloor.size
+            val qualifier = decodeZeroFreeUsing01OrNull(row.key, histBase.size, qualifierLength) ?: return true
+            if (qualifier.size <= indexReference.size) return true
+            val valueSize = findIndexValueSize(qualifier, indexReference.size, qualifier.size, keySize, indexPartCount)
+            if (valueSize < 0 || !indexScanRange.matchesPartials(qualifier, indexReference.size, valueSize)) return true
+            val sortSize = qualifier.size - indexReference.size
+            if (originalWindow?.accepts(qualifier, indexScan.direction, indexReference.size, sortSize) == false) return true
+
+            val keyBytes = qualifier.copyOfRange(qualifier.size - keySize, qualifier.size)
+            if (continuationKey?.contentEquals(keyBytes) == true) return true
+            // Entry-specific checks are complete. At this pinned revision, creation,
+            // deletion and the remaining filters depend only on the record. Skip
+            // earlier matches and remember one adjacent miss without retaining all misses.
+            val recordKey = keyBytes.asByteArrayKey()
+            if (recordKey == lastExamined || recordKey in seenKeys) return true
+            lastExamined = recordKey
+            val created = tr.readCreationVersion(tableDirs, keyBytes, toVersion) ?: return true
+            if (!hasHistoricAdditionalMatches(
+                    transactionRunner, tr, tableDirs, indexReference, keyBytes, indexScanRange.valueMatches, toVersion,
+                )
+            ) return true
+            if (scanRequest.shouldBeFiltered(
+                    tr, tableDirs, keyBytes, 0, keySize, created, toVersion, decryptValue, indexScan.index,
+                )
+            ) return true
+
+            // Remember only matching records, including those before the page cut.
+            seenKeys.add(recordKey)
+            if (startIndexKey != null) {
+                val comparison = compareDefinedRange(qualifier, indexReference.size, sortSize, startIndexKey)
+                if (comparison == 0 && !keyScanRange.includeStart) return true
+                if (reverse && comparison > 0 || !reverse && comparison < 0) return true
             }
 
-            val startSeg = when (indexScan.direction) {
-                ASC -> rangeBoundary?.let {
-                    range.ascendingIndexStartKey(it, includeRangeBoundary)
-                } ?: range.start
-                DESC -> range.getAscendingStartKey(null, true)
-            }
-
-            val beginQualifier = encodeZeroFreeUsing01(concatArrays(indexReference, startSeg))
-            val begin = packKey(histBase, beginQualifier, byteArrayOf(0), versionFloor)
-            val end = if (indexScan.direction == DESC && rangeBoundary != null &&
-                !descendingUpperBoundApplied &&
-                !range.keyOutOfRange(rangeBoundary, 0, rangeBoundary.size)
-            ) {
-                descendingUpperBoundApplied = true
-                val qualifier = encodeZeroFreeUsing01(concatArrays(indexReference, rangeBoundary))
-                // Every revision of the boundary row starts with its qualifier and a zero separator.
-                // Apply the revision cutoff when choosing a marker within that group.
-                packKey(histBase, qualifier, byteArrayOf(if (includeRangeBoundary) 1 else 0))
-            } else {
-                when (val endExclusiveSeg = range.getDescendingStartKey()) {
-                    null -> baseEnd
-                    else -> {
-                        if (endExclusiveSeg.isEmpty()) {
-                            baseEnd
-                        } else {
-                            val endQualifier = encodeZeroFreeUsing01(concatArrays(indexReference, endExclusiveSeg))
-                            packKey(histBase, endQualifier)
-                        }
-                    }
-                }
-            }
-
-            val cmpLength = min(begin.size, end.size)
-            val beginGteEnd = when (val cmp = begin.compareDefinedRange(end, 0, cmpLength)) {
-                0 -> begin.size >= end.size
-                else -> cmp > 0
-            }
-            if (beginGteEnd) continue
-
-            var lastQualifierSource: ByteArray? = null
-            var lastQualifierOffset = 0
-            var lastQualifierLength = 0
-            var nextBegin = begin
-            while (true) {
-                val result = transactionRunner.run { tr ->
-                    tr.forEachInRangeBatch(Range(nextBegin, end), false, batchSize = batches.nextSize()) { kv ->
-                        scanCapture?.visitIndexEntry()
-                        val k = kv.key
-                        val versionOffset = k.size - toVersionBytes.size
-                        val sepIndex = versionOffset - 1
-                        if (sepIndex < histBase.size || k[sepIndex] != 0.toByte()) return@forEachInRangeBatch true
-                        if (toVersionBytes.compareToRange(k, versionOffset) > 0) return@forEachInRangeBatch true
-                        if (!kv.value.isHistoricIndexMarker()) return@forEachInRangeBatch true
-
-                        val encQualifierOffset = histBase.size
-                        val encQualifierLength = sepIndex - histBase.size
-                        if (
-                            lastQualifierSource != null &&
-                            qualifierMatches(
-                                lastQualifierSource!!,
-                                lastQualifierOffset,
-                                lastQualifierLength,
-                                k,
-                                encQualifierOffset,
-                                encQualifierLength
-                            )
-                        ) return@forEachInRangeBatch true
-                        lastQualifierSource = k
-                        lastQualifierOffset = encQualifierOffset
-                        lastQualifierLength = encQualifierLength
-                        if (!isHistoricIndexVisible(kv.value)) return@forEachInRangeBatch true
-                        val qualifier = decodeZeroFreeUsing01OrNull(k, encQualifierOffset, encQualifierLength) ?: return@forEachInRangeBatch true
-                        if (qualifier.size <= indexReference.size) return@forEachInRangeBatch true
-                        val valueSize = findIndexValueSize(
-                            qualifier,
-                            indexReference.size,
-                            qualifier.size,
-                            keySize,
-                            indexPartCount
-                        )
-                        if (valueSize < 0) return@forEachInRangeBatch true
-
-                        if (!indexScanRange.matchesPartials(qualifier, indexReference.size, valueSize, qualifier.size)) return@forEachInRangeBatch true
-                        if (originalWindow?.accepts(
-                            qualifier, indexScan.direction, indexReference.size, qualifier.size - indexReference.size,
-                        ) == false) return@forEachInRangeBatch true
-
-                        val keyOffset = qualifier.size - keySize
-                        val keyBytes = qualifier.copyOfRange(keyOffset, qualifier.size)
-                        val createdVersion = tr.readCreationVersion(tableDirs, keyBytes, scanRequest.toVersion)
-                            ?: return@forEachInRangeBatch true
-                        if (!hasHistoricAdditionalMatches(transactionRunner, tr, tableDirs, indexReference, keyBytes, indexScanRange.valueMatches, scanRequest.toVersion!!)) return@forEachInRangeBatch true
-                        if (scanRequest.shouldBeFiltered(tr, tableDirs, keyBytes, 0, keySize, createdVersion, scanRequest.toVersion, decryptValue, indexScan.index)) {
-                            return@forEachInRangeBatch true
-                        }
-
-                        val keyRef = keyBytes.asByteArrayKey()
-                        val sort = qualifier.copyOfRange(indexReference.size, qualifier.size)
-                        if (seenKeys != null) {
-                            if (!seenKeys.add(keyRef)) return@forEachInRangeBatch true
-                            if (startIndexKey != null) {
-                                val comparison = sort compareTo startIndexKey
-                                if (comparison < 0 || (comparison == 0 && !keyScanRange.includeStart)) {
-                                    return@forEachInRangeBatch true
-                                }
-                            }
-                            if (continuation?.key?.bytes?.contentEquals(keyBytes) == true) return@forEachInRangeBatch true
-                            val key = scanRequest.dataModel.key(keyBytes)
-                            val emittedRecord = transactionRunner.run { transaction ->
-                                processStoreValue(transaction, key, createdVersion, sort)
-                            }
-                            if (emittedRecord) streamedCount++
-                            return@forEachInRangeBatch streamedCount < scanRequest.limit
-                        }
-
-                        val rec = Rec(sort, keyBytes, createdVersion)
-                        val prev = selectedByKey[keyRef]
-                        if (
-                            prev == null ||
-                            when (indexScan.direction) {
-                                ASC -> rec.sort compareTo prev.sort < 0
-                                DESC -> rec.sort compareTo prev.sort > 0
-                            }
-                        ) {
-                            selectedByKey[keyRef] = rec
-                        }
-                        true
-                    }
-                }
-
-                if (result.completed || result.stoppedByCallback) break
-                nextBegin = result.lastKey?.let { it + byteArrayOf(0) } ?: break
-            }
+            val sort = qualifier.copyOfRange(indexReference.size, qualifier.size)
+            if (processStoreValue(tr, scanRequest.dataModel.key(keyBytes), created, sort)) emitted++
+            return emitted < scanRequest.limit
         }
-        if (seenKeys != null) return responseFetchType
 
-        val results = selectedByKey.values.toMutableList()
-        results.sortWith { a, b -> a.sort compareTo b.sort }
-
-        var emitted = 0u
-        when (indexScan.direction) {
-            ASC -> {
-                var idx = 0
-                startIndexKey?.let { si ->
-                    while (idx < results.size && results[idx].sort.compareTo(si) < 0) idx++
-                    if (!keyScanRange.includeStart && idx < results.size && results[idx].sort.contentEquals(si)) idx++
-                }
-                while (idx < results.size && emitted < scanRequest.limit) {
-                    val rec = results[idx++]
-                    if (continuation?.key?.bytes?.contentEquals(rec.keyBytes) == true) continue
-                    val key = scanRequest.dataModel.key(rec.keyBytes)
-                    val emittedRecord = transactionRunner.run { tr ->
-                        processStoreValue(tr, key, rec.created, rec.sort)
-                    }
-                    if (emittedRecord) emitted++
-                }
+        val ranges = indexScanRange.rangesForScan(indexScan.direction, rangeBoundary)
+        fun advanceToHistoricRow(key: ByteArray) {
+            val size = key.size - histBase.size - 1 - versionFloor.size
+            if (size <= basePrefix.size || key[histBase.size + size] != 0.toByte()) return
+            val qualifier = decodeZeroFreeUsing01OrNull(key, histBase.size, size) ?: return
+            if (qualifier.size > indexReference.size) ranges.skipTo(qualifier, indexReference.size)
+        }
+        for (range in ranges) {
+            if (emitted >= scanRequest.limit) break
+            val start = if (!reverse && rangeBoundary != null) {
+                range.ascendingIndexStartKey(rangeBoundary, includeRangeBoundary)
+            } else range.getAscendingStartKey()
+            val beginQualifier = encodeZeroFreeUsing01(concatArrays(indexReference, start))
+            val begin = packKey(histBase, beginQualifier, byteArrayOf(0), versionFloor)
+            val upper = range.getDescendingStartKey()
+            val rangeEnd = if (upper == null || upper.isEmpty()) baseEnd else {
+                packKey(histBase, encodeZeroFreeUsing01(concatArrays(indexReference, upper)))
             }
-            DESC -> {
-                var idx = results.lastIndex
-                startIndexKey?.let { si ->
-                    while (idx >= 0 && results[idx].sort.compareTo(si) > 0) idx--
-                    if (!keyScanRange.includeStart && idx >= 0 && results[idx].sort.contentEquals(si)) idx--
-                }
-                while (idx >= 0 && emitted < scanRequest.limit) {
-                    val rec = results[idx--]
-                    if (continuation?.key?.bytes?.contentEquals(rec.keyBytes) == true) continue
-                    val key = scanRequest.dataModel.key(rec.keyBytes)
-                    val emittedRecord = transactionRunner.run { tr ->
-                        processStoreValue(tr, key, rec.created, rec.sort)
-                    }
-                    if (emittedRecord) emitted++
-                }
-            }
+            val end = if (descendingEnd != null && descendingEnd < rangeEnd) descendingEnd else rangeEnd
+            if (begin >= end) continue
+            val before = emitted
+            transactionRunner.forEachHistoricIndexEntry(
+                begin, end, reverse, histBase.size, versionFloor, batches, ::visit,
+            )
+            if (emitted == before && !transactionRunner.advanceAfterMiss(
+                    ranges, begin, end, reverse, base, baseEnd, ::advanceToHistoricRow,
+                )
+            ) break
         }
     }
 
     return responseFetchType
+}
+
+/**
+ * The zero-free qualifier preserves index order. Within each qualifier revisions
+ * sort newest first. In reverse order keep replacing the pending marker until the
+ * qualifier changes, even when one record's history spans several read batches.
+ */
+private fun TransactionRunner.forEachHistoricIndexEntry(
+    begin: ByteArray,
+    end: ByteArray,
+    reverse: Boolean,
+    prefixSize: Int,
+    versionFloor: ByteArray,
+    batches: AdaptiveRangeBatch,
+    visit: (Transaction, KeyValue) -> Boolean,
+) {
+    var nextBegin = begin
+    var nextEnd = end
+    var marker: KeyValue? = null
+    val overhead = prefixSize + 1 + versionFloor.size
+    while (true) {
+        val result = run { tr ->
+            tr.forEachInRangeBatch(Range(nextBegin, nextEnd), reverse, batchSize = batches.nextSize()) { row ->
+                val key = row.key
+                val versionOffset = key.size - versionFloor.size
+                if (key.size < overhead || key[versionOffset - 1] != 0.toByte()) return@forEachInRangeBatch true
+
+                val previous = marker
+                if (previous != null) {
+                    if (qualifierMatches(
+                            previous.key, prefixSize, previous.key.size - overhead,
+                            key, prefixSize, key.size - overhead,
+                        )) {
+                        if (!reverse) return@forEachInRangeBatch true
+                    } else {
+                        marker = null
+                        if (reverse && !visit(tr, previous)) return@forEachInRangeBatch false
+                    }
+                }
+                if (versionFloor.compareToRange(key, versionOffset) > 0 ||
+                    !row.value.isHistoricIndexMarker()
+                ) return@forEachInRangeBatch true
+                marker = row
+                reverse || visit(tr, row)
+            }
+        }
+        if (result.stoppedByCallback) return
+        if (result.completed) break
+        val lastKey = result.lastKey ?: break
+        if (reverse) nextEnd = lastKey else nextBegin = lastKey + 0.toByte()
+    }
+    if (reverse) marker?.let { last -> run { tr -> visit(tr, last) } }
 }
 
 private fun createIndexValuesGetter(
@@ -678,9 +623,7 @@ private fun selectIndexKeyForScan(
             if (window?.accepts(indexValue, direction) == false) return@filter false
             resolveIndexRangeValueSize(indexValue, index.indexPartCount, indexScanRange.keyScanRange.keySize)?.let { valueSize ->
                 indexScanRange.matchesPartials(indexValue, length = valueSize) &&
-                    indexScanRange.ranges.any { range ->
-                        range.matchesIndexValue(indexScanRange, indexValue, valueSize)
-                    }
+                    indexScanRange.containsIndexValue(indexValue, valueSize)
             } == true
         }
         .let { candidateIndexValues ->
@@ -971,18 +914,6 @@ private fun resolveIndexRangeValueSize(indexValue: ByteArray, indexPartCount: In
         null
     }
 
-private fun ScanRange.matchesIndexValue(
-    indexScanRange: IndexableScanRanges,
-    indexValue: ByteArray,
-    valueSize: Int,
-    offset: Int = 0
-): Boolean {
-    val rangeLength = indexRangeLength(indexScanRange, this, valueSize)
-    return !keyBeforeStart(indexValue, offset, rangeLength) && !keyOutOfRange(indexValue, offset, rangeLength)
-}
-
-private fun indexRangeLength(indexScanRange: IndexableScanRanges, range: ScanRange, valueSize: Int): Int =
-    indexScanRange.rangeLength(range, valueSize)
 
 private fun compareDefinedRange(
     source: ByteArray,

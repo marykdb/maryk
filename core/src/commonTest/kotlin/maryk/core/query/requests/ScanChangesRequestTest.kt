@@ -29,6 +29,7 @@ import maryk.test.models.TestMarykModel
 import maryk.test.requests.scanChangesMaxRequest
 import maryk.test.requests.scanChangesRequest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
 import kotlin.test.expect
 
@@ -91,7 +92,7 @@ class ScanChangesRequestTest {
             )
         }
 
-        assertFailsWith<RequestException> {
+        val unsupported = assertFailsWith<RequestException> {
             TestMarykModel.scanChanges(
                 order = Orders(
                     TestMarykModel.ref { dateTime }.descending(),
@@ -99,6 +100,7 @@ class ScanChangesRequestTest {
                 )
             )
         }
+        assertContains(unsupported.message.orEmpty(), "Order.ascending or Order.descending")
     }
 
     @Test

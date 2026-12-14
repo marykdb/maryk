@@ -7,6 +7,7 @@ import maryk.foundationdb.KeyValue
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
@@ -17,6 +18,7 @@ import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.DecryptValue
 import maryk.datastore.foundationdb.processors.helpers.AdaptiveRangeBatch
+import maryk.datastore.foundationdb.processors.helpers.advanceAfterMiss
 import maryk.datastore.foundationdb.processors.helpers.PreparedFilterRead
 import maryk.datastore.foundationdb.processors.helpers.RangeBatchResult
 import maryk.datastore.foundationdb.processors.helpers.filterReadQualifiers
@@ -64,13 +66,14 @@ internal fun <DM : IsRootDataModel> scanStore(
         return processStoreValue(tr, key, creationVersion, null)
     }
 
+    val ranges = scanRange.rangesForScan(direction, scanRange.startKey)
     when (direction) {
         ASC -> {
             var streamed = 0u
             var startKeyFilter = scanRange.startKey
             var includeStartFilter = scanRange.includeStart
 
-            for (range in scanRange.ranges) {
+            for (range in ranges) {
                 if (streamed >= limit) break
 
                 val effectiveStart = startKeyFilter
@@ -100,6 +103,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                 }
                 if (beginGteEnd) continue
 
+                val before = streamed
                 var nextBegin = begin
                 while (streamed < limit) {
                     val result = transactionRunner.run { tr ->
@@ -127,6 +131,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                     nextBegin = result.lastKey?.let { it + byteArrayOf(0) } ?: break
                 }
 
+                if (streamed == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, false, prefix, prefixEnd)) break
                 if (startKeyFilter != null) {
                     startKeyFilter = null
                     includeStartFilter = true
@@ -139,9 +144,8 @@ internal fun <DM : IsRootDataModel> scanStore(
             val includeStartFilter = scanRange.includeStart
             var startUpperBoundApplied = false
 
-            for (rangeIndex in scanRange.ranges.indices.reversed()) {
+            for (range in ranges) {
                 if (emitted >= limit) break
-                val range = scanRange.ranges[rangeIndex]
 
                 if (!startUpperBoundApplied && startKeyFilter != null &&
                     range.keyBeforeStart(startKeyFilter, 0, keySize)
@@ -175,6 +179,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                 }
                 if (beginGteEnd) continue
 
+                val before = emitted
                 var nextEnd = end
                 while (emitted < limit) {
                     val result = transactionRunner.run { tr ->
@@ -201,6 +206,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                     if (result.completed || emitted >= limit) break
                     nextEnd = result.lastKey ?: break
                 }
+                if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, true, prefix, prefixEnd)) break
             }
         }
     }

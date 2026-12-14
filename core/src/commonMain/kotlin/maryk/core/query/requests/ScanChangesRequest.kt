@@ -22,10 +22,12 @@ import maryk.core.query.responses.ChangesResponse
 import maryk.core.values.ObjectValues
 
 /**
- * Creates a request to scan DataObjects by key from [startKey] until [limit]
- * It will only fetch the changes [fromVersion] (Inclusive) until [maxVersions] (Default=1) is reached.
- * Can also contain a [where] filter, [filterSoftDeleted], [toVersion] to further limit results.
- * Results can be ordered with an [order]
+ * Read changes for up to [limit] records starting at [startKey]. [fromVersion] is inclusive.
+ * [maxVersions] defaults to one revision per record.
+ *
+ * Use [Order.ascending] or [Order.descending] for the entire primary key, including a
+ * composite key. An explicit property order accepts a single required, final path.
+ * References in [where] must also be required and final throughout the path.
  */
 fun <DM : IsRootDataModel> DM.scanChanges(
     startKey: Key<DM>? = null,
@@ -75,34 +77,27 @@ data class ScanChangesRequest<DM : IsRootDataModel> internal constructor(
     override val requestType = ScanChanges
     override val responseModel = ChangesResponse
 
-    // Do checks if the scan changes has no order or where filter on mutable values
-    // which can lead to unpredictable results
     init {
-        // Don't allow filters with mutable values
-        // Since mutable values can change the changes would not be returned leading
-        // to unreliable patterns
-        where?.let {
+        // A mutable filter or ordering path can move a record out of the scan
+        // before the reader has seen its changes.
+        if (where != null) {
             dataModel.singleReferenceInFilter(where) { ref ->
                 !ref.propertyDefinition.required || !ref.propertyDefinition.final
-            }?.let {
-                throw RequestException("Property `$it` is mutable which are not supported on filters in change listeners.")
+            }?.let { ref ->
+                throw RequestException("ScanChanges filter property `$ref` must be required and final throughout its path")
             }
         }
 
-        // Only allow orders on the default key sorting or when they are done on required and final values
-        // Otherwise values could move out of range which could lead to unreliable results
-        order?.let { order ->
-            if (order is Orders ||
-                order is Order && (
-                    order.propertyReference != null && (
-                        order.propertyReference.unwrap().any {
-                            !it.propertyDefinition.required || !it.propertyDefinition.final
-                        }
-                    )
-                )
-            ) {
-                throw RequestException("$order can only be done on the main index or on required and final properties")
-            }
+        if (order is Orders) {
+            throw RequestException(
+                "ScanChanges accepts one order. Use Order.ascending or Order.descending for the entire primary key, including a composite key."
+            )
+        }
+        if (order is Order && order.propertyReference?.unwrap()?.any {
+                !it.propertyDefinition.required || !it.propertyDefinition.final
+            } == true
+        ) {
+            throw RequestException("ScanChanges order property `${order.propertyReference}` must be required and final throughout its path")
         }
     }
 

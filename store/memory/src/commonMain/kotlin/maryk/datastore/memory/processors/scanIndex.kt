@@ -11,6 +11,7 @@ import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction.ASC
@@ -25,6 +26,7 @@ import maryk.datastore.memory.records.DataStore
 import maryk.datastore.memory.records.PersistentRecordList
 import maryk.datastore.memory.records.index.AbstractIndexValues
 import maryk.datastore.memory.records.index.IsIndexItem
+import maryk.datastore.shared.IndexScanPositions
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.accepts
@@ -51,11 +53,8 @@ internal fun <DM : IsRootDataModel> scanIndex(
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
     val index = dataStore.getOrCreateIndex(indexReference)
 
-    var overallStartKey: ByteArray?
-    var overallStopKey: ByteArray?
-    var startKeyExclusive = false
     var currentSize = 0u
-    val seenKeys = mutableSetOf<Bytes>()
+    val seenKeys = IndexScanPositions<Bytes>(indexScan.direction, continuation?.orderKey)
 
     val indexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
     if (indexScanRange.ranges.isEmpty()) {
@@ -73,7 +72,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                 if (window != null && !window.accepts(candidate, indexScan.direction)) return@filter false
                 resolveIndexValueSize(candidate, keyScanRange.keySize, indexScan.index.indexPartCount)?.let { valueSize ->
                     indexScanRange.matchesPartials(candidate, length = valueSize) &&
-                        indexScanRange.ranges.any { range -> range.matchesIndexValue(indexScanRange, candidate, valueSize) }
+                        indexScanRange.containsIndexValue(candidate, valueSize)
                 } == true
             }
         return when (indexScan.direction) {
@@ -113,146 +112,65 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
     val includeSoftDeleted = !scanRequest.filterSoftDeleted
 
-    fun isCanonicalCursorEntry(dataRecord: DataRecord<DM>, indexValue: ByteArray): Boolean =
-        continuation == null || canonicalIndexEntry(dataRecord, continuation.originalWindow)?.contentEquals(indexValue) == true
+    val reverse = indexScan.direction == DESC
+    // Appending the minimum byte gives the first lexicographic boundary
+    // above an exact entry, including for variable-width components.
+    val ascendingBoundary = startKey?.takeUnless { reverse }?.let { if (keyScanRange.includeStart) it else it + 0.toByte() }
+    val overallStartKey = if (reverse) indexScanRange.ranges.last().getDescendingStartKey(startKey)
+        else indexScanRange.ranges.first().getAscendingStartKey(ascendingBoundary)
+    val overallStopKey = if (reverse) indexScanRange.ranges.first().getAscendingStartKey()
+        else indexScanRange.ranges.last().getDescendingStartKey()
+    val startKeyExclusive = reverse && startKey != null && overallStartKey === startKey && !keyScanRange.includeStart
 
-    when (indexScan.direction) {
-        ASC -> {
-            // Appending the minimum byte is the first lexicographic bound
-            // strictly above the cursor, including for variable-width entries.
-            val ascendingBoundary = startKey?.let { if (keyScanRange.includeStart) it else it + 0.toByte() }
-            overallStartKey = ascendingBoundary?.let {
-                indexScanRange.ranges.first().getAscendingStartKey(it)
-            } ?: indexScanRange.ranges.first().start
-            overallStopKey = indexScanRange.ranges.last().getDescendingStartKey()
-
-            for (indexRange in indexScanRange.ranges) {
-                val indexStartKey = ascendingBoundary?.let {
-                    indexRange.getAscendingStartKey(it)
-                } ?: indexRange.start
-
-                val startIndex = indexValues.binarySearch { it.value compareTo indexStartKey }.let { valueIndex ->
-                    when {
-                        valueIndex < 0 -> valueIndex * -1 - 1
-                        else -> valueIndex
-                    }
-                }
-
-                for (indexRecord in indexValues.iterateFrom(startIndex)) {
-                    scanCapture?.visitIndexEntry()
-                    val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
-                    val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
-                    val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
-
-                    if (indexRange.keyOutOfRange(indexRecord.value, length = rangeLength)) {
-                        break
-                    }
-
-                    if (indexRange.keyBeforeStart(indexRecord.value, length = rangeLength)) {
-                        continue
-                    }
-
-                    if (!indexScanRange.matchesPartials(indexRecord.value, length = valueSize)) {
-                        continue
-                    }
-
-                    if (!hasAdditionalMatches(index, dataStore, dataRecord, indexScanRange.valueMatches, toVersion, includeSoftDeleted)) {
-                        continue
-                    }
-
-                    if (
-                        excludedStartRecordKey != null &&
-                        dataRecord.key == excludedStartRecordKey &&
-                        (continuation != null || indexRecord.value.contentEquals(excludedStartIndexValue))
-                    ) {
-                        continue
-                    }
-
-                    if (scanRequest.shouldBeFiltered(dataRecord, toVersion, recordFetcher, indexScan.index)) {
-                        continue
-                    }
-
-                    if (!isCanonicalCursorEntry(dataRecord, indexRecord.value)) {
-                        continue
-                    }
-
-                    if (!seenKeys.add(dataRecord.key)) {
-                        continue
-                    }
-
-                    if (processStoreValue(dataRecord, indexRecord.value) && ++currentSize == scanRequest.limit) break
-                }
-                if (currentSize == scanRequest.limit) break
+    val ranges = indexScanRange.rangesForScan(indexScan.direction, startKey)
+    for (range in ranges) {
+        // Seek to a descending cursor itself. A fixed-width predecessor could
+        // skip longer entries immediately before the cursor.
+        val boundary = if (reverse) range.getDescendingStartKey(startKey)
+            else range.getAscendingStartKey(ascendingBoundary)
+        val startIndex = if (boundary == null || reverse && boundary.isEmpty()) indexValues.lastIndex else {
+            val found = indexValues.binarySearch { it.value compareTo boundary }
+            when {
+                found < 0 -> -found - (if (reverse) 2 else 1)
+                // Only an exact continuation was already consumed. A range cap
+                // or an inclusive start may still identify a row to return.
+                reverse && continuation != null && boundary === startKey -> found - 1
+                else -> found
             }
         }
-        DESC -> {
-            overallStartKey = indexScanRange.ranges.last().getDescendingStartKey(startKey)
-            startKeyExclusive = startKey != null && overallStartKey === startKey && !keyScanRange.includeStart
-            overallStopKey = indexScanRange.ranges.first().getAscendingStartKey()
 
-            for (indexRange in indexScanRange.ranges.reversed()) {
-                // Seek to the cursor itself. A same-width predecessor can skip
-                // longer entries before the cursor; the loop excludes the cursor row.
-                val lastKey = indexRange.getDescendingStartKey(startKey)?.let {
-                    if (indexRange.endInclusive && indexRange.end === it) null else it
-                }
-
-                val startIndex = lastKey?.let { endRange ->
-                    if (endRange.isEmpty()) {
-                        indexValues.lastIndex
-                    } else {
-                        indexValues.binarySearch { it.value compareTo endRange }.let { valueIndex ->
-                            when {
-                                valueIndex < 0 -> valueIndex * -1 - 2 // Start before the insertion point.
-                                continuation != null && endRange === startKey -> valueIndex - 1
-                                else -> valueIndex
-                            }
-                        }
-                    }
-                } ?: indexValues.lastIndex
-
-                for (indexRecord in indexValues.iterateFrom(startIndex, reverse = true)) {
-                    scanCapture?.visitIndexEntry()
-                    val dataRecord = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
-                    val valueSize = resolveIndexValueSize(indexRecord.value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
-
-                    if (indexRange.keyBeforeStart(indexRecord.value, length = indexRangeLength(indexScanRange, indexRange, valueSize))) {
-                        break
-                    }
-
-                    if (!indexScanRange.matchesPartials(indexRecord.value, length = valueSize)) {
-                        continue
-                    }
-
-                    if (!hasAdditionalMatches(index, dataStore, dataRecord, indexScanRange.valueMatches, toVersion, includeSoftDeleted)) {
-                        continue
-                    }
-
-                    if (
-                        excludedStartRecordKey != null &&
-                        dataRecord.key == excludedStartRecordKey &&
-                        (continuation != null || indexRecord.value.contentEquals(excludedStartIndexValue))
-                    ) {
-                        continue
-                    }
-
-                    if (scanRequest.shouldBeFiltered(dataRecord, toVersion, recordFetcher, indexScan.index)) {
-                        continue
-                    }
-
-                    if (!isCanonicalCursorEntry(dataRecord, indexRecord.value)) {
-                        continue
-                    }
-
-                    if (!seenKeys.add(dataRecord.key)) {
-                        continue
-                    }
-
-                    if (processStoreValue(dataRecord, indexRecord.value) && ++currentSize == scanRequest.limit) break
-                }
-                if (currentSize == scanRequest.limit) break
+        var reachedNextRange = false
+        for (indexRecord in indexValues.iterateFrom(startIndex, reverse)) {
+            scanCapture?.visitIndexEntry()
+            val value = indexRecord.value
+            val valueSize = resolveIndexValueSize(value, keyScanRange.keySize, indexScan.index.indexPartCount) ?: continue
+            val length = indexRangeLength(indexScanRange, range, valueSize)
+            val past = if (reverse) range.keyBeforeStart(value, length = length) else range.keyOutOfRange(value, length = length)
+            if (past) {
+                ranges.skipTo(value)
+                reachedNextRange = true
+                break
             }
+            if (reverse && range.keyOutOfRange(value, length = length) ||
+                !reverse && range.keyBeforeStart(value, length = length)
+            ) continue
+            if (!indexScanRange.matchesPartials(value, length = valueSize)) continue
+
+            val record = resolveIndexRecord(dataStore, indexRecord, toVersion, includeSoftDeleted) ?: continue
+            if (record.key in seenKeys) continue
+            if (!hasAdditionalMatches(index, dataStore, record, indexScanRange.valueMatches, toVersion, includeSoftDeleted)) continue
+            if (excludedStartRecordKey != null && record.key == excludedStartRecordKey &&
+                (continuation != null || value.contentEquals(excludedStartIndexValue))
+            ) continue
+            if (scanRequest.shouldBeFiltered(record, toVersion, recordFetcher, indexScan.index)) continue
+            if (continuation != null && !seenKeys.matches(
+                    record.key, value, 0, canonicalIndexEntry(record, continuation.originalWindow)
+                )
+            ) continue
+            seenKeys.add(record.key)
+            if (processStoreValue(record, value) && ++currentSize == scanRequest.limit) break
         }
+        if (!reachedNextRange) break
     }
 
     return FetchByIndexScan(
@@ -316,11 +234,6 @@ private fun createIndexValue(value: ByteArray, key: ByteArray): ByteArray {
         },
         key
     )
-}
-
-private fun ScanRange.matchesIndexValue(indexScanRange: IndexableScanRanges, indexValue: ByteArray, valueSize: Int): Boolean {
-    val rangeLength = indexRangeLength(indexScanRange, this, valueSize)
-    return !keyBeforeStart(indexValue, length = rangeLength) && !keyOutOfRange(indexValue, length = rangeLength)
 }
 
 private fun indexRangeLength(indexScanRange: IndexableScanRanges, range: ScanRange, valueSize: Int): Int =

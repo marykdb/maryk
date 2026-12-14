@@ -14,6 +14,18 @@ data class ScanRange internal constructor(
     val end: ByteArray? = null,
     val endInclusive: Boolean
 ) {
+    // Lazy plans can produce the same bounds in different arrays on each access.
+    override fun equals(other: Any?) = this === other || other is ScanRange &&
+        startInclusive == other.startInclusive && endInclusive == other.endInclusive &&
+        start.contentEquals(other.start) && end.contentEquals(other.end)
+
+    override fun hashCode(): Int {
+        var result = start.contentHashCode()
+        result = 31 * result + startInclusive.hashCode()
+        result = 31 * result + end.contentHashCode()
+        return 31 * result + endInclusive.hashCode()
+    }
+
     /** Checks if [key] is before start of this scan range */
     fun keyBeforeStart(key: ByteArray, offset: Int = 0, length: Int = key.size - offset) =
         if (start.isEmpty()) {

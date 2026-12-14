@@ -4,10 +4,10 @@ import maryk.datastore.shared.ScanPageCapture
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
-import maryk.core.query.orders.Direction.ASC
 import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.requests.IsScanRequest
 import maryk.core.query.responses.DataFetchType
@@ -29,94 +29,58 @@ internal fun <DM : IsRootDataModel> scanStore(
     val historical = toVersion?.takeIf { dataStore.hasArchivedRecords }
 
     var currentSize = 0u
-    fun include(record: DataRecord<DM>, key: ByteArray): Boolean {
-        scanCapture?.visitRangeEntry()
-        return scanRange.matchesPartials(key) &&
+    fun include(record: DataRecord<DM>, key: ByteArray): Boolean =
+        scanRange.matchesPartials(key) &&
             !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
             processStoreValue(record, null) && ++currentSize == scanRequest.limit
-    }
 
-    when (direction) {
-        ASC -> {
-            for (range in scanRange.ranges) {
-                val startKey = range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
-                val inclusive = !range.keyBeforeStart(startKey) && !scanRange.keyBeforeStart(startKey)
-                if (historical != null) {
-                    dataStore.forEachHistoricalRecordFrom(
-                        historical, startKey, inclusive, reverse = false,
-                        withinRange = { key -> !range.keyOutOfRange(key) },
-                    ) { record, key ->
-                        !include(record, key)
-                    }
-                    if (currentSize == scanRequest.limit) break
-                    continue
+    val reverse = direction == DESC
+    val ranges = scanRange.rangesForScan(direction, scanRange.startKey)
+    for (range in ranges) {
+        val start = if (reverse) range.getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
+            else range.getAscendingStartKey(scanRange.startKey, scanRange.includeStart)
+        val inclusive = reverse || start == null || !range.keyBeforeStart(start) && !scanRange.keyBeforeStart(start)
+        var reachedNextRange = false
+        fun withinRange(key: ByteArray): Boolean {
+            val past = if (reverse) range.keyBeforeStart(key) else range.keyOutOfRange(key)
+            if (past) {
+                reachedNextRange = true
+                ranges.skipTo(key)
+            }
+            return !past
+        }
+
+        // Descending seeks may land on the exclusive upper bound itself.
+        var checkUpper = reverse
+        fun visit(record: DataRecord<DM>, key: ByteArray): Boolean {
+            if (checkUpper) {
+                if (range.keyOutOfRange(key) || scanRange.keyAfterStart(key)) return true
+                checkUpper = false
+            }
+            scanCapture?.visitRangeEntry()
+            return !include(record, key)
+        }
+
+        if (historical != null) {
+            dataStore.forEachHistoricalRecordFrom(historical, start, inclusive, reverse, ::withinRange, ::visit)
+        } else {
+            val startIndex = if (start == null) scanRecords.lastIndex else {
+                val boundary = Bytes(start)
+                val found = scanRecords.binarySearch { it.key compareTo boundary }
+                when {
+                    found < 0 -> -found - (if (reverse) 2 else 1)
+                    inclusive -> found
+                    else -> found + 1
                 }
+            }
 
-                val start = Bytes(startKey)
-                val startIndex = scanRecords.binarySearch { it.key compareTo start }.let { index ->
-                    when {
-                        index < 0 -> index * -1 - 1 // If negative start and thus not found at first entry point
-                        // The start key has already advanced unless its bytes were at their maximum.
-                        !inclusive -> index + 1
-                        else -> index
-                    }
-                }
-
-                for (record in scanRecords.iterateFrom(startIndex)) {
-                    val recordKey = record.key.bytes
-
-                    if (range.keyOutOfRange(recordKey)) {
-                        break
-                    }
-
-                    if (include(record, recordKey)) break
-                }
-                if (currentSize == scanRequest.limit) break
+            for (record in scanRecords.iterateFrom(startIndex, reverse)) {
+                val key = record.key.bytes
+                if (!withinRange(key) || !visit(record, key)) break
             }
         }
-        DESC -> {
-            for (range in scanRange.ranges.reversed()) {
-                val lastKey = range.getDescendingStartKey(scanRange.startKey, scanRange.includeStart)
-                if (historical != null) {
-                    dataStore.forEachHistoricalRecordFrom(
-                        historical, lastKey, inclusive = true, reverse = true,
-                        withinRange = { key -> !range.keyBeforeStart(key) },
-                    ) { record, key ->
-                        range.keyOutOfRange(key) || scanRange.keyAfterStart(key) || !include(record, key)
-                    }
-                    if (currentSize == scanRequest.limit) break
-                    continue
-                }
-
-                val startIndex = lastKey?.let { endRange ->
-                    val end = Bytes(endRange)
-                    scanRecords.binarySearch { it.key compareTo end }.let { index ->
-                        when {
-                            index < 0 -> index * -1 - 2 // If negative start before first entry point because it should be before match
-                            else -> index
-                        }
-                    }
-                } ?: scanRecords.lastIndex
-
-                var withinUpperBound = false
-                for (record in scanRecords.iterateFrom(startIndex, reverse = true)) {
-                    val recordKey = record.key.bytes
-
-                    if (range.keyBeforeStart(recordKey)) {
-                        break
-                    }
-
-                    // Once a key passes the upper bounds, every following key is smaller.
-                    if (!withinUpperBound) {
-                        if (range.keyOutOfRange(recordKey) || scanRange.keyAfterStart(recordKey)) continue
-                        withinUpperBound = true
-                    }
-
-                    if (include(record, recordKey)) break
-                }
-                if (currentSize == scanRequest.limit) break
-            }
-        }
+        // Exhausting the ordered source also exhausts every later partition.
+        if (!reachedNextRange) break
     }
 
     return scanRange.tableScanFetchType(direction)

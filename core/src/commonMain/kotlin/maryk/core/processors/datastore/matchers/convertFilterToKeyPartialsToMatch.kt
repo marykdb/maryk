@@ -307,8 +307,13 @@ private fun handleValueIn(
     for ((reference, value) in filter.referenceValuePairs) {
         getDefinitionOrNull(indexable, reference, listOfIndexParts) { index, keyDefinition ->
             val keyIndex = convertIndex?.invoke(index)
-            val list = value.map { convertValueToIndexableBytes(keyDefinition, it) }.sortedWith { a, b -> a compareTo b }
-            listOfIndexParts.add(IndexPartialToBeOneOf(index, keyIndex, keySize, indexPartCount, list))
+            val sorted = value.map { convertValueToIndexableBytes(keyDefinition, it) }.sortedWith { a, b -> a compareTo b }
+            // Different operands can represent the same stored timestamp, decimal
+            // or normalized string. Visit each physical range only once.
+            val distinct = sorted.filterIndexed { position, bytes ->
+                position == 0 || !bytes.contentEquals(sorted[position - 1])
+            }
+            listOfIndexParts.add(IndexPartialToBeOneOf(index, keyIndex, keySize, indexPartCount, distinct))
         }
 
         listOfUniqueFilters?.let {

@@ -38,6 +38,7 @@ import maryk.core.protobuf.WriteCache
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.lib.extensions.compare.matchesRangePart
+import kotlin.text.CharacterCodingException
 
 /**
  * Opaque, versioned continuation token for a [ScanRequest].
@@ -375,6 +376,12 @@ private fun ScanRequest<*>.copyForFingerprint(): ScanRequest<IsRootDataModel> {
     )
 }
 
+internal fun String.encodeCursorModelName(): ByteArray = try {
+    encodeToByteArray(throwOnInvalidSequence = true)
+} catch (_: CharacterCodingException) {
+    throw RequestException("Invalid Unicode in cursor model name")
+}
+
 private fun encodeCursor(
     modelName: String,
     queryFingerprint: ULong,
@@ -383,7 +390,7 @@ private fun encodeCursor(
     orderKey: ByteArray?,
     originalWindow: IndexScanWindow?,
 ): ByteArray {
-    val modelBytes = modelName.encodeToByteArray()
+    val modelBytes = modelName.encodeCursorModelName()
     require(modelBytes.size <= UShort.MAX_VALUE.toInt()) { "Scan cursor model name is too long" }
     require(key.size <= UShort.MAX_VALUE.toInt()) { "Scan cursor key is too long" }
     val orderSize = orderKey?.size ?: -1
@@ -437,7 +444,11 @@ private fun decodeCursor(bytes: ByteArray): CursorPayload {
     if (offset > bytes.size - modelSize - ULong.SIZE_BYTES * 2 - 2 - Int.SIZE_BYTES) {
         invalid("model payload is truncated")
     }
-    val modelName = bytes.copyOfRange(offset, offset + modelSize).decodeToString()
+    val modelName = try {
+        bytes.copyOfRange(offset, offset + modelSize).decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        invalid("model name is not valid UTF-8")
+    }
     offset += modelSize
     val queryFingerprint = readULong(bytes, offset)
     offset += ULong.SIZE_BYTES

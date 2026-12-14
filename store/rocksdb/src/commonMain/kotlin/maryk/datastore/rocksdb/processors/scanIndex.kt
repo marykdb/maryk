@@ -9,8 +9,8 @@ import maryk.core.processors.datastore.findByteIndexAndSizeByPartIndex
 import maryk.core.processors.datastore.scanRange.IndexableScanRanges
 import maryk.core.processors.datastore.scanRange.IndexValueMatch
 import maryk.core.processors.datastore.scanRange.KeyScanRanges
-import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.processors.datastore.scanRange.createScanRange
+import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.properties.types.Key
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
@@ -36,6 +36,7 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexKeyPrefix
 import maryk.datastore.rocksdb.processors.helpers.createIndexRangeEnd
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyWithPrefix
 import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.IndexScanPositions
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.admitsOrderedSingleton
 import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
@@ -172,10 +173,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     val keySize = scanRequest.dataModel.Meta.keyByteSize
     val indexPartCount = indexScan.index.indexPartCount
     val valueOffset = indexKeyPrefix.size
-    val versionSize = if(scanRequest.toVersion != null) VERSION_BYTE_SIZE else 0
     val indexReferenceUpperBound = createIndexRangeEnd(indexReference)
     var currentSize = 0u
-    val seenKeys = mutableSetOf<ByteArrayKey>()
 
     if (orderedLookup != null && indexScanRange.valueMatches.isNullOrEmpty()) {
         val key = orderedLookup.key
@@ -205,6 +204,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
 
     val toVersion = scanRequest.toVersion
     if (toVersion != null) {
+        val seenKeys = mutableSetOf<ByteArrayKey>()
         val direction = indexScan.direction
         val continuationStart = startKey.takeIf { continuation != null }
         val excludedKey = continuation?.key?.bytes
@@ -217,8 +217,13 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         val historicPrefix = valuePrefix?.let { indexKeyPrefix + it } ?: indexKeyPrefix
         val historicEnd = if (valuePrefix == null) indexReferenceUpperBound else bytewisePrefixLimit(historicPrefix)
 
+        // A root scalar or tuple of root scalars has only one visible position per key.
+        // Fan-out indexes still need the opening window to deduplicate across page cuts.
+        val seekWindow = if (continuation != null && scanRequest.dataModel.requiredIndexReadSelection(indexScan.index) != null) {
+            IndexScanWindow(checkNotNull(continuation.orderKey), includeStart = false)
+        } else originalWindow
         dbAccessor.getIterator(defaultReadOptions, indexColumnHandle).use { iterator ->
-            val windowBound = originalWindow?.let {
+            val windowBound = seekWindow?.let {
                 val boundary = indexKeyPrefix + it.orderKey.bytes
                 // Forward seeks to an inclusive lower bound. Reverse seeks below an exclusive upper bound.
                 val afterBoundary = if (direction == ASC) !it.includeStart else it.includeStart
@@ -256,9 +261,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                 val sortSize = qualifierSize - valueOffset
                 if (
                     originalWindow?.accepts(indexRecord, direction, valueOffset, sortSize) == false ||
-                    indexScanRange.ranges.none { range ->
-                        range.matchesIndexValue(indexScanRange, indexRecord, valueSize, valueOffset)
-                    } ||
+                    !indexScanRange.containsIndexValue(indexRecord, valueSize, valueOffset) ||
                     !indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, qualifierSize)
                 ) {
                     skipCurrentHistoricIndexQualifier(iterator, indexRecord, direction)
@@ -327,114 +330,94 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
         ).withOpeningIndexWindow(originalWindow)
     }
 
+    val reverse = indexScan.direction == DESC
+    val ranges = indexScanRange.rangesForScan(indexScan.direction, startKey)
+    val excludedKey = continuation?.key?.bytes
+    val seenKeys = IndexScanPositions<ByteArrayKey>(indexScan.direction, continuation?.orderKey)
+
+    fun processCurrent(indexRecord: ByteArray, valueSize: Int) {
+        scanCapture?.visitIndexEntry()
+        if (!indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, indexRecord.size)) return
+        val keyOffset = indexRecord.size - keySize
+        if (!hasAdditionalMatches(
+                dbAccessor, indexColumnHandle, defaultReadOptions, keySize, indexPartCount, indexKeyPrefix,
+                indexScanRange.valueMatches, indexRecord, keyOffset, keySize, null, true,
+            )
+        ) return
+        if (scanRequest.shouldBeFiltered(
+                dbAccessor, columnFamilies, defaultReadOptions, indexRecord, keyOffset, keySize,
+                null, null, indexScan.index, predicateValue = predicateValue,
+            )
+        ) return
+
+        val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)
+        if (excludedKey?.contentEquals(keyBytes) == true) return
+        val key = ByteArrayKey(keyBytes)
+        if (continuation != null) {
+            if (key in seenKeys) return
+            val canonical = DBAccessorStoreValuesGetter(columnFamilies, defaultReadOptions).use { valuesGetter ->
+                valuesGetter.moveToKey(keyBytes, dbAccessor)
+                selectIndexKeyForScan(
+                    valuesGetter = valuesGetter,
+                    index = indexScan.index,
+                    direction = indexScan.direction,
+                    keyBytes = keyBytes,
+                    indexScanRange = indexScanRange,
+                    originalWindow = originalWindow,
+                )
+            }
+            if (!seenKeys.matches(key, indexRecord, valueOffset, canonical)) return
+        }
+        if (!seenKeys.add(key)) return
+        val created = readCreationVersion(dbAccessor, columnFamilies, defaultReadOptions, keyBytes) ?: return
+        val sortingKey = if (includeSortingKey) indexRecord.copyOfRange(valueOffset, indexRecord.size) else null
+        if (processStoreValue(Key<DM>(keyBytes), created, sortingKey)) currentSize++
+    }
+
     dbAccessor.getIterator(defaultReadOptions, indexColumnHandle).use { iterator ->
-        when (indexScan.direction) {
-            ASC -> {
-                for (indexRange in indexScanRange.ranges) {
-                    val indexStartKey = ascendingStart?.let {
-                        indexRange.getAscendingStartKey(it)
-                    } ?: indexRange.start
+        for (range in ranges) {
+            if (reverse) {
+                val upper = range.getDescendingStartKey(startKey)?.takeUnless {
+                    // An inclusive maximum with no successor is open at the top.
+                    range.endInclusive && range.end === it
+                }
+                if (upper == null || upper.isEmpty()) {
+                    iterator.seek(indexReferenceUpperBound)
+                    if (iterator.isValid()) iterator.prev() else iterator.seekToLast()
+                } else {
+                    val seekKey = indexKeyPrefix + upper
+                    iterator.seekForPrev(seekKey)
+                    // A same-width predecessor can skip longer keys before the cursor.
+                    if (!includeStart && upper === startKey && iterator.isValid() && iterator.key().contentEquals(seekKey)) {
+                        iterator.prev()
+                    }
+                }
+            } else {
+                val lower = ascendingStart?.let { range.getAscendingStartKey(it) } ?: range.start
+                iterator.seek(indexKeyPrefix + lower)
+            }
 
-                    iterator.seek(indexKeyPrefix + indexStartKey)
-
-                    currentSize = checkAndProcess(
-                        scanCapture,
-                        dbAccessor,
-                        columnFamilies,
-                        defaultReadOptions,
-                        iterator,
-                        indexScan,
-                        indexColumnHandle,
-                        keySize,
-                        indexKeyPrefix,
-                        indexPartCount,
-                        scanRequest,
-                        indexScanRange,
-                        versionSize,
-                        valueOffset,
-                        includeSortingKey,
-                        continuation?.key?.bytes,
-                        continuation != null,
-                        originalWindow,
-                        currentSize,
-                        processStoreValue,
-                        { indexRecord, valueSize ->
-                            val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
-                            !isKeyInIndexRange(indexRecord, indexKeyPrefix, indexReferenceUpperBound) ||
-                            indexRange.keyOutOfRange(indexRecord, valueOffset, rangeLength)
-                        },
-                        createVersionChecker(scanRequest.toVersion, !scanRequest.filterSoftDeleted, iterator, indexScan.direction),
-                        seenKeys,
-                        historicalReader,
-                        softDeleteCache,
-                        predicateValue,
-                        createGotoNext(scanRequest, iterator, iterator::next)
-                    )
+            var reachedNextRange = false
+            while (currentSize < scanRequest.limit && iterator.isValid()) {
+                val indexRecord = iterator.key()
+                // Neighbouring indexes can have different layouts. Check the namespace first.
+                if (!indexRecord.matchesRangePart(0, indexKeyPrefix, length = valueOffset)) break
+                val valueSize = findIndexValueSize(indexRecord, valueOffset, indexRecord.size, keySize, indexPartCount)
+                if (valueSize >= 0) {
+                    val length = indexScanRange.rangeLength(range, valueSize)
+                    val before = range.keyBeforeStart(indexRecord, valueOffset, length)
+                    val after = range.keyOutOfRange(indexRecord, valueOffset, length)
+                    if (if (reverse) before else after) {
+                        ranges.skipTo(indexRecord, valueOffset)
+                        reachedNextRange = true
+                        break
+                    }
+                    if (!before && !after) processCurrent(indexRecord, valueSize)
                     if (currentSize == scanRequest.limit) break
                 }
+                if (reverse) iterator.prev() else iterator.next()
             }
-            DESC -> {
-                for (indexRange in indexScanRange.ranges.reversed()) {
-                    val indexStartKey = indexRange.getDescendingStartKey(startKey)?.let {
-                        // If was not highered it was not possible so scan to lastIndex
-                        if (indexRange.endInclusive && indexRange.end === it) null else it
-                    }
-
-                    if (indexStartKey == null || indexStartKey.isEmpty()) {
-                        iterator.seek(indexReferenceUpperBound)
-                        if (iterator.isValid()) {
-                            iterator.prev()
-                        } else {
-                            iterator.seekToLast()
-                        }
-                    } else {
-                        val seekKey = indexKeyPrefix + indexStartKey
-                        iterator.seekForPrev(seekKey)
-                        // A same-width predecessor can skip longer keys before the cursor.
-                        if (
-                            !includeStart && indexStartKey === startKey &&
-                            iterator.isValid() && iterator.key().contentEquals(seekKey)
-                        ) {
-                            iterator.prev()
-                        }
-                    }
-
-                    currentSize = checkAndProcess(
-                        scanCapture,
-                        dbAccessor,
-                        columnFamilies,
-                        defaultReadOptions,
-                        iterator,
-                        indexScan,
-                        indexColumnHandle,
-                        keySize,
-                        indexKeyPrefix,
-                        indexPartCount,
-                        scanRequest,
-                        indexScanRange,
-                        versionSize,
-                        valueOffset,
-                        includeSortingKey,
-                        continuation?.key?.bytes,
-                        continuation != null,
-                        originalWindow,
-                        currentSize,
-                        processStoreValue,
-                        { indexRecord, valueSize ->
-                            val rangeLength = indexRangeLength(indexScanRange, indexRange, valueSize)
-                            !isKeyInIndexRange(indexRecord, indexKeyPrefix, indexReferenceUpperBound) ||
-                            indexRange.keyBeforeStart(indexRecord, valueOffset, rangeLength)
-                        },
-                        createVersionChecker(scanRequest.toVersion, !scanRequest.filterSoftDeleted, iterator, indexScan.direction),
-                        seenKeys,
-                        historicalReader,
-                        softDeleteCache,
-                        predicateValue,
-                        createGotoNext(scanRequest, iterator, iterator::prev)
-                    )
-                    if (currentSize == scanRequest.limit) break
-                }
-            }
+            if (!reachedNextRange) break
         }
     }
 
@@ -461,9 +444,7 @@ private fun selectIndexKeyForScan(
             if (originalWindow?.accepts(indexValue, direction) == false) return@filter false
             resolveIndexRangeValueSize(indexValue, index.indexPartCount, indexScanRange.keyScanRange.keySize)?.let { valueSize ->
                 indexScanRange.matchesPartials(indexValue, length = valueSize) &&
-                    indexScanRange.ranges.any { range ->
-                        range.matchesIndexValue(indexScanRange, indexValue, valueSize)
-                    }
+                    indexScanRange.containsIndexValue(indexValue, valueSize)
             } == true
         }
         .let { candidateIndexValues ->
@@ -729,251 +710,6 @@ fun createVersionChecker(
         }
     }
 
-/**
- * Create a handler to go to the next index record to read.
- * If it is a versioned read, skip all index records but with older versions
- * The order depends on what is defined in the [next] function
- */
-private fun <DM : IsRootDataModel> createGotoNext(
-    scanRequest: IsScanRequest<DM, *>,
-    iterator: DBIterator,
-    next: () -> Unit
-): (ByteArray, Int, Int) -> Unit =
-    if (scanRequest.toVersion == null) {
-        { _, _, _ -> next() }
-    } else {
-        { key, _, _ ->
-            if (iterator.isValid()) {
-                next()
-            }
-            // Skip all same index/value/key since they are different versions of the same
-            while (iterator.isValid() && iterator.key().hasSameHistoricQualifier(key)) {
-                next()
-            }
-        }
-    }
-
-/** Walk through index and processes any valid keys and versions */
-private fun <DM : IsRootDataModel> checkAndProcess(
-    scanCapture: ScanPageCapture?,
-    dbAccessor: DBAccessor,
-    columnFamilies: TableColumnFamilies,
-    readOptions: ReadOptions,
-    iterator: DBIterator,
-    indexScan: IndexScan,
-    indexColumnHandle: ColumnFamilyHandle,
-    keySize: Int,
-    indexKeyPrefix: ByteArray,
-    indexPartCount: Int,
-    scanRequest: IsScanRequest<DM, *>,
-    indexScanRange: IndexableScanRanges,
-    versionSize: Int,
-    valueOffset: Int,
-    includeSortingKey: Boolean,
-    excludedKey: ByteArray?,
-    canonicalizeCursorEntries: Boolean,
-    originalWindow: IndexScanWindow?,
-    emitted: UInt,
-    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean,
-    isPastRange: (ByteArray, Int) -> Boolean,
-    checkVersion: (ByteArray) -> Boolean,
-    seenKeys: MutableSet<ByteArrayKey>,
-    historicalReader: HistoricalTableReader?,
-    softDeleteCache: RequestKeySoftDeleteCache?,
-    predicateValue: IndexPredicateValue?,
-    next: (ByteArray, Int, Int) -> Unit
-): UInt {
-    fun advance() {
-        when (indexScan.direction) {
-            ASC -> iterator.next()
-            DESC -> iterator.prev()
-        }
-    }
-    var currentSize = emitted
-    while (iterator.isValid()) {
-        val indexRecord = iterator.key()
-        // Check the index namespace before decoding its layout. Adjacent indexes
-        // can have different part counts and cannot be parsed with this index.
-        if (!indexRecord.matchesRangePart(0, indexKeyPrefix, length = indexKeyPrefix.size)) break
-        scanCapture?.visitIndexEntry()
-        if (versionSize == 0) {
-            val valueSize = findIndexValueSize(indexRecord, valueOffset, indexRecord.size, keySize, indexPartCount)
-            if (valueSize < 0) {
-                advance()
-                continue
-            }
-            val keyOffset = indexRecord.size - keySize
-            if (isPastRange(indexRecord, valueSize)) {
-                break
-            }
-
-            if (
-                indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, indexRecord.size) &&
-                hasAdditionalMatches(
-                    dbAccessor,
-                    indexColumnHandle,
-                    readOptions,
-                    keySize,
-                    indexPartCount,
-                    indexKeyPrefix,
-                    indexScanRange.valueMatches,
-                    indexRecord,
-                    keyOffset,
-                    keySize,
-                    null,
-                    true
-                ) &&
-                checkVersion(indexRecord)
-            ) {
-                if (
-                    !scanRequest.shouldBeFiltered(
-                        dbAccessor,
-                        columnFamilies,
-                        readOptions,
-                        indexRecord,
-                        keyOffset,
-                        keySize,
-                        null,
-                        null,
-                        indexScan.index,
-                        predicateValue = predicateValue,
-                    )
-                ) {
-                    val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)
-                    if (excludedKey?.contentEquals(keyBytes) == true) {
-                        next(indexRecord, keyOffset, keySize)
-                        continue
-                    }
-                    if (canonicalizeCursorEntries) {
-                        val canonicalIndexValue = DBAccessorStoreValuesGetter(columnFamilies, readOptions).use { valuesGetter ->
-                            valuesGetter.moveToKey(keyBytes, dbAccessor)
-                            selectIndexKeyForScan(
-                                valuesGetter = valuesGetter,
-                                index = indexScan.index,
-                                direction = indexScan.direction,
-                                keyBytes = keyBytes,
-                                indexScanRange = indexScanRange,
-                                originalWindow = originalWindow,
-                            )
-                        }
-                        val currentIndexValue = indexRecord.copyOfRange(valueOffset, indexRecord.size)
-                        if (canonicalIndexValue?.contentEquals(currentIndexValue) != true) {
-                            next(indexRecord, keyOffset, keySize)
-                            continue
-                        }
-                    }
-                    if (!seenKeys.add(ByteArrayKey(keyBytes))) {
-                        next(indexRecord, keyOffset, keySize)
-                        continue
-                    }
-
-                    val createdVersion = readCreationVersion(
-                        dbAccessor,
-                        columnFamilies,
-                        readOptions,
-                        keyBytes,
-                        scanRequest.toVersion
-                    ) ?: run {
-                        next(indexRecord, keyOffset, keySize)
-                        continue
-                    }
-
-                    val emittedRecord = processStoreValue(
-                        Key<DM>(keyBytes),
-                        createdVersion,
-                        if (includeSortingKey) indexRecord.copyOfRange(valueOffset, indexRecord.size) else null
-                    )
-                    if (emittedRecord && ++currentSize == scanRequest.limit) break
-                }
-            }
-
-            next(indexRecord, keyOffset, keySize)
-            continue
-        }
-
-        val qualifierEnd = indexRecord.size - versionSize
-        if (qualifierEnd <= valueOffset + keySize || indexRecord.size < versionSize) {
-            advance()
-            continue
-        }
-        val valueSize = findIndexValueSize(indexRecord, valueOffset, qualifierEnd, keySize, indexPartCount)
-        if (valueSize < 0) {
-            advance()
-            continue
-        }
-        val keyOffset = qualifierEnd - keySize
-        if (isPastRange(indexRecord, valueSize)) {
-            break
-        }
-
-        if (
-            indexScanRange.matchesPartials(indexRecord, valueOffset, valueSize, qualifierEnd) &&
-            hasAdditionalMatches(
-                dbAccessor,
-                indexColumnHandle,
-                readOptions,
-                keySize,
-                indexPartCount,
-                indexKeyPrefix,
-                indexScanRange.valueMatches,
-                indexRecord,
-                keyOffset,
-                keySize,
-                scanRequest.toVersion,
-                !scanRequest.filterSoftDeleted
-            ) &&
-            checkVersion(indexRecord)
-        ) {
-            val keyBytes = createKeyBytes(indexRecord, keyOffset, keySize)
-            if (excludedKey?.contentEquals(keyBytes) == true) {
-                next(indexRecord, keyOffset, keySize)
-                continue
-            }
-            if (!seenKeys.add(ByteArrayKey(keyBytes))) {
-                next(indexRecord, keyOffset, keySize)
-                continue
-            }
-
-            if (
-                !scanRequest.shouldBeFiltered(
-                    dbAccessor,
-                    columnFamilies,
-                    readOptions,
-                    indexRecord,
-                    keyOffset,
-                    keySize,
-                    null, // Since version is checked in checkVersion, created version does not need to be checked
-                    null,
-                    indexScan.index,
-                    checkSoftDelete = false,
-                    historicalReader = historicalReader,
-                    softDeleteCache = softDeleteCache
-                )
-            ) {
-                val emittedRecord = (softDeleteCache?.getCreationVersion(keyBytes)
-                    ?: readCreationVersion(
-                        dbAccessor,
-                        columnFamilies,
-                        readOptions,
-                        keyBytes,
-                        scanRequest.toVersion
-                    ))?.let { createdVersion ->
-                    processStoreValue(
-                        Key<DM>(keyBytes),
-                        createdVersion,
-                        if (includeSortingKey) indexRecord.copyOfRange(valueOffset, qualifierEnd) else null
-                    )
-                }
-
-                if (emittedRecord == true && ++currentSize == scanRequest.limit) break
-            }
-        }
-
-        next(indexRecord, keyOffset, keySize)
-    }
-    return currentSize
-}
-
 private fun hasAdditionalMatches(
     dbAccessor: DBAccessor,
     indexColumnHandle: ColumnFamilyHandle,
@@ -1130,19 +866,6 @@ private fun isHistoricIndexVisible(value: ByteArray, includeSoftDeleted: Boolean
     value.contentEquals(TRUE_ARRAY) -> includeSoftDeleted
     else -> false
 }
-
-private fun ScanRange.matchesIndexValue(
-    indexScanRange: IndexableScanRanges,
-    indexValue: ByteArray,
-    valueSize: Int,
-    offset: Int = 0
-): Boolean {
-    val rangeLength = indexRangeLength(indexScanRange, this, valueSize)
-    return !keyBeforeStart(indexValue, offset, rangeLength) && !keyOutOfRange(indexValue, offset, rangeLength)
-}
-
-private fun indexRangeLength(indexScanRange: IndexableScanRanges, range: ScanRange, valueSize: Int): Int =
-    indexScanRange.rangeLength(range, valueSize)
 
 private fun isKeyInIndexRange(
     key: ByteArray,

@@ -1,8 +1,10 @@
 package maryk.datastore.foundationdb.processors.helpers
 
+import maryk.core.processors.datastore.scanRange.ScanRangeIterator
 import maryk.foundationdb.KeyValue
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
+import maryk.lib.extensions.compare.compareTo
 
 internal const val RANGE_SCAN_BATCH_SIZE = 512
 
@@ -44,4 +46,29 @@ internal fun Transaction.forEachInRangeBatch(
     }
 
     return RangeBatchResult(count, lastKey, completed = count < batchSize)
+}
+
+/**
+ * A bounded range read cannot tell us where the next stored key is. After a
+ * miss in a large plan, one extra read in the same view can skip millions of
+ * empty partitions. Return false only when the namespace is exhausted.
+ */
+internal fun TransactionRunner.advanceAfterMiss(
+    ranges: ScanRangeIterator,
+    begin: ByteArray,
+    end: ByteArray,
+    reverse: Boolean,
+    prefix: ByteArray,
+    prefixEnd: ByteArray,
+    moveTo: (ByteArray) -> Unit = { ranges.skipTo(it, prefix.size) },
+): Boolean {
+    if (ranges.remaining < 32) return true
+    val lower = if (reverse) prefix else end
+    val upper = if (reverse) begin else prefixEnd
+    if (lower >= upper) return false
+    val next = run { tr ->
+        tr.getRange(Range(lower, upper), 1, reverse).asList().awaitResult().firstOrNull()
+    } ?: return false
+    moveTo(next.key)
+    return true
 }

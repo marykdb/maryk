@@ -11,6 +11,7 @@ import maryk.core.protobuf.WriteCache
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.lib.extensions.compare.matchesRangePart
+import kotlin.text.CharacterCodingException
 
 /** Opaque continuation for an update-history query. Forward [token] unchanged. */
 class UpdateHistoryCursor private constructor(val token: Bytes) {
@@ -31,7 +32,7 @@ class UpdateHistoryCursor private constructor(val token: Bytes) {
             request: IsUpdateHistoryRequest<*>, upperVersion: ULong, version: ULong, key: ByteArray, verificationId: Bytes?,
             readFence: Bytes? = null,
         ): UpdateHistoryCursor {
-            val name = request.dataModel.Meta.name.encodeToByteArray()
+            val name = request.dataModel.Meta.name.encodeCursorModelName()
             require(name.size <= UShort.MAX_VALUE.toInt() && key.size <= UShort.MAX_VALUE.toInt())
             require(verificationId == null || verificationId.size == VERIFICATION_ID_SIZE)
             require(readFence == null || (verificationId == null && readFence.size in 2..MAX_FENCE_SIZE))
@@ -87,7 +88,11 @@ fun IsUpdateHistoryRequest<*>.resolveHistoryCursor(): UpdateHistoryContinuation?
         else -> invalid("unknown format")
     }
     if (!validSize) invalid("invalid payload length")
-    val modelName = bytes.copyOfRange(HEADER_SIZE, HEADER_SIZE + nameSize).decodeToString()
+    val modelName = try {
+        bytes.copyOfRange(HEADER_SIZE, HEADER_SIZE + nameSize).decodeToString(throwOnInvalidSequence = true)
+    } catch (_: CharacterCodingException) {
+        invalid("model name is not valid UTF-8")
+    }
     if (modelName != dataModel.Meta.name) invalid("model does not match")
     if (readVersion(bytes, 9) != historyQueryFingerprint()) invalid("query does not match")
     if (readVersion(bytes, 17) != dataModel.schemaFingerprint()) invalid("model schema does not match")

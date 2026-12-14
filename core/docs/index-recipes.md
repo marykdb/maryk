@@ -1,6 +1,8 @@
 # Querying indexes
 
-Start with [Index design](index-design.md) and the [operator reference](index-reference.md).
+Use ordered indexes to scan a range, search indexes to match text and
+geospatial indexes to narrow a location query. To choose a layout, see
+[index design](index-design.md) and the [operator reference](index-reference.md).
 
 ## Query semantics
 

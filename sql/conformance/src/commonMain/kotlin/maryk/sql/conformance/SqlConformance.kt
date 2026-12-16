@@ -135,6 +135,7 @@ suspend fun assertSqlConformance(store: IsDataStore) {
     assertEquals(7, store.execute(SqlConformanceItem.scan(select = projection, limit = 10u, allowTableScan = true)).values.size)
 
     val sql = MarykSql.create(store, SqlCatalog(listOf(SqlTable("items", store.dataModelsById.getValue(1u)))), SqlOptions(allowTableScan = true, pageSize = 2))
+    assertSqlBufferBounds(sql)
     assertEquals(1, sql.execute("INSERT INTO items (id, category, amount) VALUES (8, 'write', 8.00)").affectedRows)
     val writeKey = sql.query("SELECT __key FROM items WHERE id = 8").rows.single()[0]
     assertEquals(1, sql.execute("UPDATE items SET category = 'updated' WHERE __key = ?", listOf(writeKey)).affectedRows)

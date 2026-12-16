@@ -12,7 +12,7 @@ import maryk.lib.extensions.compare.compareToRange
 class IndexScanPositions<K : Any>(private val direction: Direction, cursor: Bytes?) {
     private val boundary = cursor?.bytes
     private val emitted = HashSet<K>()
-    private var earlier: HashSet<K>? = null
+    private var earlier: ScanLookupCache<K, Unit>? = null
 
     operator fun contains(key: K): Boolean = key in emitted || earlier?.contains(key) == true
 
@@ -28,11 +28,10 @@ class IndexScanPositions<K : Any>(private val direction: Direction, cursor: Byte
         if (boundary != null) {
             val comparison = canonical compareTo boundary
             if (if (direction == Direction.ASC) comparison <= 0 else comparison >= 0) {
-                val skipped = earlier ?: HashSet<K>().also { earlier = it }
+                val skipped = earlier ?: ScanLookupCache<K, Unit>(128).also { earlier = it }
                 // A short page may cross arbitrarily many keys from the earlier pages.
                 // Eviction costs a fresh check and cannot change the result.
-                if (skipped.size >= 128) skipped.clear()
-                skipped.add(key)
+                skipped[key] = Unit
             }
         }
         return false

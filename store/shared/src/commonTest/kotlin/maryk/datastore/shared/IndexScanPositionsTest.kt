@@ -3,6 +3,7 @@ package maryk.datastore.shared
 import maryk.core.properties.types.Bytes
 import maryk.core.query.orders.Direction
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -27,7 +28,21 @@ class IndexScanPositionsTest {
             }
             assertTrue(3 in positions)
             assertFalse(positions.add(3))
-            assertFalse(1 in positions)
+            assertEquals(128, (1..515).count { it != 3 && it in positions })
         }
+    }
+
+    @Test
+    fun repeatedMissesAndReplacementsStayBoundedWithoutLosingNulls() {
+        val cache = ScanLookupCache<Int, Int?>(16)
+        repeat(4096) { key ->
+            val expected = key.takeIf { it % 2 == 0 }
+            assertEquals(expected, cache.getOrPut(key) { expected })
+            assertEquals(expected, cache.getOrPut(key) { error("Repeated read for $key") })
+            cache[key] = key
+            assertEquals(key, cache[key])
+            assertEquals(minOf(16, key + 1), cache.size)
+        }
+        assertEquals(16, (0 until 4096).count { it in cache })
     }
 }

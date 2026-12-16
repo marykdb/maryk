@@ -95,4 +95,4 @@ internal fun <DM : IsRootDataModel> ScanRequest<DM>.readQuery(
     startKey = startKey, select = select, where = where, order = order, limit = limit,
     includeStart = includeStart, toVersion = toVersion, filterSoftDeleted = filterSoftDeleted,
     aggregations = if (keepAggregations) aggregations else null, allowTableScan = allowTableScan, cursor = cursor,
-)
+).let { if (byteLimitedPages) it.withByteLimitedPages() else it }

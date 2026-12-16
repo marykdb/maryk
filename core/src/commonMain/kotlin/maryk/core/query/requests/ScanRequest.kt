@@ -78,6 +78,16 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
     override val allowTableScan: Boolean = false,
     override val cursor: ScanCursor? = null,
 ) : IsScanRequest<DM, ValuesResponse<DM>>, IsTransportableRequest<ValuesResponse<DM>> {
+    /** A traversal can accept short pages and follows nextCursor until exhaustion. */
+    var byteLimitedPages: Boolean = false
+        internal set
+
+    /** Local execution hint. Ordinary scans and aggregation boundaries retain their row limits. */
+    fun withByteLimitedPages(): ScanRequest<DM> = copy().also {
+        it.byteLimitedPages = true
+        it.frozenIndexStart = frozenIndexStart
+    }
+
     /** Process-local start resolved when a live secondary window opens. */
     var frozenIndexStart: FrozenIndexStart? = null
         private set
@@ -89,6 +99,7 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
     /** Keep the query and cutoff, using the original start only when no cursor is supplied. */
     fun withPage(cursor: ScanCursor? = this.cursor, limit: UInt = this.limit): ScanRequest<DM> =
         copy(startKey = if (cursor == null) startKey else null, cursor = cursor, limit = limit)
+            .also { it.byteLimitedPages = byteLimitedPages }
 
     override val requestType = Scan
     override val responseModel = ValuesResponse

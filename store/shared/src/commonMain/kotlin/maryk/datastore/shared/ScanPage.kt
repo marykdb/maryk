@@ -68,8 +68,8 @@ class ScanPage<DM : IsRootDataModel> internal constructor(
 }
 
 internal fun <DM : IsRootDataModel> ScanRequest<DM>.checkPage(response: ValuesResponse<DM>) {
-    if (response.values.size.toUInt() > limit || response.dataModel.Meta.name != dataModel.Meta.name) {
-        throw RequestException("Scan returned an unexpected model or exceeded its requested limit")
+    if (!response.matchesScanRequest(this)) {
+        throw RequestException("Scan response does not match the requested model, page size, version or deletion filter")
     }
 }
 

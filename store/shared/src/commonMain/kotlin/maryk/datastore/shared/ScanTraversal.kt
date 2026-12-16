@@ -4,7 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.flow.emitAll
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.ValuesWithMetaData
@@ -14,26 +14,55 @@ import maryk.core.query.requests.copyWithOwnedFetch
 import maryk.core.query.responses.ValuesResponse
 
 /**
+ * Validates successive responses to one fixed-size scan before the caller consumes their rows.
+ * Adapters that supply their own fetch operation (for instance, a transaction-bound read)
+ * should create one tracker per traversal. A null result ends the traversal.
+ */
+class ScanPageProgress<DM : IsRootDataModel>(private val request: ScanRequest<DM>) {
+    private val cursors = CursorProgress(request.cursor)
+
+    /** Reject a mismatched model, an oversized response or a stalled continuation. */
+    fun advance(response: ValuesResponse<DM>): ScanCursor? {
+        request.checkPage(response)
+        return cursors.advance(response.nextCursor)
+    }
+}
+
+/**
  * Cold, sequential finite reads. The request limit is the page size. Each collection starts
  * at the supplied boundary and may include a final empty response. No listener is installed.
  */
 fun <DM : IsRootDataModel> IsDataStore.scanPages(request: ScanRequest<DM>): Flow<ValuesResponse<DM>> = flow {
     val query = request.copyWithOwnedFetch()
-    val progress = CursorProgress(query.cursor)
+    val progress = ScanPageProgress(query)
     var page = query
     while (true) {
         currentCoroutineContext().ensureActive()
         val response = execute(page)
-        page.checkPage(response)
-        val next = progress.advance(response.nextCursor)
+        val next = progress.advance(response)
         emit(response)
         page = query.withPage(next ?: break)
     }
 }
 
+/** Optional transport for a cold, validated traversal. A null result selects cursor paging. */
+interface RowStreamStore {
+    fun <DM : IsRootDataModel> streamRows(request: ScanRequest<DM>): Flow<ValuesWithMetaData<DM>>?
+}
+
 /** Stream rows in datastore order. Stopping collection prevents further page requests. */
 fun <DM : IsRootDataModel> IsDataStore.scanRows(request: ScanRequest<DM>): Flow<ValuesWithMetaData<DM>> =
-    scanPages(request).transform { page -> for (row in page.values) emit(row) }
+    flow {
+        val query = request.copyWithOwnedFetch().withByteLimitedPages()
+        if (query.aggregations == null && currentTransaction(this@scanRows) == null) {
+            val stream = (this@scanRows as? RowStreamStore)?.streamRows(query)
+            if (stream != null) {
+                emitAll(stream)
+                return@flow
+            }
+        }
+        scanPages(query).collect { page -> for (row in page.values) emit(row) }
+    }
 
 /**
  * [nextCursor] resumes after all examined candidates, including rejected rows.
@@ -87,7 +116,7 @@ suspend fun <DM : IsRootDataModel, T : Any> IsDataStore.scanMapNotNull(
     transform: suspend (ValuesWithMetaData<DM>) -> T?,
 ): MappedScanResult<T> {
     require(limit > 0u && maxExamined > 0u) { "Match limit and examination budget must be positive" }
-    val query = request.copyWithOwnedFetch()
+    val query = request.copyWithOwnedFetch().withByteLimitedPages()
     val progress = CursorProgress(query.cursor)
     val result = mutableListOf<T>()
     var examined = 0u

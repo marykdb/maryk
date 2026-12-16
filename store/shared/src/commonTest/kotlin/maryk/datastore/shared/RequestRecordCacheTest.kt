@@ -15,6 +15,20 @@ import kotlin.test.assertTrue
 class RequestRecordCacheTest {
     private val key = Key<SimpleMarykModel>(byteArrayOf(1))
     private fun record() = ValuesWithMetaData(key, SimpleMarykModel.create { value with "original" }, 1uL, 2uL, false)
+    @Test fun repeatedKeysShareOneByteBudgetAndOversizedValuesBypassTheCache() {
+        val other = Key<SimpleMarykModel>(byteArrayOf(2))
+        val cache = assertNotNull(RequestRecordCache.create(listOf(key, key, other, other)))
+        val bytes = ByteArray(RESULT_PAGE_BYTES / 2)
+        val row = record().let { it.copy(values = it.values.copyWithValue(1u, bytes)) }
+        cache.put(key, row)
+        cache.put(other, row.copy(key = other))
+        assertTrue(cache.contains(key))
+        assertFalse(cache.contains(other))
+        val fresh = assertNotNull(RequestRecordCache.create(listOf(key, key)))
+        fresh.put(key, row.copy(values = row.values.copyWithValue(1u, ByteArray(RESULT_PAGE_BYTES))))
+        assertFalse(fresh.contains(key))
+    }
+
 
     @Test fun duplicateResultsHaveIndependentValueContainers() {
         val cache = assertNotNull(RequestRecordCache.create(listOf(key, key)))

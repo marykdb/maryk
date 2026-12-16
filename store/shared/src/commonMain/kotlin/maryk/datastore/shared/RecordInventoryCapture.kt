@@ -59,12 +59,8 @@ internal fun ScanRequest<IsRootDataModel>.verifyBackupPage(page: ValuesResponse<
             throw RequestException("Backup scan cursor does not continue from the last returned key")
         }
     }
-    val cutoff = toVersion
-    for (record in page.values) {
-        if (record.values.dataModel.Meta.name != dataModel.Meta.name ||
-            record.firstVersion > record.lastVersion || record.lastVersion >= FIRST_UNSAFE_UPDATE_VERSION ||
-            (cutoff != null && record.lastVersion > cutoff) || (filterSoftDeleted && record.isDeleted)
-        ) throw RequestException("Backup scan returned a record outside the requested model, version or deletion filter")
+    if (!page.matchesReadBoundary(this) || page.values.any { it.lastVersion >= FIRST_UNSAFE_UPDATE_VERSION }) {
+        throw RequestException("Backup scan returned a record outside the requested model, version or deletion filter")
     }
 }
 
@@ -182,7 +178,7 @@ class RecordInventoryCapture internal constructor(private val store: IsDataStore
                 filterSoftDeleted = scan.filterSoftDeleted,
                 allowTableScan = true,
             )
-            val page = store.execute(request)
+            val page = store.execute(request.withByteLimitedPages())
             request.verifyBackupPage(page)
             if (page.values.isEmpty()) break
             val materialized = if (consume == null) null else ArrayList<T>(page.values.size)

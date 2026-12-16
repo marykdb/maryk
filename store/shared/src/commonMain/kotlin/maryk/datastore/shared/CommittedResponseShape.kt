@@ -96,26 +96,12 @@ class CommittedResponseShape(requests: List<IsStoreRequest<*, *>>) {
         for ((index, operation) in request.requests.withIndex()) {
             val reply = response.responses[index]
             val valid = when (operation) {
-                is GetRequest<*> -> reply is ValuesResponse<*> && reply.dataModel.Meta.name == operation.dataModel.Meta.name &&
-                    reply.nextCursor == null && reply.values.size <= operation.keys.size && reply.matchesRequestedKeys(operation.keys)
-                is ScanRequest<*> -> reply is ValuesResponse<*> && reply.dataModel.Meta.name == operation.dataModel.Meta.name &&
-                    reply.values.size.toUInt() <= operation.limit
+                is GetRequest<*> -> reply is ValuesResponse<*> && reply.matchesGetRequest(operation)
+                is ScanRequest<*> -> reply is ValuesResponse<*> && reply.matchesScanRequest(operation)
                 else -> matches(members[mutation++], reply)
             }
             if (!valid) throw RequestException("Transaction preview does not match the operation at position $index")
         }
-    }
-
-    private fun ValuesResponse<*>.matchesRequestedKeys(keys: List<Key<*>>): Boolean {
-        if (values.isEmpty()) return true
-        if (values.size == 1) return values.single().key in keys
-        // Get permits repeated keys. Every returned occurrence must have been requested.
-        val remaining = keys.groupingBy { it }.eachCountTo(mutableMapOf())
-        for (row in values) {
-            val count = remaining[row.key] ?: return false
-            if (count == 1) remaining.remove(row.key) else remaining[row.key] = count - 1
-        }
-        return true
     }
 
     private fun matches(member: Member, reply: IsDataModelResponse<*>): Boolean =

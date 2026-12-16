@@ -180,7 +180,7 @@ internal suspend fun IsDataStore.captureStateBackup(
             currentCoroutineContext().ensureActive()
             val query = model.scan(cursor = cursor, limit = pageSize, filterSoftDeleted = false, allowTableScan = true)
             val page = try {
-                scan(query)
+                scan(query.withByteLimitedPages())
             } catch (error: RequestException) {
                 if (pageSize == 1u || !isReadLimitExceeded(error)) throw error
                 // Retry from the same key. No records from a rejected page were emitted.

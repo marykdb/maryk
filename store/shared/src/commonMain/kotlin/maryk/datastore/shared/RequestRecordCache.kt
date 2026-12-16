@@ -12,6 +12,7 @@ import maryk.core.values.copyWithOwnedValues
  * Both the first response and duplicate rows may be consumed independently of the cached snapshot. */
 class RequestRecordCache<DM : IsRootDataModel> private constructor(private val repeated: Set<Key<DM>>) {
     private var maxValueNodes = 4096
+    private val byteBudget = ReadPageBudget(RESULT_PAGE_BYTES)
     private val records = HashMap<Key<DM>, ValuesWithMetaData<DM>?>()
     private var rejected: MutableSet<Key<DM>>? = null
 
@@ -29,7 +30,7 @@ class RequestRecordCache<DM : IsRootDataModel> private constructor(private val r
         }
         if (rejected?.contains(key) == true) return
         // Unknown/custom graphs retain the original decoding path rather than sharing ownership.
-        if (canCopy(value.values, intArrayOf(maxValueNodes), 0)) {
+        if (!byteBudget.isFull && canCopy(value.values, intArrayOf(maxValueNodes), 0) && byteBudget.record(value)) {
             records[key] = value.copy(values = value.values.copyWithOwnedValues())
         } else {
             records.remove(key)

@@ -100,7 +100,7 @@ abstract class AbstractDataStore(
     coroutineContext: CoroutineContext,
     protected val maxConcurrentReads: Int = 1,
     readWorkerCoroutineContext: CoroutineContext = coroutineContext,
-): IsDataStore, ScanPageStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, TransactionReceiptDataStore,
+): IsDataStore, ScanPageStore, RowStreamStore, CoroutineScope, AtomicDataStore, TransactionalDataStore, TransactionReceiptDataStore,
     VersionedRestoreDataStore, StateBackupDataStore {
     init {
         require(maxConcurrentReads > 0) { "maxConcurrentReads must be greater than zero" }
@@ -142,7 +142,7 @@ abstract class AbstractDataStore(
         override val key get() = OrderedReadContext
     }
 
-    private suspend fun tryIndependentRead(action: StoreAction<*, *, *>): Boolean {
+    private suspend fun tryIndependentRead(action: StoreAction<*, *, *>, drainRows: (suspend () -> Unit)?): Boolean {
         val read = independentRead.value ?: return false
         if (!independentReadSnapshotsReady || currentCoroutineContext()[OrderedReadContext] != null) return false
         // Store ownership lets shutdown cancel and join even a caller-cancelled blocking native read.
@@ -164,6 +164,12 @@ abstract class AbstractDataStore(
             }
         }
         try {
+            if (drainRows != null) {
+                // The worker can fail before it completes the response, or decline
+                // admission during maintenance. In either case unblock the collector.
+                worker.invokeOnCompletion { action.rowOutput?.close() }
+                drainRows()
+            }
             return worker.await()
         } catch (error: CancellationException) {
             currentCoroutineContext().ensureActive()
@@ -442,8 +448,46 @@ abstract class AbstractDataStore(
         return submit(request.snapshotQueryInput(), capture)
     }
 
+    protected open val streamsScanBatches: Boolean get() = false
+    protected open val sharesResidentStrings: Boolean get() = false
+
+    final override fun <DM : IsRootDataModel> streamRows(request: ScanRequest<DM>): Flow<ValuesWithMetaData<DM>>? {
+        if (!streamsScanBatches && !sharesResidentStrings) return null
+        return flow {
+            val query = request.snapshotQueryInput().withByteLimitedPages()
+            if (currentTransaction(this@AbstractDataStore) != null || query.aggregations != null) {
+                scanPages(query).collect { page -> for (row in page.values) emit(row) }
+                return@flow
+            }
+            val progress = ScanPageProgress(query)
+            var page = query
+            while (true) {
+                val response = if (sharesResidentStrings) {
+                    submit(page, null, shareResidentStrings = true)
+                } else {
+                    // A reader must never wait for the collector while holding a native snapshot.
+                    // If the collector is busy the processor ends the page at its usual cursor.
+                    val output = Channel<List<ValuesWithMetaData<DM>>>(Channel.RENDEZVOUS)
+                    try {
+                        submit(page, null, rowOutput = output, drainRows = {
+                            for (batch in output) for (row in batch) emit(row)
+                        })
+                    } finally {
+                        output.cancel()
+                    }
+                }
+                val next = progress.advance(response)
+                for (row in response.values) emit(row)
+                page = query.withPage(next ?: break)
+            }
+        }
+    }
+
     private suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> submit(
         owned: RQ, capture: ScanPageCapture?,
+        rowOutput: Channel<List<ValuesWithMetaData<DM>>>? = null,
+        shareResidentStrings: Boolean = false,
+        drainRows: (suspend () -> Unit)? = null,
     ): RP {
         waitForInit()
         val submitted = if (owned is RestoreVersionRequest) {
@@ -467,11 +511,13 @@ abstract class AbstractDataStore(
 
         val response = CompletableDeferred<RP>()
         val action = StoreAction(submitted, response, null, null, requestExecutionContext())
+        action.rowOutput = rowOutput
+        action.shareResidentStrings = shareResidentStrings
         if (capture != null) action.withScanCapture(capture)
         // A send to a channel with room need not suspend or check cancellation. Once
         // accepted, a mutation can still commit even if the caller loses its response.
         currentCoroutineContext().ensureActive()
-        if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action)) {
+        if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action, drainRows)) {
             currentCoroutineContext().ensureActive()
             ensureOpen()
             return response.await()
@@ -480,6 +526,10 @@ abstract class AbstractDataStore(
         trackPendingResponse(response)
         try {
             storeChannel.send(action)
+            if (drainRows != null) {
+                response.invokeOnCompletion { rowOutput?.close() }
+                drainRows()
+            }
             return response.await()
         } catch (error: Throwable) {
             response.completeExceptionally(error)

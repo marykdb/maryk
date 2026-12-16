@@ -57,7 +57,7 @@ private fun <DM : IsRootDataModel> GetUpdatesRequest<DM>.copyGetUpdates() =
 
 private fun <DM : IsRootDataModel> ScanRequest<DM>.copyScan() =
     copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection(),
-        aggregations = aggregations?.copyAggregationTree())
+        aggregations = aggregations?.copyAggregationTree()).also { it.byteLimitedPages = byteLimitedPages }
 
 private fun <DM : IsRootDataModel> ScanChangesRequest<DM>.copyScanChanges() =
     copy(where = where?.copyWithOwnedValues(), order = order?.copyOrder(), select = select?.copyProjection())

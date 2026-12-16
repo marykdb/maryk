@@ -33,6 +33,46 @@ state before retrying. For an [atomic request](../../../core/docs/query/atomic.m
 reuse its original ID and contents. For a [transaction](../../../core/docs/query/transactions.md)
 keep its handle and call `resolveCommit()`.
 
+## Checking read responses
+
+`scanPages` checks each page before forwarding it. An adapter that submits
+its own fixed-size requests can create one `ScanPageProgress(request)` per
+traversal. Call `advance(response)` before consuming a page. It returns the next
+cursor or `null` at the end. A mismatched model, an oversized page, records
+outside the version or deletion filter, or a stalled cursor raise
+`RequestException`. Cycle detection keeps a constant number of cursors.
+It does not retain every key or guarantee a consistent snapshot across pages.
+
+`scanMatching`, `scanMapNotNull` and backup inventory reads can
+end a page early once projected values reach an estimated 4 MiB. To use
+this behavior with explicit pages, call
+`store.scanPages(request.withByteLimitedPages())`. Follow `nextCursor`
+even when the page contains fewer rows than requested. An oversized
+record is returned whole and advances the cursor. The estimate includes
+nested values and container overhead. It is not a heap limit.
+
+For `scanRows`, Memory counts references to immutable strings already in
+the store against the 4 MiB target. RocksDB and FoundationDB can deliver
+validated batches of about 1 MiB from the same reader. If the collector is
+busy, the reader finishes the page and releases its snapshot. The next
+read resumes after the last row. A later error can terminate a stream
+after a validated prefix has already been delivered.
+
+IndexedDB also budgets encoded bytes at the browser cursor. Compatible
+Remote peers transfer consecutive pages in one HTTP response. Transactions
+and aggregated scans continue to use the page-based traversal.
+
+Ordinary `execute(request)` and `scanPages(request)` retain the requested
+row count by default. Aggregations retain their original page boundaries.
+Remote sends the hint for single scans over HTTP. Older servers can ignore
+it. A caller that collects every row into a list still holds the full result.
+
+For point reads, `response.matchesGetRequest(request)` checks the same record
+boundaries and verifies each returned key against the number of times it was
+requested. Missing or filtered records are allowed. A Get response cannot carry
+a continuation. The check accepts reordered replies, so callers matching
+records to mutations should use keys.
+
 ## Filters that follow record references
 
 A reference field stores the target's key. A filter that reads properties of the

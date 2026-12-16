@@ -1,6 +1,8 @@
 package maryk.datastore.shared
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.SendChannel
+import maryk.core.query.ValuesWithMetaData
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.responses.IsResponse
@@ -38,6 +40,9 @@ class StoreAction<DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResp
         capture?.reset()
         scanCapture = capture
     }
+
+    internal var rowOutput: SendChannel<List<ValuesWithMetaData<DM>>>? = null
+    internal var shareResidentStrings = false
 
     internal var isReferencedViewRead = false
 

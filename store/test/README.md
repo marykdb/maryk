@@ -25,6 +25,170 @@ scan behavior, and versioning consistency.
 - Soft and hard deletes.
 - Listener/update behavior where supported.
 
+## Bounded reads
+
+`assertScanPageContract` includes a growth test for current and historical
+table scans and both index directions. It reads two pages of one or three
+records with 16 and then 128 additional records. Local stores enforce a
+range-entry budget and check available hydration and index counters.
+Historical multi-entry indexes may revisit the previous page to eliminate
+duplicates. Remote checks the same keys and cursors over HTTP. Its wire
+format omits server work counters.
+
+The same contract inserts 45 large records, then compares a normal scan
+with byte-limited pages and row streaming. Both a current table scan and
+a descending historical multi-entry index scan must split into multiple
+pages and reproduce the original ordered values without omissions or duplicates.
+
+`:store:test:jvmTest` also checks Kotlin production sources under
+`store/*/src/*Main` (excluding test and benchmark modules) and `sql/src/*Main`.
+The [SQL execution tests](../../sql/docs/execution.md#resource-limits) also
+compare buffer peaks and fetched rows on each SQL adapter. Gradle tracks
+these files as inputs even when the shared tests themselves have not changed.
+The lexer flags explicit unlimited reads, eager collection operations directly
+followed by truncation, and unlimited batch accumulation followed by sorting.
+These patterns are review prompts. Check that inputs are bounded before
+recording a narrow exception with its justification.
+
+For a new engine, run `assertScanPageContract` with `scanPageModels` and
+history enabled. Add a lower-level probe if the reader can buffer data
+before the logical counters advance. See the [combined command](#history-buffer-regression-checks).
+
+### Measuring growth without recognizing source patterns
+
+JVM engines run `assertBoundedReadAllocations` with `allocationModels` and
+version history enabled. Memory, RocksDB and FoundationDB run both with and
+without the update history index. Remote uses the index. The same three records stay at each end of
+16 and 512 rows. The probes read first and continuation pages in current and
+historical table scans and in both directions of an index. After 8 and 128
+changes to one record, they exercise projected gets, changes and updates, plus
+first and continuation pages of indexed key and table history with and without projection.
+After three warmups, the test compares the smallest of seven allocation samples across
+all JVM threads, including dispatcher and transport workers. An increase
+above 50% plus 16 KiB fails the test. This tolerance allows for driver
+bookkeeping. It can miss small increases and excludes native and external
+server memory. The Remote fixture includes its loopback server in the JVM.
+
+SQL operators that must read every input can allocate more as input grows.
+`SqlRetentionTest` checks whether old input strings remain reachable while
+the query is still running. It needs a JVM that honors explicit garbage
+collection. Synthetic controls retain every page or allocate temporary arrays
+and verify that both detectors reject the regression without production counters.
+
+These tests cover new code reached by their workloads. For a new access path,
+add a workload with a known bound. New collection types need no detection rule.
+
+## History buffer regression checks
+
+Run the source checks, shared scan contract and engine-specific probes from the repository root.
+
+```sh
+./gradlew :store:test:jvmTest \
+  :store:memory:jvmTest --tests '*HistoryBufferTest*' --tests '*SelectionIntegrityTest.currentHistoric*' \
+  :store:rocksdb:jvmTest --tests '*SelectionIntegrityTest.currentHistoric*' \
+  :store:foundationdb:jvmTest --tests '*SelectionIntegrityTest.currentHistoric*' \
+  :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.projectedCollectionsReplay*' \
+  :store:indexeddb:jsNodeTest --tests '*SelectionIntegrityTest*' --tests '*HistoricIndexIntegrityTest*' --continue
+```
+
+The [shared checks](#bounded-reads) run in the normal test suites.
+Run the allocation and retention probes together with the SQL adapter checks using
+
+```sh
+./gradlew :store:test:jvmTest :sql:jvmTest \
+  :store:memory:jvmTest --tests '*boundedPageAllocations*' --tests '*SqlConformanceTest*' \
+  :store:rocksdb:jvmTest --tests '*boundedPageAllocations*' --tests '*SqlConformanceTest*' \
+  :store:foundationdb:jvmTest --tests '*ReadGrowthTest*' --tests '*SqlConformanceTest*' \
+  :store:remote:jvmTest --tests '*boundedPageAllocations*' --tests '*SqlConformanceTest*' \
+  :store:indexeddb:jsNodeTest --tests '*SqlConformanceTest*' --tests '*ReadGrowthTest*' \
+  :store:indexeddb:wasmJsNodeTest --tests '*SqlConformanceTest*' --tests '*ReadGrowthTest*' --continue
+```
+
+The Memory fixture allows timestamp searches but fails on decoding old payloads
+outside the requested window, creation and one extra revision. The IndexedDB
+fixture counts cursor rows, limits batch sizes and checks both scan directions
+against the full expected ordering. Include the same checks for new historical
+read paths, since a small response alone says little about intermediate work.
+
+The IndexedDB growth test observes the first batch returned by the browser for
+table and index scans, changes, updates and history pages. A history page can
+read one extra event to decide whether to return a cursor. Sparse filters may
+need larger follow-up batches. Unordered updates from version zero can require
+ranking the whole table by recency, so the table-page probe starts at version one.
+
+The JVM probes also compare opening and cancelling a table or index subscription
+and changing two records as the table grows. The state backup writer checks
+chunk size and total records on all five stores. On IndexedDB the test also
+observes the first physical backup page. Chunk counts cannot measure peak
+memory during archive encoding and restore.
+
+IndexedDB verifies that a historical index rebuild starts emitting batches
+before the last snapshot of a deep record arrives. `AtomicStagingTest` checks
+the merged prefix with pending puts and deletes. On RocksDB,
+`RocksDBIndexRebuildHistoryTest` forces small revision pages across overlapping
+qualifiers. `HistoryScanWindowTest` exercises 4,096 equal revisions and checks
+that a three-key window retains at most six candidates during selection.
+
+`ShortHistoryWindowTest` checks that an IndexedDB projection skipping 260
+revisions compares snapshot keys in pages of 128 and still reports a missing
+change at a page boundary. RocksDB and FoundationDB use `HistoryRevisionWindow`
+when verifying complete history indexes. Its tests force duplicates across
+fields, page boundaries and records. Histories with at least 16,384 distinct
+revisions for one record can require another pass over that record. Descending
+revisions after the creation anchor need at most one extra pass. Interleaved
+histories can require multiple passes. Scoped queries keep their existing scan
+range.
+
+The scan cache tests check that repeated rejected keys and absent values stay
+bounded. Already emitted keys must stay separate because dropping them could
+return a duplicate row.
+
+### Subscriptions and memory outside the JVM heap
+
+`assertSubscriptionGrowth` runs two consecutive subscriptions on each store.
+The first consumes 256 ordinary writes to a three-record window. The second
+replays 256 changes spanning seven days of hybrid logical clock time and checks
+the delivered revisions and values. Network timers and the host clock run at
+normal speed. On the JVM, weak references track delivered events every 128 updates
+and after cancellation. The probe allows eight reachable events in flight
+and two after cancellation. The direct buffer pool must stay within 16 MiB
+of its initial size. This exercises repeated delivery and cancellation over
+many mailbox capacities. It does not simulate hours of idle time.
+
+RocksDB flushes the key column family, warms the cache, then reads all pages
+four more times. The probe checks pinned blocks, cache capacity and table
+reader memory. These counters and the JVM direct buffer pool cover specific
+allocators. Other native allocations can escape detection.
+
+`ServerReadGrowthTest` uses the managed FoundationDB server PID from Gradle
+and checks its process name before sampling RSS via Linux procfs or macOS
+`ps`. It reads the same 1 MiB of values 80 times and checks for growth of
+32 MiB or more between the second and fifth rounds of 16 reads. RSS includes
+server caches and background work. The probe also counts physical history
+rows for small pages, continuation, sparse key matches and revision ties.
+It covers a separate local server process. Remote uses an in-process HTTP
+server. Neither fixture measures a distributed production cluster.
+
+Run the isolated memory probes on macOS or Linux with HotSpot using
+
+```sh
+./gradlew :store:rocksdb:runRocksDBMemoryProbe :store:foundationdb:runFoundationDBClusterMemoryProbe
+```
+
+Each probe runs in its own JVM with a fixed, pre-touched heap. It samples
+process RSS and HotSpot native committed memory excluding the Java heap
+after each of 24 rounds of 24 scans. A rise of 64 MiB above round two
+fails the probe. RSS includes allocator caches and third-party native
+libraries. HotSpot tracking only covers memory accounted for by the VM.
+Neither metric identifies individual native allocations.
+
+The FoundationDB probe creates three temporary server processes on loopback,
+each with its own zone and machine ID. It waits for healthy double replication,
+uses separate reader and writer connections, and samples each server's RSS.
+It cleans up its own cluster on exit. All processes share one physical host.
+`ClusterUpdateLogReliabilityTest` separately advances the pruning cutoff for
+14 simulated days and checks both active and lagging consumers.
+
 ## Adding tests
 
 Add generic behavior here when every store should pass it. Add engine-specific tests in the engine module when behavior depends on RocksDB, FoundationDB or native platform details.

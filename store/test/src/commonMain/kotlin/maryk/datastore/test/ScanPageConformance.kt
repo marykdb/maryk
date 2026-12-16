@@ -6,6 +6,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import maryk.core.models.graph
 import maryk.core.models.key
@@ -160,6 +161,49 @@ suspend fun assertScanPageContract(store: IsDataStore) {
         select = fields, where = filter, toVersion = cutoff, batchSize = 2u)
     assertEquals(listOf(expected[1], null, null, expected[0], expected[1]), aligned)
     assertEquals(page.values[1], store.getOrNull(model, boundary, select = fields, toVersion = cutoff))
+    assertBoundedScanWork(store)
+    assertByteLimitedScans(store)
+}
+
+private suspend fun assertByteLimitedScans(store: IsDataStore) {
+    val model = AnyValueSetIndexModel
+    val rows = (1..45).map { i ->
+        val key = model.key(ByteArray(model.Meta.keyByteSize) { (150 + i).toByte() })
+        key to model.create {
+            name with "x".repeat(50_000)
+            setValues with setOf("large-$i", "other-$i")
+        }
+    }
+    val version = rows.chunked(4).flatMap { batch ->
+        store.execute(model.add(*batch.toTypedArray())).statuses.map { assertIs<AddSuccess<*>>(it).version }
+    }.max()
+    val sort = model.ref { setValues.any() }
+    for (order in listOf(null, sort.descending())) {
+        val request = model.scan(limit = 256u, allowTableScan = true, order = order,
+            toVersion = if (order == null) null else version)
+        val ordinary = store.execute(request)
+        assertEquals(null, ordinary.nextCursor)
+        assertTrue(ordinary.values.map { it.key }.containsAll(rows.map { it.first }))
+        val pages = store.scanPages(request.withByteLimitedPages()).toList()
+        assertTrue(pages.size > 1, "Large records must split before reaching the row limit")
+        assertEquals(ordinary.values, pages.flatMap { it.values })
+        val stream = store.scanRows(request)
+        // A consumer can pause a native reader to issue its own read. It must not
+        // hold the only read permit or lose the continuation when it stops early.
+        var checked = false
+        val prefix = stream.onEach { record ->
+            if (!checked && record.key == rows.first().first) {
+                checked = true
+                assertEquals(record.key, store.getOrNull(model, record.key)?.key)
+            }
+        }.take(ordinary.values.indexOfFirst { it.key == rows.first().first } + 1).toList()
+        assertTrue(checked)
+        assertEquals(ordinary.values.take(prefix.size), prefix)
+        val failure = IllegalStateException("collector stopped")
+        val thrown = assertFails { stream.onEach { throw failure }.toList() }
+        assertEquals(failure, thrown)
+        assertEquals(ordinary.values, stream.toList())
+    }
 }
 
 suspend fun assertMapValueProjection(store: IsDataStore) {

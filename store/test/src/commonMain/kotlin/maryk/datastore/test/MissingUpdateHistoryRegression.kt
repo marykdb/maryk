@@ -497,6 +497,30 @@ suspend fun assertHistoryRejectsMissingRevisionWithOtherRetainedEvidence(
     assertFailsWith<StorageException> { store.readVerifiedUpdateHistory(exactScan) }
 }
 
+suspend fun assertPagedRevisionVerification(
+    store: IsDataStore,
+    verify: suspend (Int) -> Boolean,
+    remove: suspend (Key<Log>, ULong) -> Unit,
+) {
+    val records = listOf("first", "second", "third").mapIndexed { position, label ->
+        val values = Log(label, timestamp = LocalDateTime(2026, 1, 1, 0, position))
+        val added = assertIs<AddSuccess<Log>>(store.execute(Log.add(values)).statuses.single())
+        val revisions = List(9) { index ->
+            val change = Log.change(added.key.change(Change(Log.ref { message } with "$label-$index")))
+            assertIs<ChangeSuccess<Log>>(store.execute(change).statuses.single()).version
+        }
+        added.key to revisions
+    }
+    val maintenance = assertIs<UpdateHistoryIndexMaintenance>(store)
+    for (size in listOf(1, 2, 4)) assertTrue(verify(size))
+    for ((key, revisions) in records) {
+        remove(key, revisions.first())
+        assertFalse(verify(2))
+        maintenance.repairUpdateHistoryIndex(1u)
+        assertTrue(verify(2))
+    }
+}
+
 suspend fun assertMissingUpdateHistoryRepair(
     store: IsDataStore,
     remove: suspend (Key<Log>, ULong) -> Unit,

@@ -1,5 +1,6 @@
 package maryk.datastore.memory.processors
 
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.core.clock.HLC
 import maryk.core.models.IsRootDataModel
@@ -22,6 +23,7 @@ internal fun <DM : IsRootDataModel> scanStore(
     direction: Direction,
     scanRange: KeyScanRanges,
     scanCapture: ScanPageCapture?,
+    pageBudget: ReadPageBudget? = null,
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val toVersion = scanRequest.toVersion?.let(::HLC)
@@ -29,10 +31,9 @@ internal fun <DM : IsRootDataModel> scanStore(
     val historical = toVersion?.takeIf { dataStore.hasArchivedRecords }
 
     var currentSize = 0u
-    fun include(record: DataRecord<DM>, key: ByteArray): Boolean =
-        scanRange.matchesPartials(key) &&
-            !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
-            processStoreValue(record, null) && ++currentSize == scanRequest.limit
+    fun include(record: DataRecord<DM>): Boolean =
+        !scanRequest.shouldBeFiltered(record, toVersion, recordFetcher) &&
+            processStoreValue(record, null) && (++currentSize == scanRequest.limit || pageBudget?.isFull == true)
 
     val reverse = direction == DESC
     val ranges = scanRange.rangesForScan(direction, scanRange.startKey)
@@ -58,7 +59,7 @@ internal fun <DM : IsRootDataModel> scanStore(
                 checkUpper = false
             }
             scanCapture?.visitRangeEntry()
-            return !include(record, key)
+            return !scanRange.matchesPartials(key) || !include(record)
         }
 
         if (historical != null) {
@@ -74,7 +75,17 @@ internal fun <DM : IsRootDataModel> scanStore(
                 }
             }
 
+            // After the ascending seek, an unfiltered full-width range has no
+            // remaining key predicates. Avoid copying each immutable key.
+            val upper = range.end
+            val openTail = !reverse && scanRange.partialMatches.isNullOrEmpty() &&
+                (upper == null || range.endInclusive && upper.size == scanRange.keySize && upper.all { it == (-1).toByte() })
             for (record in scanRecords.iterateFrom(startIndex, reverse)) {
+                if (openTail && record.key.size == scanRange.keySize) {
+                    scanCapture?.visitRangeEntry()
+                    if (include(record)) break
+                    continue
+                }
                 val key = record.key.bytes
                 if (!withinRange(key) || !visit(record, key)) break
             }

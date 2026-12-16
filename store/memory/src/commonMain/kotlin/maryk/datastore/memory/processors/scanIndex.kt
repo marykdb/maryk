@@ -27,6 +27,7 @@ import maryk.datastore.memory.records.PersistentRecordList
 import maryk.datastore.memory.records.index.AbstractIndexValues
 import maryk.datastore.memory.records.index.IsIndexItem
 import maryk.datastore.shared.IndexScanPositions
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.primaryStartInEqualityIndex
 import maryk.datastore.shared.accepts
@@ -48,6 +49,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
     continuation: ScanContinuation?,
     onIndexWindow: ((IndexScanWindow) -> Unit)?,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processStoreValue: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -168,7 +170,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
                 )
             ) continue
             seenKeys.add(record.key)
-            if (processStoreValue(record, value) && ++currentSize == scanRequest.limit) break
+            if (processStoreValue(record, value) && (++currentSize == scanRequest.limit || pageBudget?.isFull == true)) break
         }
         if (!reachedNextRange) break
     }

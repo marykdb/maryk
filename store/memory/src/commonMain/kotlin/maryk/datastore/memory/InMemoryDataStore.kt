@@ -145,6 +145,7 @@ class InMemoryDataStore private constructor(
     dataModelsById: Map<UInt, IsRootDataModel>,
 ) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
 
+    override val sharesResidentStrings: Boolean get() = true
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxStagedNodes = MAX_ATOMIC_STAGED_NODES.toUInt())
     override val supportsAtomicRequests: Boolean = true
     override val hasAuthoritativeLiveNotices: Boolean get() = true

@@ -32,13 +32,14 @@ internal fun <DM : IsRootDataModel> DM.recordToValueWithMeta(
     toVersion: HLC?,
     record: DataRecord<DM>,
     projectedQualifiers: List<ByteArray>? = null,
+    simpleRoots: SimpleRootRead? = null,
 ): ValuesWithMetaData<DM>? {
     if (toVersion != null && record.firstVersion > toVersion) return null
     if (toVersion == null && select == null && record.values.size >= 32 && size <= 16) {
         readCurrentRootStringCollections(record)?.let { return it }
     }
     if (toVersion == null && record.values.size <= 15 && (select == null || select.properties.isNotEmpty())) {
-        readSimpleRootValues(select, record)?.let { return it }
+        readSimpleRootValues(select, record, simpleRoots)?.let { return it }
     }
     if (toVersion == null && projectedQualifiers != null) {
         readProjectedRootValues(record, projectedQualifiers)?.let { return it }
@@ -120,10 +121,16 @@ internal fun DataRecordNode.visibleValue(cutoff: HLC?): IsDataRecordValue<*>? = 
         else history.getOrNull(history.lastVersionIndex(cutoff) { it.version })
 }
 
+/** Only schema facts are shared across a scan. Qualifiers and values are checked on every row. */
+internal class SimpleRootRead {
+    var verified = 0
+}
+
 /** The general reader owns nested, typed, deleted-object and custom-reference shapes. */
 private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     select: RootPropRefGraph<DM>?,
     record: DataRecord<DM>,
+    simpleRoots: SimpleRootRead?,
 ): ValuesWithMetaData<DM>? {
     var maxVersion = record.lastVersion
     // The validated scalar qualifiers below have root indices 1 through 15.
@@ -131,7 +138,7 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     if (select != null) for (property in select.properties) {
         if (property.index in 1u..15u) selectedRoots = selectedRoots or (1 shl property.index.toInt())
     }
-    val items = ArrayList<ValueItem>(minOf(record.values.size, select?.properties?.size ?: record.values.size))
+    val values = emptyValues()
     var previousIndex = 0
     for (node in record.values) {
         val qualifier = node.reference
@@ -141,17 +148,21 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
         val index = byte ushr 3
         if (index <= previousIndex) return null
         previousIndex = index
-        val wrapper = this[index.toUInt()] ?: return null
-        if (wrapper !is FlexBytesDefinitionWrapper<*, *, *, *, *> &&
-            wrapper !is FixedBytesDefinitionWrapper<*, *, *, *, *>) return null
-        if (wrapper.definition !is IsSimpleValueDefinition<*, *>) return null
+        val bit = 1 shl index
+        if (simpleRoots == null || simpleRoots.verified and bit == 0) {
+            val wrapper = this[index.toUInt()] ?: return null
+            if (wrapper !is FlexBytesDefinitionWrapper<*, *, *, *, *> &&
+                wrapper !is FixedBytesDefinitionWrapper<*, *, *, *, *>) return null
+            if (wrapper.definition !is IsSimpleValueDefinition<*, *>) return null
+            if (simpleRoots != null) simpleRoots.verified = simpleRoots.verified or bit
+        }
         val latest = node.visibleValue(null)
         if (latest is DataRecordValue<*> && (latest.value is TypeEnum<*> || latest.value is TypedValue<*, *>)) return null
-        if (select != null && selectedRoots and (1 shl index) == 0) continue
+        if (select != null && selectedRoots and bit == 0) continue
         when (latest) {
             is DataRecordValue<*> -> {
                 if (latest.version > maxVersion) maxVersion = latest.version
-                items += ValueItem(index.toUInt(), latest.value)
+                values.mutate { arrayOf(ValueItem(index.toUInt(), latest.value)) }
             }
             is DeletedValue<*> -> if (latest.version > maxVersion) maxVersion = latest.version
             null -> Unit
@@ -160,7 +171,7 @@ private fun <DM : IsRootDataModel> DM.readSimpleRootValues(
     }
     return ValuesWithMetaData(
         key = record.key,
-        values = emptyValues().copy(MutableValueItems(items)),
+        values = values,
         isDeleted = false, // A soft-delete marker would have selected the general reader.
         firstVersion = record.firstVersion.timestamp,
         lastVersion = maxVersion.timestamp,

@@ -18,6 +18,7 @@ import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
 import maryk.datastore.memory.records.DataRecord
 import maryk.datastore.memory.records.DataStore
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.ScanType.IndexScan
@@ -37,6 +38,7 @@ internal fun <DM : IsRootDataModel> processScan(
     allowTableScanOverride: Boolean = false,
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processRecord: (DataRecord<DM>, ByteArray?) -> Boolean
 ): DataFetchType {
     val continuation = (scanRequest as? ScanRequest<*>)?.resolveCursor()
@@ -108,6 +110,7 @@ internal fun <DM : IsRootDataModel> processScan(
                         processedScanIndex.direction,
                         keyScanRange,
                         scanCapture,
+                        pageBudget,
                         processRecord
                     )
                 }
@@ -121,6 +124,7 @@ internal fun <DM : IsRootDataModel> processScan(
                         continuation,
                         onIndexWindow,
                         scanCapture,
+                        pageBudget,
                         processRecord
                     )
                 }

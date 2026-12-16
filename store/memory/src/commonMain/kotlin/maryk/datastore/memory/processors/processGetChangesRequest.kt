@@ -37,15 +37,10 @@ internal fun <DM : IsRootDataModel> processGetChangesRequest(
             continue
         }
 
-        getRequest.dataModel.recordHistoryToVersionedChanges(
-            select = getRequest.select,
-            fromVersion = getRequest.fromVersion,
-            toVersion = getRequest.toVersion,
-            maxVersions = getRequest.maxVersions,
-            sortingKey = null,
+        getRequest.recordHistoryChanges(
             historyRecords = records,
             keepAllVersions = dataStore.keepAllVersions,
-        ).map { it.versionedChange }.takeIf { it.isNotEmpty() || storeAction.isFlowSnapshotRead }?.let {
+        ).takeIf { it.isNotEmpty() || storeAction.isFlowSnapshotRead }?.let {
             objectChanges += DataObjectVersionedChange(key, changes = it)
         }
     }

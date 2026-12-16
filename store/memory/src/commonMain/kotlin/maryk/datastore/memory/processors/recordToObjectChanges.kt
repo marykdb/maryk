@@ -26,6 +26,7 @@ internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
     record: DataRecord<DM>,
     keepAllVersions: Boolean,
     projectedQualifiers: List<ByteArray>? = null,
+    retainCreationAndLookahead: Boolean = false,
 ): DataObjectVersionedChange<DM>? {
     // Replication can leave the header behind its cells; prove both are older
     // before skipping qualifier decoding for a caught-up reader.
@@ -40,6 +41,8 @@ internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
     ) return null
 
     val creationVersion = record.firstVersion.timestamp
+    // Keep one extra delta so normalization can distinguish complete from truncated histories.
+    val cellLimit = if (retainCreationAndLookahead && maxVersions < UInt.MAX_VALUE) maxVersions + 1u else maxVersions
     if (maxVersions > 0u && creationVersion >= fromVersion && (toVersion == null || creationVersion <= toVersion) &&
         record.lastVersion == record.firstVersion && record.values.all { node ->
             val value = when (node) {
@@ -95,11 +98,14 @@ internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
                             node.history.lastVersionIndex(HLC(toVersion)) { it.version }
                         }
 
-                        if(lastIndex != -1) {
-                            val maxCount = minOf(maxVersions, (lastIndex + 1).toUInt()).toInt()
-                            for (count in 0 until maxCount) {
-                                val currentValue = node.history.getOrNull(lastIndex - count)
-                                    ?: break // No values left so break the loop
+                        if (lastIndex != -1) {
+                            val maxCount = minOf(cellLimit, (lastIndex + 1).toUInt()).toInt()
+                            val oldest = node.history.first()
+                            val includeCreation = retainCreationAndLookahead && lastIndex >= maxCount &&
+                                creationVersion >= fromVersion && oldest.version.timestamp == creationVersion
+                            val countToRead = if (includeCreation) maxCount + 1 else maxCount
+                            for (count in 0 until countToRead) {
+                                val currentValue = if (count == maxCount) oldest else node.history[lastIndex - count]
 
                                 if (currentValue.version < fromVersion) {
                                     break // Before from version so break
@@ -125,11 +131,11 @@ internal fun <DM : IsRootDataModel> DM.recordToObjectChanges(
         }
     )
 
-    val retainedChanges = if (select != null) changes else changes.withReplayWatermarks(
+    val retainedChanges = if (select != null || record.replayWatermarks.isEmpty()) changes else changes.withReplayWatermarks(
         record.replayWatermarks.asReversed().asSequence()
             .dropWhile { toVersion != null && it > toVersion }
             .takeWhile { it >= fromVersion }
-            .take(minOf(maxVersions, Int.MAX_VALUE.toUInt()).toInt())
+            .take(minOf(cellLimit, Int.MAX_VALUE.toUInt()).toInt())
             .toList()
     )
     if (retainedChanges.isEmpty()) {

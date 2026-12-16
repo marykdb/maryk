@@ -6,6 +6,7 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.requests.IsChangesRequest
 import maryk.datastore.memory.records.DataRecord
 
 internal data class RecordVersionedChanges<DM : IsRootDataModel>(
@@ -15,6 +16,22 @@ internal data class RecordVersionedChanges<DM : IsRootDataModel>(
 
 private val historyVersionOrder = Comparator<RecordVersionedChanges<*>> { first, second ->
     first.versionedChange.version.compareTo(second.versionedChange.version)
+}
+
+/** Only updates need the originating record for each revision of a single lifetime. */
+internal fun <DM : IsRootDataModel> IsChangesRequest<DM, *>.recordHistoryChanges(
+    historyRecords: List<DataRecord<DM>>,
+    keepAllVersions: Boolean,
+    projectedQualifiers: List<ByteArray>? = null,
+): List<VersionedChanges> {
+    if (historyRecords.size == 1) {
+        return dataModel.singleRecordVersionedChanges(
+            select, fromVersion, toVersion, maxVersions, historyRecords.single(), keepAllVersions, projectedQualifiers,
+        )
+    }
+    return dataModel.recordHistoryToVersionedChanges(
+        select, fromVersion, toVersion, maxVersions, null, historyRecords, keepAllVersions, projectedQualifiers,
+    ).map { it.versionedChange }
 }
 
 internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
@@ -29,17 +46,9 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
 ): List<RecordVersionedChanges<DM>> {
     if (historyRecords.size == 1) {
         val record = historyRecords.single()
-        val changes = recordToObjectChanges(
-            select = select,
-            fromVersion = fromVersion,
-            toVersion = toVersion,
-            maxVersions = UInt.MAX_VALUE,
-            sortingKey = sortingKey,
-            record = record,
-            keepAllVersions = keepAllVersions,
-            projectedQualifiers = projectedQualifiers,
-        )?.changes.orEmpty()
-        return singleRecordVersionedChanges(record, changes, maxVersions, keepAllVersions)
+        return singleRecordVersionedChanges(
+            select, fromVersion, toVersion, maxVersions, record, keepAllVersions, projectedQualifiers,
+        ).map { RecordVersionedChanges(record, it) }
     }
     val allChanges = ArrayList<RecordVersionedChanges<DM>>()
     for (historyRecord in historyRecords) {
@@ -47,7 +56,8 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
             select = select,
             fromVersion = fromVersion,
             toVersion = toVersion,
-            maxVersions = UInt.MAX_VALUE,
+            maxVersions = maxVersions,
+            retainCreationAndLookahead = true,
             sortingKey = sortingKey,
             record = historyRecord,
             keepAllVersions = keepAllVersions,
@@ -108,52 +118,69 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
 }
 
 /** The cell reader already orders one incarnation; only its retained deltas need normalization. */
-private fun <DM : IsRootDataModel> singleRecordVersionedChanges(
-    record: DataRecord<DM>,
-    changes: List<VersionedChanges>,
+private fun <DM : IsRootDataModel> DM.singleRecordVersionedChanges(
+    select: RootPropRefGraph<DM>?,
+    fromVersion: ULong,
+    toVersion: ULong?,
     maxVersions: UInt,
+    record: DataRecord<DM>,
     keepAllVersions: Boolean,
-): List<RecordVersionedChanges<DM>> {
-    if (changes.isEmpty()) return emptyList()
-    if (keepAllVersions && maxVersions > 1u && changes.count { ObjectCreate !in it.changes }.toUInt() <= maxVersions) {
-        return changes.map { RecordVersionedChanges(record, it) }
+    projectedQualifiers: List<ByteArray>?,
+): List<VersionedChanges> {
+    val changes = recordToObjectChanges(
+        select = select,
+        fromVersion = fromVersion,
+        toVersion = toVersion,
+        maxVersions = maxVersions,
+        retainCreationAndLookahead = true,
+        sortingKey = null,
+        record = record,
+        keepAllVersions = keepAllVersions,
+        projectedQualifiers = projectedQualifiers,
+    )?.changes ?: return emptyList()
+    // The cell reader emits at most one creation per lifetime. Replay watermarks
+    // can precede it, so do not assume it occupies the first position.
+    val creationIndex = changes.indexOfFirst { ObjectCreate in it.changes }
+    if (creationIndex < 0) {
+        return if (changes.size.toUInt() <= maxVersions) changes else changes.takeLast(maxVersions.toInt())
     }
-    val limit = minOf(changes.size.toUInt(), maxVersions).toInt()
-    var firstKept = changes.size
-    var retained = 0
-    if (limit > 0) for (index in changes.indices.reversed()) {
-        if (ObjectCreate !in changes[index].changes) {
-            firstKept = index
-            retained++
-            if (retained == limit) break
-        }
-    }
-    val laterChangedReferences = mutableSetOf<AnyPropertyReference>()
+    val deltaCount = changes.size - 1
+    if (deltaCount == 0 || (keepAllVersions && maxVersions > 1u && deltaCount.toUInt() <= maxVersions)) return changes
+    val retained = minOf(deltaCount.toUInt(), maxVersions).toInt()
+    val dropped = deltaCount - retained
+    val firstKept = if (creationIndex < dropped) dropped + 1 else dropped
+    // Repeated edits to one field need neither a set nor repeated reference hashing.
+    var firstReference: AnyPropertyReference? = null
+    var otherReferences: MutableSet<AnyPropertyReference>? = null
     for (index in firstKept until changes.size) {
-        val versioned = changes[index]
-        if (ObjectCreate in versioned.changes) continue
-        for (change in versioned.changes) if (change is Change) {
-            for (pair in change.referenceValuePairs) laterChangedReferences += pair.reference
+        if (index == creationIndex) continue
+        for (change in changes[index].changes) if (change is Change) {
+            for (pair in change.referenceValuePairs) {
+                val reference = pair.reference
+                if (firstReference == null) firstReference = reference
+                else if (reference !== firstReference) {
+                    if (otherReferences == null) otherReferences = mutableSetOf()
+                    otherReferences.add(reference)
+                }
+            }
         }
     }
-    val result = ArrayList<RecordVersionedChanges<DM>>(minOf(changes.size.toLong(), retained.toLong() + 1).toInt())
-    for ((index, versioned) in changes.withIndex()) {
-        if (ObjectCreate in versioned.changes) {
-            val normalized = if (laterChangedReferences.isEmpty()) versioned else versioned.copy(
-                changes = versioned.changes.mapNotNull { change ->
-                    when (change) {
-                        is Change -> change.referenceValuePairs
-                            .filterNot { it.reference in laterChangedReferences }
-                            .takeIf { it.isNotEmpty() }
-                            ?.let { Change(*it.toTypedArray()) }
-                        else -> change
-                    }
-                },
-            )
-            result += RecordVersionedChanges(record, normalized)
-        } else if (index >= firstKept) {
-            result += RecordVersionedChanges(record, versioned)
-        }
+    val creation = changes[creationIndex]
+    val normalized = if (firstReference == null) creation else creation.copy(
+        changes = creation.changes.mapNotNull { change ->
+            when (change) {
+                is Change -> change.referenceValuePairs
+                    .filterNot { it.reference == firstReference || otherReferences?.contains(it.reference) == true }
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { Change(*it.toTypedArray()) }
+                else -> change
+            }
+        },
+    )
+    val result = ArrayList<VersionedChanges>(retained + 1)
+    if (creationIndex < firstKept) result += normalized
+    for (index in firstKept until changes.size) {
+        result += if (index == creationIndex) normalized else changes[index]
     }
     return result
 }

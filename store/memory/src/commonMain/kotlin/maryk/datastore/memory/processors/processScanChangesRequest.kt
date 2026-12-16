@@ -34,16 +34,11 @@ internal fun <DM : IsRootDataModel> processScanChangesRequest(
         recordFetcher = recordFetcher,
         allowTableScanOverride = true
     ) { record, sortingKey ->
-        val changes = scanRequest.dataModel.recordHistoryToVersionedChanges(
-            select = scanRequest.select,
-            fromVersion = scanRequest.fromVersion,
-            toVersion = scanRequest.toVersion,
-            maxVersions = scanRequest.maxVersions,
-            sortingKey = sortingKey,
+        val changes = scanRequest.recordHistoryChanges(
             historyRecords = dataStore.getRecordHistoryByKey(record.key.bytes, scanRequest.toVersion?.let(::HLC)),
             keepAllVersions = dataStore.keepAllVersions,
             projectedQualifiers = projection?.qualifiers(record.values.size),
-        ).map { it.versionedChange }
+        )
         if (changes.isEmpty() && !storeAction.isFlowSnapshotRead) return@processScan false
         objectChanges.add(DataObjectVersionedChange(record.key, sortingKey?.let(::Bytes), changes))
     }

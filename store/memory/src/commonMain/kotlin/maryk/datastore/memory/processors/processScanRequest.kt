@@ -12,6 +12,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.createCursor
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.memory.IsStoreFetcher
+import maryk.datastore.shared.scanResultBuffer
 import maryk.datastore.shared.StoreAction
 
 internal typealias ScanStoreAction<DM> = StoreAction<DM, ScanRequest<DM>, ValuesResponse<DM>>
@@ -23,6 +24,8 @@ internal fun <DM : IsRootDataModel> processScanRequest(
     dataStoreFetcher: IsStoreFetcher<DM>
 ) {
     val scanRequest = storeAction.request
+    val result = storeAction.scanResultBuffer()
+    val pageBudget = result.budget
     storeAction.scanCapture?.measure(indexEntries = true, hydration = true, rangeEntries = true)
     val dataStore = dataStoreFetcher.invoke(scanRequest.dataModel)
     // A complete current table scan has a useful bound from the store itself.
@@ -40,6 +43,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
 
     val toVersion = scanRequest.toVersion?.let(::HLC)
     val recordFetcher = createStoreRecordFetcher(dataStoreFetcher, toVersion)
+    val simpleRoots = if (toVersion == null && scanRequest.limit > 1u) SimpleRootRead() else null
     val projection = scanRequest.select?.let {
         ScanProjection(scanRequest.dataModel, it)
     }
@@ -55,6 +59,7 @@ internal fun <DM : IsRootDataModel> processScanRequest(
         allowTableScanOverride = scanRequest.toVersion != null,
         onIndexWindow = { originalIndexWindow = it },
         scanCapture = storeAction.scanCapture,
+        pageBudget = pageBudget,
     ) { record, orderKey ->
         storeAction.scanCapture?.hydrateRecord()
         val valuesWithMetaData = scanRequest.dataModel.recordToValueWithMeta(
@@ -62,9 +67,11 @@ internal fun <DM : IsRootDataModel> processScanRequest(
             toVersion,
             record,
             projection?.qualifiers(record.values.size),
+            simpleRoots,
         )
-        if (valuesWithMeta.size.toUInt() < scanRequest.limit && valuesWithMetaData != null) {
+        if (result.count < scanRequest.limit && valuesWithMetaData != null) {
             valuesWithMeta.add(valuesWithMetaData)
+            result.added(valuesWithMeta)
             lastEmittedKey = record.key
             lastEmittedOrderKey = orderKey
             storeAction.scanCapture?.emitted(orderKey)
@@ -86,10 +93,8 @@ internal fun <DM : IsRootDataModel> processScanRequest(
             aggregations = aggregator?.toResponse(),
             dataFetchType = dataFetchType,
             nextCursor = lastEmittedKey
-                ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
+                ?.takeIf { result.count == scanRequest.limit || pageBudget?.isFull == true }
                 ?.let { scanRequest.createCursor(it, lastEmittedOrderKey, originalIndexWindow) },
         )
     )
 }
-
-/** Prepare once, only after encountering a record large enough to benefit from seeking. */

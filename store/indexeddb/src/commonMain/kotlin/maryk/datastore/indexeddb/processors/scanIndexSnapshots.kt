@@ -53,14 +53,18 @@ internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
                     rowKey.copyOfRange(rowKey.size - keySize, rowKey.size) else null
             }
             val batchStore = byteStore
+            val targets = keys.filterNotNull()
             val heads = if (batchStore is IndexedDbBatchReadStore) {
-                batchStore.mapBatchValues(keyStoreName, keys.filterNotNull()) { _, bytes -> bytes?.let(prepareSnapshot) }
-            } else batchStore.getBatch(keyStoreName, keys.filterNotNull()).map { it?.let(prepareSnapshot) }
+                batchStore.mapSnapshotWindow(keyStoreName, targets) { _, bytes -> bytes?.let(prepareSnapshot) }
+            } else batchStore.getBatch(keyStoreName, targets.take(1)).map { it?.let(prepareSnapshot) }
+            check(heads.isNotEmpty() || targets.isEmpty())
             var headIndex = 0
             try {
-                val histories = prepareHistory?.invoke(keys.filterNotNull())
+                val histories = prepareHistory?.invoke(targets.subList(0, heads.size))
                 for (index in window.indices) {
                     val prefetched = keys[index] != null
+                    if (prefetched && headIndex == heads.size) break
+                    offset++
                     val position = headIndex
                     val head = if (prefetched) heads[headIndex++] else null
                     val keepReading = try {
@@ -72,7 +76,6 @@ internal suspend fun IndexedDbDataStore.scanIndexSnapshots(
             } finally {
                 heads.forEach { it?.release() }
             }
-            offset += count
         }
         if (page.size < 256) return
         if (reverse) {

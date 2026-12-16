@@ -4,6 +4,7 @@ import kotlin.uuid.Uuid
 import maryk.core.properties.types.Bytes
 import maryk.datastore.indexeddb.processors.keyPrefixUpperBound
 import maryk.datastore.shared.rejectAtomicLimit
+import maryk.datastore.shared.DEFAULT_READ_PAGE_BYTES
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.datastore.shared.MAX_ATOMIC_SCAN_ROWS
 import maryk.datastore.shared.currentAtomicContext
@@ -18,9 +19,12 @@ interface AtomicIndexedDbByteStore : IndexedDbByteStore
 internal class AtomicAwareIndexedDbByteStore(
     private val delegate: IndexedDbByteStore,
     private val owner: Any,
-) : IndexedDbByteStore by delegate, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbKeyRangeProbe,
+) : IndexedDbByteStore by delegate, IndexedDbPageReader, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbKeyRangeProbe,
     IndexedDbPairReadStore, IndexedDbAddTargetReadStore, IndexedDbBatchKeyProbe {
+    internal var onReadBatch: ((String, Int) -> Unit)? = null
     private suspend fun active() = currentAtomicContext(owner)?.transaction as? StagedIndexedDbByteStore ?: delegate
+    internal suspend fun supportsKeyOnlyReads() = active() is IndexedDbKeyReadStore
+    internal suspend fun supportsByteLimitedReads() = active() is IndexedDbPageReader
     override suspend fun <T> transaction(storeNames: Set<String>, mode: IndexedDbTransactionMode, block: suspend (IndexedDbByteStore) -> T): T =
         if (active() !== delegate) block(this) else delegate.transaction(storeNames, mode) { block(this) }
     override suspend fun getBatchValues(storeName: String, keys: List<ByteArray>) = active().getBatch(storeName, keys)
@@ -29,12 +33,17 @@ internal class AtomicAwareIndexedDbByteStore(
         return if (target is IndexedDbBatchReadStore) target.mapBatchValues(storeName, keys, transform)
         else target.getBatch(storeName, keys).mapIndexed(transform)
     }
+    override suspend fun <T> mapSnapshotWindow(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> {
+        val target = active()
+        return if (target is IndexedDbBatchReadStore) target.mapSnapshotWindow(storeName, keys, transform)
+        else target.getBatch(storeName, keys.take(1)).mapIndexed(transform)
+    }
     override suspend fun getPair(firstStore: String, firstKey: ByteArray, secondStore: String, secondKey: ByteArray) =
         active().getPair(firstStore, firstKey, secondStore, secondKey)
     override suspend fun readAddTarget(directory: String, tombstones: String, primary: List<String>, key: ByteArray, start: ByteArray, end: ByteArray?) =
         active().readAddTarget(directory, tombstones, primary, key, start, end)
     override suspend fun getAllKeys(storeName: String, startKey: ByteArray?, endKey: ByteArray?, includeStart: Boolean, limit: Int?) =
-        active().getAllKeys(storeName, startKey, endKey, includeStart, limit)
+        active().getAllKeys(storeName, startKey, endKey, includeStart, limit).also { onReadBatch?.invoke(storeName, it.size) }
     override suspend fun hasAnyKeyInRange(stores: List<String>, start: ByteArray?, endExclusive: ByteArray?) =
         active().hasAnyKeyInRange(stores, start, endExclusive)
     override suspend fun probeKeys(stores: List<String>, probes: List<IndexedDbKeyProbe>) =
@@ -51,10 +60,15 @@ internal class AtomicAwareIndexedDbByteStore(
             IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, Uuid.random().toByteArray()) else operations)
     }
     override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt) =
-        active().scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
+        active().scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit).also { onReadBatch?.invoke(storeName, it.size) }
+    override suspend fun scanPage(
+        storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+        includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int,
+    ) = active().readPage(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit, byteLimit)
+        .also { onReadBatch?.invoke(storeName, it.size) }
 }
 
-internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore) : IndexedDbByteStore by delegate,
+internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore) : IndexedDbByteStore by delegate, IndexedDbPageReader,
     IndexedDbPairReadStore, IndexedDbKeyRangeProbe, IndexedDbAddTargetReadStore, IndexedDbBatchReadStore {
     private val pending = linkedMapOf<Pair<String, Bytes>, IndexedDbWriteOperation>()
     private val primaryPrefixes = mutableMapOf<String, PendingPrefixes>()
@@ -182,13 +196,42 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
             primaryPrefixes[operation.storeName]?.add(operation.key)
         }
     }
-    override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt): List<Pair<ByteArray, ByteArray>> {
+    // Each pending key has one final operation. Only the first limit puts can enter
+    // the merged prefix. Look up deletes in pending as their native rows arrive.
+    internal fun stagedPuts(
+        storeName: String, reverse: Boolean, limit: UInt, inRange: (ByteArray) -> Boolean,
+    ): List<IndexedDbWriteOperation.Put> {
+        val order = Comparator<IndexedDbWriteOperation.Put> { a, b ->
+            if (reverse) b.key.compareTo(a.key) else a.key.compareTo(b.key)
+        }
+        val puts = mutableListOf<IndexedDbWriteOperation.Put>()
+        fun trim() {
+            puts.sortWith(order)
+            if (puts.size.toUInt() > limit) puts.subList(limit.toInt(), puts.size).clear()
+        }
+        for (op in pending.values) {
+            if (op !is IndexedDbWriteOperation.Put || op.storeName != storeName || !inRange(op.key)) continue
+            puts += op
+            if (puts.size.toUInt() / 2u >= limit) trim()
+        }
+        trim()
+        return puts
+    }
+
+    override suspend fun scan(storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?, includeEnd: Boolean, reverse: Boolean, limit: UInt) =
+        scanPage(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit, 0)
+
+    override suspend fun scanPage(
+        storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+        includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int,
+    ): List<Pair<ByteArray, ByteArray>> {
+        val storedByteLimit = if (byteLimit > 0) byteLimit else DEFAULT_READ_PAGE_BYTES
+        var remainingBytes = byteLimit.toLong()
         if (limit == 0u) return emptyList()
         fun inRange(key: ByteArray) =
             (startKey == null || key > startKey || includeStart && key.contentEquals(startKey)) &&
                 (endKey == null || key < endKey || includeEnd && key.contentEquals(endKey))
-        val overlay = pending.values.filter { it.storeName == storeName && inRange(it.key) }
-            .sortedWith { a, b -> if (reverse) b.key.compareTo(a.key) else a.key.compareTo(b.key) }
+        val overlay = stagedPuts(storeName, reverse, limit, ::inRange)
         var overlayIndex = 0
         var cursor: ByteArray? = null
         var page = emptyList<Pair<ByteArray, ByteArray>>()
@@ -199,14 +242,14 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
         suspend fun nextStored(): Pair<ByteArray, ByteArray>? {
             if (pageIndex == page.size && !exhausted) {
                 val pageLimit = minOf(256u, limit - result.size.toUInt())
-                page = delegate.scan(storeName,
+                page = delegate.readPage(storeName,
                     if (reverse) startKey else cursor ?: startKey,
                     if (reverse || cursor == null) includeStart else false,
                     if (reverse) cursor ?: endKey else endKey,
                     if (!reverse || cursor == null) includeEnd else false,
-                    reverse, pageLimit)
+                    reverse, pageLimit, storedByteLimit)
                 pageIndex = 0
-                exhausted = page.size < pageLimit.toInt()
+                exhausted = page.endsRange(pageLimit, storedByteLimit)
                 if (page.isNotEmpty()) cursor = page.last().first
                 scanned += page.size
                 if (scanned > MAX_ATOMIC_SCAN_ROWS) rejectAtomicLimit("scanRows", MAX_ATOMIC_SCAN_ROWS.toULong(), scanned.toULong())
@@ -223,8 +266,17 @@ internal class StagedIndexedDbByteStore(private val delegate: IndexedDbByteStore
             } else if (stored == null) 1 else -1
             if (comparison >= 0) {
                 overlayIndex++
-                if (staged is IndexedDbWriteOperation.Put) result += staged.key to staged.value
-            } else result += requireNotNull(stored)
+                val put = requireNotNull(staged)
+                result += put.key to put.value
+                remainingBytes -= put.key.size.toLong() + put.value.size
+            } else {
+                val row = requireNotNull(stored)
+                if (pending.isEmpty() || (storeName to Bytes(row.first)) !in pending) {
+                    result += row
+                    remainingBytes -= row.first.size.toLong() + row.second.size
+                }
+            }
+            if (byteLimit > 0 && remainingBytes <= 0) break
             // Don't fetch a page beyond the requested result boundary.
             if (comparison <= 0 && result.size.toUInt() < limit) stored = nextStored()
         }

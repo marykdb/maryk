@@ -242,7 +242,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectTableScanU
     val readSelect = request.dataModel.requiredReadSelection(request.select, request.where, null)
     val direction = tableScan.direction
     val rows = mutableListOf<ValuesWithMetaData<DM>>()
-    byteStore.scanTableRanges(keyStoreName, keyScanRange, direction) { keyBytes, snapshotBytes ->
+    byteStore.scanTableRanges(keyStoreName, keyScanRange, direction, limit.coerceAtLeast(1u)) { keyBytes, snapshotBytes ->
         val toVersion = request.toVersion
         val record = if (toVersion == null) {
             decodeCurrentSnapshotRecord(
@@ -341,20 +341,11 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
     val rangeList = indexRanges.rangesForScan(indexScan.direction, startIndexValue)
     rangeLoop@ for (range in rangeList) {
         val before = rows.size
+        val historicVersion = request.toVersion
         val startKey = createIndexScanStart(indexPrefix, range, startIndexValue, keyScanRange.includeStart, indexScan.direction)
         val endKey = createIndexScanEnd(indexScan.index.referenceStorageByteArray.bytes, indexPrefix, range, startIndexValue, indexScan.direction)
         val includeEnd = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart &&
             endKey.contentEquals(createIndexKeyWithPrefix(indexPrefix, startIndexValue))
-        val historicRows = request.toVersion?.let { toVersion ->
-            byteStore.readHistoricIndexRows(
-                storeName = historicIndexStoreName,
-                startKey = startKey,
-                endKey = if (includeEnd) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
-                includeEnd = includeEnd,
-                toVersion = toVersion,
-                reverse = indexScan.direction == DESC,
-            )
-        }
 
         suspend fun processIndexRow(rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false): Boolean {
             if (!rowKey.matchesRangePart(0, indexPrefix, sourceLength = rowKey.size, length = indexPrefix.size)) return true
@@ -364,7 +355,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
 
             // A historical physical key has revision bytes after the exact entry.
             // Apply the exclusive boundary again after those bytes have been stripped.
-            if (startIndexValue != null && (indexScan.direction == DESC || historicRows != null)) {
+            if (startIndexValue != null && (indexScan.direction == DESC || historicVersion != null)) {
                 val startComparison = valueAndKey compareTo startIndexValue
                 if (startComparison == 0 && !keyScanRange.includeStart) return true
                 if (if (indexScan.direction == ASC) startComparison < 0 else startComparison > 0) return true
@@ -404,7 +395,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
             return rows.size.toUInt() < limit
         }
 
-        if (historicRows == null && supportsBatchedIndexReads && limit > 1u) {
+        if (historicVersion == null && supportsBatchedIndexReads && limit > 1u) {
             scanIndexSnapshots(
                 indexStoreName, keyStoreName, indexPrefix, keySize,
                 startKey, endKey,
@@ -414,7 +405,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
                 prepareSnapshot = { PreparedCurrentSnapshot.prepare(request.dataModel, it, readSelect) },
                 processRow = ::processIndexRow,
             )
-        } else if (historicRows == null) {
+        } else if (historicVersion == null) {
             byteStore.scanInBatches(
                 storeName = indexStoreName,
                 startKey = startKey,
@@ -423,13 +414,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.collectIndexScanU
                 includeEnd = includeEnd,
                 reverse = indexScan.direction == DESC,
                 targetLimit = UInt.MAX_VALUE,
+                firstBatchSize = (limit - rows.size.toUInt()).coerceAtLeast(1u),
             ) { rowKey, _ ->
                 processIndexRow(rowKey)
             }
         } else {
-            for ((rowKey, _) in historicRows) {
-                if (!processIndexRow(rowKey)) break
-            }
+            byteStore.forEachHistoricIndexRow(
+                historicIndexStoreName, startKey, if (includeEnd) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
+                includeEnd, historicVersion, indexScan.direction == DESC, indexPrefix.size + keySize,
+                request.dataModel.fixedHistoricIndexBaseSize(indexScan.index, indexPrefix.size), limit - rows.size.toUInt(),
+            ) { processIndexRow(it) }
         }
         if (rows.size.toUInt() == limit) break@rangeLoop
         if (rows.size == before && !byteStore.advanceAfterMiss(

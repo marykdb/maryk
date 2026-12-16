@@ -2,6 +2,8 @@
 
 package maryk.datastore.indexeddb
 
+import maryk.core.properties.types.Bytes
+import maryk.datastore.shared.DEFAULT_READ_PAGE_BYTES
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -91,11 +93,12 @@ private class WasmIndexedDbByteStore(
     private val database: JsAny,
     private val databaseName: String,
     private val lockName: String,
-) : AtomicIndexedDbByteStore, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
+) : AtomicIndexedDbByteStore, IndexedDbPageReader, IndexedDbLifecycleAware, IndexedDbBatchReadStore, IndexedDbKeyReadStore, IndexedDbSchemaReadStore,
     IndexedDbKeyRangeProbe, IndexedDbPairReadStore, IndexedDbJournalPruneReadStore, IndexedDbAddTargetReadStore,
     IndexedDbBatchKeyProbe, IndexedDbSchemaRangeReadStore, IndexedDbHistoryPageReadStore, IndexedDbBackupSnapshotReadStore, IndexedDbHistoryLogEvidenceStore {
     // Startup handlers can call the datastore actor, which runs in a separate coroutine.
     // The store is not exposed to general callers until this startup-only owner is cleared.
+    private val pageSizes = IndexedDbPageSizes(databaseName)
     private var startupLeaseOwnerId: String? = null
     private var committedUpdateChannel: JsAny? = null
     private val committedUpdateSenderId = createLeaseOwnerId()
@@ -194,9 +197,8 @@ private class WasmIndexedDbByteStore(
     override suspend fun readHistoryLogEvidence(
         modelId: UInt, recordKey: ByteArray, start: ByteArray, end: ByteArray, includeEnd: Boolean, limit: Int,
     ): IndexedDbHistoryLogEvidence? {
-        if (!supportsReverseBulkRead()) return null
         return suspendCancellableCoroutine { continuation ->
-            readIndexedDbHistoryLog(database, "c:$modelId", "uh:$modelId",
+            readIndexedDbHistoryLog(historyCursor(), DEFAULT_READ_PAGE_BYTES, database, "c:$modelId", "uh:$modelId",
                 start.toIndexedDbKey(), end.toIndexedDbKey(), includeEnd, limit, recordKey.toIndexedDbKey(), start.size,
                 onSuccess = { rows, copies ->
                     if (continuation.isActive) continuation.resumeWith(runCatching {
@@ -212,7 +214,7 @@ private class WasmIndexedDbByteStore(
     override suspend fun prepareHistoryPage(query: IndexedDbHistoryPageQuery): IndexedDbPreparedHistoryPage? {
         if (!supportsReverseBulkRead()) return null
         return suspendCancellableCoroutine { continuation ->
-            readIndexedDbHistoryPage(database, "ht:${query.modelId}", "c:${query.modelId}",
+            readIndexedDbHistoryPage(historyCursor(), DEFAULT_READ_PAGE_BYTES, database, "ht:${query.modelId}", "c:${query.modelId}",
                 SchemaRevisionMetadataKey.toIndexedDbKey(), TransactionRevisionKey.toIndexedDbKey(),
                 query.snapshotStart.toIndexedDbKey(), query.snapshotEnd?.toIndexedDbKey(),
                 query.changesStart.toIndexedDbKey(), query.changesEnd.toIndexedDbKey(), query.limit,
@@ -278,36 +280,47 @@ private class WasmIndexedDbByteStore(
     override suspend fun <T> mapBatchValues(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
         readBatchValues(storeName, keys, null, transform)
 
+    override suspend fun <T> mapSnapshotWindow(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
+        readBatchValues(storeName, keys, null, transform, bounded = true)
+
     override suspend fun <T> mapRecordsWithSchemaRevision(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
         readBatchValues(storeName, listOf(SchemaRevisionMetadataKey) + keys, "meta", transform)
 
     private suspend fun readBatchValues(storeName: String, keys: List<ByteArray>, leadingStore: String?): List<ByteArray?> =
-        readBatchValues(storeName, keys, leadingStore) { _, value -> value }
+        readBatchValues(storeName, keys, leadingStore, { _, value -> value })
 
     private suspend fun <T> readBatchValues(
-        storeName: String, keys: List<ByteArray>, leadingStore: String?, transform: (Int, ByteArray?) -> T,
+        storeName: String, keys: List<ByteArray>, leadingStore: String?, transform: (Int, ByteArray?) -> T, bounded: Boolean = false,
     ): List<T> {
         if (keys.isEmpty()) return emptyList()
         val nativeKeys = JsArray<JsArray<JsNumber>>()
         keys.forEachIndexed { index, key -> nativeKeys[index] = key.toIndexedDbKey() }
         val results = MutableList<T?>(keys.size) { null }
+        var remaining = DEFAULT_READ_PAGE_BYTES.toLong()
+        var received = 0
         return suspendCancellableCoroutine { continuation ->
             var cancelRead: (() -> Unit)? = null
-            getIndexedDbValues(database, storeName, nativeKeys, leadingStore?.toJsString(),
+            getIndexedDbValues(database, storeName, nativeKeys, leadingStore?.toJsString(), bounded,
                 onValue = { index, value ->
                     if (continuation.isActive) {
                         try {
-                            results[index] = transform(index, value?.toByteArrayFromIndexed())
+                            val bytes = value?.toByteArrayFromIndexed()
+                            results[index] = transform(index, bytes)
+                            if (bounded) {
+                                remaining -= keys[index].size.toLong() + (bytes?.size ?: 0)
+                                received++
+                            }
                         } catch (error: Throwable) {
                             cancelRead?.invoke()
                             continuation.resumeWithException(error)
                         }
                     }
+                    continuation.isActive && remaining > 0
                 },
                 onSuccess = {
                     if (continuation.isActive) {
                         @Suppress("UNCHECKED_CAST")
-                        continuation.resume(results as List<T>)
+                        continuation.resume((if (bounded) results.subList(0, received) else results) as List<T>)
                     }
                 },
                 onError = { if (continuation.isActive) continuation.resumeWithException(IllegalStateException(it)) },
@@ -427,14 +440,20 @@ private class WasmIndexedDbByteStore(
             }
         }
 
+        val plan = if (supportsReverseBulkRead()) pageSizes.plan(writes) else null
         suspendCancellableCoroutine<Unit> { continuation ->
             writeIndexedDbBatch(
                 database = database,
                 operations = indexedOperations,
+                directory = plan?.store?.toJsString(),
+                revisionKey = plan?.previous?.let { TransactionRevisionKey.toIndexedDbKey() },
                 leaseStoreName = writeLeaseStoreName,
                 lockName = lockName,
                 leaseOwnerId = leaseOwnerId,
-                onSuccess = { continuation.resume(Unit) },
+                onSuccess = { empty, previous ->
+                    if (plan != null) pageSizes.committed(plan, empty, previous?.toByteArrayFromIndexed()?.let(::Bytes))
+                    continuation.resume(Unit)
+                },
                 onError = { message, leaseLost ->
                     continuation.resumeWithException(
                         if (leaseLost) IndexedDbWriteLeaseLostException(databaseName) else IllegalStateException(message)
@@ -453,6 +472,11 @@ private class WasmIndexedDbByteStore(
         includeEnd: Boolean,
         reverse: Boolean,
         limit: UInt,
+    ) = scanPage(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit, 0)
+
+    override suspend fun scanPage(
+        storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+        includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int,
     ): List<Pair<ByteArray, ByteArray>> {
         if (limit == 0u) return emptyList()
 
@@ -463,6 +487,10 @@ private class WasmIndexedDbByteStore(
             }
         }
 
+        val window = if ("meta" in dataStoreNames) pageSizes.window(
+            storeName, startKey, includeStart, endKey, includeEnd, reverse, limit, byteLimit,
+        ) else null
+        var revision: Bytes? = null
         val rows = suspendCancellableCoroutine<JsArray<JsAny>> { continuation ->
             val cancelScan = scanIndexedDbValues(
                 database = database,
@@ -473,6 +501,12 @@ private class WasmIndexedDbByteStore(
                 includeEnd = includeEnd,
                 reverse = reverse,
                 limit = limit.toIndexedDbLimit(),
+                byteLimit = byteLimit,
+                revisionKey = window?.let { TransactionRevisionKey.toIndexedDbKey() },
+                measuredCount = { observed ->
+                    revision = observed?.toByteArrayFromIndexed()?.let(::Bytes)
+                    pageSizes.count(checkNotNull(window), revision)
+                },
                 onSuccess = {
                     if (continuation.isActive) {
                         continuation.resume(it)
@@ -487,7 +521,9 @@ private class WasmIndexedDbByteStore(
             continuation.invokeOnCancellation { cancelScan() }
         }
 
-        return rows.toPairList()
+        val pairs = rows.toPairList()
+        if (window != null) pageSizes.remember(window, revision, pairs)
+        return pairs
     }
 
     override suspend fun close() {
@@ -647,10 +683,12 @@ private fun createDeleteOperation(
 private fun writeIndexedDbBatch(
     database: JsAny,
     operations: JsArray<JsAny>,
+    directory: JsString?,
+    revisionKey: JsArray<JsNumber>?,
     leaseStoreName: String,
     lockName: String,
     leaseOwnerId: JsString?,
-    onSuccess: () -> Unit,
+    onSuccess: (Boolean, JsAny?) -> Unit,
     onError: (String, Boolean) -> Unit,
     onCancel: ((() -> Unit) -> Unit),
 ) {
@@ -658,10 +696,12 @@ private fun writeIndexedDbBatch(
         """
         let transaction;
         let done = false;
+        let proof;
         const succeed = () => {
             if (!done) {
                 done = true;
-                onSuccess();
+                const result = proof?.result;
+                onSuccess(result == null, revisionKey !== null && result?.length === 16 ? result : null);
             }
         };
         const fail = (message, leaseLost = false) => {
@@ -683,6 +723,11 @@ private fun writeIndexedDbBatch(
             transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB transaction aborted");
 
             const queueOperations = () => {
+                if (directory !== null) {
+                    proof = revisionKey === null
+                        ? transaction.objectStore(directory).openKeyCursor()
+                        : transaction.objectStore("meta").get(revisionKey);
+                }
                 for (let index = 0; index < operations.length; index++) {
                     const operation = operations[index];
                     const store = transaction.objectStore(operation.storeName);
@@ -839,7 +884,37 @@ private fun readIndexedDbShortLogWindows(
     """)
 }
 
+// Read each log row and its evidence in the same transaction before advancing.
+private fun historyCursor(): JsAny = js("""(transaction, log, range, limit, indexName, recordKey, rowSize, remaining) => {
+        const rows = [];
+        const copies = recordKey == null ? null : [];
+        const index = copies == null ? null : transaction.objectStore(indexName);
+        const request = transaction.objectStore(log).openCursor(range, "prev");
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (cursor == null) return;
+            const key = cursor.key;
+            const value = cursor.value;
+            rows.push([key, value]);
+            remaining -= key.length + value.length;
+            const advance = copy => {
+                if (copies != null) copies.push(copy);
+                if (copy != null) remaining -= copy.length;
+                if (rows.length < limit && remaining > 0) cursor.continue();
+            };
+            if (index == null || key.length !== rowSize) {
+                advance(null);
+            } else {
+                const probe = index.get(key.slice(-8).map(byte => 255 - byte).concat(recordKey));
+                probe.onsuccess = () => advance(probe.result == null ? null : probe.result);
+            }
+        };
+        return { rows: rows, copies: copies };
+    }""")
+
 private fun readIndexedDbHistoryLog(
+    readPage: JsAny,
+    byteLimit: Int,
     database: JsAny,
     changeStore: String,
     indexStore: String,
@@ -855,33 +930,17 @@ private fun readIndexedDbHistoryLog(
 ) {
     js("""
         const transaction = database.transaction([changeStore, indexStore], "readonly");
-        const rows = transaction.objectStore(changeStore).getAllRecords({
-            query: IDBKeyRange.bound(start, end, false, !includeEnd), direction: "prev", count: limit
-        });
-        const read = (() => {
-            const request = rows;
-    var probes = null;
-    request.onsuccess = () => {
-        const rows = request.result;
-        // The slow path can still use this range if scheduling a secondary
-        // read would retain a large extra set of cloned values.
-        if (rows.reduce((total,row) => total + (row.value == null ? 0 : row.value.length), 0) > 1024 * 1024) return;
-        const index = transaction.objectStore(indexStore);
-        probes = rows.map(row => {
-            if (row.key.length !== rowSize) return null;
-            const key = row.key.slice(-8).map(byte => 255 - byte).concat(recordKey);
-            return index.get(key);
-        });
-    };
-    return () => probes == null ? null : probes.map(probe => probe == null || probe.result == null ? null : probe.result);
-        })();
+        const page = readPage(transaction, changeStore, IDBKeyRange.bound(start, end, false, !includeEnd),
+            limit, indexStore, recordKey, rowSize, byteLimit);
         onCancel(() => { try { transaction.abort(); } catch (_) {} });
-        transaction.oncomplete = () => onSuccess(rows.result.map(row => [row.key,row.value]), read());
+        transaction.oncomplete = () => onSuccess(page.rows, page.copies);
         transaction.onabort = () => onError();
     """)
 }
 
 private fun readIndexedDbHistoryPage(
+    readPage: JsAny,
+    byteLimit: Int,
     database: JsAny,
     snapshotStore: String,
     changeStore: String,
@@ -912,30 +971,12 @@ private fun readIndexedDbHistoryPage(
         const snapshots = transaction.objectStore(snapshotStore);
         const anchor = snapshots.openCursor(anchorRange);
         const keys = snapshots.getAllKeys(anchorRange, limit);
-        const changes = transaction.objectStore(changeStore).getAllRecords({
-            query: IDBKeyRange.bound(changesStart, changesEnd), direction: "prev", count: limit
-        });
-        const read = recordKey === null ? () => null : (() => {
-            const request = changes;
-    var probes = null;
-    request.onsuccess = () => {
-        const rows = request.result;
-        // The slow path can still use this range if scheduling a secondary
-        // read would retain a large extra set of cloned values.
-        if (rows.reduce((total,row) => total + (row.value == null ? 0 : row.value.length), 0) > 1024 * 1024) return;
-        const index = transaction.objectStore(indexStore);
-        probes = rows.map(row => {
-            if (row.key.length !== rowSize) return null;
-            const key = row.key.slice(-8).map(byte => 255 - byte).concat(recordKey);
-            return index.get(key);
-        });
-    };
-    return () => probes == null ? null : probes.map(probe => probe == null || probe.result == null ? null : probe.result);
-        })();
+        const page = readPage(transaction, changeStore, IDBKeyRange.bound(changesStart, changesEnd),
+            limit, indexStore, recordKey, rowSize, byteLimit);
         onCancel(() => { try { transaction.abort(); } catch (_) {} });
         transaction.oncomplete = () => onSuccess(schema.result ?? null, revision.result ?? null,
             anchor.result?.key ?? null, anchor.result?.value ?? null,
-            changes.result.map(row => [row.key, row.value]), keys.result.length < limit ? keys.result : null, read());
+            page.rows, keys.result.length < limit ? keys.result : null, page.copies);
         transaction.onabort = () => onError(transaction.error?.message ?? "IndexedDB history page read aborted");
         """
     )
@@ -1100,7 +1141,8 @@ private fun getIndexedDbValues(
     storeName: String,
     keys: JsArray<JsArray<JsNumber>>,
     leadingStore: JsString?,
-    onValue: (Int, JsAny?) -> Unit,
+    bounded: Boolean,
+    onValue: (Int, JsAny?) -> Boolean,
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
     onCancel: ((() -> Unit) -> Unit),
@@ -1115,14 +1157,17 @@ private fun getIndexedDbValues(
         transaction.onerror = () => fail(transaction.error?.message ?? "IndexedDB batch read failed");
         transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB batch read aborted");
         const store = transaction.objectStore(storeName);
-        keys.forEach((key, index) => {
+        const read = (key, index) => {
             const source = leadingStore != null && index === 0 ? transaction.objectStore(leadingStore) : store;
             const request = source.get(key);
             request.onsuccess = () => {
-                if (!done) onValue(index, request.result ?? null);
+                if (!done && onValue(index, request.result ?? null) && bounded && index + 1 < keys.length) {
+                    read(keys[index + 1], index + 1);
+                }
             };
             request.onerror = () => fail(request.error?.message ?? "IndexedDB batch get failed");
-        });
+        };
+        if (bounded) read(keys[0], 0); else keys.forEach(read);
         """
     )
 }
@@ -1237,6 +1282,9 @@ private fun scanIndexedDbValues(
     includeEnd: Boolean,
     reverse: Boolean,
     limit: Int,
+    byteLimit: Int,
+    revisionKey: JsArray<JsNumber>?,
+    measuredCount: (JsAny?) -> Int,
     onSuccess: (JsArray<JsAny>) -> Unit,
     onError: (String) -> Unit,
 ): () -> Unit {
@@ -1256,7 +1304,7 @@ private fun scanIndexedDbValues(
                 onError(message);
             }
         };
-        const transaction = database.transaction([storeName], "readonly");
+        const transaction = database.transaction(revisionKey === null ? [storeName] : [storeName, "meta"], "readonly");
         const cancel = () => {
             cancelled = true;
             if (!done) {
@@ -1278,7 +1326,7 @@ private fun scanIndexedDbValues(
             range = globalThis.IDBKeyRange.upperBound(endKey, !includeEnd);
         }
 
-        if (reverse && limit > 1 && limit <= 256 && typeof store.getAllRecords === "function") {
+        if (byteLimit === 0 && reverse && limit > 1 && limit <= 256 && typeof store.getAllRecords === "function") {
             const request = store.getAllRecords({ query: range ?? undefined, count: limit, direction: "prev" });
             transaction.oncomplete = () => {
                 if (!cancelled) succeed(request.result.map(record => [record.key, record.value]));
@@ -1286,7 +1334,7 @@ private fun scanIndexedDbValues(
             transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB bulk record scan aborted");
             return cancel;
         }
-        if (!reverse && limit > 1 && limit <= 256) {
+        if (byteLimit === 0 && !reverse && limit > 1 && limit <= 256) {
             let keys = null;
             let values = null;
             const keysRequest = store.getAllKeys(range === null ? undefined : range, limit);
@@ -1302,24 +1350,52 @@ private fun scanIndexedDbValues(
             transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB bulk scan aborted");
             return cancel;
         }
-        const rows = [];
-        const request = store.openCursor(range === null ? undefined : range, reverse ? "prev" : "next");
-        request.onsuccess = () => {
-            if (cancelled) {
-                cancel();
-                return;
-            }
-            const cursor = request.result;
-            if (cursor) {
-                rows.push([cursor.key, cursor.value]);
-                if (rows.length < limit) {
-                    cursor.continue();
+        const readCursor = () => {
+            let remainingBytes = byteLimit || Infinity;
+            const rows = [];
+            const request = store.openCursor(range === null ? undefined : range, reverse ? "prev" : "next");
+            request.onsuccess = () => {
+                if (cancelled) {
+                    cancel();
                     return;
                 }
-            }
-            succeed(rows);
+                const cursor = request.result;
+                if (cursor) {
+                    rows.push([cursor.key, cursor.value]);
+                    remainingBytes -= cursor.key.length + cursor.value.length;
+                    if (rows.length < limit && remainingBytes > 0) {
+                        cursor.continue();
+                        return;
+                    }
+                }
+                succeed(rows);
+            };
+            request.onerror = () => fail(request.error?.message ?? "IndexedDB cursor failed");
         };
-        request.onerror = () => fail(request.error?.message ?? "IndexedDB cursor failed");
+        if (revisionKey === null || typeof store.getAllRecords !== "function") {
+            readCursor();
+        } else {
+            const revision = transaction.objectStore("meta").get(revisionKey);
+            revision.onsuccess = () => {
+                if (done) return;
+                const count = measuredCount(revision.result?.length === 16 ? revision.result : null);
+                if (count === 0) return readCursor();
+                const bulk = store.getAllRecords({ query: range ?? undefined, count, direction: reverse ? "prev" : "next" });
+                bulk.onsuccess = () => {
+                    if (done) return;
+                    const rows = [];
+                    let remaining = byteLimit;
+                    for (const record of bulk.result) {
+                        rows.push([record.key, record.value]);
+                        remaining -= record.key.length + record.value.length;
+                        if (remaining <= 0) break;
+                    }
+                    if (rows.length === count && rows.length < limit && remaining > 0) {
+                        readCursor();
+                    } else succeed(rows);
+                };
+            };
+        }
         transaction.onerror = () => fail(transaction.error?.message ?? "IndexedDB transaction failed");
         transaction.onabort = () => fail(transaction.error?.message ?? "IndexedDB transaction aborted");
         return cancel;

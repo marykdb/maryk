@@ -21,6 +21,7 @@ import maryk.datastore.shared.tableScanFetchType
 import maryk.datastore.indexeddb.advanceAfterMiss
 import maryk.datastore.indexeddb.scanInBatches
 import maryk.datastore.shared.ScanType.IndexScan
+import maryk.datastore.shared.ScanLookupCache
 import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.orderToScanType
@@ -69,7 +70,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanChange
 
     val direction = scanType as? TableScan
     val scanDirection = direction?.direction ?: ASC
-    byteStore.scanTableRanges(keyStoreName, keyScanRange, scanDirection) { keyBytes, rowValue ->
+    byteStore.scanTableRanges(keyStoreName, keyScanRange, scanDirection, request.limit.coerceAtLeast(1u)) { keyBytes, rowValue ->
         val toVersion = request.toVersion
         val record = if (toVersion == null) {
             decodeCurrentSnapshotRecord(request.dataModel, keyBytes, rowValue, readSelect) { qualifier, value ->
@@ -122,6 +123,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
 ): ChangesResponse<DM> {
     val changes = ArrayList<DataObjectVersionedChange<DM>>(request.limit.coerceIn(4u, 256u).toInt())
     val seenKeys = mutableSetOf<Bytes>()
+    val emptyKeys = ScanLookupCache<Bytes, Unit>()
     val keySize = request.dataModel.Meta.keyByteSize
     val indexPrefix = createIndexKeyPrefix(indexScan.index.referenceStorageByteArray.bytes)
     val toVersion = request.toVersion
@@ -184,16 +186,6 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
         val includeEnd = indexScan.direction == DESC && startIndexValue != null && keyScanRange.includeStart &&
             endKey.contentEquals(createIndexKeyWithPrefix(indexPrefix, startIndexValue))
 
-        val historicRows = toVersion?.let {
-            byteStore.readHistoricIndexRows(
-                storeName = historicIndexStoreName,
-                startKey = startKey,
-                endKey = if (includeEnd) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
-                includeEnd = includeEnd,
-                toVersion = it,
-                reverse = indexScan.direction == DESC,
-            )
-        }
 
         suspend fun processIndexChangeRow(
             rowKey: ByteArray, snapshot: PreparedCurrentSnapshot? = null, prefetched: Boolean = false,
@@ -216,7 +208,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             if (!indexKeyScanRange.keyWithinRanges(keyBytes, 0) || !indexKeyScanRange.matchesPartials(keyBytes, 0)) return true
 
             val dedupe = Bytes(keyBytes)
-            if (dedupe in seenKeys) return true
+            if (dedupe in seenKeys || dedupe in emptyKeys) return true
 
             val record = (if (toVersion != null) {
                 readHistoricRecordDecrypted(byteStore, request.dataModel, historicTableStoreName, keyBytes, toVersion, readSelect)
@@ -233,7 +225,6 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             if (!indexScan.index.matchesIndexEntry(record.values, keyBytes, valueAndKey)) return true
             if (!valuesMatchFilter(record.values, request.where, request.toVersion, indexScan.index)) return true
 
-            seenKeys.add(dedupe)
             val versionedChanges = readChangeLog(
                 dataModel = request.dataModel,
                 record = record,
@@ -255,8 +246,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
                     creationRecord.toCreationChanges(request.fromVersion, toVersion, request.select)
                 }
             }
-            if (versionedChanges.isEmpty() && !includeEmptyMembers) return true
+            if (versionedChanges.isEmpty() && !includeEmptyMembers) {
+                emptyKeys[dedupe] = Unit
+                return true
+            }
 
+            seenKeys.add(dedupe)
             changes += DataObjectVersionedChange(
                 key = request.dataModel.key(keyBytes),
                 sortingKey = Bytes(valueAndKey),
@@ -265,7 +260,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
             return changes.size.toUInt() < request.limit
         }
 
-        if (historicRows == null && supportsBatchedIndexReads && request.limit > 1u) {
+        if (toVersion == null && supportsBatchedIndexReads && request.limit > 1u) {
             scanIndexSnapshots(
                 indexStoreName, keyStoreName, indexPrefix, keySize, startKey, endKey,
                 includeEnd = includeEnd,
@@ -283,7 +278,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
                 } else null,
                 processHistoryRow = ::processIndexChangeRow,
             )
-        } else if (historicRows == null) {
+        } else if (toVersion == null) {
             byteStore.scanInBatches(
                 storeName = indexStoreName,
                 startKey = startKey,
@@ -292,13 +287,16 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processIndexScanC
                 includeEnd = includeEnd,
                 reverse = indexScan.direction == DESC,
                 targetLimit = UInt.MAX_VALUE,
+                firstBatchSize = (request.limit - changes.size.toUInt()).coerceAtLeast(1u),
             ) { rowKey, _ ->
                 processIndexChangeRow(rowKey)
             }
         } else {
-            for ((rowKey, _) in historicRows) {
-                if (!processIndexChangeRow(rowKey)) break
-            }
+            byteStore.forEachHistoricIndexRow(
+                historicIndexStoreName, startKey, if (includeEnd) createHistoricVersionedRowKey(endKey, 0uL) else endKey,
+                includeEnd, toVersion, indexScan.direction == DESC, indexPrefix.size + keySize,
+                request.dataModel.fixedHistoricIndexBaseSize(indexScan.index, indexPrefix.size), request.limit - changes.size.toUInt(),
+            ) { processIndexChangeRow(it) }
         }
         if (changes.size.toUInt() == request.limit) break@rangeLoop
         if (changes.size == before && !byteStore.advanceAfterMiss(

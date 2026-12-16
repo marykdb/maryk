@@ -10,6 +10,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import maryk.lib.bytes.combineToByteArray
+import maryk.core.properties.types.Bytes
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.datastore.indexeddb.processors.createChangeLogRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
@@ -25,6 +26,138 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class IndexedDbByteStoreTest {
+    @Test
+    fun reopenedWidthsRequireMatchingDatabaseDirectoryAndCommittedRevision() {
+        val name = "widths-${Random.nextInt()}"
+        val writer = IndexedDbPageSizes(name)
+        val plan = requireNotNull(writer.plan(listOf(
+            IndexedDbWriteOperation.Put("k:1", byteArrayOf(1), byteArrayOf(2, 3)),
+            IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, ByteArray(16) { 1 }),
+        )))
+        fun reopened(database: String = name, store: String = "k:1", revision: Bytes? = plan.next): Int {
+            val reader = IndexedDbPageSizes(database)
+            return reader.count(requireNotNull(reader.window(store, null, true, null, true, false, 8u, 10)), revision)
+        }
+        assertEquals(0, reopened())
+        writer.committed(plan, empty = true, prior = null)
+        assertEquals(4, reopened())
+        assertEquals(0, reopened(database = "$name-other"))
+        assertEquals(0, reopened(store = "k:2"))
+        assertEquals(0, reopened(revision = null))
+        assertEquals(0, reopened(revision = Bytes(ByteArray(16) { 2 })))
+
+        // A measured page is specific to its connection, even with the same revision.
+        val window = requireNotNull(writer.window("k:2", null, true, null, true, false, 8u, 10))
+        writer.count(window, plan.next)
+        writer.remember(window, plan.next, List(2) { byteArrayOf(it.toByte()) to byteArrayOf(1) })
+        assertEquals(3, writer.count(window, plan.next))
+        assertEquals(0, reopened(store = "k:2"))
+        repeat(64) { IndexedDbPageSizes("$name-$it").committed(plan, empty = true, prior = null) }
+        assertEquals(0, reopened())
+    }
+
+    @Test
+    fun writtenWidthsRequireAnEmptyDirectoryAndUnbrokenRevisions() {
+        val sizes = IndexedDbPageSizes()
+        fun revision(number: Int) = ByteArray(16) { number.toByte() }
+        fun plan(number: Int, size: Int) = sizes.plan(listOf(
+            IndexedDbWriteOperation.Put("k:1", byteArrayOf(number.toByte()), ByteArray(size)),
+            IndexedDbWriteOperation.Put("meta", TransactionRevisionKey, revision(number)),
+        ))
+        fun count(number: Int, limit: UInt = 8u) = sizes.count(
+            requireNotNull(sizes.window("k:1", null, true, null, true, false, limit, 10)), Bytes(revision(number)),
+        )
+        val first = requireNotNull(plan(1, 2))
+        assertEquals(0, count(1))
+        sizes.committed(first, empty = true, prior = null)
+        assertEquals(4, count(1))
+        assertEquals(0, count(2))
+        sizes.committed(requireNotNull(plan(2, 4)), empty = false, prior = first.next)
+        // Two larger rows could cross the limit, but two shorter ones might not.
+        assertEquals(0, count(2))
+        assertEquals(2, count(2, limit = 2u))
+        sizes.committed(requireNotNull(plan(4, 2)), empty = false, prior = Bytes(revision(3)))
+        assertEquals(0, count(4, limit = 2u))
+        assertNull(plan(5, 2))
+
+        val reopened = IndexedDbPageSizes()
+        reopened.committed(first, empty = false, prior = null)
+        assertEquals(0, reopened.count(
+            requireNotNull(reopened.window("k:1", null, true, null, true, false, 8u, 10)), first.next,
+        ))
+    }
+
+    @Test
+    fun measuredDirectoryPageRechecksRevisionBeforeBulkRead() = runTest {
+        installIndexedDbForTests()
+        val database = "maryk-page-revision-${Random.nextInt()}"
+        val stores = setOf("meta", "k:1")
+        val reader = openIndexedDbByteStore(database, stores)
+        val peer = openIndexedDbByteStore(database, stores)
+        try {
+            val writer = AtomicAwareIndexedDbByteStore(peer, Any())
+            writer.writeBatch((0..7).map {
+                IndexedDbWriteOperation.Put("k:1", byteArrayOf(it.toByte()), byteArrayOf(42))
+            })
+            suspend fun read(reverse: Boolean = false) =
+                reader.readPage("k:1", null, true, null, true, reverse, 8u, 8).map { it.first.single().toInt() }
+            repeat(2) {
+                assertEquals((0..3).toList(), read())
+                assertEquals((7 downTo 4).toList(), read(true))
+            }
+            suspend fun tail() = reader.readPage("k:1", byteArrayOf(5), true, null, true, false, 8u, 8)
+                .map { it.first.single().toInt() }
+            repeat(2) { assertEquals(listOf(5, 6, 7), tail()) }
+            writer.put("k:1", byteArrayOf(8), byteArrayOf(42))
+            assertEquals(listOf(5, 6, 7, 8), tail())
+            writer.put("k:1", byteArrayOf(0), ByteArray(20))
+            assertEquals(listOf(0), read())
+            writer.put("k:1", byteArrayOf(0), byteArrayOf(42))
+            assertEquals((0..3).toList(), read())
+        } finally {
+            peer.close()
+            reader.close()
+        }
+    }
+
+    @Test
+    fun byteLimitedPagesResumeAfterExactAndOversizedRows() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("maryk-indexeddb-page-${Random.nextInt()}", setOf("rows"))
+        try {
+            for ((index, size) in listOf(1, 1, 9, 1, 1).withIndex()) {
+                store.put("rows", byteArrayOf(index.toByte()), ByteArray(size))
+            }
+            val staged = StagedIndexedDbByteStore(store)
+            staged.delete("rows", byteArrayOf(1))
+            staged.put("rows", byteArrayOf(3), ByteArray(7))
+            for (reverse in listOf(false, true)) {
+                val expected = if (reverse) (4 downTo 0).toList() else (0..4).toList()
+                assertEquals(expected, store.scan("rows", reverse = reverse, limit = 5u).map { it.first.single().toInt() })
+                val reader = AtomicAwareIndexedDbByteStore(store, Any())
+                val pages = mutableListOf<Int>()
+                reader.onReadBatch = { _, count -> pages += count }
+                val seen = mutableListOf<Int>()
+                reader.scanInBatches("rows", reverse = reverse, targetLimit = 5u, byteLimit = 4) { key, _ ->
+                    seen += key.single().toInt()
+                    true
+                }
+                assertEquals(expected, seen)
+                assertEquals(listOf(2, 1, 2), pages)
+
+                seen.clear()
+                staged.scanInBatches("rows", reverse = reverse, targetLimit = UInt.MAX_VALUE, byteLimit = 4) { key, value ->
+                    seen += key.single().toInt()
+                    if (key.single().toInt() == 3) assertEquals(7, value.size)
+                    true
+                }
+                assertEquals(expected - 1, seen)
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun probesExactKeysAndExclusiveRangesAcrossStores() = runTest {
         installIndexedDbForTests()
@@ -740,6 +873,70 @@ class IndexedDbByteStoreTest {
     }
 
     @Test
+    fun keyRangesSkipPayloadsAndExcludeTheNextPrefixAcrossPages() = runTest {
+        installIndexedDbForTests()
+        val store = openIndexedDbByteStore("key-range-${Random.nextInt()}", setOf("rows"))
+        try {
+            fun key(i: Int) = byteArrayOf((i shr 8).toByte(), i.toByte())
+            store.writeBatch((0..260).map { IndexedDbWriteOperation.Put("rows", key(it), byteArrayOf(42)) })
+            val recording = RecordingScanByteStore()
+            val native = object : IndexedDbByteStore by recording, IndexedDbKeyReadStore by (store as IndexedDbKeyReadStore) {}
+            val fallback = object : IndexedDbByteStore by store {}
+            for (reader in listOf<IndexedDbByteStore>(native, fallback)) {
+                var next = 1
+                reader.scanKeyRange("rows", key(1), key(259)) {
+                    assertContentEquals(key(next++), it)
+                    true
+                }
+                assertEquals(259, next)
+                var visited = 0
+                reader.scanKeyRange("rows") { ++visited < 3 }
+                assertEquals(3, visited)
+            }
+            assertTrue(recording.requestedLimits.isEmpty())
+            val wrapped = AtomicAwareIndexedDbByteStore(recording, Any())
+            wrapped.scanKeyRange("rows") { false }
+            assertEquals(listOf(16u), recording.requestedLimits)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun lastScanPageOnlyRequestsRemainingRows() = runTest {
+        for (reverse in listOf(false, true)) {
+            val store = RecordingScanByteStore(rowsPerScan = 256)
+            var processed = 0
+            store.scanInBatches("rows", reverse = reverse, targetLimit = 258u, firstBatchSize = 1u) { _, _ ->
+                processed++
+                true
+            }
+            assertEquals(258, processed)
+            assertEquals(listOf(1u, 256u, 1u), store.requestedLimits)
+        }
+    }
+
+    @Test
+    fun bulkMarkerReadsRequireTheWholePageToFit() = runTest {
+        val budgets = mutableListOf<Int>()
+        val store = object : IndexedDbByteStore by RecordingScanByteStore(), IndexedDbPageReader {
+            override suspend fun scanPage(
+                storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+                includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int,
+            ): List<Pair<ByteArray, ByteArray>> {
+                budgets += byteLimit
+                return emptyList()
+            }
+        }
+        for (reverse in listOf(false, true)) {
+            for (width in listOf(2, 3, null)) {
+                store.scanInBatches("hi:1", reverse = reverse, targetLimit = 4u, byteLimit = 8, fixedRowBytes = width) { _, _ -> true }
+            }
+        }
+        assertEquals(listOf(0, 8, 8, 0, 8, 8), budgets)
+    }
+
+    @Test
     fun scanInBatchesCapsNativePageSize() = runTest {
         val store = RecordingScanByteStore()
 
@@ -790,7 +987,7 @@ private class RecordingScanByteStore(
         limit: UInt,
     ): List<Pair<ByteArray, ByteArray>> {
         requestedLimits += limit
-        return List(rowsPerScan) { index -> byteArrayOf(index.toByte()) to byteArrayOf(index.toByte()) }
+        return List(minOf(rowsPerScan.toUInt(), limit).toInt()) { index -> byteArrayOf(index.toByte()) to byteArrayOf(index.toByte()) }
     }
 
     override suspend fun close() = Unit

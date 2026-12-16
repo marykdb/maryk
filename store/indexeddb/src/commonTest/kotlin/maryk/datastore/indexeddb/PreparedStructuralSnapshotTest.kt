@@ -16,6 +16,7 @@ import maryk.datastore.indexeddb.processors.decodeCurrentSnapshotRecord
 import maryk.datastore.indexeddb.processors.encodeCurrentSnapshot
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -35,6 +36,30 @@ private object PreparedNestedSnapshot : RootDataModel<PreparedNestedSnapshot>() 
 }
 
 class PreparedStructuralSnapshotTest {
+    @Test
+    fun plainSnapshotsMatchOwnedRowsAcrossTheSpanLimit() = runTest {
+        val model = PreparedMapSnapshot
+        val key = ByteArray(model.Meta.keyByteSize)
+        for (size in listOf(1, 254, 255)) {
+            val rows = mutableListOf<Pair<ByteArray, ByteArray>>()
+            val values = model.create {
+                labels with (0 until size).associate { "key-$it" to "é漢字😀-$it" }
+                payload with "test😀".repeat(4096)
+            }
+            values.writeToStorage { type, qualifier, definition, value ->
+                rows += qualifier to encodeStorageValue(type, definition, value)
+            }
+            val bytes = encodeCurrentSnapshot(IndexedDbRecordMeta(1uL, 3uL, false), rows)
+            val direct = assertNotNull(decodeCurrentSnapshotRecord(model, key, bytes, null))
+            val owned = decodeCurrentSnapshotRecord(model, key, bytes, null) { _, value -> value }
+            assertEquals(owned, direct)
+            assertFails { decodeCurrentSnapshotRecord(model, key, bytes + byteArrayOf(0), null) }
+            assertFails { decodeCurrentSnapshotRecord(model, key, bytes.copyOf(bytes.size - 1), null) }
+            bytes.fill(0)
+            assertEquals(values, direct.values)
+        }
+    }
+
     @Test
     fun mapProjectionOwnsOnlySelectedRowsWithinThePreparationBound() = runTest {
         val select = PreparedMapSnapshot.graph { listOf(labels) }

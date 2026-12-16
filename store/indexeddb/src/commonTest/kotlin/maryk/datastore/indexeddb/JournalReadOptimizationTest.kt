@@ -53,6 +53,47 @@ import kotlin.test.assertTrue
 
 class JournalReadOptimizationTest {
     @Test
+    fun consumerCleanupValidatesAllPagesBeforeDeletingAndHonorsLateAcknowledgements() = runTest {
+        installIndexedDbForTests()
+        val writer = IndexedDbDataStore.open("journal-consumer-pages-${Random.nextInt()}", mapOf(1u to SimpleMarykModel))
+        val store = writer.byteStore as AtomicAwareIndexedDbByteStore
+        val paused = indexedDbJournalPollingPausedForTests
+        indexedDbJournalPollingPausedForTests = true
+        try {
+            val expired = encodeJournalConsumer(0uL, null)
+            val entries = List(520) { index ->
+                IndexedDbWriteOperation.Put(CommitConsumerStoreName, byteArrayOf(0, (index shr 8).toByte(), index.toByte()), expired)
+            }
+            val latePeer = byteArrayOf(-1)
+            store.writeBatch(entries + IndexedDbWriteOperation.Put(CommitConsumerStoreName, latePeer, byteArrayOf(1)))
+            val pages = mutableListOf<Int>()
+            store.onReadBatch = { name, size -> if (name == CommitConsumerStoreName) pages += size }
+            val values = SimpleMarykModel.create { value with "ha-paged-journal" }
+            val request = SimpleMarykModel.get(SimpleMarykModel.key(values))
+            assertFailsWith<StorageException> { writer.execute(SimpleMarykModel.add(values)) }
+            assertFailsWith<StorageException> { writer.executeFlow(request).first() }
+            assertTrue(pages.size >= 6 && pages.all { it <= 256 }, "Consumer reads: $pages")
+            store.onReadBatch = null
+            assertEquals(entries.size + 2, store.getAllKeys(CommitConsumerStoreName).size)
+            assertTrue(writer.execute(request).values.isEmpty())
+
+            store.put(CommitConsumerStoreName, latePeer, encodeJournalConsumer(store.currentEpochMillis(), null))
+            pages.clear()
+            store.onReadBatch = { name, size -> if (name == CommitConsumerStoreName) pages += size }
+            val added = assertIs<AddSuccess<SimpleMarykModel>>(writer.execute(SimpleMarykModel.add(values)).statuses.single())
+            store.onReadBatch = null
+            assertTrue(pages.isNotEmpty() && pages.all { it <= 256 }, "Consumer reads: $pages")
+            assertEquals(2, store.getAllKeys(CommitConsumerStoreName).size)
+            assertNotNull(store.get(CommitConsumerStoreName, latePeer))
+            assertContentEquals(createCommitJournalKey(added.version, 0u), store.getAllKeys(CommitJournalStoreName).single())
+        } finally {
+            store.onReadBatch = null
+            indexedDbJournalPollingPausedForTests = paused
+            writer.close()
+        }
+    }
+
+    @Test
     fun journalPollingContinuesAfterItsWriteLeaseIsTakenOver() = runTest {
         installIndexedDbForTests()
         withoutWebLocks {

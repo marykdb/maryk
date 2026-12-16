@@ -21,6 +21,45 @@ Object stores are created per model and storage family.
 
 Current point reads prefer the key snapshot and table rows. Current table scans cursor over `k:modelId`. Current index scans cursor over `i:modelId`. Unique lookup uses direct `get` on `u:modelId`.
 
+Fixed-width historic index and deletion markers use bulk reads when the
+requested row count times the encoded width fits the page budget. History
+backup checks update-history keys in bulk and reads the marker for a missing
+snapshot to distinguish a hard deletion from lost history.
+
+Variable-width batched scans on JS and Wasm stop the native cursor after the row
+that brings the page to 1 MiB of encoded keys and values, or at the requested
+row count. The next page resumes strictly past that key in scan order. A
+single larger row is still delivered whole. This budget covers read-ahead,
+excluding browser object overhead and results retained by the caller.
+
+Current index scans prepare up to eight snapshots per window. They count
+the encoded record keys and snapshot bodies before requesting the next
+snapshot. Descending change-log reads count the log keys, payloads and
+matching update-history copies together. The native reader finishes the
+evidence for the crossing revision in the same transaction. Both paths
+resume after the processed prefix, including when a single row exceeds 1 MiB.
+
+Browsers with `getAllRecords` can reuse a measured directory page count.
+A reader remembers up to 64 sets of bounds, directions and limits. For a
+directory populated locally from empty, the writer can also track minimum
+and maximum encoded row sizes. It verifies emptiness or the preceding
+revision inside each native write transaction and publishes the size bounds
+only after commit. This adds one probe to eligible writes.
+
+The browser runtime remembers the last verified width bounds for one
+directory per database across connection close and reopen. It keeps at
+most 64 databases, with names up to 256 characters and directory names up
+to 64 characters. This cache holds names, revisions and sizes. Record keys,
+values and measured page windows stay out of it. Reloading the page clears
+the cache. No additional IndexedDB writes are needed.
+
+The reader checks the Maryk transaction revision and fetches the records
+in the same readonly transaction. Bulk reads still check the byte budget.
+An unknown revision or inconclusive size bounds require a cursor measurement.
+For unprojected plaintext snapshots without reserved fields, the decoder
+validates the framing before reading values directly from the snapshot.
+Snapshots with more than 256 cells use the existing row decoder.
+
 ## History Stores
 
 Created when `keepAllVersions` is enabled.
@@ -65,6 +104,13 @@ creation entry from the exact creation snapshot. A missing change at the visible
 record's latest revision fails the read when that revision is in the query window.
 
 `hi:modelId` lets historic index scans use IndexedDB ranges over Maryk index values. The reader collapses the latest visible row per indexed row so historic tombstones are handled correctly.
+
+Fixed-width ascending scans can emit the first visible marker immediately.
+Other scans group keys by their guaranteed common width and keep up to 256
+distinct base keys at once, including deletions. A longer key can share a
+prefix with a shorter key whose timestamp changes their physical order.
+If a group exceeds the window, the reader revisits that group only when
+the caller still needs more results.
 
 Before counting an index candidate toward the result limit, indexed value,
 change, and update scans verify that it matches the record at the requested

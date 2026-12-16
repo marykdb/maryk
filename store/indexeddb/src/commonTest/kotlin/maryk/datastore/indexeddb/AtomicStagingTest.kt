@@ -140,6 +140,23 @@ class AtomicStagingTest {
     }
 
     @Test
+    fun smallScanBoundsPendingWritesInBothDirections() = runTest {
+        val staged = StagedIndexedDbByteStore(RowsByteStore(1024))
+        for (i in (1..1024).shuffled(Random(42))) {
+            if (i % 2 == 0) staged.delete("rows", key(i))
+            else staged.put("rows", key(i), byteArrayOf(7))
+        }
+        for (reverse in listOf(false, true)) {
+            val expected = if (reverse) listOf(1023, 1021, 1019) else listOf(1, 3, 5)
+            val prefix = staged.stagedPuts("rows", reverse, 3u) { true }
+            assertEquals(expected, prefix.map { number(it.key) })
+            val page = staged.scan("rows", reverse = reverse, limit = 3u)
+            assertEquals(expected, page.map { number(it.first) })
+            assertTrue(page.all { it.second.single() == 7.toByte() })
+        }
+    }
+
+    @Test
     fun mergesAcrossPagesWithDeletesOverwritesReverseAndBounds() = runTest {
         val native = RowsByteStore(2000)
         val staged = StagedIndexedDbByteStore(native)

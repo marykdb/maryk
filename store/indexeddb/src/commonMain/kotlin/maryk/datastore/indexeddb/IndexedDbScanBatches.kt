@@ -5,10 +5,32 @@ import maryk.core.processors.datastore.scanRange.ScanRangeIterator
 import maryk.core.processors.datastore.scanRange.rangesForScan
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.DESC
+import maryk.datastore.shared.DEFAULT_READ_PAGE_BYTES
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
 
 private const val ScanBatchSize = 256u
+
+/** Only internal paged reads may stop early. Public scan callers expect the entire requested range. */
+internal interface IndexedDbPageReader {
+    suspend fun scanPage(
+        storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+        includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int,
+    ): List<Pair<ByteArray, ByteArray>>
+}
+
+internal suspend fun IndexedDbByteStore.readPage(
+    storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+    includeEnd: Boolean, reverse: Boolean, limit: UInt, byteLimit: Int = DEFAULT_READ_PAGE_BYTES,
+): List<Pair<ByteArray, ByteArray>> = if (this is IndexedDbPageReader) {
+    scanPage(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit, byteLimit)
+} else {
+    scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
+}
+
+// Only short pages need a byte count. Full pages always continue at the exclusive last key.
+internal fun List<Pair<ByteArray, ByteArray>>.endsRange(limit: UInt, byteLimit: Int = DEFAULT_READ_PAGE_BYTES): Boolean =
+    size.toUInt() < limit && sumOf { it.first.size.toLong() + it.second.size } < byteLimit
 
 internal suspend fun IndexedDbByteStore.scanInBatches(
     storeName: String,
@@ -20,8 +42,11 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
     targetLimit: UInt,
     batchSize: UInt = ScanBatchSize,
     firstBatchSize: UInt = batchSize,
+    byteLimit: Int = DEFAULT_READ_PAGE_BYTES,
+    fixedRowBytes: Int? = null,
     process: suspend (key: ByteArray, value: ByteArray) -> Boolean,
 ) {
+    require(byteLimit > 0)
     if (targetLimit == 0u) return
 
     var nextStartKey = startKey
@@ -31,9 +56,14 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
     val pageLimit = minOf(targetLimit, batchSize)
     var requestedRows = minOf(pageLimit, firstBatchSize)
     var processed = 0u
+    // Only fixed-width marker stores can bound the entire bulk request before issuing it.
+    // Staged reads must still charge and limit the underlying page before merging writes.
+    val bulk = fixedRowBytes != null && fixedRowBytes > 0 && pageLimit <= ScanBatchSize &&
+        fixedRowBytes.toLong() * pageLimit.toLong() <= byteLimit && this is IndexedDbPageReader &&
+        this !is StagedIndexedDbByteStore && (this !is AtomicAwareIndexedDbByteStore || supportsKeyOnlyReads())
 
     while (true) {
-        val rows = scan(
+        val rows = readPage(
             storeName = storeName,
             startKey = nextStartKey,
             includeStart = nextIncludeStart,
@@ -41,6 +71,7 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
             includeEnd = nextIncludeEnd,
             reverse = reverse,
             limit = requestedRows,
+            byteLimit = if (bulk) 0 else byteLimit,
         )
         if (rows.isEmpty()) return
 
@@ -50,8 +81,8 @@ internal suspend fun IndexedDbByteStore.scanInBatches(
             if (processed >= targetLimit) return
         }
 
-        if (rows.size.toUInt() < requestedRows) return
-        requestedRows = pageLimit
+        if (rows.endsRange(requestedRows, byteLimit)) return
+        requestedRows = minOf(pageLimit, targetLimit - processed)
         val lastKey = rows.last().first
         if (reverse) {
             nextEndKey = lastKey
@@ -68,7 +99,7 @@ internal suspend fun IndexedDbByteStore.scanTableRanges(
     storeName: String,
     scan: KeyScanRanges,
     direction: Direction,
-    firstBatchSize: UInt = ScanBatchSize,
+    firstBatchSize: UInt,
     process: suspend (ByteArray, ByteArray) -> Boolean,
 ) {
     val reverse = direction == DESC

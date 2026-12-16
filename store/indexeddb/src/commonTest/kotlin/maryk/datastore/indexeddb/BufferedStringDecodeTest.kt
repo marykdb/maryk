@@ -16,6 +16,19 @@ private object BufferedStringRecord : RootDataModel<BufferedStringRecord>() {
 
 class BufferedStringDecodeTest {
     @Test
+    fun adjacentCellsCannotCompleteTruncatedUtf8() {
+        for (size in listOf(1, 2048)) {
+            val text = "a".repeat(size) + "é"
+            val encoded = byteArrayOf(42, TypeIndicator.NoTypeIndicator.byte) + text.encodeToByteArray() + byteArrayOf(42)
+            val reference = BufferedStringRecord.text.ref()
+            assertEquals(text, decodeStorageValue(reference, encoded, 1, encoded.size - 2))
+            assertFailsWith<CharacterCodingException> {
+                decodeStorageValue(reference, encoded, 1, encoded.size - 3)
+            }
+        }
+    }
+
+    @Test
     fun bufferedStringsPreserveUnicodeAndByteOrderMarks() {
         for (text in listOf("", "plain text", "\uFEFFretained BOM", "é漢字😀", "é漢字😀".repeat(512), "\uFEFF" + "x".repeat(2048), "x".repeat(65_536))) {
             val encoded = byteArrayOf(TypeIndicator.NoTypeIndicator.byte) + text.encodeToByteArray()

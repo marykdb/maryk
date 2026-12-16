@@ -6,6 +6,7 @@ import maryk.core.extensions.bytes.initIntByVar
 import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
+import maryk.core.processors.datastore.readStorageToValues
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
@@ -17,6 +18,7 @@ import maryk.core.query.ValuesWithMetaData
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.indexeddb.decodeStorageCell
 import maryk.datastore.indexeddb.decryptSelectedStorageRows
 import maryk.datastore.indexeddb.decodeStorageRowsToValues
 import maryk.datastore.indexeddb.encodeRecordMeta
@@ -70,9 +72,12 @@ internal suspend fun <DM : IsRootDataModel> decodeCurrentSnapshotRecord(
     snapshot: ByteArray,
     select: RootPropRefGraph<DM>?,
     allowEmptyDeletedSnapshot: Boolean = false,
-    decryptValue: suspend (ByteArray, ByteArray) -> ByteArray = { _, value -> value },
+    decryptValue: (suspend (ByteArray, ByteArray) -> ByteArray)? = null,
 ): ValuesWithMetaData<DM>? {
     if (snapshot.size == 17) return null
+    if (decryptValue == null && select == null && dataModel.Meta.reservedIndices.isNullOrEmpty()) {
+        decodePlainSnapshot(dataModel, keyBytes, snapshot, allowEmptyDeletedSnapshot)?.let { return it }
+    }
 
     val decoded = decodeSelectedSnapshot(dataModel, snapshot, select)
     val (meta, rows) = decoded
@@ -94,6 +99,45 @@ internal suspend fun <DM : IsRootDataModel> decodeCurrentSnapshotRecord(
     )
 }
 
+/** Validate the entire framing first, then decode from bounded spans without copying the payload. */
+private fun <DM : IsRootDataModel> decodePlainSnapshot(
+    model: DM, key: ByteArray, bytes: ByteArray, allowEmptyDeletedSnapshot: Boolean,
+): ValuesWithMetaData<DM>? {
+    val meta = decodeRecordMeta(bytes)
+    lateinit var spans: IntArray
+    var position = 0
+    val count = visitSnapshotRows(bytes, { rows ->
+        if (rows > MAX_PREPARED_SNAPSHOT_ROWS) return null
+        spans = IntArray(rows * 4)
+    }) { qualifier, qualifierSize, value, valueSize ->
+        spans[position++] = qualifier
+        spans[position++] = qualifierSize
+        spans[position++] = value
+        spans[position++] = valueSize
+        true
+    }
+    if (count == 0 && meta.isDeleted && !allowEmptyDeletedSnapshot) return null
+    position = 0
+    val values = model.readStorageToValues(
+        getQualifier = { consume ->
+            if (position == spans.size) return@readStorageToValues false
+            val start = spans[position]
+            val size = spans[position + 1]
+            position += 4
+            consume({ index ->
+                if (index !in 0 until size) throw IndexOutOfBoundsException("Read beyond IndexedDB qualifier")
+                bytes[start + index]
+            }, size)
+            true
+        },
+        select = null,
+        processValue = { type, reference ->
+            decodeStorageCell(type, reference, bytes, spans[position - 2], spans[position - 1])
+        },
+    )
+    return ValuesWithMetaData(model.key(key), values, meta.firstVersion, meta.lastVersion, meta.isDeleted)
+}
+
 internal fun ByteArray.readInvertedVersion(): ULong {
     var inverted = 0uL
     for (index in 0 until ULong.SIZE_BYTES) {
@@ -103,7 +147,7 @@ internal fun ByteArray.readInvertedVersion(): ULong {
 }
 
 internal fun ByteArray.readTrailingInvertedVersion(): ULong =
-    copyOfRange(size - ULong.SIZE_BYTES, size).readInvertedVersion()
+    ULong.MAX_VALUE - readTrailingVersion()
 
 /** A replication deletion marker contains only the revision used to reject stale writes. */
 internal fun ByteArray.readTombstoneVersion(): ULong {

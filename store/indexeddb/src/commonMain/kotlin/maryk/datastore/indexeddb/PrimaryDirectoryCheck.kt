@@ -50,8 +50,7 @@ internal class PrimaryDirectoryCheck(
             val gap = gaps[index]
             // A gap can contain a malformed key. Match the same row shape as the full scan.
             for (name in primary) {
-                store.scanInBatches(name, startKey = gap.start, endKey = gap.endExclusive,
-                    includeEnd = false, targetLimit = UInt.MAX_VALUE, batchSize = 32u) { row, _ ->
+                store.scanKeyRange(name, gap.start, gap.endExclusive) { row ->
                     context.ensureActive()
                     val validLength = if (name == table) row.size > ownerEnd else row.size == ownerEnd + ULong.SIZE_BYTES
                     if (validLength && row.matchesRangePart(0, lengthPrefix)) {

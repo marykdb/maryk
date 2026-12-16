@@ -339,6 +339,34 @@ class StoredHistoryPayloadIntegrityTest {
     }
 
     @Test
+    fun historyBackupChecksUnmatchedIndexKeysForHardDeleteMarkers() = runTest {
+        installIndexedDbForTests()
+        val model = SimpleMarykModel
+        val store = IndexedDbDataStore.open(
+            "backup-index-keys-${Random.nextInt()}", mapOf(1u to model), keepAllVersions = true, keepUpdateHistoryIndex = true,
+        )
+        try {
+            suspend fun addRecord(label: String) = assertIs<AddSuccess<SimpleMarykModel>>(
+                store.execute(model.add(model.create { value with label })).statuses.single(),
+            )
+            val retained = addRecord("haha retained")
+            val removed = addRecord("haha removed")
+            val deleted = assertIs<DeleteSuccess<SimpleMarykModel>>(
+                store.execute(model.delete(removed.key, hardDelete = true)).statuses.single(),
+            )
+            store.backup(MemoryBackup(), snapshotVersion = deleted.version + 1uL)
+            val unmatched = createUpdateHistoryRowKey(deleted.version, retained.key.bytes)
+            store.byteStore.put("uh:1", unmatched, byteArrayOf(0))
+            val failure = assertFailsWith<StorageException> {
+                store.backup(MemoryBackup(), snapshotVersion = deleted.version + 1uL)
+            }
+            assertTrue(failure.message.orEmpty().contains("no retained snapshot"))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun historyBackupRefusesAChangeLogThatDisagreesWithTheSnapshot() = runTest(timeout = 3.minutes) {
         installIndexedDbForTests()
         val model = SimpleMarykModel

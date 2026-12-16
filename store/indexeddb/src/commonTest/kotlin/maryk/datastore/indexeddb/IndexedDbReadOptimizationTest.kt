@@ -20,6 +20,8 @@ import maryk.core.query.requests.scan
 import maryk.core.query.requests.get
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
+import maryk.datastore.shared.backup
+import maryk.datastore.shared.restore
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
 import maryk.datastore.shared.encryption.FieldEncryptionContext
 import maryk.datastore.indexeddb.processors.decodeCurrentSnapshotRecord
@@ -33,6 +35,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertIs
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.time.Duration.Companion.minutes
 
 private object ProjectionEncryptionModel : RootDataModel<ProjectionEncryptionModel>() {
@@ -45,7 +48,51 @@ private object ReferencedProjectionModel : RootDataModel<ReferencedProjectionMod
     val target by reference(1u, dataModel = { ProjectionEncryptionModel })
 }
 
+private object RetiredFieldModel : RootDataModel<RetiredFieldModel>(reservedIndices = listOf(2u)) {
+    val label by string(1u)
+}
+
 class IndexedDbReadOptimizationTest {
+    @Test
+    fun plainSnapshotReusesRowsOnlyWhenNoRetiredFieldNeedsFiltering() = runTest {
+        val label = RetiredFieldModel.label.ref().toStorageByteArray() to byteArrayOf(1)
+        val retired = ProjectionEncryptionModel.secret.ref().toStorageByteArray() to byteArrayOf(2)
+        val rows = listOf(label, retired)
+        assertEquals(listOf(label), decryptSelectedStorageRows(RetiredFieldModel, rows, null, null))
+        val current = listOf(ReferencedProjectionModel.target.ref().toStorageByteArray() to byteArrayOf(3))
+        assertSame(current, decryptSelectedStorageRows(ReferencedProjectionModel, current, null, null))
+    }
+
+    @Test
+    fun historyBackupDecryptsCreationAndChangedSensitiveValues() = runTest {
+        installIndexedDbForTests()
+        suspend fun open() = IndexedDbDataStore.open(
+            "sensitive-history-${Random.nextInt()}", mapOf(1u to ProjectionEncryptionModel),
+            keepAllVersions = true, fieldEncryptionProvider = ProjectionCountingProvider(),
+        )
+        val source = open()
+        val target = open()
+        try {
+            val added = assertIs<AddSuccess<ProjectionEncryptionModel>>(source.execute(ProjectionEncryptionModel.add(
+                ProjectionEncryptionModel.create { label with "public"; secret with "initial" },
+            )).statuses.single())
+            val secret = ProjectionEncryptionModel.secret.ref()
+            assertIs<ChangeSuccess<ProjectionEncryptionModel>>(source.execute(ProjectionEncryptionModel.change(
+                added.key.change(Change(secret with "updated")),
+            )).statuses.single())
+            val backup = MemoryBackup()
+            source.backup(backup)
+            target.restore(backup)
+            val creation = target.execute(ProjectionEncryptionModel.get(added.key, toVersion = added.version))
+            val head = target.execute(ProjectionEncryptionModel.get(added.key))
+            assertEquals("initial", creation.values.single().values[secret])
+            assertEquals("updated", head.values.single().values[secret])
+        } finally {
+            source.close()
+            target.close()
+        }
+    }
+
     // The setup writes 8,192 individual list entries plus history in a real browser.
     // Allow the same time as other large IndexedDB fixtures on loaded workers.
     @Test

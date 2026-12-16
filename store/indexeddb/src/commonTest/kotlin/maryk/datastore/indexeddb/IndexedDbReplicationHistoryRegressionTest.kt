@@ -275,7 +275,7 @@ private object EmbeddedCreationReplicationModel : RootDataModel<EmbeddedCreation
         valueDefinition = EmbeddedValuesDefinition(dataModel = { CreationReplicationDetails }))
 }
 
-private class MemoryBackup : DataStoreBackupWriter, DataStoreBackupReader {
+internal class MemoryBackup : DataStoreBackupWriter, DataStoreBackupReader {
     override lateinit var manifest: DataStoreBackupManifest
     private val chunks = mutableListOf<DataStoreBackupChunk>()
 

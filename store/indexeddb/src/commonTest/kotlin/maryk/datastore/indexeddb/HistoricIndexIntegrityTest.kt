@@ -34,6 +34,7 @@ import maryk.datastore.indexeddb.processors.createHistoricCleanupRowKey
 import maryk.datastore.indexeddb.processors.createHistoricVersionedRowKey
 import maryk.datastore.indexeddb.processors.createIndexKeyPrefix
 import maryk.datastore.indexeddb.processors.createIndexRowKey
+import maryk.datastore.indexeddb.processors.forEachHistoricIndexRow
 import maryk.datastore.indexeddb.processors.forEachHistoricIndexRowOfSize
 import maryk.datastore.indexeddb.processors.historicCleanupRowsForKey
 import maryk.datastore.indexeddb.processors.readTrailingInvertedVersion
@@ -49,6 +50,67 @@ import maryk.lib.extensions.compare.matchesRangePart
 import maryk.test.models.AnyValueSetIndexModel
 
 class HistoricIndexIntegrityTest {
+    @Test
+    fun boundedHistoryWindowsHandlePrefixesTombstonesAndEarlyStop() = runTest {
+        installIndexedDbForTests()
+        val store = IndexedDbDataStore.open(
+            "historic-windows-${Random.nextInt()}", historicBoundedIndexModels, keepAllVersions = true,
+        )
+        try {
+            // A short base sorts before its children, but its inverted timestamp sorts after them.
+            val bases = buildList {
+                for (group in 1..4) {
+                    val parent = byteArrayOf(32, group.toByte())
+                    add(parent)
+                    for (n in 0 until 320) add(parent + byteArrayOf((n / 256).toByte(), n.toByte()))
+                }
+            }
+            val markers = buildList {
+                bases.forEachIndexed { index, base ->
+                    fun marker(version: ULong, state: Int) = add(IndexedDbWriteOperation.Put(
+                        "hi:1", createHistoricVersionedRowKey(base, version), byteArrayOf(state.toByte()),
+                    ))
+                    marker(1uL, 1)
+                    if (index % 7 == 1) marker(2uL, 0)
+                    if (index % 11 == 0) marker(3uL, 0)
+                }
+            }
+            store.byteStore.writeBatch(markers)
+            val delegate = store.byteStore
+            var fetched = 0
+            val counted = object : IndexedDbByteStore by delegate {
+                override suspend fun scan(
+                    storeName: String, startKey: ByteArray?, includeStart: Boolean, endKey: ByteArray?,
+                    includeEnd: Boolean, reverse: Boolean, limit: UInt,
+                ): List<Pair<ByteArray, ByteArray>> {
+                    assertTrue(limit in 1u..256u)
+                    return delegate.scan(storeName, startKey, includeStart, endKey, includeEnd, reverse, limit)
+                        .also { fetched += it.size }
+                }
+            }
+            for (reverse in listOf(false, true)) for (fixed in listOf(null, 4)) {
+                val visible = bases.filterIndexed { index, key ->
+                    index % 7 != 1 && (fixed == null || key.size == fixed)
+                }.map(::Bytes)
+                val expected = if (reverse) visible.asReversed() else visible
+                for (limit in listOf(1, expected.size)) {
+                    fetched = 0
+                    val seen = mutableListOf<Bytes>()
+                    counted.forEachHistoricIndexRow(
+                        "hi:1", byteArrayOf(32), byteArrayOf(33), false, 2uL, reverse, 2, fixed, limit.toUInt(),
+                    ) {
+                        seen += Bytes(it)
+                        seen.size < limit
+                    }
+                    assertEquals(expected.take(limit), seen)
+                    if (limit == 1) assertTrue(fetched < markers.size / 2, "Read $fetched of ${markers.size}")
+                }
+            }
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun boundedAscendingPagesMatchTheRetainedPrimaryView() = runTest {
         installIndexedDbForTests()

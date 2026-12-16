@@ -338,21 +338,18 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanUpdate
     } else if (reader != null) {
         // Keep the authoritative index order for the cursor watermark and
         // avoid copying payloads for other keys.
-        reader.scanKeyPages(historyStoreName, startKey, continuation == null, pageSize = 1024) { row ->
+        reader.scanKeyPages(historyStoreName, startKey, continuation == null, pageSize = 1024, firstBatchSize = paging.scanLimit.toInt()) { row ->
             processEvent(row, null)
         }
     } else {
         // Start with the page and one lookahead. Later batches fill the page
         // when the opening rows are excluded, for example by soft deletion.
-        val firstBatchSize = if (verified == null && point == null && request.where == null && select == null) {
-            paging.scanLimit
-        } else UInt.MAX_VALUE
         byteStore.scanInBatches(
             storeName = historyStoreName,
             startKey = startKey,
             includeStart = continuation == null,
             targetLimit = UInt.MAX_VALUE,
-            firstBatchSize = firstBatchSize,
+            firstBatchSize = paging.scanLimit,
             process = if (batchReader == null) ::processEvent else ::processBufferedEvent,
         )
     }

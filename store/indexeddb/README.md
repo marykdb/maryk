@@ -63,7 +63,7 @@ continuation, and hard-delete retention limits.
 - After a pending migration or schema change in another context, existing contexts
   reject reads and writes and live listeners stop. Reopen with current models.
   See [migration behavior](docs/migrations.md) for callback and resume rules.
-- Historic index scans process IndexedDB cursor pages, but still keep latest visible state per indexed row to handle historic tombstones correctly.
+- Historic value, change and update scans resolve index markers in bounded windows. Variable-width keys sharing a prefix may require additional cursor passes to preserve order and tombstones.
 - Browser quota, eviction, private browsing behavior, and blocked upgrades are browser operational concerns.
 
 JavaScript `Number` values can canonicalize NaN payloads before Maryk receives

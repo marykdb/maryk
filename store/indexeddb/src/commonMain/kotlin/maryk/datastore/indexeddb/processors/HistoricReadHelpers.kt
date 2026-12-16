@@ -9,7 +9,6 @@ import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
-import maryk.core.properties.types.Bytes
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.IsChange
@@ -21,15 +20,17 @@ import maryk.core.query.requests.change
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbHistoryLogEvidence
+import maryk.datastore.indexeddb.IndexedDbKeyReadStore
 import maryk.datastore.indexeddb.IndexedDbPreparedHistoryPage
 import maryk.datastore.indexeddb.createObjectRowKeyPrefix
 import maryk.datastore.indexeddb.decryptSelectedStorageRows
 import maryk.datastore.indexeddb.decodeStorageRowsToValues
 import maryk.datastore.indexeddb.firstRowOfSize
-import maryk.datastore.indexeddb.getAllKeys
-import maryk.datastore.indexeddb.getBatch
+import maryk.datastore.indexeddb.readPage
 import maryk.datastore.indexeddb.scanInBatches
+import maryk.datastore.indexeddb.scanKeyPages
 import maryk.datastore.indexeddb.decodeRecordMeta
+import maryk.datastore.shared.DEFAULT_READ_PAGE_BYTES
 import maryk.datastore.shared.updates.projectedMapParents
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.matchesRangePart
@@ -103,6 +104,43 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
     val changeStore = "c:$modelId"
     val changeRowSize = createObjectRowKeyPrefix(keyBytes).size + ULong.SIZE_BYTES
     val loggedVersions = HashSet<ULong>()
+    var foundCreation = false
+    val first = maxOf(record.firstVersion, fromVersion)
+    var ceiling = minOf(record.lastVersion, toVersion ?: ULong.MAX_VALUE).takeIf { it > first }
+
+    // Both histories are visited newest first. Verify each completed interval before
+    // discarding its log keys, even when the projection skipped every change in it.
+    suspend fun verifySnapshots(complete: Boolean) {
+        val table = historicTableStoreName ?: return
+        val upper = ceiling ?: return
+        val oldestReturned = nonCreationChanges.getOrNull(maxVersions.toInt() - 1)?.version
+        val lower = maxOf(first, oldestReturned ?: if (complete) first else loggedVersions.min())
+        // A single logged revision already covers its interval. A gap at a page boundary may not.
+        if (lower < upper || (lower == upper && upper !in loggedVersions)) {
+            val start = createHistoricSnapshotRowKey(keyBytes, upper)
+            val end = createHistoricSnapshotRowKey(keyBytes, lower)
+            fun verify(row: ByteArray): Boolean {
+                if (row.size != changeRowSize) return true
+                val version = row.readTrailingInvertedVersion()
+                if (version != record.firstVersion && version !in loggedVersions) {
+                    throw StorageException("IndexedDB change log for ${record.key} is missing revision $version")
+                }
+                return true
+            }
+            val prepared = firstPage?.completeSnapshotKeys
+            if (prepared != null) {
+                for (key in prepared) if (key >= start && key <= end) verify(key)
+            } else if (byteStore is IndexedDbKeyReadStore) {
+                byteStore.scanKeyPages(table, start, includeStart = true, pageSize = 128, endKey = end, process = ::verify)
+            } else {
+                byteStore.scanInBatches(table, start, endKey = end, targetLimit = UInt.MAX_VALUE, batchSize = 128u) { key, _ ->
+                    verify(key)
+                }
+            }
+        }
+        loggedVersions.clear()
+        ceiling = if (oldestReturned != null || lower <= first || complete) null else lower - 1uL
+    }
 
     suspend fun processRows(
         rows: List<Pair<ByteArray, ByteArray>>, indexCopies: List<ByteArray?>? = null,
@@ -113,33 +151,30 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
                 val row = rows[index].first
                 row.size == changeRowSize && inWindow(row.readTrailingVersion())
             }
-            for (batch in entries.chunked(128)) {
-                val indexed = if (indexCopies != null) batch.map { indexCopies[it] } else {
-                    byteStore.getBatch("uh:$modelId", batch.map { position ->
-                        createUpdateHistoryRowKey(rows[position].first.readTrailingVersion(), keyBytes)
-                    })
+            for (position in entries) {
+                val (row, payload) = rows[position]
+                val version = row.readTrailingVersion()
+                // A missing prefetched copy is evidence too. Only probe when the
+                // entire page came from a reader without paired index reads.
+                val copy = if (indexCopies != null) indexCopies[position]
+                    else byteStore.get("uh:$modelId", createUpdateHistoryRowKey(version, keyBytes))
+                if (copy == null) {
+                    // A surviving change can still be returned when the snapshot is gone.
+                    // If there is a snapshot, it must agree before this change is exposed.
+                    validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload, requireSnapshot = false)
+                    continue
                 }
-                for ((index, copy) in indexed.withIndex()) {
-                    val (row, payload) = rows[batch[index]]
-                    val version = row.readTrailingVersion()
-                    if (copy == null) {
-                        // A surviving change can still be returned when the snapshot is gone.
-                        // If there is a snapshot, it must agree before this change is exposed.
-                        validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload, requireSnapshot = false)
-                        continue
-                    }
-                    if (copy.isHardDeleteTombstone()) {
-                        // A live revision can survive a bad deletion marker. Require
-                        // its change log to reproduce the independently retained snapshot.
-                        validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload)
-                        continue
-                    }
-                    if (version == record.firstVersion &&
-                        (copy.isUnserializableChangeLogMarker() || payload.isUnserializableChangeLogMarker())
-                    ) continue
-                    if (!sameHistoryPayload(modelId, keyBytes, version, copy, payload)) {
-                        throw StorageException("IndexedDB change log conflicts with the update-history index for ${record.key} at version $version")
-                    }
+                if (copy.isHardDeleteTombstone()) {
+                    // A live revision can survive a bad deletion marker. Require
+                    // its change log to reproduce the independently retained snapshot.
+                    validateHistoryPayloadAgainstSnapshots(byteStore, modelId, keyBytes, version, payload)
+                    continue
+                }
+                if (version == record.firstVersion &&
+                    (copy.isUnserializableChangeLogMarker() || payload.isUnserializableChangeLogMarker())
+                ) continue
+                if (!sameHistoryPayload(modelId, keyBytes, version, copy, payload)) {
+                    throw StorageException("IndexedDB change log conflicts with the update-history index for ${record.key} at version $version")
                 }
             }
         }
@@ -147,7 +182,11 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
             if (rowKey.size != changeRowSize) continue
             val version = rowKey.readTrailingVersion()
             if (!inWindow(version)) continue
-            if (historicTableStoreName != null) loggedVersions += version
+            if (version == record.firstVersion) foundCreation = true
+            if (historicTableStoreName != null && ceiling != null) {
+                if (loggedVersions.size == 128) verifySnapshots(complete = false)
+                if (ceiling != null) loggedVersions += version
+            }
             if (version == record.lastVersion) foundLastVersion = true
             if (rowValue.isUnserializableChangeLogMarker()) {
                 val reconstructableRecord = readCreation(version)
@@ -196,25 +235,30 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
         val evidenceReader = if (keepUpdateHistoryIndex && inWindow(fromVersion)) historyLogEvidenceReader() else null
         var prepared = firstPage?.changes ?: shortLog?.rows
         var copies = firstPage?.indexedCopies ?: shortLog?.copies
-        // A short native opening page already covers the full requested range.
-        // Its opening data revision is checked again before the response is published.
-        val completePreparedRange = shortLog != null || firstPage != null && firstPage.changes.size.toUInt() < batchSize
+        // A short page may have crossed the byte target on either the log or its evidence.
+        // Only a short page below both limits proves exhaustion.
+        fun exhausted(rows: List<Pair<ByteArray, ByteArray>>, indexed: List<ByteArray?>?) =
+            rows.size.toUInt() < batchSize && rows.sumOf { it.first.size.toLong() + it.second.size } +
+                (indexed?.sumOf { it?.size?.toLong() ?: 0L } ?: 0L) < DEFAULT_READ_PAGE_BYTES
+        val completePreparedRange = shortLog != null || firstPage != null && exhausted(firstPage.changes, firstPage.indexedCopies)
         while (nonCreationChanges.size.toUInt() < lookahead) {
             val evidence = if (prepared == null && (start < end || includeEnd && start.contentEquals(end))) {
                 evidenceReader?.readHistoryLogEvidence(modelId, keyBytes, start, end, includeEnd, batchSize.toInt())
             } else null
-            val batch = prepared ?: evidence?.rows ?: byteStore.scan(
-                changeStore, startKey = start, endKey = end, includeEnd = includeEnd, reverse = true, limit = batchSize,
+            val batch = prepared ?: evidence?.rows ?: byteStore.readPage(
+                changeStore, startKey = start, includeStart = true, endKey = end, includeEnd = includeEnd, reverse = true, limit = batchSize,
             )
-            processRows(batch, copies ?: evidence?.copies)
+            val indexed = copies ?: evidence?.copies
+            processRows(batch, indexed)
             prepared = null
             copies = null
-            if (batch.size.toUInt() < batchSize) break
+            if (exhausted(batch, indexed)) break
             end = batch.last().first
             includeEnd = false
         }
 
-        if (!completePreparedRange && inWindow(record.firstVersion) && record.firstVersion !in loggedVersions) {
+        verifySnapshots(complete = true)
+        if (!completePreparedRange && inWindow(record.firstVersion) && !foundCreation) {
             val row = createChangeLogRowKey(keyBytes, record.firstVersion)
             byteStore.get(changeStore, row)?.let { processRows(listOf(row to it)) }
         }
@@ -236,29 +280,6 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.readChangeLog(
         nonCreationChanges
     } else {
         nonCreationChanges.takeLast(maxVersions.toInt())
-    }
-
-    if (historicTableStoreName != null && maxVersions > 0u) {
-        // Missing changes can affect projection and limits, so include all snapshots back
-        // to the oldest returned revision, or the request bound if the page was short.
-        val oldestReturned = limitedNonCreationChanges.firstOrNull()?.version
-            ?.takeIf { limitedNonCreationChanges.size.toUInt() == maxVersions }
-        val lower = maxOf(oldestReturned ?: fromVersion, record.firstVersion)
-        val upper = minOf(record.lastVersion, toVersion ?: ULong.MAX_VALUE)
-        // The head-only case was already checked against the record above.
-        if (lower < upper) {
-            val start = createHistoricSnapshotRowKey(keyBytes, upper)
-            val end = createHistoricSnapshotRowKey(keyBytes, lower)
-            val snapshots = firstPage?.completeSnapshotKeys?.filter { it >= start && it <= end }
-                ?: byteStore.getAllKeys(historicTableStoreName, startKey = start, endKey = end)
-            for (row in snapshots) {
-                if (row.size != changeRowSize) continue
-                val version = row.readTrailingInvertedVersion()
-                if (version != record.firstVersion && version !in loggedVersions) {
-                    throw StorageException("IndexedDB change log for ${record.key} is missing revision $version")
-                }
-            }
-        }
     }
 
     if (preserveCreationValues ||
@@ -350,7 +371,7 @@ internal suspend fun <DM : IsRootDataModel> decodeHistoricRecord(
     keyBytes: ByteArray,
     value: ByteArray,
     select: RootPropRefGraph<DM>?,
-    decryptValue: suspend (ByteArray, ByteArray) -> ByteArray,
+    decryptValue: (suspend (ByteArray, ByteArray) -> ByteArray)?,
 ): ValuesWithMetaData<DM> {
     val (meta, storageRows) = decodeSelectedSnapshot(dataModel, value, select)
     val values = decodeStorageRowsToValues(
@@ -405,44 +426,111 @@ internal suspend fun IndexedDbByteStore.readHistoricUniqueKey(
     )?.second?.takeUnless { it.isEmpty() }
 }
 
-internal suspend fun IndexedDbByteStore.readHistoricIndexRows(
+
+/**
+ * The inverted timestamp follows the base key. A variable-width base can prefix another
+ * base, so physical order only guarantees ordering between distinct minimum-width prefixes.
+ * Retain one sorted window within a prefix, including tombstones. If it overflows, revisit
+ * only that prefix after delivering the window. No further scan is needed on early stop.
+ */
+internal suspend fun IndexedDbByteStore.forEachHistoricIndexRow(
     storeName: String,
     startKey: ByteArray,
     endKey: ByteArray,
     includeEnd: Boolean,
     toVersion: ULong,
     reverse: Boolean,
-): List<Pair<ByteArray, ByteArray>> {
-    val latestByBaseKey = mutableMapOf<Bytes, Pair<ULong, ByteArray>>()
+    minimumSize: Int,
+    fixedSize: Int?,
+    firstBatchSize: UInt,
+    process: suspend (ByteArray) -> Boolean,
+) {
+    if (firstBatchSize == 0u) return
+    if (fixedSize != null && !reverse && !includeEnd) {
+        forEachHistoricIndexRowOfSize(storeName, startKey, endKey, fixedSize, toVersion, firstBatchSize, process)
+        return
+    }
+    val markerRowBytes = fixedSize?.plus(ULong.SIZE_BYTES + 1)
+    val prefixSize = fixedSize ?: minimumSize
+    val window = HistoricIndexWindow(reverse)
+    var prefix: ByteArray? = null
 
-    scanInBatches(
-        storeName = storeName,
-        startKey = startKey,
-        endKey = endKey,
-        includeEnd = includeEnd,
-        targetLimit = UInt.MAX_VALUE,
-    ) { rowKey, rowValue ->
-        if (rowKey.size < ULong.SIZE_BYTES) return@scanInBatches true
-        if (!rowValue.isHistoricIndexMarker()) return@scanInBatches true
-        val baseKey = rowKey.copyOfRange(0, rowKey.size - ULong.SIZE_BYTES)
-        val version = rowKey.readTrailingInvertedVersion()
-        if (version > toVersion) return@scanInBatches true
-
-        val mapKey = Bytes(baseKey)
-        val current = latestByBaseKey[mapKey]
-        if (current == null || version > current.first) {
-            latestByBaseKey[mapKey] = version to rowValue
+    suspend fun flush(group: ByteArray): Boolean {
+        while (true) {
+            for (row in window.rows) if (row.active && !process(row.key)) return false
+            val resume = window.rows.lastOrNull()?.key
+            val more = window.overflow
+            window.clear()
+            if (!more || resume == null) return true
+            val upper = keyPrefixUpperBound(group)
+            val boundedByGroup = upper != null && upper <= endKey
+            scanInBatches(
+                storeName, startKey = if (group > startKey) group else startKey, endKey = if (boundedByGroup) upper else endKey,
+                includeEnd = includeEnd && !boundedByGroup, reverse = reverse, targetLimit = UInt.MAX_VALUE,
+                fixedRowBytes = markerRowBytes,
+            ) { key, marker ->
+                if (key.size >= prefixSize + ULong.SIZE_BYTES && marker.isHistoricIndexMarker()) {
+                    window.offer(key, marker, toVersion, resume)
+                }
+                true
+            }
         }
+    }
+
+    var stopped = false
+    scanInBatches(
+        storeName, startKey = startKey, endKey = endKey, includeEnd = includeEnd,
+        reverse = reverse, targetLimit = UInt.MAX_VALUE, firstBatchSize = firstBatchSize,
+        fixedRowBytes = markerRowBytes,
+    ) { key, marker ->
+        if (key.size < prefixSize + ULong.SIZE_BYTES ||
+            (fixedSize != null && key.size != fixedSize + ULong.SIZE_BYTES) || !marker.isHistoricIndexMarker()
+        ) return@scanInBatches true
+        val group = prefix
+        if (group == null || !key.matchesRangePart(0, group)) {
+            if (group != null && !flush(group)) {
+                stopped = true
+                return@scanInBatches false
+            }
+            prefix = key.copyOfRange(0, prefixSize)
+        }
+        window.offer(key, marker, toVersion, null)
         true
     }
+    if (!stopped) prefix?.let { flush(it) }
+}
 
-    val activeRows = mutableListOf<Pair<ByteArray, ByteArray>>()
-    for ((key, visible) in latestByBaseKey) {
-        if (visible.second[0] == 1.toByte()) activeRows += key.bytes to visible.second
+private class HistoricIndexWindow(private val reverse: Boolean) {
+    class Row(val key: ByteArray, val version: ULong, val active: Boolean)
+
+    val rows = mutableListOf<Row>()
+    var overflow = false
+
+    fun clear() {
+        rows.clear()
+        overflow = false
     }
-    activeRows.sortWith { first, second -> first.first compareTo second.first }
 
-    return if (reverse) activeRows.asReversed() else activeRows
+    private fun compare(a: ByteArray, b: ByteArray) = if (reverse) b compareTo a else a compareTo b
+
+    fun offer(key: ByteArray, marker: ByteArray, cutoff: ULong, resume: ByteArray?) {
+        val version = key.readTrailingInvertedVersion()
+        if (version > cutoff) return
+        val base = key.copyOfRange(0, key.size - ULong.SIZE_BYTES)
+        if (resume != null && compare(base, resume) <= 0) return
+        val index = rows.binarySearch { compare(it.key, base) }
+        if (index >= 0) {
+            if (version > rows[index].version) rows[index] = Row(base, version, marker[0] == 1.toByte())
+            return
+        }
+        val insertion = -index - 1
+        if (rows.size == 256) {
+            overflow = true
+            if (insertion == rows.size) return
+            rows.removeAt(rows.lastIndex)
+        }
+        rows.add(insertion, Row(base, version, marker[0] == 1.toByte()))
+    }
 }
 
 /** Equal-width qualifiers are contiguous, with each qualifier's newest revision first. */
@@ -463,6 +551,7 @@ internal suspend fun IndexedDbByteStore.forEachHistoricIndexRowOfSize(
         includeEnd = false,
         targetLimit = UInt.MAX_VALUE,
         firstBatchSize = firstBatchSize,
+        fixedRowBytes = baseKeySize + ULong.SIZE_BYTES + 1,
     ) { rowKey, marker ->
         if (rowKey.size != baseKeySize + ULong.SIZE_BYTES || !marker.isHistoricIndexMarker()) return@scanInBatches true
         if (settledKey?.let { rowKey.matchesRangePart(0, it) } == true) return@scanInBatches true

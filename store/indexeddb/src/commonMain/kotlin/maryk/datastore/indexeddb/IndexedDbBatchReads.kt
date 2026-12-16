@@ -9,6 +9,10 @@ internal interface IndexedDbBatchReadStore {
     /** Native adapters can release raw results before retaining the rest of a batch. */
     suspend fun <T> mapBatchValues(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
         getBatchValues(storeName, keys).mapIndexed(transform)
+
+    /** A nonempty prefix for nonempty input. Only native readers can extend it within one transaction. */
+    suspend fun <T> mapSnapshotWindow(storeName: String, keys: List<ByteArray>, transform: (Int, ByteArray?) -> T): List<T> =
+        mapBatchValues(storeName, keys.take(1), transform)
 }
 
 /** Queue a bounded group of reads together while preserving duplicates and missing keys. */
@@ -51,4 +55,16 @@ internal suspend fun IndexedDbByteStore.readAddTarget(
 else {
     val (record, tombstone) = getPair(directory, key, tombstones, key)
     IndexedDbAddTarget(record, tombstone, record == null && hasAnyKeyInRange(primary, start, end))
+}
+
+/** Validate each result on arrival so the whole batch of snapshots need not stay live. */
+internal suspend fun IndexedDbByteStore.verifyBatchValues(
+    storeName: String, keys: List<ByteArray>, verify: (Int, ByteArray?) -> Unit,
+) {
+    if (keys.isEmpty()) return
+    if (this is IndexedDbBatchReadStore) {
+        mapBatchValues(storeName, keys, verify)
+    } else {
+        keys.forEachIndexed { index, key -> verify(index, get(storeName, key)) }
+    }
 }

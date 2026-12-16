@@ -192,13 +192,7 @@ internal fun <DM : IsRootDataModel> decodeStorageRowsToValues(
         select = select,
         processValue = { storageType, reference ->
             val valueBytes = currentValue ?: return@readStorageToValues null
-            when (storageType) {
-                ObjectDelete -> null
-                Embed -> Unit
-                Value -> decodeStorageValue(reference, valueBytes)
-                ListSize, SetSize, MapSize -> readStoredCount(valueBytes)
-                TypeValue -> error("TypeValue is encoded as a regular storage value")
-            }
+            decodeStorageCell(storageType, reference, valueBytes, 0, valueBytes.size)
         }
     )
 
@@ -206,21 +200,41 @@ internal fun <DM : IsRootDataModel> decodeStorageRowsToValues(
     return values
 }
 
+internal fun decodeStorageCell(
+    type: StorageTypeEnum<*>,
+    reference: IsPropertyReferenceForCache<*, *>,
+    bytes: ByteArray,
+    offset: Int,
+    length: Int,
+): Any? = when (type) {
+    ObjectDelete -> null
+    Embed -> Unit
+    Value -> decodeStorageValue(reference, bytes, offset, length)
+    ListSize, SetSize, MapSize -> readStoredCount(bytes, offset, length)
+    TypeValue -> error("TypeValue is encoded as a regular storage value")
+}
+
 internal fun decodeStorageValue(
     reference: IsPropertyReferenceForCache<*, *>,
     valueBytes: ByteArray,
+    offset: Int = 0,
+    length: Int = valueBytes.size - offset,
 ): Any? {
     val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
         ?: reference.propertyDefinition
     // Short strings retain the pooled reader. For larger buffered strings,
     // avoid its byte-by-byte copy and incremental buffer growth.
-    if (valueBytes.size >= minimumDirectStringBytes && definition is StringDefinition &&
-        valueBytes.firstOrNull() == TypeIndicator.NoTypeIndicator.byte
+    val end = offset + length
+    if (length >= minimumDirectStringBytes && definition is StringDefinition &&
+        valueBytes[offset] == TypeIndicator.NoTypeIndicator.byte
     ) {
-        return valueBytes.decodeUtf8Strict(startIndex = 1)
+        return valueBytes.decodeUtf8Strict(startIndex = offset + 1, endIndex = end)
     }
-    var index = 0
-    return readValue(definition, { valueBytes[index++] }) { valueBytes.size - index }
+    var index = offset
+    return readValue(definition, {
+        if (index >= end) throw IndexOutOfBoundsException("Read beyond IndexedDB storage cell")
+        valueBytes[index++]
+    }) { end - index }
 }
 
 private const val minimumDirectStringBytes = 1_024
@@ -263,8 +277,10 @@ internal suspend fun decryptSelectedStorageRows(
     dataModel: IsRootDataModel,
     rows: List<Pair<ByteArray, ByteArray>>,
     select: RootPropRefGraph<*>?,
-    decryptValue: suspend (ByteArray, ByteArray) -> ByteArray,
+    decryptValue: (suspend (ByteArray, ByteArray) -> ByteArray)?,
 ): List<Pair<ByteArray, ByteArray>> {
+    // Only a full, plaintext read without retired properties can reuse every row.
+    if (select == null && decryptValue == null && dataModel.Meta.reservedIndices.isNullOrEmpty()) return rows
     if (select != null && select.properties.isEmpty()) return rows
     return rows.mapNotNull { row ->
         val (qualifier, value) = row
@@ -275,7 +291,7 @@ internal suspend fun decryptSelectedStorageRows(
                 ?: return@mapNotNull null
             select.contains(reference)
         }
-        if (!selected) row else {
+        if (!selected || decryptValue == null) row else {
             val decrypted = decryptValue(qualifier, value)
             if (decrypted === value) row else qualifier to decrypted
         }

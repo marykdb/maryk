@@ -55,21 +55,41 @@ internal suspend fun IndexedDbByteStore.getAllKeys(
     else scan(storeName, startKey = startKey, includeStart = includeStart, endKey = endKey,
         limit = limit?.toUInt() ?: UInt.MAX_VALUE).map { it.first }
 
+/** Walk [startKey, endExclusive) without fetching change or index payloads on native stores. */
+internal suspend fun IndexedDbByteStore.scanKeyRange(
+    storeName: String,
+    startKey: ByteArray? = null,
+    endExclusive: ByteArray? = null,
+    process: suspend (ByteArray) -> Boolean,
+) {
+    if (this is IndexedDbKeyReadStore && (this !is AtomicAwareIndexedDbByteStore || supportsKeyOnlyReads())) {
+        // getAllKeys has an inclusive upper bound.
+        scanKeyPages(storeName, startKey, includeStart = true, pageSize = 256, endKey = endExclusive) { key ->
+            !key.contentEquals(endExclusive) && process(key)
+        }
+    } else {
+        scanInBatches(storeName, startKey = startKey, endKey = endExclusive, includeEnd = false,
+            targetLimit = UInt.MAX_VALUE, batchSize = 16u) { key, _ -> process(key) }
+    }
+}
+
 internal suspend fun IndexedDbKeyReadStore.scanKeyPages(
     storeName: String,
     startKey: ByteArray?,
     includeStart: Boolean,
     pageSize: Int,
+    firstBatchSize: Int = minOf(256, pageSize),
     endKey: ByteArray? = null,
     process: suspend (ByteArray) -> Boolean,
 ) {
     var cursor = startKey
     var inclusive = includeStart
-    var limit = minOf(256, pageSize)
+    require(firstBatchSize > 0 && pageSize > 0)
+    var limit = minOf(firstBatchSize, pageSize)
     while (true) {
         val keys = getAllKeys(storeName, startKey = cursor, endKey = endKey, includeStart = inclusive, limit = limit)
         for (key in keys) if (!process(key)) return
-        if (keys.size < limit) return
+        if (keys.size < limit || keys.last().contentEquals(endKey)) return
         cursor = keys.last()
         inclusive = false
         limit = pageSize

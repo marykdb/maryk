@@ -1,6 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
 import maryk.datastore.shared.IndexScanPositions
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.FdbFuture
 import maryk.foundationdb.KeyValue
@@ -94,8 +95,10 @@ internal fun <DM : IsRootDataModel> scanIndex(
     onIndexWindow: ((IndexScanWindow?) -> Unit)? = null,
     orderedLookup: OrderedIndexLookup<DM>? = null,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
+    fun pageFull(count: UInt) = count >= scanRequest.limit || pageBudget?.isFull == true
     val batches = AdaptiveRangeBatch(scanRequest.limit)
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
     val indexScanRange = indexScan.index.createScanRange(scanRequest.where, keyScanRange)
@@ -233,7 +236,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
             ASC -> {
                 // Continuation must bound every range, including those after the first.
                 for (range in ranges) {
-                    if (emitted >= scanRequest.limit) break
+                    if (pageFull(emitted)) break
                     val effectiveStartKey = startIndexKey
 
                     val startSeg = effectiveStartKey?.let {
@@ -254,13 +257,13 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
                     val before = emitted
                     var nextBegin = begin
-                    while (emitted < scanRequest.limit) {
+                    while (!pageFull(emitted)) {
                         val result = transactionRunner.run { tr ->
                             tr.forEachCurrentIndexBatch(
                                 Range(nextBegin, end), false, batches.nextSize(), tableDirs,
                                 valueOffset, keySize, indexPartCount, filterQualifiers, ::matchesIndexRow,
                             ) { kv, candidate, filterRead ->
-                                if (emitted >= scanRequest.limit) return@forEachCurrentIndexBatch false
+                                if (pageFull(emitted)) return@forEachCurrentIndexBatch false
                                 (val keyBytes, val creationRead) = candidate
                                 val indexKeyBytes = kv.key
                                 val totalLen = indexKeyBytes.size
@@ -298,11 +301,11 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
                                 val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
                                 if (processStoreValue(tr, key, createdVersion, sortingKey)) emitted++
-                                emitted < scanRequest.limit
+                                !pageFull(emitted)
                             }
                         }
 
-                        if (result.completed || emitted >= scanRequest.limit) break
+                        if (result.completed || pageFull(emitted)) break
                         nextBegin = result.lastKey?.let { it + byteArrayOf(0) } ?: break
                     }
                     if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, false, base, baseEnd)) break
@@ -311,7 +314,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
             DESC -> {
                 var startUpperBoundApplied = false
                 for (range in ranges) {
-                    if (emitted >= scanRequest.limit) break
+                    if (pageFull(emitted)) break
 
                     if (!startUpperBoundApplied && startIndexKey != null &&
                         range.keyBeforeStart(startIndexKey, 0, startIndexKey.size)
@@ -346,13 +349,13 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
                     val before = emitted
                     var nextEnd = end
-                    while (emitted < scanRequest.limit) {
+                    while (!pageFull(emitted)) {
                         val result = transactionRunner.run { tr ->
                             tr.forEachCurrentIndexBatch(
                                 Range(begin, nextEnd), true, batches.nextSize(), tableDirs,
                                 valueOffset, keySize, indexPartCount, filterQualifiers, ::matchesIndexRow,
                             ) { kv, candidate, filterRead ->
-                                if (emitted >= scanRequest.limit) return@forEachCurrentIndexBatch false
+                                if (pageFull(emitted)) return@forEachCurrentIndexBatch false
                                 (val keyBytes, val creationRead) = candidate
                                 val indexKeyBytes = kv.key
                                 val totalLen = indexKeyBytes.size
@@ -390,11 +393,11 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
                                 val sortingKey = indexKeyBytes.copyOfRange(valueOffset, totalLen)
                                 if (processStoreValue(tr, key, createdVersion, sortingKey)) emitted++
-                                emitted < scanRequest.limit
+                                !pageFull(emitted)
                             }
                         }
 
-                        if (result.completed || emitted >= scanRequest.limit) break
+                        if (result.completed || pageFull(emitted)) break
                         nextEnd = result.lastKey ?: break
                     }
                     if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, true, base, baseEnd)) break
@@ -468,7 +471,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
 
             val sort = qualifier.copyOfRange(indexReference.size, qualifier.size)
             if (processStoreValue(tr, scanRequest.dataModel.key(keyBytes), created, sort)) emitted++
-            return emitted < scanRequest.limit
+            return !pageFull(emitted)
         }
 
         val ranges = indexScanRange.rangesForScan(indexScan.direction, rangeBoundary)
@@ -479,7 +482,7 @@ internal fun <DM : IsRootDataModel> scanIndex(
             if (qualifier.size > indexReference.size) ranges.skipTo(qualifier, indexReference.size)
         }
         for (range in ranges) {
-            if (emitted >= scanRequest.limit) break
+            if (pageFull(emitted)) break
             val start = if (!reverse && rangeBoundary != null) {
                 range.ascendingIndexStartKey(rangeBoundary, includeRangeBoundary)
             } else range.getAscendingStartKey()

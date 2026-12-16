@@ -41,6 +41,7 @@ import maryk.datastore.test.historyPagingMutationModels
 import maryk.datastore.test.assertMissingCurrentUpdateIndexRepair
 import maryk.datastore.test.assertHistoryContinuationDetectsMissingRow
 import maryk.datastore.test.assertMissingUpdateHistoryRepair
+import maryk.datastore.test.assertPagedRevisionVerification
 import maryk.datastore.test.DamagedDeletionHistory
 import maryk.datastore.test.assertDamagedDeletionHistoryIsHandled
 import maryk.datastore.test.assertCompactionRejectsConflictingTombstone
@@ -617,6 +618,16 @@ class UpdateHistoryBackfillTest {
             }
         } finally {
             reader.close()
+        }
+    }
+
+    @Test
+    fun verificationRevisitsOnlyTheOverflowingRecord() = runTest {
+        withHistoryMutationStore { store, _ ->
+            val history = requireNotNull(store.getTableDirs(1u).updateHistoryPrefix)
+            assertPagedRevisionVerification(store, { store.checkUpdateHistoryIndex(1u, false, revisionPageSize = it) }) { key, version ->
+                store.runTransaction(1u) { it.clear(packKey(history, version.toReversedVersionBytes(), key.bytes)) }
+            }
         }
     }
 

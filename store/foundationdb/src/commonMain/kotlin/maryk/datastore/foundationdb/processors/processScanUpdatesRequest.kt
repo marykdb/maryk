@@ -34,6 +34,7 @@ import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.model.modelPendingHistoryDeletePrefix
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
+import maryk.datastore.foundationdb.processors.helpers.AdaptiveRangeBatch
 import maryk.datastore.foundationdb.processors.helpers.forEachInRangeBatch
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
@@ -46,6 +47,7 @@ import maryk.datastore.shared.canUseUpdateHistoryIndex
 import maryk.datastore.shared.includesHardDeletesInTableWindow
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.HardDeleteScanWindow
+import maryk.datastore.shared.HistoryScanWindow
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
@@ -413,16 +415,16 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
     val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val matchingVersions = mutableMapOf<Key<DM>, ULong>()
-    val matchingOrder = mutableMapOf<Key<DM>, Int>()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val scanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
     var lastResponseVersion = 0uL
+    val seenKeys = HashSet<Key<DM>>(expectedSize * 2)
+    val window = HistoryScanWindow(scanRequest.limit.toInt(), matchingKeys, matchingVersions, updates, seenKeys)
     var lowestSelectedVersion: ULong? = null
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
     scanRequest.checkMaxVersions(keepAllVersions)
 
-    val seenKeys = HashSet<Key<DM>>(expectedSize * 2)
     val historyPrefix = tableDirs.updateHistoryPrefix!!
     val historyStart = scanRequest.toVersion?.let { packKey(historyPrefix, it.toReversedVersionBytes()) } ?: historyPrefix
     val historyEnd = if (scanRequest.fromVersion == 0uL) {
@@ -462,7 +464,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                 || !scanRange.keyWithinRanges(key.bytes, 0)
                 || !scanRange.matchesPartials(key.bytes)
             ) {
-                seenKeys.add(key)
+                window.reject(key)
                 return
             }
 
@@ -475,12 +477,9 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                 throw StorageException("Update-history index is missing the latest revision $last for $key")
             }
 
-            seenKeys.add(key)
-            matchingKeys += key
-            matchingVersions[key] = version
+            val insertionIndex = window.add(key, version)
             // The descending revision scan makes each accepted revision the new minimum.
             lowestSelectedVersion = version
-            matchingOrder[key] = matchingKeys.lastIndex
             lastResponseVersion = maxOf(lastResponseVersion, last)
             if (reconcileOpening || scanRequest.orderedKeysSet?.contains(key) == false) return
 
@@ -538,7 +537,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                                 key = objectChange.key,
                                 version = versionedChange.version,
                                 firstVersion = valuesWithMeta.firstVersion,
-                                insertionIndex = matchingKeys.lastIndex,
+                                insertionIndex = insertionIndex,
                                 isDeleted = valuesWithMeta.isDeleted,
                                 values = valuesWithMeta.values
                             )
@@ -547,7 +546,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                         ChangeUpdate(
                             key = objectChange.key,
                             version = versionedChange.version,
-                            index = matchingKeys.lastIndex,
+                            index = insertionIndex,
                             changes = changes
                         )
                     }
@@ -556,9 +555,13 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
     }
 
     var nextStart = historyStart
+    val batches = AdaptiveRangeBatch(scanRequest.limit + 1u)
     while (true) {
+        val batchSize = batches.nextSize()
         val result = runScanTransaction { tr ->
-            tr.forEachInRangeBatch(FDBRange(nextStart, historyEnd), false) { historyEntry ->
+            tr.forEachInRangeBatch(
+                FDBRange(nextStart, historyEnd), false, batchSize, prepareBatch = { onHistoryBatch?.invoke(it.size) },
+            ) { historyEntry ->
                 val historyKey = historyEntry.key
                 val versionOffset = historyPrefix.size
                 if (historyKey.size != versionOffset + VERSION_BYTE_SIZE + keySize) return@forEachInRangeBatch true
@@ -574,7 +577,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
                 val key = scanRequest.dataModel.key {
                     historyKey[keyReadIndex++]
                 }
-                if (key in seenKeys) return@forEachInRangeBatch true
+                if (key in window) return@forEachInRangeBatch true
 
                 processEntry(tr, key, version, historyEntry.value)
                 true
@@ -585,22 +588,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processUpdateHistorySca
         nextStart = result.lastKey?.let { it + nextKeySuffix } ?: break
     }
 
-    matchingKeys.sortWith(
-        compareByDescending<Key<DM>> { matchingVersions[it] ?: 0uL }
-            .thenByDescending { matchingOrder[it] ?: -1 }
-    )
-    if (matchingKeys.size.toUInt() > scanRequest.limit) {
-        val keptKeys = matchingKeys.take(scanRequest.limit.toInt()).toHashSet()
-        matchingKeys.subList(scanRequest.limit.toInt(), matchingKeys.size).clear()
-        updates.removeAll { update ->
-            when (update) {
-                is AdditionUpdate<*> -> update.key !in keptKeys
-                is ChangeUpdate<*> -> update.key !in keptKeys
-                is RemovalUpdate<*> -> update.key !in keptKeys
-                else -> false
-            }
-        }
-    }
+    window.finish()
 
     if (scanRequest.orderedKeys != null) runReadTransaction(readContext, dbIndex) { tr ->
         scanRequest.orderedKeys?.let { orderedKeys ->

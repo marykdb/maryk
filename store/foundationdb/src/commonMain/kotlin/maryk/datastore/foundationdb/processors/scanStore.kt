@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
@@ -40,6 +41,7 @@ internal fun <DM : IsRootDataModel> scanStore(
     scanRange: KeyScanRanges,
     decryptValue: DecryptValue? = null,
     scanCapture: ScanPageCapture?,
+    pageBudget: ReadPageBudget? = null,
     processStoreValue: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val batches = AdaptiveRangeBatch(scanRequest.limit)
@@ -52,7 +54,7 @@ internal fun <DM : IsRootDataModel> scanStore(
         filterReadQualifiers(scanRequest.where, scanRequest.filterSoftDeleted)
     } else emptyList()
 
-    val limit = scanRequest.limit
+    fun pageFull(count: UInt) = count >= scanRequest.limit || pageBudget?.isFull == true
 
     fun processCandidate(tr: Transaction, row: KeyValue, filterRead: PreparedFilterRead?): Boolean {
         val packedKey = row.key
@@ -74,7 +76,7 @@ internal fun <DM : IsRootDataModel> scanStore(
             var includeStartFilter = scanRange.includeStart
 
             for (range in ranges) {
-                if (streamed >= limit) break
+                if (pageFull(streamed)) break
 
                 val effectiveStart = startKeyFilter
                 val effectiveInclude = includeStartFilter
@@ -105,11 +107,11 @@ internal fun <DM : IsRootDataModel> scanStore(
 
                 val before = streamed
                 var nextBegin = begin
-                while (streamed < limit) {
+                while (!pageFull(streamed)) {
                     val result = transactionRunner.run { tr ->
                         tr.forEachTableBatch(Range(nextBegin, end), false, batches.nextSize(), tableDirs, prefixSize,
                             keySize, filterQualifiers) { kv, filterRead ->
-                            if (streamed >= limit) return@forEachTableBatch false
+                            if (pageFull(streamed)) return@forEachTableBatch false
                             scanCapture?.visitRangeEntry()
                             val packedKey = kv.key
 
@@ -123,11 +125,11 @@ internal fun <DM : IsRootDataModel> scanStore(
                             }
 
                             if (processCandidate(tr, kv, filterRead)) streamed++
-                            streamed < limit
+                            !pageFull(streamed)
                         }
                     }
 
-                    if (result.completed || streamed >= limit) break
+                    if (result.completed || pageFull(streamed)) break
                     nextBegin = result.lastKey?.let { it + byteArrayOf(0) } ?: break
                 }
 
@@ -145,7 +147,7 @@ internal fun <DM : IsRootDataModel> scanStore(
             var startUpperBoundApplied = false
 
             for (range in ranges) {
-                if (emitted >= limit) break
+                if (pageFull(emitted)) break
 
                 if (!startUpperBoundApplied && startKeyFilter != null &&
                     range.keyBeforeStart(startKeyFilter, 0, keySize)
@@ -181,11 +183,11 @@ internal fun <DM : IsRootDataModel> scanStore(
 
                 val before = emitted
                 var nextEnd = end
-                while (emitted < limit) {
+                while (!pageFull(emitted)) {
                     val result = transactionRunner.run { tr ->
                         tr.forEachTableBatch(Range(begin, nextEnd), true, batches.nextSize(), tableDirs, prefixSize,
                             keySize, filterQualifiers) { kv, filterRead ->
-                            if (emitted >= limit) return@forEachTableBatch false
+                            if (pageFull(emitted)) return@forEachTableBatch false
                             scanCapture?.visitRangeEntry()
                             val packedKey = kv.key
 
@@ -199,11 +201,11 @@ internal fun <DM : IsRootDataModel> scanStore(
                             if (!scanRange.matchesPartials(packedKey, prefixSize, keySize)) return@forEachTableBatch true
 
                             if (processCandidate(tr, kv, filterRead)) emitted++
-                            emitted < limit
+                            !pageFull(emitted)
                         }
                     }
 
-                    if (result.completed || emitted >= limit) break
+                    if (result.completed || pageFull(emitted)) break
                     nextEnd = result.lastKey ?: break
                 }
                 if (emitted == before && !transactionRunner.advanceAfterMiss(ranges, begin, end, true, prefix, prefixEnd)) break
@@ -229,22 +231,31 @@ private fun Transaction.forEachTableBatch(
         row.key.size != prefixSize + keySize || process(row, filter)
 
     if (qualifiers.isEmpty()) return forEachInRangeBatch(range, reverse, batchSize) { processKey(it, null) }
-    val filters = ArrayList<PreparedFilterRead?>(8)
+    val filters = arrayOfNulls<PreparedFilterRead>(8)
     var batch: List<KeyValue> = emptyList()
     var position = 0
+    fun prepare(index: Int) {
+        val candidate = batch.getOrNull(index) ?: return
+        if (candidate.key.size == prefixSize + keySize && candidate.value.readHLCTimestampIfExact() != null) {
+            filters[index % filters.size] = PreparedFilterRead(
+                this, directories, candidate.key.copyOfRange(prefixSize, candidate.key.size), qualifiers,
+            )
+        }
+    }
     try {
-        return forEachInRangeBatch(range, reverse, batchSize, prepareBatch = { batch = it }) { row ->
-            if (position % 8 == 0) {
-                filters.forEach { it?.cancel() }
-                filters.clear()
-                for (index in position until minOf(position + 8, batch.size)) {
-                    val candidate = batch[index]
-                    filters += if (candidate.key.size == prefixSize + keySize && candidate.value.readHLCTimestampIfExact() != null) {
-                        PreparedFilterRead(this, directories, candidate.key.copyOfRange(prefixSize, candidate.key.size), qualifiers)
-                    } else null
-                }
-            }
-            processKey(row, filters[position++ % 8])
+        return forEachInRangeBatch(range, reverse, batchSize, prepareBatch = {
+            batch = it
+            for (index in filters.indices) prepare(index)
+        }) { row ->
+            // Refill each slot as soon as its filter is consumed. The next
+            // filters can then finish while the current records are decoded.
+            val slot = position % filters.size
+            val more = processKey(row, filters[slot])
+            filters[slot]?.cancel()
+            filters[slot] = null
+            if (more) prepare(position + filters.size)
+            position++
+            more
         }
     } finally {
         filters.forEach { it?.cancel() }

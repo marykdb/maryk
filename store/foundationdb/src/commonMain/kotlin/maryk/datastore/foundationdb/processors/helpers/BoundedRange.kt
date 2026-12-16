@@ -1,9 +1,13 @@
 package maryk.datastore.foundationdb.processors.helpers
 
+import kotlinx.coroutines.runBlocking
 import maryk.core.processors.datastore.scanRange.ScanRangeIterator
+import maryk.datastore.shared.ReadPageBudget
 import maryk.foundationdb.KeyValue
 import maryk.foundationdb.Range
+import maryk.foundationdb.StreamingMode
 import maryk.foundationdb.Transaction
+import maryk.foundationdb.async.CloseableAsyncIterator
 import maryk.lib.extensions.compare.compareTo
 
 internal const val RANGE_SCAN_BATCH_SIZE = 512
@@ -30,9 +34,27 @@ internal fun Transaction.forEachInRangeBatch(
     process: (KeyValue) -> Boolean
 ): RangeBatchResult {
     require(batchSize > 0) { "Range batch size must be positive" }
-    // Java asList already selects EXACT for a finite row limit. Keep the
-    // binding's default; the local probe found no benefit from WANT_ALL.
-    val batch = getRange(range, batchSize, reverse).asList().awaitResult()
+    // asList selects EXACT for a finite row limit and buffers every value before
+    // we can account for bytes. Stream into one page and resume at its last key.
+    val iterator = getRange(range, batchSize, reverse, StreamingMode.LARGE).iterator()
+    val budget = ReadPageBudget()
+    val batch = ArrayList<KeyValue>(batchSize.coerceAtMost(RANGE_SCAN_BATCH_SIZE))
+    var pageFull = false
+    try {
+        // Cross the synchronous processor boundary once per page, not once per row.
+        runBlocking {
+            while (batch.size < batchSize && iterator.hasNext()) {
+                val row = iterator.next()
+                batch += row
+                if (!budget.record(row.key.size.toLong() + row.value.size)) {
+                    pageFull = true
+                    break
+                }
+            }
+        }
+    } finally {
+        if (iterator is CloseableAsyncIterator<KeyValue>) iterator.close() else iterator.cancel()
+    }
     prepareBatch(batch)
     var count = 0
     var lastKey: ByteArray? = null
@@ -45,7 +67,7 @@ internal fun Transaction.forEachInRangeBatch(
         }
     }
 
-    return RangeBatchResult(count, lastKey, completed = count < batchSize)
+    return RangeBatchResult(count, lastKey, completed = !pageFull && count < batchSize)
 }
 
 /**

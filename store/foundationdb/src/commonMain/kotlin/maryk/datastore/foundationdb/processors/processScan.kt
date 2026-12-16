@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.foundationdb.Transaction
 import maryk.core.models.IsRootDataModel
@@ -44,9 +45,10 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
     scanComplete: ((Transaction) -> Unit)? = null,
     onIndexWindow: ((IndexScanWindow?) -> Unit)? = null,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType = runReadTransaction(readContext, getDataModelId(scanRequest.dataModel)) { transaction ->
-    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, onIndexWindow, scanCapture, processRecord).also {
+    processScanInTransaction(scanRequest, tableDirs, readContext, transaction, scanSetup, onIndexWindow, scanCapture, pageBudget, processRecord).also {
         scanComplete?.invoke(transaction)
     }
 }
@@ -59,6 +61,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     scanSetup: ((ScanType) -> Unit)?,
     onIndexWindow: ((IndexScanWindow?) -> Unit)?,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processRecord: (Transaction, Key<DM>, ULong, ByteArray?) -> Boolean,
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -186,6 +189,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
             scanRange = keyScanRange,
             decryptValue = valueDecryptor,
             scanCapture = scanCapture,
+            pageBudget = pageBudget,
             processStoreValue = processRecord
         )
         is ScanType.IndexScan ->
@@ -200,6 +204,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
                 onIndexWindow = onIndexWindow,
                 orderedLookup = orderedLookup,
                 scanCapture = scanCapture,
+                pageBudget = pageBudget,
                 processStoreValue = processRecord
             )
         is ScanType.UpdateHistoryScan -> throw IllegalStateException("UpdateHistoryScan is only supported by scanUpdates")

@@ -36,6 +36,7 @@ kotlin {
                     "DYLD_LIBRARY_PATH" to localFoundationDbLibDir,
                     "LD_LIBRARY_PATH" to localFoundationDbLibDir,
                     "FDB_CLUSTER_FILE" to rootProject.projectDir.resolve("store/foundationdb/fdb.cluster").absolutePath,
+                    "MARYK_TEST_FDB_PID_FILE" to rootProject.layout.buildDirectory.file("testdatastore/fdbserver.pid").get().asFile.absolutePath,
                 )
             )
         }
@@ -293,4 +294,18 @@ tasks.register<JavaExec>("runFoundationDBPerformanceProbe") {
     environment("LD_LIBRARY_PATH", localFoundationDbLibDir)
     environment("FDB_CLUSTER_FILE", rootProject.projectDir.resolve("store/foundationdb/fdb.cluster").absolutePath)
     jvmArgs("-Djava.library.path=${localFoundationDbLibDir}${pathSeparator}${systemFoundationDbLibDir}")
+}
+
+tasks.register<JavaExec>("runFoundationDBClusterMemoryProbe") {
+    group = "verification"
+    description = "Exercise a disposable replicated cluster and track server and client memory."
+    val compilation = kotlinExt.targets.getByName("jvm").compilations.getByName("test")
+    classpath(compilation.output.allOutputs, configurations.getByName("jvmTestRuntimeClasspath"))
+    mainClass.set("maryk.datastore.foundationdb.ClusterMemoryProbeKt")
+    dependsOn(tasks.named("jvmTestClasses"), installFoundationDB)
+    usesService(foundationDbTestServerLease)
+    environment("DYLD_LIBRARY_PATH", localFoundationDbLibDir)
+    environment("LD_LIBRARY_PATH", localFoundationDbLibDir)
+    jvmArgs("-Djava.library.path=${localFoundationDbLibDir}${pathSeparator}${systemFoundationDbLibDir}",
+        "-XX:NativeMemoryTracking=summary", "-XX:+AlwaysPreTouch", "-Xms256m", "-Xmx256m")
 }

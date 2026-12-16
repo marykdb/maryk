@@ -138,7 +138,10 @@ internal class ClusterUpdateLog(
         var cursor = decodeCursor(cursorKey, shard, modelId)
         val resume = cursorAfterPrunedRegion(tr, shard, modelId, cursor, cursor.v2Active)
         if (resume != null) throw ClusterLogRetentionGapException(encodeCursor(resume))
-        val updates = ArrayList<DecodedUpdate>(limit)
+        val updates = ArrayList<DecodedUpdate>(minOf(limit, 256))
+        // A manifest is tiny even when it represents a multi-megabyte update.
+        // Allow one maximum-size entry and stop before advancing past the next one.
+        var remainingBytes = maxChunkedValueSize
         val range = if (cursor.v2Active) {
             val begin = cursor.v2Key?.let { combineToByteArray(it, nextKeySuffix) } ?: v2RangeStart
             Range(begin, shardModelRange.end)
@@ -156,7 +159,13 @@ internal class ClusterUpdateLog(
                     throw ClusterLogIntegrityException("invalid commit-ordered update key")
                 }
                 if (identity != null && (useNativeSnapshotBoundary && cursor.v2Active || isWithinDeliveryWindow(tr, identity, cursor))) {
-                    updates += decodeStoredEntry(tr, kv.key, kv.value, identity)
+                    val manifest = if (kv.value.isChunkManifest()) {
+                        decodeChunkManifest(kv.value) ?: throw ClusterLogIntegrityException("invalid manifest")
+                    } else null
+                    val size = manifest?.totalSize ?: kv.value.size
+                    if (size > remainingBytes && updates.isNotEmpty()) break
+                    updates += decodeStoredEntry(tr, kv.key, kv.value, identity, manifest)
+                    remainingBytes -= size
                 }
                 cursor = if (cursor.v2Active) cursor.copy(v2Key = kv.key) else cursor.copy(legacyKey = kv.key)
                 processed++
@@ -569,12 +578,13 @@ internal class ClusterUpdateLog(
         return decoded ?: throw ClusterLogIntegrityException(detail)
     }
 
-    private fun decodeStoredEntry(tr: Transaction, key: ByteArray, value: ByteArray, identity: EntryIdentity): DecodedUpdate {
-        if (!value.isChunkManifest()) {
+    private fun decodeStoredEntry(
+        tr: Transaction, key: ByteArray, value: ByteArray, identity: EntryIdentity, manifest: ClusterLogChunkManifest?,
+    ): DecodedUpdate {
+        if (manifest == null) {
             return requireEntryPayload(identity, value, "invalid inline update")
         }
         val chunkPrefix = chunkPrefixForMainKey(key) ?: throw ClusterLogIntegrityException("invalid chunked update key")
-        val manifest = decodeChunkManifest(value) ?: throw ClusterLogIntegrityException("invalid manifest")
         val reconstructed = ByteArray(manifest.totalSize)
         var offset = 0
         // Bound the number of outstanding chunk reads, and release every future

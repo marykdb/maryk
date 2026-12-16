@@ -6,6 +6,7 @@ import maryk.datastore.shared.hasSecondaryIndexCoverage
 import maryk.datastore.shared.secondaryIndexCoverageStamp
 import maryk.datastore.shared.HistoryAllocationCollector
 import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryRevisionWindow
 import maryk.datastore.shared.HistoryAllocationsResponse
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupCoverage
@@ -365,6 +366,7 @@ class FoundationDBDataStore private constructor(
         private set
     internal lateinit var clockWatermarks: FoundationDBClockWatermarks
         private set
+    internal var onHistoryBatch: ((Int) -> Unit)? = null
     internal var storageFormatTransactionGuard: ((Transaction) -> Unit)? = null
     private lateinit var metadataDirectory: DirectorySubspace
     private val atomicTransactions = atomic<Set<Transaction>>(emptySet())
@@ -1735,6 +1737,7 @@ class FoundationDBDataStore private constructor(
         }
     }
 
+    override val streamsScanBatches: Boolean get() = true
     override val independentReadSnapshotsReady: Boolean
         get() = storeInitializationReady.isCompleted && pendingMigrationModelIds.value.isEmpty() &&
             dependencyWaitingMigrationModelIds.value.isEmpty()
@@ -2570,6 +2573,7 @@ class FoundationDBDataStore private constructor(
     internal suspend fun checkUpdateHistoryIndex(
         modelId: UInt, repair: Boolean, scope: UpdateHistoryVerificationScope? = null,
         backupCutoff: ULong? = null,
+        revisionPageSize: Int = HistoryRevisionWindow.DEFAULT_PAGE_SIZE,
     ): Boolean {
         val dirs = getTableDirs(modelId)
         val history = dirs.updateHistoryPrefix
@@ -2594,8 +2598,6 @@ class FoundationDBDataStore private constructor(
         var complete = true
         val verifyRetainedRevisions = scope == null && dirs is HistoricTableDirectories
         var matchedRevisions = 0L
-        var previousKey: Key<IsRootDataModel>? = null
-        val seenVersions = HashSet<ULong>()
         fun checkRows(transaction: Transaction, rows: List<Pair<ByteArray, ByteArray>>): Int {
             val existing = rows.map { (key, _) -> transaction.get(key) }
             var matched = 0
@@ -2625,19 +2627,26 @@ class FoundationDBDataStore private constructor(
             if (verifyRetainedRevisions) matchedRevisions += if (repair) pendingRows.size else matched
             pendingRows.clear()
         }
+        fun verify(key: Key<IsRootDataModel>, version: ULong) {
+            pendingRows += packKey(history, version.toReversedVersionBytes(), key.bytes) to EMPTY_BYTEARRAY
+            if (pendingRows.size == UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE) flushRows()
+        }
+        val revisions = if (verifyRetainedRevisions) HistoryRevisionWindow<Key<IsRootDataModel>>(
+            replay = { key, offer ->
+                backfillUpdateHistoryIndex(dirs, history, guard, scope, backupCutoff, key.bytes) { _, versions ->
+                    for (version in versions) if (backupCutoff == null || version <= backupCutoff) offer(version)
+                }
+            },
+            visit = ::verify,
+            pageSize = revisionPageSize,
+        ) else null
         backfillUpdateHistoryIndex(dirs, history, guard, scope, backupCutoff) { key, versions ->
-            if (verifyRetainedRevisions && previousKey != key) {
-                previousKey = key
-                seenVersions.clear()
-            }
-            for (version in versions.distinct()) {
-                if (backupCutoff != null && version > backupCutoff || scope?.includes(key.bytes, version) == false ||
-                    verifyRetainedRevisions && !seenVersions.add(version)
-                ) continue
-                pendingRows += packKey(history, version.toReversedVersionBytes(), key.bytes) to EMPTY_BYTEARRAY
-                if (pendingRows.size == UPDATE_HISTORY_BACKFILL_WRITE_BATCH_SIZE) flushRows()
+            for (version in if (revisions == null) versions.distinct() else versions) {
+                if (backupCutoff != null && version > backupCutoff || scope?.includes(key.bytes, version) == false) continue
+                if (revisions == null) verify(key, version) else revisions.add(key, version)
             }
         }
+        revisions?.finish()
         flushRows()
         if (verifyRetainedRevisions) {
             // Count only ordinary events from surviving record lifetimes. Native
@@ -2719,6 +2728,7 @@ class FoundationDBDataStore private constructor(
         transactionGuard: ((Transaction) -> Unit)? = null,
         scope: UpdateHistoryVerificationScope? = null,
         backupCutoff: ULong? = null,
+        onlyKey: ByteArray? = null,
         visit: (Key<IsRootDataModel>, List<ULong>) -> Unit = { key, versions ->
             writeUpdateHistoryVersions(updateHistoryPrefix, key, versions, transactionGuard)
         },
@@ -2726,7 +2736,7 @@ class FoundationDBDataStore private constructor(
         val anchorPrefix = if (scope != null && tableDirectories is HistoricTableDirectories) {
             tableDirectories.historicTablePrefix
         } else tableDirectories.keysPrefix
-        val scopedKey = scope?.key?.let { packKey(anchorPrefix, it) }
+        val scopedKey = (onlyKey ?: scope?.key)?.let { packKey(anchorPrefix, it) }
         var nextStart = scopedKey ?: anchorPrefix
         val end = (scopedKey ?: anchorPrefix).nextByteInSameLength()
         val keySize = dataModelsById.getValue(tableDirectories.modelId).Meta.keyByteSize
@@ -2772,7 +2782,7 @@ class FoundationDBDataStore private constructor(
                     versions[index]?.let { visit(owner.first, listOf(it)) }
                 }
             }
-            if (scope?.key != null && owners.isNotEmpty()) return
+            if (scopedKey != null && owners.isNotEmpty()) return
             if (scope != null) previousScopedOwner?.let { owner ->
                 val nextOwner = packKey(anchorPrefix, owner).nextByteInSameLength()
                 if (nextOwner > nextStart) nextStart = nextOwner

@@ -10,10 +10,15 @@ import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
+import maryk.core.query.filters.Equals
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
+import maryk.core.query.requests.scan
+import maryk.datastore.shared.scanRows
+import kotlinx.coroutines.flow.toList
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.beginTransaction
 import maryk.core.query.responses.statuses.AddSuccess
@@ -31,6 +36,39 @@ private object ReadOptimizationModel : RootDataModel<ReadOptimizationModel>() {
 }
 
 class ReadOptimizationTest {
+    @Test
+    fun tableFilterSlotsFollowTheirOwnKeysAcrossPages() = runTest {
+        val model = ReadOptimizationModel
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "rolling-filter", Random.nextInt().toString()),
+            dataModelsById = mapOf(1u to model),
+        )
+        try {
+            val rows = Array(51) { i ->
+                model.key(ByteArray(model.Meta.keyByteSize) { i.toByte() }) to model.create {
+                    label with "row-$i"
+                    note with if (i % 3 == 0) "skip" else "keep"
+                    entries with emptyMap()
+                }
+            }
+            store.execute(model.add(*rows)).statuses.forEach { assertIs<AddSuccess<*>>(it) }
+            val deleted = listOf(7, 8, 16, 31, 40)
+            store.execute(model.delete(*deleted.map { rows[it].first }.toTypedArray()))
+            val query = model.scan(
+                allowTableScan = true, limit = 11u,
+                where = Equals(model.ref { note } with "keep"),
+                select = model.graph { listOf(label) },
+            )
+            val expected = rows.indices.filter { it % 3 != 0 && it !in deleted }
+            val found = store.scanRows(query).toList()
+            assertEquals(expected.map { rows[it].first }, found.map { it.key })
+            assertEquals(expected.map { "row-$it" }, found.map { it.values { label } })
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun batchedReadsPreserveOrderDuplicatesMissingAndSelection() = runTest {
         val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster", directoryPath = listOf("maryk", "read-optimization", Random.nextInt().toString()), dataModelsById = mapOf(1u to ReadOptimizationModel), keepAllVersions = true)

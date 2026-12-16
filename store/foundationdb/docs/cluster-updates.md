@@ -37,6 +37,10 @@ Notes:
   storage error. The reader preserves the last complete batch cursor so it can
   retry within the retention window. This covers inline updates as well as
   updates stored in multiple chunks.
+- A tail read stops at the configured entry count or 3,000,000 bytes of
+  encoded update payloads, whichever comes first. Chunked updates count at
+  their reconstructed size. The next read resumes at the first deferred
+  entry. This byte limit applies before decoding and excludes object overhead.
 - State imports preserve both the archived creation revision and the current
   record revision. When those revisions differ, upgrade all cluster-log
   consumers before importing state so peers can read the restored additions.

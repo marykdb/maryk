@@ -21,6 +21,7 @@ import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.readTransactionRevision
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
+import maryk.datastore.foundationdb.processors.helpers.AdaptiveRangeBatch
 import maryk.datastore.foundationdb.processors.helpers.forEachInRangeBatch
 import maryk.datastore.foundationdb.processors.helpers.packKey
 import maryk.datastore.foundationdb.processors.helpers.readCreationVersion
@@ -197,13 +198,17 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processScanUpd
         packKey(historyPrefix, scanRequest.fromVersion.toReversedVersionBytes().nextByteInSameLength())
     }
     var nextStart = historyStart
+    val batches = AdaptiveRangeBatch(paging.scanLimit)
     while (updates.size.toUInt() < paging.scanLimit) {
+        val batchSize = batches.nextSize()
         val result = runScanTransaction { tr ->
             if (verified == null && readFence == null) {
                 (val erasure, val filter, val replay) = readPagingRevisions(tr)
                 readFence = paging.readFence(erasureRevision = erasure, filterRevision = filter, replayRevision = replay)
             }
-            tr.forEachInRangeBatch(FDBRange(nextStart, historyEnd), false) { historyEntry ->
+            tr.forEachInRangeBatch(
+                FDBRange(nextStart, historyEnd), false, batchSize, prepareBatch = { onHistoryBatch?.invoke(it.size) },
+            ) { historyEntry ->
                 if (updates.size.toUInt() >= paging.scanLimit) return@forEachInRangeBatch false
                 if (historyEntry.key.size != historyPrefix.size + VERSION_BYTE_SIZE + keySize) return@forEachInRangeBatch true
                 val version = historyEntry.key.readReversedVersionBytes(historyPrefix.size)

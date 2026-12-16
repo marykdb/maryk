@@ -42,10 +42,87 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
 class ClusterUpdateLogReliabilityTest {
+    @Test
+    fun rollingRetentionKeepsTwoDaysAndDetectsAnIdleConsumer() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "rolling-retention", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to Log),
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true, clusterUpdateLogConsumerId = "rolling", clusterUpdateLogShardCount = 1,
+                clusterUpdateLogRetention = 2.days,
+            ),
+        )
+        try {
+            val log = requireNotNull(store.clusterUpdateLog)
+            val start = HLC().toPhysicalUnixTime()
+            val idle = assertNotNull(store.runTransaction { log.tailOnce(it, 0, 1u, null, 1) }.lastKey)
+            var active = idle
+            val versions = mutableListOf<ULong>()
+            repeat(14) { day ->
+                val now = start + day.days.inWholeMilliseconds.toULong()
+                val values = Log("day-$day", timestamp = LocalDateTime(2026, 1, day + 1, 0, 0))
+                val version = HLC(now, 0u).timestamp
+                versions += version
+                val entry = ClusterLogAddition(Bytes(Log.key(values).bytes), version, values)
+                store.runTransaction { log.append(it, 1u, entry) }
+                val page = store.runTransaction { log.tailOnce(it, 0, 1u, active, 10, useNativeSnapshotBoundary = true) }
+                assertEquals(version, page.decoded.single().update.version)
+                active = assertNotNull(page.lastKey)
+                val afterGrace = now + ClusterUpdateLog.skewMarginDefault().inWholeMilliseconds.toULong() + 1uL
+                val cutoff = ClusterUpdateLog.cutoffTimestamp(2.days, afterGrace)
+                store.runTransaction { log.clearBefore(it, 0, 1u, cutoff) }
+                if (day >= 2) {
+                    val gap = assertFailsWith<ClusterLogRetentionGapException> {
+                        store.runTransaction { log.tailOnce(it, 0, 1u, idle, 20) }
+                    }
+                    val retained = store.runTransaction { log.tailOnce(it, 0, 1u, gap.resumeCursor, 20, useNativeSnapshotBoundary = true) }
+                    assertEquals(versions.takeLast(2), retained.decoded.map { it.update.version })
+                }
+            }
+        } finally { store.close() }
+    }
+
+    @Test
+    fun largeTailPagesRespectPayloadBytesAndResumeWithoutSkipping() = runBoundedIntegrationTest {
+        val store = FoundationDBDataStore.open(
+            directoryPath = listOf("maryk", "test", "large-tail", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to Log),
+            clusterUpdateLogConfiguration = FoundationDBClusterUpdateLogConfiguration(
+                enableClusterUpdateLog = true, clusterUpdateLogConsumerId = "large-tail", clusterUpdateLogShardCount = 1,
+            ),
+        )
+        try {
+            val log = requireNotNull(store.clusterUpdateLog)
+            var cursor = store.runTransaction { log.tailOnce(it, 0, 1u, null, 256) }.lastKey
+            val expected = listOf(70_000, 850_000, 850_000, 850_000, 850_000, 80_000)
+            val start = HLC().timestamp
+            expected.forEachIndexed { index, size ->
+                val values = Log("x".repeat(size), timestamp = LocalDateTime(2026, 1, 1, 0, index))
+                val entry = ClusterLogAddition(Bytes(Log.key(values).bytes), start + index.toULong(), values)
+                store.runTransaction { log.append(it, 1u, entry) }
+            }
+            val versions = mutableListOf<ULong>()
+            var dataPages = 0
+            while (versions.size < expected.size) {
+                val page = store.runTransaction { log.tailOnce(it, 0, 1u, cursor, 256, useNativeSnapshotBoundary = true) }
+                dataPages++
+                assertTrue(page.decoded.isNotEmpty())
+                val bytes = expected.subList(versions.size, versions.size + page.decoded.size).sum()
+                assertTrue(bytes <= 3_000_000, "One batch retained at least $bytes payload bytes")
+                versions += page.decoded.map { it.update.version }
+                cursor = assertNotNull(page.lastKey)
+            }
+            assertEquals(2, dataPages)
+            assertEquals(expected.indices.map { start + it.toULong() }, versions)
+            assertTrue(store.runTransaction { log.tailOnce(it, 0, 1u, cursor, 256) }.decoded.isEmpty())
+        } finally { store.close() }
+    }
+
     @Test
     fun replayOfAnOldRevisionGetsItsOwnDeliveryWindow() = runBoundedIntegrationTest {
         val path = listOf("maryk", "test", "cluster-log", "late-replay", Uuid.random().toString())

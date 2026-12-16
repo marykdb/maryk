@@ -5,6 +5,7 @@ import maryk.datastore.foundationdb.processors.helpers.cachedValueReader
 import maryk.datastore.foundationdb.processors.helpers.PreparedRecordRead
 import maryk.datastore.foundationdb.processors.helpers.prepareRecordRead
 import maryk.datastore.shared.createRecordAggregator
+import maryk.datastore.shared.scanResultBuffer
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
@@ -31,6 +32,8 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
     readContext: FoundationDBReadContext,
 ) {
     val scanRequest = storeAction.request
+    val result = storeAction.scanResultBuffer()
+    val pageBudget = result.budget
     storeAction.scanCapture?.measure(indexEntries = true, hydration = true, rangeEntries = true)
     val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.coerceIn(4u, 256u).toInt())
     val dbIndex = getDataModelId(scanRequest.dataModel)
@@ -58,8 +61,9 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             decryptValue = valueDecryptor,
             preparedRead = preparedRead,
         )
-        if (valuesWithMeta.size.toUInt() < scanRequest.limit && vwm != null) {
+        if (result.count < scanRequest.limit && vwm != null) {
             valuesWithMeta.add(vwm)
+            result.added(valuesWithMeta)
             lastEmittedKey = key
             lastEmittedOrderKey = orderKey
             storeAction.scanCapture?.emitted(orderKey)
@@ -84,8 +88,10 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
     }
     fun drain(tr: Transaction) {
         for (record in pending) {
-            readContext.requireUsable()
-            materialize(tr, record)
+            if (pageBudget?.isFull != true) {
+                readContext.requireUsable()
+                materialize(tr, record)
+            }
             record.read?.release()
         }
         pending.clear()
@@ -99,6 +105,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             scanComplete = ::drain,
             onIndexWindow = { originalIndexWindow = it },
             scanCapture = storeAction.scanCapture,
+            pageBudget = pageBudget,
         ) { tr, key, creationVersion, orderKey ->
             storeAction.scanCapture?.hydrateRecord()
             val read = if (scanRequest.toVersion != null && scanRequest.select?.properties?.isEmpty() == true) null else {
@@ -121,7 +128,7 @@ internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScanRequest(
             aggregations = aggregator?.toResponse(),
             dataFetchType = responseFetchType,
             nextCursor = lastEmittedKey
-                ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
+                ?.takeIf { result.count == scanRequest.limit || pageBudget?.isFull == true }
                 ?.let { scanRequest.createCursor(it, lastEmittedOrderKey, originalIndexWindow) },
         )
     )

@@ -127,8 +127,8 @@ internal suspend fun receiveStateBackup(
     }
 }
 
-/** Cancel state operations even when the application owns the supplied HTTP client. */
-internal class RemoteStateBackupRequests {
+/** Cancel finite streams and state operations even when the application owns the supplied HTTP client. */
+internal class RemoteStreamingRequests {
     private val mutex = Mutex()
     private var closed = false
     private val jobs = mutableSetOf<Job>()

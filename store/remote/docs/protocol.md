@@ -39,6 +39,7 @@ or [history](../../shared/docs/history-backups.md) guide.
 | `POST /v1/state-restore` | one validated state-v2 batch, committed atomically |
 | `GET /v1/snapshot-version` | authoritative 8-byte point-in-time read boundary |
 | `POST /v1/execute` | `Requests` in. Legacy single-request clients receive one raw ProtoBuf response; clients requesting `X-Maryk-Execute-Protocol: 2` receive length-prefixed response frames and may send batches. |
+| `POST /v1/scan-rows` | One schema-bound Scan in. Returns consecutive length-prefixed value pages. |
 | `POST /v1/flow` | `Requests` (single fetch) in, stream of length-prefixed `UpdatesResponse` |
 | `POST /v1/restore-version` | one complete source-version group, committed atomically |
 | `POST /v1/restore-target-absence?model=...` | verify apparent absences before history replay |
@@ -202,6 +203,25 @@ exclusive. A nonzero flag is followed by the length-prefixed opening tuple.
 Index scans then carry one length-prefixed ordering tuple per returned row.
 Other scans carry none. Clients reject missing or extra metadata. Ordinary
 requests and responses retain their existing framing.
+
+## Finite row streams
+
+A server advertising `X-Maryk-Scan-Rows-V1: 1` on `GET /v1/info` accepts a
+schema-bound `Requests` body containing one Scan on `POST /v1/scan-rows`.
+The server checks Execute permissions for the scan and its referenced models
+and renews authorization before writing each page.
+
+The response uses `application/x-maryk-protobuf-stream`. Each frame contains
+a four-byte big-endian length and one ordinary `ValuesResponse` of at most
+16 MiB. The scan limit bounds rows per page. Byte limits may shorten a page.
+A complete response has at least one frame and ends immediately after the
+first page without a continuation cursor. Early EOF, trailing frames and
+stalled cursors fail collection. The client never replays delivered rows.
+
+Each collection opens a fresh request. The server releases each page's
+reader before writing it. A slow collector may have buffered pages in transit.
+Stopping collection cancels the HTTP response. Transactions and older peers
+continue to fetch individual pages through `/v1/execute`.
 
 ## Streaming format
 

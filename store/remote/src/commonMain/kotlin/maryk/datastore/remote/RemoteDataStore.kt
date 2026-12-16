@@ -11,6 +11,8 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.ScanPageCapture
+import maryk.datastore.shared.RowStreamStore
+import maryk.datastore.shared.ScanPageProgress
 import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.DataStoreReadBudgetExceeded
@@ -73,6 +75,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -221,9 +225,10 @@ class RemoteDataStore private constructor(
     private val supportsRetainedDeletedLifetimes: Boolean?,
     private val supportsMapValueGraphs: Boolean,
     private val supportsScanPages: Boolean,
-) : IsDataStore, ScanPageStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, HardDeleteHistoryProvider {
+    private val supportsRowStream: Boolean,
+) : IsDataStore, ScanPageStore, RowStreamStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, HardDeleteHistoryProvider {
     override val retainsHardDeletedHistory: Boolean? get() = if (keepAllVersions) supportsRetainedDeletedLifetimes else false
-    private val stateBackupRequests = RemoteStateBackupRequests()
+    private val streamingRequests = RemoteStreamingRequests()
     private val readSchema = atomic(stateSchema)
     private val readSchemaMutex = Mutex()
     private val definitionsMutex = Mutex()
@@ -348,6 +353,7 @@ class RemoteDataStore private constructor(
                     supportsRetainedDeletedLifetimes = infoResult.info.supportsRetainedDeletedLifetimes,
                     supportsMapValueGraphs = infoResult.info.supportsMapValueGraphs,
                     supportsScanPages = infoResult.info.supportsScanPages,
+                    supportsRowStream = infoResult.supportsRowStream,
                 )
             } catch (error: Throwable) {
                 if (ownsClient) {
@@ -430,7 +436,8 @@ class RemoteDataStore private constructor(
                     val definitionsContext = DefinitionsConversionContext()
                     val info = RemoteStoreCodec.decode(RemoteStoreInfo.Serializer, bytes, definitionsContext)
                     InfoResult(info, definitionsContext, response.headers[RemoteStoreProtocol.stateSchemaHeader], bytes,
-                        response.headers[RemoteStoreProtocol.transactionReceiptStoreHeader])
+                        response.headers[RemoteStoreProtocol.transactionReceiptStoreHeader],
+                        response.headers[RemoteStoreProtocol.scanRowsHeader] == "1" && response.headers[RemoteStoreProtocol.stateSchemaHeader] != null)
                 }
             }
 
@@ -548,6 +555,58 @@ class RemoteDataStore private constructor(
         return responses.single() as RP
     }
 
+    override fun <DM : IsRootDataModel> streamRows(request: ScanRequest<DM>): Flow<ValuesWithMetaData<DM>>? {
+        if (!supportsRowStream) return null
+        // Ktor may run its streaming callback on the engine dispatcher. Hand off one page at a time.
+        return channelFlow<List<ValuesWithMetaData<DM>>> {
+            check(currentTransaction(this@RemoteDataStore) == null) { "Row streams cannot join a transaction" }
+            requireOpen()
+            val descriptor = batchRequestDescriptor(request)
+            val payload = RemoteStoreCodec.encode(
+                Requests.Serializer, Requests(request), requestContext(request.dataModel, descriptor.models), MAX_REQUEST_BODY_BYTES,
+            )
+            registerLocalDataModels(descriptor.models)
+            streamingRequests.run {
+                withReadSchemaRetry(readOnly = true) { schema ->
+                    httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.scanRowsPath)) {
+                        headers {
+                            appendTypedRequestHeaders(schema)
+                            appendStoreHeaders(bearerToken)
+                            append(HttpHeaders.Accept, RemoteStoreProtocol.streamContentType)
+                        }
+                        setBody(payload)
+                    }.execute { response ->
+                        requireSuccess(response, "scan rows")
+                        verifyResponseSchema(response, schema)
+                        requireContentType(response, RemoteStoreProtocol.streamContentType, "scan rows")
+                        val channel = response.bodyAsChannel()
+                        val prefix = ByteArray(Int.SIZE_BYTES)
+                        val progress = ScanPageProgress(request)
+                        try {
+                            do {
+                                val frame = withTimeout(NON_FLOW_REQUEST_TIMEOUT_MILLIS) {
+                                    val length = checkNotNull(readFrameLength(channel, prefix)) { "Incomplete scan stream" }.length
+                                    check(length in 1..MAX_FRAME_SIZE_BYTES) { "Invalid scan frame length: $length" }
+                                    ByteArray(length).also { readFramePayload(channel, it) }
+                                }
+                                @Suppress("UNCHECKED_CAST")
+                                val page = decodeResponse(frame, descriptor) as ValuesResponse<DM>
+                                val next = progress.advance(page)
+                                send(page.values)
+                            } while (next != null)
+                            withTimeout(NON_FLOW_REQUEST_TIMEOUT_MILLIS) {
+                                check(readFrameLength(channel, prefix) == null) { "Trailing scan frames" }
+                            }
+                        } catch (error: Throwable) {
+                            RemoteFlowHandle(response, channel).close()
+                            throw error
+                        }
+                    }
+                }
+            }
+        }.buffer(0).transform { rows -> for (row in rows) emit(row) }
+    }
+
     override suspend fun <DM : IsRootDataModel> executeScanPage(
         request: ScanRequest<DM>, capture: ScanPageCapture,
     ): ValuesResponse<DM> {
@@ -583,7 +642,8 @@ class RemoteDataStore private constructor(
         val readOnly = submitted.requests.all {
             it is IsFetchRequest<*, *> || it is CollectRequest<*, *> && it.request is IsFetchRequest<*, *>
         }
-        return executeEncodedBatch(payload, descriptors, readOnly, commitReplay, scanCapture)
+        val bytePages = (submitted.requests.singleOrNull() as? ScanRequest<*>)?.byteLimitedPages == true
+        return executeEncodedBatch(payload, descriptors, readOnly, commitReplay, scanCapture, bytePages)
     }
 
     private suspend fun executeEncodedBatch(
@@ -592,6 +652,7 @@ class RemoteDataStore private constructor(
         readOnly: Boolean = false,
         commitReplay: Boolean = false,
         scanCapture: ScanPageCapture? = null,
+        bytePages: Boolean = false,
     ): List<IsResponse> {
         val models = descriptors.flatMap { it.models }
         // Composite responses recover generated operands from the exact bytes sent on the wire.
@@ -610,6 +671,7 @@ class RemoteDataStore private constructor(
                 httpClient.preparePost(buildUrl(baseUrl, path)) {
                     headers {
                         appendTypedRequestHeaders(schema)
+                        if (bytePages) append(RemoteStoreProtocol.bytePagesHeader, "1")
                         scanCapture?.let { append(RemoteStoreProtocol.scanPageHeader, it.maxBytes.toString()) }
                         if (path == RemoteStoreProtocol.transactionReceiptPath) {
                             append(RemoteStoreProtocol.transactionReceiptStoreHeader, requireNotNull(transactionReceiptStoreId))
@@ -1147,7 +1209,7 @@ class RemoteDataStore private constructor(
         requireOpen()
         if (!supportsStateBackup) throw RequestException("Remote store does not support state backup")
         val schema = stateSchema ?: throw RequestException("Remote server does not bind state backup to its schema")
-        return stateBackupRequests.run {
+        return streamingRequests.run {
             val captureId = Uuid.random().toString()
             try {
                 val statement = httpClient.prepareGet(buildUrl(baseUrl, RemoteStoreProtocol.stateBackupPath)) {
@@ -1193,7 +1255,7 @@ class RemoteDataStore private constructor(
         val remoteModel = dataModelIdsByString[model.Meta.name]?.let(dataModelsById::get)
             ?: throw RequestException("Remote store does not define state restore model `${model.Meta.name}`")
         val payload = encodeStateRestoreBatch(remoteModel, DataStoreStateBackupChunk(model.Meta.name, records, allocations))
-        stateBackupRequests.run {
+        streamingRequests.run {
             val response = readNonFlowResponseBytes("state-restore") {
                 httpClient.preparePost(buildUrl(baseUrl, RemoteStoreProtocol.stateRestorePath)) {
                     headers {
@@ -1236,7 +1298,7 @@ class RemoteDataStore private constructor(
         contentType: String = RemoteStoreProtocol.restoreTargetKeysContentType,
     ) {
         val acknowledgement = RemoteStoreProtocol.restoreTargetVerificationAcknowledgement
-        val response = stateBackupRequests.run {
+        val response = streamingRequests.run {
             readNonFlowResponseBytes("restore target verification", maxBytes = acknowledgement.size, timeoutMillis = timeoutMillis,
                 validateResponse = ::verifyTypedResponseSchema) {
                 httpClient.preparePost(buildUrl(baseUrl, path)) {
@@ -1347,7 +1409,7 @@ class RemoteDataStore private constructor(
     override suspend fun verifyHistoryBackupCoverage(model: IsRootDataModel, toVersion: ULong) {
         requireOpen()
         if (!supportsHistoryBackupCoverage) throw RequestException("Remote store does not support history backup coverage")
-        val result = stateBackupRequests.run {
+        val result = streamingRequests.run {
             readNonFlowResponseBytes("history backup coverage", maxBytes = ULong.SIZE_BYTES, timeoutMillis = STORE_COVERAGE_CHECK_TIMEOUT_MILLIS,
                 validateResponse = ::verifyTypedResponseSchema) {
                 httpClient.prepareGet(buildUrl(baseUrl, RemoteStoreProtocol.historyBackupCoveragePath)) {
@@ -1451,7 +1513,7 @@ class RemoteDataStore private constructor(
 
     override suspend fun close() {
         withContext(NonCancellable) {
-            stateBackupRequests.close()
+            streamingRequests.close()
             if (!closed.compareAndSet(expect = false, update = true)) return@withContext
             try {
                 listeners.close()
@@ -1518,6 +1580,7 @@ class RemoteDataStore private constructor(
                 requestReadCapabilities = supportsMapValueGraphs || supportsScanPages)
             val replacement = info.stateSchema
             if (replacement == null || replacement == attemptedSchema || !info.bytes.contentEquals(initialInfoBytes) ||
+                supportsRowStream && !info.supportsRowStream ||
                 transactionReceiptStoreId != null && transactionReceiptStoreId != info.transactionReceiptStoreId
             ) {
                 return@withLock false
@@ -1699,6 +1762,7 @@ private data class InfoResult(
     val stateSchema: String?,
     val bytes: ByteArray,
     val transactionReceiptStoreId: String?,
+    val supportsRowStream: Boolean,
 )
 
 internal suspend fun requireSuccess(response: HttpResponse, operation: String) {

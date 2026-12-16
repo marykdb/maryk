@@ -34,6 +34,9 @@ import maryk.datastore.test.LaggedSnapshotScenario
 import maryk.datastore.test.LiveReferencedRecord
 import maryk.datastore.test.assertCurrentInventoryRejectsSameRevisionReplacement
 import maryk.datastore.test.assertHistoryBackupVerifiesTheExportedRevisions
+import maryk.datastore.test.allocationModels
+import maryk.datastore.test.assertBoundedReadAllocations
+import maryk.datastore.test.assertSubscriptionRetention
 import maryk.datastore.test.assertLaggedRefillPosition
 import maryk.datastore.test.assertLaggedSnapshotFlow
 import maryk.datastore.test.assertLiveReplayWatermark
@@ -82,6 +85,17 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class HistoryBoundsRegressionTest {
+    @Test
+    fun boundedPageAllocations() = runBoundedIntegrationTest {
+        val store = openRemote(true, allocationModels)
+        try {
+            assertBoundedReadAllocations(store)
+            if (store.keepUpdateHistoryIndex) assertSubscriptionRetention(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun finiteAndObservedReadViews() = runBoundedIntegrationTest {
         val store = openRemote(true, scanPageModels)

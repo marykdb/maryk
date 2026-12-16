@@ -8,6 +8,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.shared.MAX_SCAN_BOUNDARY_BYTES
 import maryk.datastore.shared.ScanPageCapture
+import maryk.datastore.shared.scanPages
 import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.DataStoreStateBackupOptions
@@ -355,6 +356,7 @@ internal fun Application.remoteStoreModule(
                     MAX_FRAME_SIZE_BYTES,
                 )
                 call.response.headers.append(HttpHeaders.Vary, RemoteStoreProtocol.infoVersionHeader)
+                call.response.header(RemoteStoreProtocol.scanRowsHeader, "1")
                 call.response.headers.append(RemoteStoreProtocol.stateSchemaHeader, stateSchema)
                 receiptStoreId?.let { call.response.headers.append(RemoteStoreProtocol.transactionReceiptStoreHeader, it) }
                 call.respondBytes(bytes, ContentType.parse(RemoteStoreProtocol.contentType))
@@ -558,7 +560,10 @@ internal fun Application.remoteStoreModule(
                         (request as? TransactionRequest)?.takeIf { it.commit }
                             ?: throw RequestValidationException(HttpStatusCode.BadRequest, "A receipt lookup requires a commit request")
                     } else null
-                    val storeRequest = preparedRequest.storeRequest
+                    val original = preparedRequest.storeRequest
+                    val storeRequest = if (original is ScanRequest<*> && call.request.headers[RemoteStoreProtocol.bytePagesHeader] == "1") {
+                        original.withByteLimitedPages()
+                    } else original
                     val rawResponse = if (preparedRequest.authorized) {
                         try {
                             if (scanCapture != null) {
@@ -586,7 +591,7 @@ internal fun Application.remoteStoreModule(
                     } else {
                         if (executableRequest is TransactionRequest) TransactionResponse(if (executableRequest.commit) TransactionStatus.OutcomeUnknown else TransactionStatus.Aborted, message = "Transaction is not authorized")
                         else if (executableRequest is AtomicRequest) AtomicResponse(AtomicStatus.Rejected, message = "Atomic operation is not authorized")
-                        else authorizationFailure(requireNotNull(storeRequest))
+                        else authorizationFailure(requireNotNull(original))
                             ?: throw RequestValidationException(
                                 HttpStatusCode.Forbidden,
                                 "Remote execute operation is not authorized"
@@ -707,6 +712,51 @@ internal fun Application.remoteStoreModule(
 
         postExecute(RemoteStoreProtocol.executePath, receiptOnly = false)
         postExecute(RemoteStoreProtocol.transactionReceiptPath, receiptOnly = true)
+
+        post(RemoteStoreProtocol.scanRowsPath) {
+            val principal = call.authenticate(config) ?: return@post
+            call.respondValidationErrors {
+                requireTypedRequest(call, requireBinding = true)
+                val bytes = readRequestBytes(call, "scan rows", limits)
+                val context = createRequestContext(dataStore).also { it.rejectUnknownProtoBufFields = true }
+                val requests = decodeRequest("scan rows") {
+                    RemoteStoreCodec.decode(Requests.Serializer, bytes, context)
+                }
+                val rawRequests: List<Any> = requests.requests
+                val scan = rawRequests.singleOrNull()?.let { resolveRequest(it, "scan rows") } as? ScanRequest<*>
+                    ?: throw RequestValidationException(HttpStatusCode.BadRequest, "Expected one value scan")
+                validateRequestWork(scan)
+                suspend fun authorized(user: RemoteStorePrincipal) = call.authorizeRequestModels(
+                    config, user, RemoteStoreOperation.Execute, scan, scan.dataModel.Meta.name,
+                )
+                if (!authorized(principal)) throw RequestValidationException(HttpStatusCode.Forbidden, "Scan denied")
+                val permit = call.attributes[RemoteStoreCallAdmissionPermitKey]
+                permit.deferRelease()
+                try {
+                    call.respondBytesWriter(ContentType.parse(RemoteStoreProtocol.streamContentType)) {
+                        try {
+                            // Each execute has released its reader before we suspend on network output.
+                            dataStore.scanPages(scan.withByteLimitedPages()).collect { page ->
+                                val user = call.resolvePrincipal(config)
+                                if (user == null || !authorized(user)) throw RequestException("Scan authorization expired")
+                                val responseContext = RequestContext(context.definitionsContext, dataModel = scan.dataModel)
+                                writeFully(RemoteStoreCodec.encode(
+                                    ValuesResponse.Serializer, page, responseContext, MAX_FRAME_SIZE_BYTES, framed = true,
+                                ))
+                                flush()
+                            }
+                        } finally {
+                            permit.release()
+                        }
+                    }
+                } catch (error: Throwable) {
+                    permit.release()
+                    throw error
+                }
+            }
+        }.apply {
+            install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        }
 
         post(RemoteStoreProtocol.flowPath) {
             val flowPermit = flowAdmission.tryAcquire()

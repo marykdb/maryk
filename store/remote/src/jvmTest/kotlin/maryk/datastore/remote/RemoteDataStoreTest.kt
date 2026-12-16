@@ -3,10 +3,13 @@ package maryk.datastore.remote
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.plugins.HttpSend
+import io.ktor.client.plugins.plugin
 import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.encodedPath
 import io.ktor.http.headersOf
 import io.ktor.server.application.Application
 import io.ktor.server.cio.CIO
@@ -64,6 +67,7 @@ import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.delete
 import maryk.core.query.responses.IsResponse
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.scanRows
 import maryk.datastore.test.assertAggregatesOnlyActiveSimpleType
 import maryk.datastore.test.assertChecksUseActiveSimpleType
 import maryk.core.properties.definitions.string
@@ -104,6 +108,90 @@ import maryk.test.models.TestMarykModel
 import kotlin.time.Duration.Companion.milliseconds
 
 class RemoteDataStoreTest {
+    @Test
+    fun rowStreamIsColdAndSupportsEarlyStopAndRecollection() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SimpleMarykModel))
+        repeat(5) { index ->
+            val added = store.execute(SimpleMarykModel.add(SimpleMarykModel.create { value with "ha-row-$index" }))
+            assertIs<AddSuccess<*>>(added.statuses.single())
+        }
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        val calls = AtomicInteger()
+        val client = createDefaultHttpClient()
+        client.plugin(HttpSend).intercept { request ->
+            if (request.url.encodedPath != RemoteStoreProtocol.infoPath) {
+                assertEquals(RemoteStoreProtocol.scanRowsPath, request.url.encodedPath)
+                calls.incrementAndGet()
+            }
+            execute(request)
+        }
+        val remote = RemoteDataStore.connect(
+            RemoteStoreConfig(baseUrl = "http://127.0.0.1:${server.awaitBoundPort()}", httpClient = client),
+        )
+        try {
+            val scan = SimpleMarykModel.scan(limit = 2u, allowTableScan = true)
+            val expected = store.scanRows(scan).toList().map { it.key }
+            assertEquals(5, expected.size)
+            val rows = remote.scanRows(scan)
+            assertEquals(0, calls.get())
+            assertEquals(expected.first(), rows.first().key)
+            assertEquals(1, calls.get())
+            assertEquals(expected, rows.toList().map { it.key })
+            assertEquals(2, calls.get())
+        } finally {
+            remote.close()
+            client.close()
+            server.stop(500, 500)
+            store.close()
+        }
+    }
+
+    @Test
+    fun incompleteRowStreamFailsWithoutRetryAndLegacyPeerUsesExecute() = runBoundedIntegrationTest {
+        val context = RequestContext(
+            DefinitionsContext(mutableMapOf(SimpleMarykModel.Meta.name to DataModelReference(SimpleMarykModel))),
+            dataModel = SimpleMarykModel,
+        )
+        val emptyPage = RemoteStoreCodec.encode(
+            ValuesResponse.Serializer, ValuesResponse(SimpleMarykModel, emptyList()), context, framed = true,
+        )
+        for (streaming in listOf(true, false)) {
+            val calls = AtomicInteger()
+            val client = HttpClient(MockEngine { request ->
+                val info = request.url.encodedPath == RemoteStoreProtocol.infoPath
+                if (!info) {
+                    calls.incrementAndGet()
+                    assertEquals(if (streaming) RemoteStoreProtocol.scanRowsPath else RemoteStoreProtocol.executePath, request.url.encodedPath)
+                }
+                val stream = streaming && !info
+                respond(
+                    content = ByteReadChannel(if (info) defaultInfoBytes() else if (stream) byteArrayOf() else emptyPage),
+                    headers = headersOf(
+                        HttpHeaders.ContentType to listOf(if (stream) RemoteStoreProtocol.streamContentType else RemoteStoreProtocol.contentType),
+                        RemoteStoreProtocol.stateSchemaHeader to listOf("schema"),
+                        RemoteStoreProtocol.scanRowsHeader to listOf(if (streaming) "1" else "0"),
+                    ),
+                )
+            })
+            try {
+                val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://localhost", httpClient = client))
+                try {
+                    val rows = remote.scanRows(SimpleMarykModel.scan(allowTableScan = true))
+                    assertEquals(0, calls.get())
+                    if (streaming) {
+                        val failure = assertFailsWith<IllegalStateException> { rows.toList() }
+                        assertEquals("Incomplete scan stream", failure.message)
+                    } else assertTrue(rows.toList().isEmpty())
+                    assertEquals(1, calls.get())
+                } finally {
+                    remote.close()
+                }
+            } finally {
+                client.close()
+            }
+        }
+    }
+
     @Test
     fun aggregatesOnlyActiveSimpleTypeOverHttp() = withRetainedComplexStore(::assertAggregatesOnlyActiveSimpleType)
 

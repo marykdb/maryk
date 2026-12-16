@@ -37,6 +37,7 @@ import maryk.datastore.rocksdb.processors.helpers.createIndexRangeEnd
 import maryk.datastore.rocksdb.processors.helpers.createIndexKeyWithPrefix
 import maryk.datastore.shared.OrderedIndexLookup
 import maryk.datastore.shared.IndexScanPositions
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.admitsOrderedSingleton
 import maryk.datastore.rocksdb.processors.helpers.historicIndexPrefixBound
@@ -75,6 +76,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     orderedLookup: OrderedIndexLookup<DM>? = null,
     predicateValue: IndexPredicateValue? = null,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
     processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val indexReference = indexScan.index.referenceStorageByteArray.bytes
@@ -175,6 +177,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
     val valueOffset = indexKeyPrefix.size
     val indexReferenceUpperBound = createIndexRangeEnd(indexReference)
     var currentSize = 0u
+    fun pageFull() = currentSize >= scanRequest.limit || pageBudget?.isFull == true
 
     if (orderedLookup != null && indexScanRange.valueMatches.isNullOrEmpty()) {
         val key = orderedLookup.key
@@ -246,7 +249,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                 }
             }
 
-            while (currentSize < scanRequest.limit && iterator.isValid()) {
+            while (!pageFull() && iterator.isValid()) {
                 val indexRecord = iterator.key()
                 if (!isKeyInIndexRange(indexRecord, historicPrefix, historicEnd)) break
                 scanCapture?.visitIndexEntry()
@@ -398,7 +401,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
             }
 
             var reachedNextRange = false
-            while (currentSize < scanRequest.limit && iterator.isValid()) {
+            while (!pageFull() && iterator.isValid()) {
                 val indexRecord = iterator.key()
                 // Neighbouring indexes can have different layouts. Check the namespace first.
                 if (!indexRecord.matchesRangePart(0, indexKeyPrefix, length = valueOffset)) break
@@ -413,7 +416,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanIndex(
                         break
                     }
                     if (!before && !after) processCurrent(indexRecord, valueSize)
-                    if (currentSize == scanRequest.limit) break
+                    if (pageFull()) break
                 }
                 if (reverse) iterator.prev() else iterator.next()
             }

@@ -16,7 +16,6 @@ import maryk.datastore.rocksdb.processors.helpers.VERSION_BYTE_SIZE
 import maryk.datastore.rocksdb.processors.helpers.historicUniqueKey
 import maryk.datastore.rocksdb.processors.helpers.historicUniqueOwner
 import maryk.datastore.rocksdb.processors.helpers.historicUniquePrefix
-import maryk.datastore.rocksdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.rocksdb.processors.helpers.readVersionBytesIfExact
 import maryk.datastore.rocksdb.processors.readTransactionIntoValuesWithMetaDataPrepared
 import maryk.lib.extensions.compare.matchesRangePart
@@ -78,12 +77,16 @@ private fun RocksDBDataStore.stageOwnershipEvents(
                             history.value().readVersionBytesIfExact() != creation
                         ) throw MigrationException("Missing primary creation history for ${model.Meta.name}/$key")
 
-                        val retainedVersions = sortedSetOfVersions(history, key, creation, latest, model)
+                        if (latest < creation) throw MigrationException("Invalid primary record lifetime for ${model.Meta.name}/$key")
                         // Replication can advance the latest revision without writing a property cell.
-                        val versions = if (retainedVersions.last() == latest) retainedVersions else retainedVersions + latest
                         var previous = emptySet<Bytes>()
                         val owner = historicUniqueOwner(key.bytes)
-                        for (version in versions) {
+                        history.forEachRebuildVersion(key.bytes, creation, latest, validate = { revision ->
+                            if (revision == null) throw MigrationException("Invalid primary history key for ${model.Meta.name}/$key")
+                            if (revision !in creation..latest) {
+                                throw MigrationException("Primary history revision is outside the record lifetime for ${model.Meta.name}/$key")
+                            }
+                        }) { version ->
                             snapshots.seek(key.bytes)
                             val record = model.readTransactionIntoValuesWithMetaDataPrepared(
                                 snapshots, this, creation, families, key, null, version, null,
@@ -183,31 +186,6 @@ private fun RocksDBDataStore.publishOwnershipEvents(
     }
 }
 
-private fun sortedSetOfVersions(
-    history: DBIterator,
-    key: Key<IsRootDataModel>,
-    creation: ULong,
-    latest: ULong,
-    model: IsRootDataModel,
-): List<ULong> {
-    if (latest < creation) throw MigrationException("Invalid primary record lifetime for ${model.Meta.name}/$key")
-    val versions = mutableSetOf(creation)
-    history.next()
-    while (history.isValid()) {
-        val cell = history.key()
-        if (!cell.matchesRangePart(0, key.bytes)) break
-        if (cell.size <= key.size + VERSION_BYTE_SIZE) {
-            throw MigrationException("Invalid primary history key for ${model.Meta.name}/$key")
-        }
-        val version = cell.readReversedVersionBytes(cell.size - VERSION_BYTE_SIZE)
-        if (version !in creation..latest) {
-            throw MigrationException("Primary history revision is outside the record lifetime for ${model.Meta.name}/$key")
-        }
-        versions.add(version)
-        history.next()
-    }
-    return versions.sorted()
-}
 
 private fun encodeHistoricUniqueRevision(version: ULong): ByteArray =
     ByteArray(VERSION_BYTE_SIZE) { (version shr ((VERSION_BYTE_SIZE - 1 - it) * 8)).toByte() }

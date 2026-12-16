@@ -8,6 +8,7 @@ import maryk.datastore.rocksdb.processors.HistoricalSoftDeleteState
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
 import maryk.datastore.rocksdb.processors.historicalSoftDeleteState
 import maryk.datastore.rocksdb.processors.isSoftDeleted
+import maryk.datastore.shared.ScanLookupCache
 import maryk.rocksdb.ReadOptions
 
 internal class RequestKeySoftDeleteCache(
@@ -17,9 +18,9 @@ internal class RequestKeySoftDeleteCache(
     private val toVersion: ULong?,
     private val historicalReader: HistoricalTableReader? = null
 ) {
-    private var softDeletedByKey: MutableMap<Bytes, Boolean>? = null
-    private var historicalStateByKey: MutableMap<Bytes, HistoricalSoftDeleteState?>? = null
-    private var creationVersionByKey: MutableMap<Bytes, ULong?>? = null
+    private var softDeletedByKey: ScanLookupCache<Bytes, Boolean>? = null
+    private var historicalStateByKey: ScanLookupCache<Bytes, HistoricalSoftDeleteState?>? = null
+    private var creationVersionByKey: ScanLookupCache<Bytes, ULong?>? = null
 
     fun get(
         key: ByteArray,
@@ -29,7 +30,7 @@ internal class RequestKeySoftDeleteCache(
     ): Boolean {
         if (toVersion != null) return getHistoricalState(key, keyOffset, keyLength, creationVersion)?.isDeleted == true
         val keyBytes = key.sliceKey(keyOffset, keyLength)
-        val values = softDeletedByKey ?: mutableMapOf<Bytes, Boolean>().also { softDeletedByKey = it }
+        val values = softDeletedByKey ?: ScanLookupCache<Bytes, Boolean>().also { softDeletedByKey = it }
         return values.getOrPut(Bytes(keyBytes)) {
             isSoftDeleted(dbAccessor, columnFamilies, readOptions, toVersion, key, keyOffset, keyLength, historicalReader)
         }
@@ -44,7 +45,7 @@ internal class RequestKeySoftDeleteCache(
         val upper = requireNotNull(toVersion)
         val families = columnFamilies as HistoricTableColumnFamilies
         val keyBytes = key.sliceKey(keyOffset, keyLength)
-        val states = historicalStateByKey ?: mutableMapOf<Bytes, HistoricalSoftDeleteState?>().also { historicalStateByKey = it }
+        val states = historicalStateByKey ?: ScanLookupCache<Bytes, HistoricalSoftDeleteState?>().also { historicalStateByKey = it }
         val cacheKey = Bytes(keyBytes)
         if (cacheKey in states) return states[cacheKey]
         val lower = creationVersion ?: getCreationVersion(keyBytes) ?: return null
@@ -65,7 +66,7 @@ internal class RequestKeySoftDeleteCache(
         keyLength: Int = key.size
     ): ULong? {
         val keyBytes = key.sliceKey(keyOffset, keyLength)
-        val values = creationVersionByKey ?: mutableMapOf<Bytes, ULong?>().also { creationVersionByKey = it }
+        val values = creationVersionByKey ?: ScanLookupCache<Bytes, ULong?>().also { creationVersionByKey = it }
         return values.getOrPut(Bytes(keyBytes)) {
             readCreationVersion(dbAccessor, columnFamilies, readOptions, keyBytes, toVersion)
         }

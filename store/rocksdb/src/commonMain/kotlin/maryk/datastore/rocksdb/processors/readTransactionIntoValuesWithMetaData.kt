@@ -57,6 +57,38 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     if (toVersion == null) prepareProjectedQualifiers(select) else null, stagedVersion, cachedRead = cachedRead,
 )
 
+/** One synchronous plaintext scan owns the buffer. Decoders see only the current cell's bytes. */
+internal class ScanCellBuffer(private val iterator: DBIterator) {
+    private var boundary: ByteArray? = null
+    val rememberBoundary: (ByteArray) -> Unit = { boundary = it }
+
+    fun positionAt(key: ByteArray) {
+        // The last qualifier probe already read and validated the next key
+        // at this iterator position. Only an exact match can reuse it.
+        val current = boundary
+        boundary = null
+        if (!key.contentEquals(current)) checkExistence(iterator, key)
+    }
+
+    private var scratch: ByteArray? = null
+    var size = 0
+        private set
+
+    fun read(): ByteArray {
+        val buffer = scratch
+        if (buffer != null) {
+            size = iterator.readValue(buffer)
+            if (size in VERSION_BYTE_SIZE..buffer.size) return buffer
+        }
+        // The iterator reports the full length even when the target is too small.
+        // Oversized cells are decoded whole without pinning them for the rest of the scan.
+        val bytes = iterator.value()
+        size = bytes.size
+        if (size in 1024..262144) scratch = bytes
+        return bytes
+    }
+}
+
 internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrepared(
     iterator: DBIterator,
     dataStore: RocksDBDataStore,
@@ -71,11 +103,13 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
     firstHistoricQualifier: ByteArray? = null,
     predicateValue: IndexPredicateValue? = null,
     scanCapture: ScanPageCapture? = null,
+    cellBuffer: ScanCellBuffer? = null,
     cachedRead: (IsPropertyReferenceForCache<*, *>, ULong, () -> Any?) -> Any?
 ): ValuesWithMetaData<DM>? {
     if (toVersion == null) {
-        checkExistence(iterator, key)
         val keyBytes = key.bytes
+        if (cellBuffer != null && filterCurrentSoftDeleted) cellBuffer.positionAt(keyBytes)
+        else checkExistence(iterator, keyBytes)
         var currentQualifier: ByteArray? = null
         val rememberQualifier: (ByteArray) -> Unit = { currentQualifier = it }
         val getQualifier = if (filterCurrentSoftDeleted && projectionQualifiers == null) {
@@ -88,7 +122,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
             if (first.size == key.size + 1 && first.last() == SOFT_DELETE_INDICATOR &&
                 iterator.value().currentSoftDeleteFlag()
             ) return null
-            iterator.nonHistoricQualifierRetriever(keyBytes, first, rememberQualifier)
+            iterator.nonHistoricQualifierRetriever(keyBytes, first, rememberQualifier, cellBuffer?.rememberBoundary)
         } else {
             projectedQualifierRetriever(iterator, keyBytes, projectionQualifiers, rememberQualifier)
                 ?: iterator.nonHistoricQualifierRetriever(keyBytes, onQualifier = rememberQualifier)
@@ -98,6 +132,7 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaDataPrep
             getQualifier,
             metadataQualifier = { currentQualifier?.takeIf { it.size == key.size + 1 }?.last() },
             readCell = iterator::value,
+            cellBuffer = cellBuffer,
             filterSoftDeleted = filterCurrentSoftDeleted && projectionQualifiers != null,
             stagedVersion = stagedVersion,
             predicateValue = predicateValue,
@@ -187,6 +222,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
     metadataQualifier: () -> Byte?,
     readCell: () -> ByteArray,
     filterSoftDeleted: Boolean,
+    cellBuffer: ScanCellBuffer? = null,
     stagedVersion: ULong? = null,
     predicateValue: IndexPredicateValue? = null,
     scanCapture: ScanPageCapture? = null,
@@ -224,7 +260,8 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
                         currentVersion = predicateValue.version
                         predicateValue.value
                     } else {
-                        val valueBytes = readCell()
+                        val valueBytes = cellBuffer?.read() ?: readCell()
+                        val valueSize = cellBuffer?.size ?: valueBytes.size
                         currentVersion = valueBytes.readVersionBytes()
 
                         dataStore.withDecryptedValueIfNeeded(
@@ -233,7 +270,7 @@ internal fun <DM : IsRootDataModel> DM.readCurrentRecord(
                             { requireNotNull(reference as? IsPropertyReference<*, *, *>).toStorageByteArray() },
                             valueBytes,
                             VERSION_BYTE_SIZE,
-                            valueBytes.size - VERSION_BYTE_SIZE,
+                            valueSize - VERSION_BYTE_SIZE,
                         ) { payload, offset, length ->
                             cachedRead(reference, currentVersion) {
                                 val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition

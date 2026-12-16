@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb.processors
 
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.key
@@ -31,9 +32,12 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
     defaultReadOptions: ReadOptions,
     historicalReader: HistoricalTableReader? = null,
     scanCapture: ScanPageCapture?,
-    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean
+    pageBudget: ReadPageBudget? = null,
+    processStoreValue: (Key<DM>, ULong, ByteArray?) -> Boolean,
+    filterOnRead: Boolean = false,
 ): DataFetchType {
     var currentSize = 0u
+    fun pageFull() = currentSize >= scanRequest.limit || pageBudget?.isFull == true
     // A transaction's point read also tracks optimistic conflicts.
     val useCursorCreation = scanRequest.toVersion == null && dbAccessor === readAccessor
     val keyBytes = ByteArray(scanRange.keySize)
@@ -77,16 +81,17 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
+                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, checkSoftDelete = !filterOnRead, historicalReader = historicalReader)) {
                             iterator.next()
                             continue
                         }
 
-                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null) && ++currentSize == scanRequest.limit) break
+                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null)) currentSize++
+                        if (pageFull()) break
 
                         iterator.next()
                     }
-                    if (currentSize == scanRequest.limit || !iterator.isValid()) break
+                    if (pageFull() || !iterator.isValid()) break
                 }
             }
             DESC -> {
@@ -127,16 +132,17 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.scanStore(
                             continue
                         }
 
-                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, historicalReader = historicalReader)) {
+                        if (scanRequest.shouldBeFiltered(dbAccessor, columnFamilies, defaultReadOptions, keyBytes, 0, keyBytes.size, creationVersion, scanRequest.toVersion, checkSoftDelete = !filterOnRead, historicalReader = historicalReader)) {
                             iterator.prev()
                             continue
                         }
 
-                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null) && ++currentSize == scanRequest.limit) break
+                        if (processStoreValue(scanRequest.dataModel.key(keyBytes), creationVersion, null)) currentSize++
+                        if (pageFull()) break
 
                         iterator.prev()
                     }
-                    if (currentSize == scanRequest.limit || !iterator.isValid()) break
+                    if (pageFull() || !iterator.isValid()) break
                 }
             }
         }

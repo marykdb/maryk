@@ -284,63 +284,50 @@ private fun rebuildHistoricalIndexes(
     checkActive: () -> Unit,
     verify: Boolean,
 ) {
-    val versions = mutableSetOf(creationVersion)
     val latestDeleteMarker = transaction.get(
         columnFamilies.table, dataStore.maintenanceReadOptions, keyBytes + SOFT_DELETE_INDICATOR,
     )?.takeIf { it.size == VERSION_BYTE_SIZE + 1 }
     val latestDeleteVersion = latestDeleteMarker?.readVersionBytes()
-    latestDeleteVersion?.takeIf { it >= creationVersion }?.let { versions += it }
-    transaction.getIterator(dataStore.maintenanceReadOptions, columnFamilies.historic.table).use { iterator ->
-        iterator.seek(keyBytes)
-        while (iterator.isValid()) {
-            checkActive()
-            val storedKey = iterator.key()
-            if (!storedKey.matchesRangePart(0, keyBytes)) break
-            if (storedKey.size > keyBytes.size + VERSION_BYTE_SIZE) {
-                val version = storedKey.readReversedVersionBytes(storedKey.size - VERSION_BYTE_SIZE)
-                if (version >= creationVersion) versions += version
-            }
-            iterator.next()
-        }
-    }
     val model = dataStore.dataModelsById.getValue(columnFamilies.modelId)
     val key = Key<IsRootDataModel>(keyBytes)
     val select = model.indexSelection(indexes)
     var previous = List(indexes.size) { emptyMap<Bytes, ByteArray>() }
     val activeVersions = List(indexes.size) { mutableMapOf<Bytes, ULong>() }
     transaction.getIterator(dataStore.maintenanceReadOptions, columnFamilies.historic.table).use { iterator ->
-        for (version in versions.sorted()) {
-            checkActive()
-            val snapshot = model.readTransactionIntoValuesWithMetaData(
-                iterator, dataStore, creationVersion, columnFamilies, key, select, version,
-            ) { _, _, read -> read() }
-            val isDeleted = if (latestDeleteVersion != null && latestDeleteVersion <= version) {
-                decodeStoredSoftDeleteFlag(latestDeleteMarker[VERSION_BYTE_SIZE])
-            } else snapshot?.isDeleted == true
-            val current = indexes.map { index ->
-                if (snapshot == null || isDeleted) emptyMap()
-                else index.toStorageByteArraysForIndex(snapshot.values, keyBytes).associateBy { Bytes(it) }
-            }
-            for ((position, index) in indexes.withIndex()) {
-                val reference = index.referenceStorageByteArray.bytes
-                val reversedVersion = version.toReversedVersionBytes()
-                for ((identity, value) in previous[position]) {
-                    if (identity !in current[position]) {
-                        activeVersions[position].remove(identity)
-                        // Primary metadata filters deleted records, including legacy soft-delete markers.
-                        if (!verify || !isDeleted) {
-                            emit(columnFamilies.historic.index, createHistoricIndexKey(reference, value, reversedVersion), FALSE_ARRAY)
+        transaction.getIterator(dataStore.maintenanceReadOptions, columnFamilies.historic.table).use { history ->
+            history.forEachRebuildVersion(keyBytes, creationVersion, latestDeleteVersion, checkActive) { version ->
+                checkActive()
+                val snapshot = model.readTransactionIntoValuesWithMetaData(
+                    iterator, dataStore, creationVersion, columnFamilies, key, select, version,
+                ) { _, _, read -> read() }
+                val isDeleted = if (latestDeleteVersion != null && latestDeleteVersion <= version) {
+                    decodeStoredSoftDeleteFlag(latestDeleteMarker[VERSION_BYTE_SIZE])
+                } else snapshot?.isDeleted == true
+                val current = indexes.map { index ->
+                    if (snapshot == null || isDeleted) emptyMap()
+                    else index.toStorageByteArraysForIndex(snapshot.values, keyBytes).associateBy { Bytes(it) }
+                }
+                for ((position, index) in indexes.withIndex()) {
+                    val reference = index.referenceStorageByteArray.bytes
+                    val reversedVersion = version.toReversedVersionBytes()
+                    for ((identity, value) in previous[position]) {
+                        if (identity !in current[position]) {
+                            activeVersions[position].remove(identity)
+                            // Primary metadata filters deleted records, including legacy soft-delete markers.
+                            if (!verify || !isDeleted) {
+                                emit(columnFamilies.historic.index, createHistoricIndexKey(reference, value, reversedVersion), FALSE_ARRAY)
+                            }
+                        }
+                    }
+                    for ((identity, value) in current[position]) {
+                        if (identity !in previous[position]) {
+                            activeVersions[position][identity] = version
+                            emit(columnFamilies.historic.index, createHistoricIndexKey(reference, value, reversedVersion), EMPTY_ARRAY)
                         }
                     }
                 }
-                for ((identity, value) in current[position]) {
-                    if (identity !in previous[position]) {
-                        activeVersions[position][identity] = version
-                        emit(columnFamilies.historic.index, createHistoricIndexKey(reference, value, reversedVersion), EMPTY_ARRAY)
-                    }
-                }
+                previous = current
             }
-            previous = current
         }
     }
     // Valid history cannot make an unreadable current cell safe to publish in the current index.

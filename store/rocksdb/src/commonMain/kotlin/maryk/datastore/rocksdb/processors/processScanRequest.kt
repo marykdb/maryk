@@ -22,6 +22,7 @@ import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.getValue
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
+import maryk.datastore.shared.scanResultBuffer
 import maryk.datastore.shared.helpers.convertToAggregationValue
 
 internal typealias ScanStoreAction<DM> = StoreAction<DM, ScanRequest<DM>, ValuesResponse<DM>>
@@ -35,6 +36,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     val defaultReadOptions = readContext.defaultReadOptions
     val sequentialReadOptions = readContext.sequentialReadOptions
     val scanRequest = storeAction.request
+    val result = storeAction.scanResultBuffer()
+    val pageBudget = result.budget
     storeAction.scanCapture?.measure(indexEntries = true, hydration = true, decoding = true, rangeEntries = true)
     val valuesWithMeta = ArrayList<ValuesWithMetaData<DM>>(scanRequest.limit.coerceIn(4u, 256u).toInt())
     val dbIndex = getDataModelId(scanRequest.dataModel)
@@ -71,8 +74,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
         var projectionPrepared = false
         var projectionQualifiers: List<ByteArray>? = null
         var rowIterator: DBIterator? = null
+        var cellBuffer: ScanCellBuffer? = null
+        val reuseCells = cache == null && scanRequest.toVersion == null && !hasSensitiveFields(dbIndex)
         try {
             historicalReader.use { reader ->
+                // Full current reads see the exact deletion marker first in the
+                // same snapshot. Transactional point reads also track conflicts.
+                val filterOnRead = readContext.usesStoreAccessor && scanRequest.filterSoftDeleted &&
+                    scanRequest.toVersion == null && scanRequest.select == null && scanRequest.where == null &&
+                    scanRequest.order == null && aggregator == null && storeAction.scanCapture == null
                 val dataFetchType = processScan(
                     scanRequest,
                     transaction,
@@ -84,6 +94,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     onIndexWindow = { originalWindow = it },
                     scanCapture = storeAction.scanCapture,
                     predicateValue = predicateValue,
+                    pageBudget = pageBudget,
+                    filterOnRead = filterOnRead,
                 ) { key, creationVersion, orderKey ->
                     storeAction.scanCapture?.hydrateRecord()
                     val cacheReader = if (cache == null) readWithoutCache else
@@ -96,7 +108,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         projectionPrepared = true
                     }
                     val iterator = rowIterator ?: transaction.getIterator(sequentialReadOptions, columnToScan)
-                        .also { rowIterator = it }
+                        .also {
+                            rowIterator = it
+                            if (reuseCells) cellBuffer = ScanCellBuffer(it)
+                        }
                     // Index order may jump across many primary rows in either direction.
                     // Keep the sequential walk for primary-key scans.
                     if (orderKey != null) iterator.seek(key.bytes)
@@ -109,7 +124,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         scanRequest.select,
                         scanRequest.toVersion,
                         projectionQualifiers,
+                        filterCurrentSoftDeleted = filterOnRead,
                         predicateValue = if (orderKey == null) null else predicateValue?.forRow(key.bytes),
+                        cellBuffer = cellBuffer,
                         scanCapture = storeAction.scanCapture,
                         cachedRead = cacheReader
                     )?.let { values ->
@@ -119,8 +136,10 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                             values.withHistoricalSoftDelete(softDeleteCache.getHistoricalState(key.bytes, creationVersion = creationVersion))
                         }
                     }
-                    if (valuesWithMeta.size.toUInt() < scanRequest.limit && valuesWithMetaData != null) {
+                    if (filterOnRead && valuesWithMetaData == null) return@processScan false
+                    if (result.count < scanRequest.limit && valuesWithMetaData != null) {
                         valuesWithMeta.add(valuesWithMetaData)
+                        result.added(valuesWithMeta)
                         lastEmittedKey = key
                         lastEmittedOrderKey = orderKey
                         storeAction.scanCapture?.emitted(orderKey)
@@ -149,7 +168,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                         aggregations = aggregator?.toResponse(),
                         dataFetchType = dataFetchType,
                         nextCursor = lastEmittedKey
-                            ?.takeIf { valuesWithMeta.size.toUInt() == scanRequest.limit }
+                            ?.takeIf { result.count == scanRequest.limit || pageBudget?.isFull == true }
                             ?.let {
                                 scanRequest.createCursor(
                                     it,

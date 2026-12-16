@@ -8,9 +8,13 @@ import maryk.lib.extensions.compare.compareTo
 /** Check existence of the [key] on [iterator] by checking existence of creation time */
 internal fun checkExistence(
     iterator: DBIterator,
-    key: Key<*>
+    key: Key<*>,
+) = checkExistence(iterator, key.bytes)
+
+internal fun checkExistence(
+    iterator: DBIterator,
+    keyBytes: ByteArray,
 ) {
-    val keyBytes = key.bytes
     if (iterator.isValid()) {
         var currentKey = iterator.key()
         when {

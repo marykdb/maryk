@@ -8,8 +8,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.test.runTest
 import maryk.core.models.graph
+import maryk.core.models.key
+import maryk.test.models.AnyValueSetIndexModel
 import maryk.core.properties.graph.eachValueGraph
 import maryk.core.query.requests.add
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.createTestDBFolder
@@ -23,6 +26,44 @@ import maryk.datastore.test.assertSelectionIntegrity
 import maryk.deleteFolder
 
 class SelectionIntegrityTest {
+    @Test
+    fun successiveCellsDecodeOnlyTheirOwnBytesWhenWidthsChange() = runTest(timeout = 3.minutes) {
+        withStore { store ->
+            val model = AnyValueSetIndexModel
+            val texts = listOf("x".repeat(4096), "é", "abc", "😀".repeat(4096), "", "z".repeat(300_000), "last")
+            val input = texts.mapIndexed { i, text ->
+                model.key(ByteArray(model.Meta.keyByteSize) { i.toByte() }) to model.create { name with text }
+            }
+            store.execute(model.add(*input.toTypedArray())).statuses.forEach {
+                assertTrue(it is AddSuccess<*>)
+            }
+            val query = model.scan(allowTableScan = true)
+            val first = store.execute(query).values
+            assertEquals(texts, first.map { it.values { name } })
+            assertEquals(first, store.execute(query).values)
+        }
+    }
+
+    @Test
+    fun deletedRowsDoNotConsumeCurrentTablePageLimit() = runTest {
+        withStore { store ->
+            val model = SelectionIntegrityModel
+            val rows = (1..5).map { i ->
+                model.create { details with SelectionIntegrityLeaf.create { first with "row-$i" } }
+            }
+            store.execute(model.add(*rows.toTypedArray()))
+            val all = store.execute(model.scan(allowTableScan = true)).values
+            assertEquals(5, all.size)
+            store.execute(model.delete(all[0].key, all[2].key))
+            val page = store.execute(model.scan(allowTableScan = true, limit = 2u))
+            assertEquals(listOf(all[1], all[3]), page.values)
+            val tail = store.execute(model.scan(allowTableScan = true, limit = 2u, cursor = requireNotNull(page.nextCursor)))
+            assertEquals(listOf(all[4]), tail.values)
+            val inclusive = store.execute(model.scan(allowTableScan = true, filterSoftDeleted = false))
+            assertEquals(listOf(true, false, true, false, false), inclusive.values.map { it.isDeleted })
+        }
+    }
+
     @Test
     fun finiteAndObservedReadViews() = runTest(timeout = 3.minutes) {
         withStore(indexedHistory = true) { assertReadViews(it) }

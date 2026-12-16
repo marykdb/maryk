@@ -19,6 +19,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.extensions.bytes.toByteArray
 import maryk.datastore.shared.HistoryAllocationCollector
 import maryk.datastore.shared.HistoryAllocationsRequest
+import maryk.datastore.shared.HistoryRevisionWindow
 import maryk.datastore.shared.HistoryAllocationsResponse
 import maryk.datastore.shared.HistoryBackupAllocationSource
 import maryk.datastore.shared.HistoryBackupCoverage
@@ -325,6 +326,7 @@ class RocksDBDataStore private constructor(
     private val declaredUniqueReferencesByModelId: Map<UInt, List<ByteArray>> =
         dataModelsById.mapValues { (_, model) -> collectUniqueReferences(model) }
 
+    override val streamsScanBatches: Boolean get() = true
     override val independentReadSnapshotsReady: Boolean
         get() = storeInitializationReady.isCompleted && indexKeyFormatReady.value && !anyPendingMigration { it.isNotEmpty() }
 
@@ -1568,6 +1570,7 @@ class RocksDBDataStore private constructor(
         modelId: UInt, repair: Boolean, readOptions: ReadOptions = maintenanceReadOptions,
         scope: UpdateHistoryVerificationScope? = null,
         backupCutoff: ULong? = null,
+        revisionPageSize: Int = HistoryRevisionWindow.DEFAULT_PAGE_SIZE,
     ): Boolean {
         val families = getColumnFamilies(modelId)
         val history = families.updateHistory
@@ -1583,8 +1586,6 @@ class RocksDBDataStore private constructor(
         var complete = true
         val verifyRetainedRevisions = scope == null && families is HistoricTableColumnFamilies
         var matchedRevisions = 0L
-        var previousKey: Key<IsRootDataModel>? = null
-        val seenVersions = HashSet<ULong>()
         fun checkEntry(row: ByteArray, value: ByteArray): Boolean {
             context.ensureActive()
             val valid = if (scope != null && value.isEmpty()) db.keyExists(history, readOptions, row)
@@ -1606,18 +1607,25 @@ class RocksDBDataStore private constructor(
             }
             return valid || repair
         }
+        fun verify(key: Key<IsRootDataModel>, version: ULong) {
+            val matched = checkEntry(version.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
+            if (verifyRetainedRevisions && matched) matchedRevisions++
+        }
+        val revisions = if (verifyRetainedRevisions) HistoryRevisionWindow<Key<IsRootDataModel>>(
+            replay = { key, offer ->
+                backfillUpdateHistoryIndex(families, readOptions, scope, context::ensureActive, backupCutoff, key.bytes) { _, version ->
+                    if (backupCutoff == null || version <= backupCutoff) offer(version)
+                }
+            },
+            visit = ::verify,
+            pageSize = revisionPageSize,
+        ) else null
         backfillUpdateHistoryIndex(families, readOptions, scope, context::ensureActive, backupCutoff) { key, version ->
             if ((backupCutoff == null || version <= backupCutoff) && scope?.includes(key.bytes, version) != false) {
-                if (verifyRetainedRevisions && previousKey != key) {
-                    previousKey = key
-                    seenVersions.clear()
-                }
-                if (!verifyRetainedRevisions || seenVersions.add(version)) {
-                    val matched = checkEntry(version.toReversedVersionBytes() + key.bytes, EMPTY_ARRAY)
-                    if (verifyRetainedRevisions && matched) matchedRevisions++
-                }
+                if (revisions == null) verify(key, version) else revisions.add(key, version)
             }
         }
+        revisions?.finish()
         if (verifyRetainedRevisions) {
             // We counted only distinct primary revisions with an actual index row.
             // A larger count of live index rows proves some have no primary evidence.
@@ -1687,6 +1695,7 @@ class RocksDBDataStore private constructor(
         scope: UpdateHistoryVerificationScope? = null,
         checkActive: () -> Unit = {},
         backupCutoff: ULong? = null,
+        onlyKey: ByteArray? = null,
         visit: (Key<IsRootDataModel>, ULong) -> Unit = { key, version ->
             writeSingleUpdateHistoryVersion(tableColumnFamilies, key, version)
         },
@@ -1698,7 +1707,7 @@ class RocksDBDataStore private constructor(
         } else tableColumnFamilies.keys
         DBAccessor(this).use { dbAccessor ->
             dbAccessor.getIterator(readOptions, anchor).use { keyIterator ->
-                val scopedKey = scope?.key
+                val scopedKey = onlyKey ?: scope?.key
                 if (scopedKey != null) keyIterator.seek(scopedKey) else keyIterator.seekToFirst()
 
                 if (keepAllVersions && tableColumnFamilies is HistoricTableColumnFamilies) {
@@ -2567,6 +2576,9 @@ class RocksDBDataStore private constructor(
         }
     }
 
+    internal fun hasSensitiveFields(modelId: UInt): Boolean =
+        !sensitiveReferencePrefixesByModelId[modelId].isNullOrEmpty()
+
     /** Avoid encoding context metadata for models with no sensitive qualifiers. */
     internal inline fun <T> withDecryptedValueIfNeeded(
         modelId: UInt,
@@ -2576,7 +2588,7 @@ class RocksDBDataStore private constructor(
         offset: Int = 0,
         length: Int = value.size - offset,
         handle: (ByteArray, Int, Int) -> T,
-    ): T = if (sensitiveReferencePrefixesByModelId[modelId].isNullOrEmpty()) {
+    ): T = if (!hasSensitiveFields(modelId)) {
         handle(value, offset, length)
     } else {
         withDecryptedValueIfNeeded(modelId, key(), reference(), value, offset, length, handle)

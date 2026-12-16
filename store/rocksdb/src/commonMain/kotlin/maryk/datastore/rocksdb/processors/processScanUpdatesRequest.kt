@@ -48,6 +48,7 @@ import maryk.datastore.shared.canUseUpdateHistoryIndex
 import maryk.datastore.shared.includesHardDeletesInTableWindow
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.HardDeleteScanWindow
+import maryk.datastore.shared.HistoryScanWindow
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.checkMaxVersions
@@ -442,10 +443,11 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
     val expectedSize = scanRequest.limit.coerceIn(4u, 256u).toInt()
     val matchingKeys = ArrayList<Key<DM>>(expectedSize)
     val matchingVersions = mutableMapOf<Key<DM>, ULong>()
-    val matchingOrder = mutableMapOf<Key<DM>, Int>()
     val updates = ArrayList<IsUpdateResponse<DM>>(expectedSize + 1)
     val scanRange = scanRequest.dataModel.createScanRange(scanRequest.where, scanRequest.startKey?.bytes, scanRequest.includeStart)
     var lastResponseVersion = 0uL
+    val seenKeys = HashSet<Key<DM>>(expectedSize * 2)
+    val window = HistoryScanWindow(scanRequest.limit.toInt(), matchingKeys, matchingVersions, updates, seenKeys)
     var lowestSelectedVersion: ULong? = null
     var orderedViewRows: List<ValuesWithMetaData<DM>>? = null
 
@@ -509,7 +511,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
 
                 scanRequest.checkMaxVersions(keepAllVersions)
                 dbAccessor.getIterator(defaultReadOptions, columnFamilies.updateHistory!!).use { historyIterator ->
-                    val seenKeys = HashSet<Key<DM>>(expectedSize * 2)
+
 
                     when (val toVersion = scanRequest.toVersion) {
                         null -> historyIterator.seekToFirst()
@@ -537,7 +539,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                         val key = scanRequest.dataModel.key {
                             historyKey[keyReadIndex++]
                         }
-                        if (key in seenKeys) {
+                        if (key in window) {
                             historyIterator.next()
                             continue
                         }
@@ -590,7 +592,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                             || !scanRange.keyWithinRanges(key.bytes, 0)
                             || !scanRange.matchesPartials(key.bytes)
                         ) {
-                            seenKeys.add(key)
+                            window.reject(key)
                             historyIterator.next()
                             continue
                         }
@@ -610,12 +612,9 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                             throw StorageException("Update-history index is missing the latest revision $lastVersion for $key")
                         }
 
-                        seenKeys.add(key)
-                        matchingKeys += key
-                        matchingVersions[key] = version
+                        val insertionIndex = window.add(key, version)
                         // The descending revision scan makes each accepted revision the new minimum.
                         lowestSelectedVersion = version
-                        matchingOrder[key] = matchingKeys.lastIndex
                         lastResponseVersion = maxOf(lastResponseVersion, lastVersion)
                         if (reconcileOpening || scanRequest.orderedKeysSet?.contains(key) == false) {
                             historyIterator.next()
@@ -665,7 +664,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                                             key = objectChange.key,
                                             version = versionedChange.version,
                                             firstVersion = valuesWithMeta.firstVersion,
-                                            insertionIndex = matchingKeys.lastIndex,
+                                            insertionIndex = insertionIndex,
                                             isDeleted = valuesWithMeta.isDeleted,
                                             values = valuesWithMeta.values
                                         )
@@ -674,7 +673,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                                     ChangeUpdate(
                                         key = objectChange.key,
                                         version = versionedChange.version,
-                                        index = matchingKeys.lastIndex,
+                                        index = insertionIndex,
                                         changes = changes
                                     )
                                 }
@@ -684,22 +683,7 @@ private fun <DM : IsRootDataModel> RocksDBDataStore.processUpdateHistoryScanUpda
                     }
                 }
 
-                matchingKeys.sortWith(
-                    compareByDescending<Key<DM>> { matchingVersions[it] ?: 0uL }
-                        .thenByDescending { matchingOrder[it] ?: -1 }
-                )
-                if (matchingKeys.size.toUInt() > scanRequest.limit) {
-                    val keptKeys = matchingKeys.take(scanRequest.limit.toInt()).toHashSet()
-                    matchingKeys.subList(scanRequest.limit.toInt(), matchingKeys.size).clear()
-                    updates.removeAll { update ->
-                        when (update) {
-                            is AdditionUpdate<*> -> update.key !in keptKeys
-                            is ChangeUpdate<*> -> update.key !in keptKeys
-                            is RemovalUpdate<*> -> update.key !in keptKeys
-                            else -> false
-                        }
-                    }
-                }
+                window.finish()
                 lastResponseVersion = scanRequest.responseCheckpoint(lastResponseVersion)
 
                 scanRequest.orderedKeys?.let { orderedKeys ->

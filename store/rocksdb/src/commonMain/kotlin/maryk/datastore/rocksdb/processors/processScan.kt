@@ -29,6 +29,7 @@ import maryk.datastore.rocksdb.processors.helpers.getKeyByUniqueValue
 import maryk.datastore.rocksdb.processors.helpers.RequestKeySoftDeleteCache
 import maryk.datastore.rocksdb.processors.helpers.readCreationVersion
 import maryk.datastore.shared.OrderedIndexLookup
+import maryk.datastore.shared.ReadPageBudget
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.ScanType
 import maryk.datastore.shared.ScanType.IndexScan
@@ -56,6 +57,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
     onIndexWindow: ((IndexScanWindow) -> Unit)? = null,
     predicateValue: IndexPredicateValue? = null,
     scanCapture: ScanPageCapture? = null,
+    pageBudget: ReadPageBudget? = null,
+    filterOnRead: Boolean = false,
     processRecord: (Key<DM>, ULong, ByteArray?) -> Boolean
 ): DataFetchType {
     val dataModelId = getDataModelId(scanRequest.dataModel)
@@ -187,7 +190,9 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         readOptions,
                         historicalReader,
                         scanCapture,
-                        processRecord
+                        pageBudget,
+                        processRecord,
+                        filterOnRead = filterOnRead,
                     )
                 }
                 is IndexScan -> {
@@ -205,6 +210,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                             readOptions,
                             historicalReader,
                             scanCapture,
+                            pageBudget,
                             processRecord,
                         )
                     }
@@ -225,6 +231,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                         orderedLookup,
                         predicateValue,
                         scanCapture,
+                        pageBudget,
                     ) { key, createdVersion, sortingKey ->
                         processedRecords++
                         processRecord(key, createdVersion, sortingKey)
@@ -251,6 +258,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
                             readOptions,
                             historicalReader,
                             scanCapture,
+                            pageBudget,
                             processRecord
                         )
                     } else {

@@ -115,3 +115,13 @@ kotlin.targets.withType<KotlinNativeTarget>().configureEach {
         }
     }
 }
+
+val memoryProbeCompilation = kotlin.targets.getByName("jvm").compilations.getByName("test")
+tasks.register<JavaExec>("runRocksDBMemoryProbe") {
+    group = "verification"
+    description = "Measure resident memory and native HotSpot allocations during repeated RocksDB reads."
+    classpath(memoryProbeCompilation.output.allOutputs, configurations.getByName("jvmTestRuntimeClasspath"))
+    mainClass.set("maryk.datastore.rocksdb.RocksDBMemoryProbeKt")
+    dependsOn(tasks.named("jvmTestClasses"))
+    jvmArgs("-XX:NativeMemoryTracking=summary", "-XX:+AlwaysPreTouch", "-Xms256m", "-Xmx256m")
+}

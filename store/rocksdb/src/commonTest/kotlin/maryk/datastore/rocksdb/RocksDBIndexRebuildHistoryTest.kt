@@ -154,6 +154,19 @@ class RocksDBIndexRebuildHistoryTest {
                 added.key.change(ObjectSoftDeleteChange(false)),
             )).statuses.single())
             val versions = listOf(added.version, expanded.version, contracted.version, deleted.version, restored.version)
+            // Force page boundaries across duplicate revisions in different qualifiers.
+            val families = store.getColumnFamilies(RebuiltFanoutModel) as HistoricTableColumnFamilies
+            Transaction(store).use { transaction ->
+                transaction.getIterator(store.maintenanceReadOptions, families.historic.table).use { history ->
+                    for (size in listOf(1, 2, 3, 5)) {
+                        val visited = mutableListOf<ULong>()
+                        history.forEachRebuildVersion(added.key.bytes, added.version, restored.version, pageSize = size) {
+                            visited += it
+                        }
+                        assertEquals(versions, visited, "rebuild page size $size")
+                    }
+                }
+            }
             val expected = readStates(store, versions)
             assertEquals(listOf("record"), expected[1][0])
             assertEquals(listOf("record"), expected[1][1])

@@ -26,6 +26,7 @@ import maryk.datastore.test.historyPagingMutationModels
 import maryk.datastore.test.assertMissingCurrentUpdateIndexRepair
 import maryk.datastore.test.assertHistoryContinuationDetectsMissingRow
 import maryk.datastore.test.assertMissingUpdateHistoryRepair
+import maryk.datastore.test.assertPagedRevisionVerification
 import maryk.datastore.test.DamagedDeletionHistory
 import maryk.datastore.test.assertDamagedDeletionHistoryIsHandled
 import maryk.datastore.test.assertCompactionRejectsConflictingTombstone
@@ -600,6 +601,16 @@ class UpdateHistoryBackfillTest {
             }
         } finally {
             deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun verificationRevisitsOnlyTheOverflowingRecord() = runTest {
+        withHistoryMutationStore { store, _ ->
+            val history = requireNotNull(store.getColumnFamilies(1u).updateHistory)
+            assertPagedRevisionVerification(store, { store.checkUpdateHistoryIndex(1u, false, revisionPageSize = it) }) { key, version ->
+                store.db.delete(history, version.toReversedVersionBytes() + key.bytes)
+            }
         }
     }
 

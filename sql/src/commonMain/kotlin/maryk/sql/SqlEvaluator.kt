@@ -33,46 +33,34 @@ internal class SqlBudget(val options: SqlOptions) {
     var fetched = 0L
     var returned = 0L
     var requests = 0
-    // Optional accelerators must yield to mandatory buffers and planner decisions.
-    // Charge their combined peak, but keep retainedBytes available to the planner.
+    val buffers = SqlBuffers(options.maxBufferedBytes)
+    val retainedBytes get() = buffers.retainedBytes
+    val peakBytes get() = buffers.peakBytes
     private var memberships: MutableList<MembershipSite>? = null
     private var patterns: MutableList<LikePattern>? = null
-    private var optionalBytes = 0L
-
-    fun clearPredicates() {
+    private val predicates = buffers.Optional {
         memberships?.forEach { it.index = null }
         memberships = null
         patterns = null
-        optionalBytes = 0L
     }
 
     fun indexMembership(site: MembershipSite, size: Int): MembershipIndex? {
-        val bytes = 64L + size * 64L
-        if (bytes > options.maxBufferedBytes - retainedBytes - optionalBytes) return null
         val entries = memberships ?: mutableListOf<MembershipSite>().also { memberships = it }
-        if (entries.size >= MAX_CACHED_PREDICATES_PER_KIND) return null
+        if (entries.size >= MAX_CACHED_PREDICATES_PER_KIND || !predicates.tryRetain(64L + size * 64L)) return null
         val index = MembershipIndex()
         site.index = index
         entries.add(site)
-        optionalBytes += bytes
-        peakBytes = maxOf(peakBytes, retainedBytes + optionalBytes)
         return index
     }
 
     fun findPattern(pattern: String, escape: String?): LikePattern? =
         patterns?.firstOrNull { pattern === it.pattern && escape === it.escape }
 
-    /** Transfer an already charged scratch buffer to the optional cache. */
     fun keepPattern(compiled: LikePattern) {
         val entries = patterns ?: mutableListOf<LikePattern>().also { patterns = it }
-        if (entries.size < MAX_CACHED_PREDICATES_PER_KIND) {
-            entries.add(compiled)
-            optionalBytes += compiled.bytes
-        }
+        if (entries.size < MAX_CACHED_PREDICATES_PER_KIND && predicates.tryRetain(compiled.bytes)) entries.add(compiled)
     }
 
-    var retainedBytes = 0L
-    var peakBytes = 0L
     var snapshotVersion: ULong? = null
     val accesses = linkedMapOf<Triple<String, SqlAccessPath, String?>, SqlAccessSummary>()
     fun accessed(table: String, path: SqlAccessPath, index: String?, rows: Int) {
@@ -88,13 +76,6 @@ internal class SqlBudget(val options: SqlOptions) {
     fun request() { if (++requests > options.maxRequests) exceeded("requests", options.maxRequests.toLong(), requests.toLong()) }
     fun fetched(count: Int) { fetched += count; if (fetched > options.maxFetchedRows) exceeded("fetchedRows", options.maxFetchedRows, fetched) }
     fun returned() { if (++returned > options.maxResultRows) exceeded("resultRows", options.maxResultRows, returned) }
-    fun retain(bytes: Long) {
-        if (bytes > options.maxBufferedBytes - retainedBytes) exceeded("bufferedBytes", options.maxBufferedBytes, retainedBytes + bytes)
-        retainedBytes += bytes
-        if (optionalBytes > options.maxBufferedBytes - retainedBytes) clearPredicates()
-        peakBytes = maxOf(peakBytes, retainedBytes + optionalBytes)
-    }
-    fun release(bytes: Long) { retainedBytes = maxOf(0, retainedBytes - bytes) }
     fun checkValue(value: SqlValue): SqlValue {
         val bytes = if (value is SqlValue.Exact) {
             32L + exactBytes(value, this)
@@ -195,12 +176,14 @@ private fun SqlValue.membershipKey(): SqlValue? = when (this) {
     else -> sqlKey(this) as? SqlValue
 }
 
+internal enum class SubqueryUse { RELATION, SCALAR, MEMBERSHIP }
+
 internal class SqlEvaluator(
     private val plan: BoundQuery,
     private val parameters: List<SqlValue>,
     val budget: SqlBudget,
-    private val subquery: suspend (BoundQuery, InputRow) -> SqlSubqueryRows = { _, _ -> throw SqlException(SqlErrorCode.UNSUPPORTED, "Subqueries require a query runtime") },
-    private val exists: suspend (BoundQuery, InputRow) -> Boolean = { plan, row -> val result = subquery(plan, row); try { result.values.isNotEmpty() } finally { result.close() } },
+    private val subquery: suspend (BoundQuery, InputRow, SubqueryUse) -> SqlSubqueryRows = { _, _, _ -> throw SqlException(SqlErrorCode.UNSUPPORTED, "Subqueries require a query runtime") },
+    private val exists: suspend (BoundQuery, InputRow) -> Boolean = { plan, row -> val result = subquery(plan, row, SubqueryUse.RELATION); try { result.values.isNotEmpty() } finally { result.close() } },
     val outerRow: InputRow = emptyMap(),
 ) {
     var windowResults: Map<SqlExpr.Window, List<SqlValue>> = emptyMap()
@@ -274,7 +257,7 @@ internal class SqlEvaluator(
                 }
                 is SqlExpr.Subquery -> {
                     val child = plan.subqueries.getValue(expression)
-                    val result = subquery(child, scopeFor(child, row))
+                    val result = subquery(child, scopeFor(child, row), SubqueryUse.SCALAR)
                     try {
                         if (result.values.size > 1) throw SqlException(SqlErrorCode.TYPE, "Scalar subquery returned more than one row", expression.position)
                         result.values.singleOrNull()?.single() ?: SqlValue.Null
@@ -318,11 +301,11 @@ internal class SqlEvaluator(
     private suspend fun queryMembership(expression: SqlExpr.InQuery, row: InputRow, group: List<InputRow>?): SqlValue {
         val value = eval(expression.operand, row, group)
         val child = plan.subqueries.getValue(expression)
-        val rows = subquery(child, scopeFor(child, row))
+        val rows = subquery(child, scopeFor(child, row), SubqueryUse.MEMBERSHIP)
         return try {
-            membership(expression, value, rows.values.size, expression.negated, child.externalColumns.isEmpty()) { i, index ->
+            membership(expression, value, rows.candidates.size, expression.negated, child.externalColumns.isEmpty()) { i, index ->
                 budget.step()
-                val other = rows.values[i].single()
+                val other = rows.candidates[i]
                 if (index != null && !index.complete) index.record(other)
                 other
             }
@@ -605,8 +588,7 @@ private suspend fun sqlSubstring(text: String, start: Long, length: Long?, budge
         position++
     }
     val bytes = 32L + (offset - from) * 2L
-    budget.retain(bytes)
-    return try { text.substring(from, offset) } finally { budget.release(bytes) }
+    return budget.buffers.withScratch(bytes) { text.substring(from, offset) }
 }
 
 private const val LikeMany = -1
@@ -620,8 +602,7 @@ private suspend fun like(text: String, pattern: String, escape: String?, budget:
         throw SqlException(SqlErrorCode.TYPE, "LIKE ESCAPE must contain one character")
     }
     val bytes = 32L + Int.SIZE_BYTES * pattern.length.toLong()
-    budget.retain(bytes)
-    try {
+    val compiled = budget.buffers.withScratch(bytes) {
         val tokens = IntArray(pattern.length)
         var size = 0
         var index = 0
@@ -640,11 +621,10 @@ private suspend fun like(text: String, pattern: String, escape: String?, budget:
             }
             index += pattern.pointWidth(index)
         }
-        val compiled = LikePattern(pattern, escape, tokens, size, bytes)
-        val result = compiled.matches(text, budget)
-        if (reusable) budget.keepPattern(compiled)
-        return result
-    } finally { budget.release(bytes) }
+        LikePattern(pattern, escape, tokens, size, bytes)
+    }
+    if (reusable) budget.keepPattern(compiled)
+    return compiled.matches(text, budget)
 }
 
 internal class LikePattern(
@@ -692,6 +672,10 @@ internal class LikePattern(
 }
 
 
-internal class SqlSubqueryRows(val values: List<List<SqlValue>>, private val release: () -> Unit = {}) {
-    fun close() = release()
+internal class SqlSubqueryRows(
+    val values: List<List<SqlValue>>,
+    val candidates: List<SqlValue>,
+    private val release: (() -> Unit)?
+) {
+    fun close() { release?.invoke() }
 }

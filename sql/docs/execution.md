@@ -63,6 +63,11 @@ In the [Data Browser](../../app/docs/README.md#sql-queries-and-writes), choose
 **Explain** for the logical plan. After **Run query**, choose **Store access**
 to inspect reported reads. A constant query such as `SELECT 1` needs no store access.
 
+SQL checks scan progress and response boundaries before forwarding a page.
+A stalled cursor, oversized page or unexpected key can invalidate a result even
+when enough rows arrived to satisfy `LIMIT`. Discard partial rows after a failed
+execution.
+
 ## Consistency and storage engines
 
 The default `SqlConsistency.Current` reads the current store as each request runs.
@@ -144,6 +149,30 @@ SQL targets the same common platforms as Maryk core. An application must also ch
 
 Parsing also bounds SQL text, token count, nesting, parameters, and numeric precision. Exceeding a limit fails the execution with `SqlErrorCode.LIMIT`; it never silently truncates results. A query's own deadline reports `FAILED`, while caller cancellation reports `CANCELLED`. Mutations share one time, request, expression, and buffer budget across selection and the final write; `maxResultRows` also bounds insert rows. Buffer counters estimate retained logical data, not exact platform heap allocation. Fetch counters measure returned records and requests, not physical index entries or network bytes hidden inside a storage engine. Expensive loops check cancellation cooperatively.
 
+SQL scans accept shorter pages when the store reaches its projected byte
+target. The executor follows the continuation and counts each request toward
+the request budget. Point lookups use row-count batches without a continuation.
+For large values over Remote, reduce `SqlOptions.pageSize` if a Get batch
+exceeds the transport frame limit. A single record must fit in a frame.
+
+The buffer limit applies to the combined live data of the execution. For example,
+when a sorted row moves into the result collected by `query()`, its reservation
+moves from the sort buffer to the result. A streaming collector owns the rows it
+keeps outside Maryk. Temporary indexes for joins and predicates can be dropped
+to make room for required data. A join then continues through the remaining
+buffered candidates in order, without reading the table again.
+
+Sorting by a selected column, alias or ordinal reuses the projected value.
+The distinct index keeps references to buffered rows. A separate sort expression
+can require an additional value per row. Conflict lookups in an upsert release
+their resolved keys after each page. Duplicate detection spans the whole statement.
+
+Computed grouping keys count toward the buffer limit. Grouping by a column
+already retained in the input row reuses its value in incremental aggregation.
+After a group is projected, its space becomes available to the next output row.
+Window functions finish evaluating their frames before projection starts, then
+release input rows and window values as each row is projected.
+
 Inspect `SqlExecutionSummary` for completion status, fetched/result rows, store requests, expression steps, buffer accounting, the snapshot boundary, and errors. `EXPLAIN ANALYZE` executes the query and reports actual counters.
 
 ## Execution strategies and diagnostics
@@ -189,10 +218,48 @@ row. Local sorts check the input order first. Already ordered rows need no
 scratch buffer, and strictly descending rows can be reversed without changing
 the order of ties. Other inputs use a stable merge with one temporary buffer.
 
-Ordered queries with finite LIMIT and OFFSET, without DISTINCT, retain only the
-best LIMIT + OFFSET rows in a stable heap. All candidate expressions still run, so
-an optimization cannot hide a failing expression. Oversized offsets fall back to
-bounded sorting. Simple, safe record-key ordering can scan in native key order.
+An inline table in `FROM` can pass rows directly to its consumer. Common table
+expressions and independent inputs reused across correlated queries can still
+require a cached result.
+
+`SELECT DISTINCT` and `UNION` keep the first row for each SQL key. With a
+finite `LIMIT`, the output buffer can keep only the first `LIMIT + OFFSET`
+distinct rows, or the best such rows when the order comes from selected values.
+For example, `SELECT DISTINCT category FROM items ORDER BY category LIMIT 5`
+needs at most five candidate rows and their keys, even with many categories.
+All input expressions still run. `INTERSECT` and `EXCEPT` track matches on
+distinct left rows. Their `ALL` variants preserve the order of left occurrences
+and initially count distinct right keys. Before the count index would exceed
+the number or estimated bytes of retained left rows, it switches to left keys.
+Earlier matches survive the switch. Both operands still run to completion.
+When the set result needs sorting, matching rows are compacted in place so the
+count index can be released before sorting.
+
+An unfiltered streaming scan requests at most the remaining `LIMIT + OFFSET`
+rows, including on the final page. Local sorting, filters, joins, grouping,
+windows and duplicate elimination can require more input than the output size.
+
+For a simple streaming scan, `EXISTS` requests one row beyond its offset.
+Scalar subqueries retain at most two result rows to detect a cardinality
+error and still evaluate subsequent rows for expression errors. Membership
+subqueries retain one row per distinct stored SQL value, including null.
+Their memory use can grow with the number of unique values.
+
+The shared SQL conformance suite checks fetched rows and peak logical buffer
+usage across adapters. `SqlBufferTest` also compares larger inputs and both
+directions of asymmetric set operations. Run the source checks and SQL
+regressions together with `./gradlew :store:test:jvmTest :sql:jvmTest`.
+
+`SqlBufferCombinationsTest` generates reproducible inputs and compares set
+operations, joins, grouping, membership, windows and pagination with Kotlin list
+operations. It repeats each query at its measured peak, just below the peak and
+with room for a collected result. To run a larger sample and bypass cached results,
+use `MARYK_SQL_BUFFER_SEEDS=10000 ./gradlew :sql:jvmTest --rerun --tests '*SqlBufferCombinationsTest*'`.
+
+Local ordering with a finite limit uses a stable heap for the best
+`LIMIT + OFFSET` rows. Oversized prefixes and distinct results with separately
+computed order expressions fall back to sorting within the buffer limit.
+Simple, safe record-key ordering can scan in native key order.
 A declared scalar property index can also supply ordering when a WHERE predicate
 excludes missing values and its type has compatible byte ordering. Text, floating
 point, decimal, reversed-storage and transformed index ordering stays local. An indexed path can
@@ -204,7 +271,9 @@ top-level text property, SQL can resolve up to 128 literal or parameter
 values through the live unique index. When scans are allowed and the list
 contains at least 16 terms, one projected page checks for clustered matches
 before probing the remaining claims. The executor fetches the matching keys
-in order and rechecks the predicate. NULL terms and duplicate claims do not
+in order and rechecks the predicate. For `ORDER BY __key`, it restores the
+requested key order even if a Get omits or reorders records, before applying
+`OFFSET` and `LIMIT`. NULL terms and duplicate claims do not
 add lookups. The executor keeps the ordinary scan path for staged transactions,
 reads including deleted records, incompatible ordering or insufficient
 budget for the additional lookups. That path still requires scan permission.

@@ -87,7 +87,7 @@ private class SlidingWindow(
         while (candidates.isNotEmpty() && candidates.first() < start) {
             evaluator.budget.step()
             candidates.removeFirst()
-            evaluator.budget.release(8L)
+            evaluator.budget.buffers.release(8L)
         }
         next = maxOf(next, start)
         while (next <= end) {
@@ -99,16 +99,16 @@ private class SlidingWindow(
                 val comparison = sqlCompare(current, value(candidates.last()))!!
                 if (minimum && comparison >= 0 || !minimum && comparison <= 0) break
                 candidates.removeLast()
-                evaluator.budget.release(8L)
+                evaluator.budget.buffers.release(8L)
             }
-            evaluator.budget.retain(8L)
+            evaluator.budget.buffers.retain(8L)
             candidates.addLast(index)
         }
         return candidates.firstOrNull()?.let { value(it) } ?: SqlValue.Null
     }
 
     fun close() {
-        if (candidates != null) evaluator.budget.release(8L * candidates.size)
+        if (candidates != null) evaluator.budget.buffers.release(8L * candidates.size)
     }
 }
 
@@ -159,8 +159,8 @@ private suspend fun SqlEvaluator.positionArgument(window: SqlExpr.Window): Long 
 /** Window operators share the normal execution, expression and logical memory budgets. */
 internal suspend fun calculateWindows(
     windows: List<SqlExpr.Window>, rows: List<InputRow>, evaluator: SqlEvaluator, budget: SqlBudget, memory: SqlMemory,
-): Map<SqlExpr.Window, List<SqlValue>> {
-    val results = linkedMapOf<SqlExpr.Window, List<SqlValue>>()
+): Map<SqlExpr.Window, MutableList<SqlValue>> {
+    val results = linkedMapOf<SqlExpr.Window, MutableList<SqlValue>>()
     val scratch = SqlMemory(budget)
     val partitions = linkedMapOf<Any, MutableList<WindowRow>>()
     var reuse = false
@@ -174,8 +174,8 @@ internal suspend fun calculateWindows(
             val startOffset = evaluator.frameOffset(window.frame.start, window.frame.unit)
             val endOffset = evaluator.frameOffset(window.frame.end, window.frame.unit)
             val positionArgument = evaluator.positionArgument(window)
-            val values = MutableList<SqlValue>(rows.size) { SqlValue.Null }
             memory.retain(rows.size * 8L)
+            val values = MutableList<SqlValue>(rows.size) { SqlValue.Null }
             if (!reuse) for ((index, row) in rows.withIndex()) {
                 budget.step()
                 val partitionValues = when (window.partitionBy.size) {

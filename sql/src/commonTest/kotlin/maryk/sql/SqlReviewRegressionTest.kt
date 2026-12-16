@@ -4,7 +4,10 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.delay
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Decimal
+import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsStoreRequest
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.responses.IsResponse
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.TransactionalDataStore
@@ -121,6 +124,80 @@ class SqlReviewRegressionTest {
             assertEquals(1, sql.execute("UPDATE \"a/*b\".\"items(--)\" SET category = 'ok' WHERE /* key */ __key /* equals */ = ?; -- tail", listOf(key)).affectedRows)
         } finally { store.close() }
     }
+
+    @Test fun keyFetchAcceptsReorderingButRejectsUnrequestedOccurrences() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO items (id) VALUES (1), (2), (3)")
+        val keys = sql.query("SELECT __key FROM items ORDER BY id").rows.map { it[0] }
+        val store = sql.dataStore
+        for (duplicate in listOf(false, true)) {
+            val transport = object : IsDataStore by store {
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (request !is GetRequest<*>) return store.execute(request)
+                    return changeOrder(store.execute(request)) as RP
+                }
+
+                private fun <DM : IsRootDataModel> changeOrder(page: ValuesResponse<DM>) =
+                    page.copy(values = if (duplicate) List(page.values.size) { page.values.first() } else page.values.reversed())
+            }
+            val bounded = MarykSql.create(transport, sql.catalog)
+            val query = "SELECT id FROM items WHERE __key IN (?, ?, ?) ORDER BY id"
+            if (duplicate) {
+                val error = assertFailsWith<SqlException> { bounded.query(query, keys) }
+                assertEquals(SqlErrorCode.CONSISTENCY, error.code)
+            } else {
+                assertEquals((1uL..3uL).map(SqlValue::UInt64), bounded.query(query, keys).rows.map { it[0] })
+            }
+        }
+    } }
+
+    @Test fun smallerFinalPageEnforcesItsOwnLimit() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO items (id) VALUES (1), (2), (3), (4)")
+        val store = sql.dataStore
+        val limits = mutableListOf<UInt>()
+        val transport = object : IsDataStore by store {
+            @Suppress("UNCHECKED_CAST")
+            override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                if (request !is ScanRequest<*>) return store.execute(request)
+                limits += request.limit
+                return store.execute(request.withPage(limit = 2u)) as RP
+            }
+        }
+        val bounded = MarykSql.create(transport, sql.catalog, SqlOptions(pageSize = 2, allowTableScan = true))
+        val error = assertFailsWith<SqlException> { bounded.query("SELECT id FROM items LIMIT 3") }
+        assertEquals(SqlErrorCode.CONSISTENCY, error.code)
+        assertEquals(listOf(2u, 1u), limits)
+    } }
+
+    @Test fun invalidStorePagesCannotSatisfyLimitWithDuplicateRecords() = sqlTest { withSql { sql ->
+        sql.execute("INSERT INTO items (id) VALUES (1), (2), (3)")
+        val store = sql.dataStore
+        for (repeatPage in listOf(true, false)) {
+            var requests = 0
+            val transport = object : IsDataStore by store {
+                private var first: ValuesResponse<*>? = null
+
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (request !is ScanRequest<*>) return store.execute(request)
+                    requests++
+                    val page = first ?: store.execute(request).also { first = it }
+                    return if (repeatPage) page as RP else duplicated(page) as RP
+                }
+
+                private fun <DM : IsRootDataModel> duplicated(page: ValuesResponse<DM>) =
+                    page.copy(values = page.values + page.values)
+            }
+            val bounded = MarykSql.create(transport, sql.catalog, SqlOptions(pageSize = 1, allowTableScan = true))
+            val execution = bounded.prepare("SELECT id FROM items LIMIT 2").execute()
+            val delivered = mutableListOf<SqlRow>()
+            val error = assertFailsWith<SqlException> { execution.rows.toList(delivered) }
+            assertEquals(SqlErrorCode.CONSISTENCY, error.code)
+            assertEquals(if (repeatPage) 2 else 1, requests)
+            assertEquals(if (repeatPage) 1 else 0, delivered.size)
+            assertEquals(SqlExecutionStatus.FAILED, execution.awaitCompletion().status)
+        }
+    } }
 
     @Test fun deadlinesFailAsLimitsAndKeepTheCallerStoreOpen() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))

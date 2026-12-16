@@ -243,7 +243,7 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
         }
         budget.step()
         budget.returned()
-        budget.retain(bytes)
+        budget.buffers.retain(bytes)
         return result
     }
 
@@ -318,9 +318,15 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
     // for every claim. Keep the ordinary evaluator for non-native comparisons.
     private suspend fun resolveClaims(
         table: SqlTable, column: CatalogColumn, lookup: PreparedSqlQuery, page: List<PendingInsert>,
+        pageMemory: SqlMemory,
     ) {
         val claims = page.filter { it.claim != SqlValue.Null }
         if (claims.isEmpty()) return
+        fun PendingInsert.resolve(key: Key<IsRootDataModel>) {
+            if (lookupKey != null) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
+            pageMemory.retain(64L + key.size)
+            lookupKey = key
+        }
         val store = sql.dataStore
         if (store is SqlTransactionStore && claims.size > 1 && column.column.type == SqlType.TEXT && column.indices.size == 1) {
             val select = table.model.graph { listOf(this[column.indices.single()]!!) }
@@ -339,18 +345,17 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                     for (record in records) {
                         budget.step()
                         if (budget.checkValue(column.read(record)) != candidate.claim) continue
-                        if (candidate.lookupKey != null) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
                         budget.returned()
-                        candidate.lookupKey = record.key
+                        candidate.resolve(record.key)
                     }
                 }
                 return
             }
         }
         for (candidate in claims) {
-            val match = writer.evaluate(lookup, listOf(candidate.claim))
-            if (match.size > 1) throw SqlException(SqlErrorCode.TYPE, "Conflict target matched more than one record")
-            candidate.lookupKey = match.singleOrNull()?.let { Key((it.single() as SqlValue.Key).value.bytes) }
+            writer.forEachRow(lookup, listOf(candidate.claim)) { row ->
+                candidate.resolve(Key((row.single() as SqlValue.Key).value.bytes))
+            }
         }
     }
 
@@ -390,7 +395,7 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                         pageMemory.retain(128L + row.key.size)
                         page += PendingInsert(row, if (target.primaryKey) row.key else null, value)
                     }
-                    if (uniqueLookup != null) resolveClaims(table, column, uniqueLookup, page)
+                    if (uniqueLookup != null) resolveClaims(table, column, uniqueLookup, page, pageMemory)
                     if (target.primaryKey || updating) {
                         page.mapNotNullTo(keys) { it.lookupKey }
                     }
@@ -399,7 +404,8 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                         budget.request()
                         // The serializable transaction guards both present and absent keys.
                         // Updates fetch full records for version guards and embedded changes.
-                        val records = sql.dataStore.execute(table.model.get(*keys.toTypedArray(), select = select, filterSoftDeleted = !target.primaryKey)).values
+                        val request = table.model.get(*keys.toTypedArray(), select = select, filterSoftDeleted = !target.primaryKey)
+                        val records = sql.dataStore.execute(request).checkedGet(request).values
                         budget.fetched(records.size)
                         pageMemory.retain(records.size * 96L)
                         records.associateBy { it.key }
@@ -473,7 +479,8 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
                         budget.checkpoint()
                         budget.request()
                         val keys = Array(minOf(sql.options.pageSize, rows.size - position)) { keyOf(rows[position + it]) }
-                        val fetched = sql.dataStore.execute(table.model.get(*keys, filterSoftDeleted = !includeDeleted))
+                        val request = table.model.get(*keys, filterSoftDeleted = !includeDeleted)
+                        val fetched = sql.dataStore.execute(request).checkedGet(request)
                         budget.fetched(fetched.values.size)
                         originalMemory.retain(fetched.values.size * 96L)
                         originals = fetched.values.associateBy { it.key }
@@ -523,7 +530,7 @@ internal class SqlAtomicWriter(private val sql: MarykSql) {
     }
 
     private fun add(index: Int, member: IsStoreRequest<*, *>, returned: List<SqlValue>) {
-        budget.retain(128L + returned.sumOf(::valueBytes))
+        budget.buffers.retain(128L + returned.sumOf(::valueBytes))
         members += member
         returningRows += AtomicReturningRow(index, returned)
     }

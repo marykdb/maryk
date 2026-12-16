@@ -8,6 +8,45 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class SqlExecutionRegressionTest {
+    @Test fun duplicateEliminationBuffersOnlyDistinctRowsAcrossPages() = sqlTest { withSql { sql ->
+        val rows = (1..80).joinToString { "($it, " + when (it % 4) {
+            0 -> "NULL"
+            1 -> "'a'"
+            2 -> "'b'"
+            else -> "'c'"
+        } + ")" }
+        sql.execute("INSERT INTO SqlTestModel (id, category) VALUES $rows")
+        val bounded = MarykSql.create(sql.dataStore, options = SqlOptions(allowTableScan = true, pageSize = 3, maxBufferedBytes = 2048))
+        val left = "SELECT category FROM SqlTestModel"
+        val right = "$left WHERE category = 'b' OR category IS NULL"
+        val a = SqlValue.Text("a")
+        val b = SqlValue.Text("b")
+        val c = SqlValue.Text("c")
+        for ((query, expected) in listOf(
+            "SELECT DISTINCT category FROM SqlTestModel" to listOf(a, b, c, SqlValue.Null),
+            "SELECT DISTINCT category FROM SqlTestModel ORDER BY category DESC NULLS LAST LIMIT 2 OFFSET 1" to listOf(b, a),
+            "$left UNION $right" to listOf(a, b, c, SqlValue.Null),
+            "$left INTERSECT $right" to listOf(b, SqlValue.Null),
+            "$left EXCEPT $right" to listOf(a, c),
+        )) {
+            assertEquals(expected, bounded.query(query).rows.map { it[0] }, query)
+        }
+        assertEquals(SqlErrorCode.LIMIT, assertFailsWith<SqlException> {
+            bounded.query("SELECT DISTINCT id FROM SqlTestModel")
+        }.code)
+    } }
+
+    @Test fun duplicateEliminationStillEvaluatesLaterRowsBeforeLimit() = sqlTest { withSql { sql ->
+        for (query in listOf(
+            "SELECT DISTINCT 1 / column1 FROM (VALUES (1), (1), (0)) v LIMIT 1",
+            "SELECT 1 UNION SELECT 1 / 0 LIMIT 1",
+            "SELECT 1 INTERSECT VALUES (1), (1 / 0) LIMIT 1",
+            "SELECT 1 EXCEPT VALUES (2), (1 / 0) LIMIT 1",
+        )) {
+            assertEquals(SqlErrorCode.ARITHMETIC, assertFailsWith<SqlException> { sql.query(query) }.code, query)
+        }
+    } }
+
     private suspend fun withSql(block: suspend (MarykSql) -> Unit) {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
         try { block(MarykSql.create(store, options = SqlOptions(allowTableScan = true))) }

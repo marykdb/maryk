@@ -79,13 +79,20 @@ internal class SqlWriter(private val sql: MarykSql) {
         evaluate(sql.prepare(query), parameters, readOptions)
 
     internal suspend fun evaluate(prepared: PreparedSqlQuery, parameters: List<SqlValue>, readOptions: SqlReadOptions = SqlReadOptions()): List<List<SqlValue>> {
-        val bound = prepared.bindParameters(parameters)
         val rows = mutableListOf<List<SqlValue>>()
-        SqlRuntime(sql, bound, readOptions, budget).execute(prepared.plan) { values ->
-            budget.retain(64L + values.sumOf(::valueBytes))
+        forEachRow(prepared, parameters, readOptions) { values ->
+            budget.buffers.retain(values.rowBytes())
             rows += values
         }
         return rows
+    }
+
+    internal suspend fun forEachRow(
+        prepared: PreparedSqlQuery, parameters: List<SqlValue>, readOptions: SqlReadOptions = SqlReadOptions(),
+        consume: suspend (List<SqlValue>) -> Unit,
+    ) {
+        val bound = prepared.bindParameters(parameters)
+        SqlRuntime(sql, bound, readOptions, budget).execute(prepared.plan, consume)
     }
 
     internal fun table(parts: List<SqlName>): SqlTable {

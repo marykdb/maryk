@@ -20,11 +20,13 @@ import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.types.Bytes
 import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.requests.GetRequest
 import maryk.core.query.requests.IsFetchRequest
-import maryk.core.query.requests.ScanCursor
+import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.ScanPageProgress
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.Transaction
 import maryk.datastore.shared.TransactionException
@@ -32,6 +34,7 @@ import maryk.datastore.shared.beginTransaction
 import maryk.datastore.shared.captureSnapshotVersion
 import maryk.datastore.shared.supportsSnapshotVersion
 import maryk.datastore.shared.currentTransaction
+import maryk.datastore.shared.matchesGetRequest
 import maryk.datastore.shared.orderToScanType
 import maryk.datastore.shared.transactionCapabilities
 import maryk.sql.syntax.LiteralKind
@@ -39,6 +42,11 @@ import maryk.sql.syntax.SqlExpr
 import maryk.sql.syntax.SqlJoinType
 import maryk.sql.syntax.SqlOrder
 import maryk.sql.syntax.SqlSetOperator
+
+internal fun <DM : IsRootDataModel> ValuesResponse<DM>.checkedGet(request: GetRequest<DM>): ValuesResponse<DM> {
+    if (!matchesGetRequest(request)) throw SqlException(SqlErrorCode.CONSISTENCY, "Get response does not match the requested model, keys or read boundary")
+    return this
+}
 
 private enum class QueryOutput { VALUES, EXISTS, ROW_COUNT }
 
@@ -50,28 +58,58 @@ internal class SqlRuntime(
     private val budget: SqlBudget,
     private val allowCutoffWithoutSnapshot: Boolean = false,
 ) {
-    private val cache = mutableMapOf<BoundQuery, SqlSubqueryRows>()
+    private val cacheMemory = SqlMemory(budget)
+    private val cache = mutableMapOf<Pair<BoundQuery, SubqueryUse>, SqlSubqueryRows>()
     private val existenceCache = mutableMapOf<BoundQuery, Boolean>()
     private var snapshotCaptured = false
     private var ownedSnapshot: Transaction? = null
 
     private fun evaluator(plan: BoundQuery, outerRow: InputRow = emptyMap()) = SqlEvaluator(plan, parameters, budget,
-        subquery = { child, row -> subqueryRows(child, row) }, exists = { child, row -> exists(child, row) }, outerRow = outerRow)
+        subquery = ::subqueryRows, exists = ::exists, outerRow = outerRow)
 
-    private suspend fun subqueryRows(plan: BoundQuery, outerRow: InputRow): SqlSubqueryRows {
-        if (plan.externalColumns.isEmpty()) return materialize(plan)
-        val memory = SqlMemory(budget)
-        val rows = mutableListOf<List<SqlValue>>()
+    private suspend fun subqueryRows(plan: BoundQuery, outerRow: InputRow, use: SubqueryUse = SubqueryUse.RELATION): SqlSubqueryRows {
+        val key = if (plan.externalColumns.isEmpty()) plan to use else null
+        if (key != null) cache[key]?.let { return it }
+        val memory = if (key != null) cacheMemory else SqlMemory(budget)
+        val rows = SqlRowBuffer(memory, List<SqlValue>::rowBytes)
+        // Split the single-column row overhead between the flat candidate list
+        // and the temporary deduplication index.
+        val candidates = if (use == SubqueryUse.MEMBERSHIP) SqlRowBuffer<SqlValue>(memory) { 32L + valueBytes(it) } else null
+        val seen = if (candidates != null) mutableSetOf<SqlValue>() else null
+        val scratch = SqlMemory(budget)
         try {
-            produce(plan, outerRow = outerRow) { values -> memory.retain(64L + values.sumOf(::valueBytes)); rows += values; true }
-            return SqlSubqueryRows(rows, memory::close)
-        } catch (error: Throwable) { memory.close(); throw error }
+            produce(plan, outerRow = if (key != null) emptyMap() else outerRow) { values ->
+                // Retain NULL and the first occurrence of each IN candidate. A scalar
+                // only needs evidence of a second row. Still evaluate later errors.
+                if (candidates != null && seen != null) {
+                    val value = values.single()
+                    if (value !in seen) {
+                        scratch.retain(32L)
+                        seen.add(value)
+                        candidates.add(value)
+                    }
+                } else if (use != SubqueryUse.SCALAR || rows.values.size < 2) {
+                    rows.add(values)
+                }
+                true
+            }
+            val result = SqlSubqueryRows(rows.values, candidates?.values.orEmpty(), if (key == null) memory::close else null)
+            if (key != null) cache[key] = result
+            return result
+        } catch (error: Throwable) {
+            if (key == null) memory.close()
+            throw error
+        } finally {
+            scratch.close()
+        }
     }
 
     suspend fun execute(plan: BoundQuery, emit: suspend (List<SqlValue>) -> Unit) {
         try {
             produce(plan) { values -> budget.returned(); emit(values); true }
         } finally {
+            cache.clear()
+            cacheMemory.close()
             ownedSnapshot?.let { withContext(NonCancellable) { it.rollback() } }
         }
     }
@@ -155,17 +193,6 @@ internal class SqlRuntime(
         }
     }
 
-    private suspend fun materialize(plan: BoundQuery): SqlSubqueryRows {
-        cache[plan]?.let { return it }
-        val rows = mutableListOf<List<SqlValue>>()
-        produce(plan) { values ->
-            budget.retain(64L + values.sumOf(::valueBytes))
-            rows += values
-            true
-        }
-        return SqlSubqueryRows(rows).also { cache[plan] = it }
-    }
-
     private suspend fun exists(plan: BoundQuery, outerRow: InputRow = emptyMap()): Boolean {
         val correlated = plan.externalColumns.isNotEmpty()
         if (!correlated) existenceCache[plan]?.let { return it }
@@ -181,9 +208,10 @@ internal class SqlRuntime(
         val limit = query.limit?.let { nonNegative(evaluator.eval(it), "LIMIT") } ?: Long.MAX_VALUE
         val offset = query.offset?.let { nonNegative(evaluator.eval(it), "OFFSET") } ?: 0L
         if (limit == 0L) return true
-        val discardProjection = output != QueryOutput.VALUES && (!query.distinct || output == QueryOutput.EXISTS && offset == 0L)
+        val unionDistinct = query.setOperation?.let { it.operator == SqlSetOperator.UNION && !it.all } == true
+        val discardProjection = !unionDistinct && output != QueryOutput.VALUES && (!query.distinct || output == QueryOutput.EXISTS && offset == 0L)
         val childOutput = childOutput(output, discardProjection, offset)
-        val distinct = query.distinct && !discardProjection
+        val distinct = unionDistinct || query.distinct && !discardProjection
         val orderBy = if (output != QueryOutput.VALUES || nativeSqlOrder(plan, readOptions.filterSoftDeleted) != null) emptyList() else query.orderBy
         val inputs = inputs(plan, discardProjection, output != QueryOutput.VALUES)
         // The binder points aliases and ordinals at the selected expression.
@@ -191,10 +219,15 @@ internal class SqlRuntime(
         val orderSlots = IntArray(orderBy.size) { i ->
             val expression = orderBy[i].expression
             if (query.select.isEmpty() && expression is SqlExpr.Column) plan.references[expression]?.outputIndex ?: -1
-            else query.select.indexOfFirst { it.expression === expression }
+            else query.select.indexOfFirst {
+                it.expression === expression || expression is SqlExpr.Column && it.expression is SqlExpr.Column &&
+                    plan.references.getValue(expression) === plan.references[it.expression]
+            }
         }
         val emptyProjection = if (discardProjection) List(plan.columns.size) { SqlValue.Null } else emptyList()
         val memory = SqlMemory(budget)
+        val blocking = plan.aggregate || orderBy.isNotEmpty() || distinct
+        val outputs = if (blocking) SqlOutputBuffer(budget, orderBy, distinct, orderSlots, limit, offset) else null
         val windows = mutableListOf<SqlExpr.Window>()
         fun findWindows(expression: SqlExpr) {
             if (expression is SqlExpr.Window) windows += expression else children(expression).forEach(::findWindows)
@@ -202,26 +235,28 @@ internal class SqlRuntime(
         if (!discardProjection) query.select.forEach { findWindows(it.expression) }
         orderBy.forEachIndexed { i, order -> if (orderSlots[i] < 0) findWindows(order.expression) }
         val aggregateCalls = streamingAggregateCalls(plan, orderBy, discardProjection)
-        val aggregateGroups = linkedMapOf<Any, Pair<InputRow, List<SqlAggregateState>>>()
-        fun newGroup(row: InputRow): Pair<InputRow, List<SqlAggregateState>> {
+        val aggregateGroups = linkedMapOf<Any, AggregateGroup>()
+        fun newGroup(row: InputRow, computedBytes: Long = 0): AggregateGroup {
             if (aggregateGroups.size >= sql.options.maxGroups) budget.exceeded("groups", sql.options.maxGroups.toLong(), aggregateGroups.size.toLong() + 1)
-            memory.retain(128L + row.values.sumOf(::valueBytes))
+            val bytes = row.inputBytes() + computedBytes
+            memory.retain(bytes)
             val calls = aggregateCalls.orEmpty()
             val states = if (calls.size == 1) listOf(SqlAggregateState(calls[0], evaluator, budget))
                 else calls.map { SqlAggregateState(it, evaluator, budget) }
-            return row to states
+            return AggregateGroup(row, states, bytes)
         }
-        if (aggregateCalls != null && query.groupBy.isEmpty()) aggregateGroups[Unit] = newGroup(emptyMap())
+        val retained = SqlRowBuffer(memory, InputRow::inputBytes)
+        fun releaseInputs() {
+            retained.clear()
+            aggregateGroups.values.forEach { group -> group.states.forEach { it.close() } }
+            aggregateGroups.clear()
+            memory.close()
+        }
         try {
-            val retained = mutableListOf<InputRow>()
-            val outputs = mutableListOf<OutputRow>()
-            val blocking = plan.aggregate || orderBy.isNotEmpty() || distinct
+            if (aggregateCalls != null && query.groupBy.isEmpty()) aggregateGroups[Unit] = newGroup(emptyMap())
             var passed = 0L
             var produced = 0L
             var downstream = true
-            var sequence = 0L
-            val topCount = if (orderBy.isNotEmpty() && !distinct && limit != Long.MAX_VALUE && offset <= Int.MAX_VALUE.toLong() - limit) (offset + limit).toInt() else null
-            val top = topCount?.let { SqlTopRows(it, orderBy, budget, memory) }
             suspend fun deliver(values: List<SqlValue>): Boolean {
                 budget.step()
                 if (passed++ < offset) return true
@@ -245,7 +280,7 @@ internal class SqlRuntime(
                 return converted ?: values
             }
             suspend fun emitProjection(values: List<SqlValue>, row: InputRow, group: List<InputRow>? = null): Boolean {
-                if (!blocking) return deliver(values)
+                if (outputs == null) return deliver(values)
                 val order = if (orderBy.isEmpty()) emptyList() else if (orderBy.size == 1) {
                     val slot = orderSlots[0]
                     if (slot == 0 && values.size == 1) values
@@ -254,11 +289,7 @@ internal class SqlRuntime(
                     val slot = orderSlots[i]
                     if (slot >= 0) values[slot] else evaluator.eval(order.expression, row, group)
                 }
-                val outputRow = OutputRow(values, order, sequence++)
-                if (top != null) top.add(outputRow) else {
-                    memory.retain(outputRow.bytes)
-                    outputs += outputRow
-                }
+                outputs.add(values, order)
                 return true
             }
             suspend fun project(row: InputRow, group: List<InputRow>? = null): Boolean {
@@ -295,42 +326,7 @@ internal class SqlRuntime(
                             produce(operands.first, childOutput, outerRow) { values -> accept(values).also { keepReading = it } }
                             if (keepReading) produce(operands.second, childOutput, outerRow) { values -> accept(values) }
                         } else {
-                            val leftResult = subqueryRows(operands.first, outerRow)
-                            try {
-                                val rightResult = subqueryRows(operands.second, outerRow)
-                                try {
-                                    val left = leftResult.values
-                                    val right = rightResult.values
-                                    val counts = mutableMapOf<Any, Int>()
-                                    val seen = mutableSetOf<Any>()
-                                    if (operation.operator != SqlSetOperator.UNION) for (values in right) {
-                                        budget.step()
-                                        val key = values.sqlRowKey()
-                                        if (key !in counts) memory.retain(64L + values.sumOf(::valueBytes))
-                                        counts[key] = (counts[key] ?: 0) + 1
-                                    }
-                                    suspend fun setRow(values: List<SqlValue>): Boolean {
-                                        budget.step()
-                                        val key = values.sqlRowKey()
-                                        val count = counts[key] ?: 0
-                                        val include = when (operation.operator) {
-                                            SqlSetOperator.UNION -> true
-                                            SqlSetOperator.INTERSECT -> count > 0
-                                            SqlSetOperator.EXCEPT -> count == 0
-                                        }
-                                        if (operation.all && count > 0) counts[key] = count - 1
-                                        if (!include) return true
-                                        if (!operation.all) {
-                                            if (!seen.add(key)) return true
-                                            memory.retain(64L + values.sumOf(::valueBytes))
-                                        }
-                                        return accept(values)
-                                    }
-                                    var more = true
-                                    for (values in left) if (!setRow(values)) { more = false; break }
-                                    if (more && operation.operator == SqlSetOperator.UNION) for (values in right) if (!setRow(values)) break
-                                } finally { rightResult.close() }
-                            } finally { leftResult.close() }
+                            produceSet(plan, outerRow, memory, orderBy.isNotEmpty(), ::accept)
                         }
                     }
                 }
@@ -339,35 +335,64 @@ internal class SqlRuntime(
                         budget.step()
                         if (query.where != null && evaluator.eval(query.where, row).truth() != true) return true
                         if (windows.isNotEmpty()) {
-                            memory.retain(128L + row.values.sumOf(::valueBytes)); retained += row
+                            retained.add(row)
                             return true
                         }
                         if (plan.aggregate) {
                             if (aggregateCalls != null) {
-                                val key = when (query.groupBy.size) {
-                                    0 -> Unit
-                                    1 -> sqlKey(evaluator.eval(query.groupBy.single(), row))
-                                    else -> query.groupBy.map { evaluator.eval(it, row) }.sqlRowKey()
+                                // Direct columns already belong to the retained input row.
+                                val group = when (query.groupBy.size) {
+                                    0 -> aggregateGroups.getValue(Unit)
+                                    1 -> {
+                                        val expression = query.groupBy.single()
+                                        val value = evaluator.eval(expression, row)
+                                        aggregateGroups.getOrPut(sqlKey(value)) {
+                                            newGroup(row, if (expression is SqlExpr.Column) 0L else valueBytes(value))
+                                        }
+                                    }
+                                    else -> {
+                                        val values = query.groupBy.map { evaluator.eval(it, row) }
+                                        aggregateGroups.getOrPut(values.sqlRowKey()) {
+                                            newGroup(row, values.indices.sumOf { i ->
+                                                if (query.groupBy[i] is SqlExpr.Column) 0L else valueBytes(values[i])
+                                            })
+                                        }
+                                    }
                                 }
-                                val group = aggregateGroups.getOrPut(key) { newGroup(row) }
-                                val states = group.second
+                                val states = group.states
                                 for (i in states.indices) states[i].add(row)
                             } else {
-                                memory.retain(128L + row.values.sumOf(::valueBytes))
-                                retained += row
+                                retained.add(row)
                             }
                             return true
                         }
                         return project(row)
                     }
                     if (!rejectsRowsWithoutEvaluation(query.where)) {
-                        if (plan.sources.isEmpty()) consume(emptyMap()) else joinRows(plan, inputs, evaluator, ::consume)
+                        when {
+                            plan.sources.isEmpty() -> consume(emptyMap())
+                            plan.joins.isEmpty() -> {
+                                // Only an unfiltered streaming projection consumes exactly one input per row.
+                                val needed = if (output == QueryOutput.EXISTS) 1L else limit
+                                val prefix = if (!blocking && windows.isEmpty() && query.where == null &&
+                                    offset <= Long.MAX_VALUE - needed) offset + needed else Long.MAX_VALUE
+                                sourceRows(plan, plan.sources.first(), inputs, evaluator, scanLimit = prefix, emit = ::consume)
+                            }
+                            else -> joinRows(plan, inputs, evaluator, ::consume)
+                        }
                     }
                     if (windows.isNotEmpty()) {
-                        evaluator.windowResults = calculateWindows(windows.distinct(), retained, evaluator, budget, memory)
-                        for ((index, row) in retained.withIndex()) {
-                            evaluator.windowRow = index
-                            if (!project(row)) break
+                        val results = calculateWindows(windows.distinct(), retained.values, evaluator, budget, memory)
+                        evaluator.windowResults = results
+                        retained.drain { row ->
+                            val more = project(row)
+                            // All frames have been evaluated. Only the result slots are
+                            // still allocated after this row's projection and ordering.
+                            for (values in results.values) {
+                                memory.release(valueBytes(values.set(evaluator.windowRow, SqlValue.Null)))
+                            }
+                            evaluator.windowRow++
+                            more
                         }
                         evaluator.windowResults = emptyMap()
                     } else if (plan.aggregate) {
@@ -379,60 +404,166 @@ internal class SqlRuntime(
                         if (aggregateCalls != null) {
                             val results = HashMap<SqlExpr.Call, SqlValue>(aggregateCalls.size)
                             evaluator.aggregateResults = results
-                            for ((row, states) in aggregateGroups.values) {
+                            val groups = aggregateGroups.values.iterator()
+                            while (groups.hasNext()) {
+                                val (row, states, bytes) = groups.next()
                                 for (index in aggregateCalls.indices) {
                                     results[aggregateCalls[index]] = states[index].result()
                                 }
                                 if (query.having == null || evaluator.eval(query.having, row).truth() == true) {
                                     project(row)
                                 }
+                                groups.remove()
+                                results.clear()
+                                states.forEach { it.close() }
+                                memory.release(bytes)
                             }
                             evaluator.aggregateResults = null
-                        } else if (query.groupBy.isEmpty()) projectGroup(retained) else {
-                            val groups = linkedMapOf<Any, MutableList<InputRow>>()
-                            for (row in retained) {
+                        } else if (query.groupBy.isEmpty()) projectGroup(retained.values) else {
+                            val groups = linkedMapOf<Any, RetainedGroup>()
+                            for (row in retained.values) {
                                 budget.step()
                                 val values = query.groupBy.map { evaluator.eval(it, row) }
                                 val key = values.sqlRowKey()
                                 val group = groups.getOrPut(key) {
                                     if (groups.size >= sql.options.maxGroups) budget.exceeded("groups", sql.options.maxGroups.toLong(), groups.size.toLong() + 1)
-                                    memory.retain(96L + values.sumOf(::valueBytes))
-                                    mutableListOf()
+                                    val bytes = 96L + values.sumOf(::valueBytes)
+                                    memory.retain(bytes)
+                                    RetainedGroup(bytes)
                                 }
                                 memory.retain(8L)
-                                group += row
+                                group.rows += row
+                                group.bytes += 8L + row.inputBytes()
                             }
-                            for (group in groups.values) projectGroup(group)
+                            // The groups now own the input rows and their reservations.
+                            retained.clear()
+                            val iterator = groups.values.iterator()
+                            while (iterator.hasNext()) {
+                                val group = iterator.next()
+                                projectGroup(group.rows)
+                                iterator.remove()
+                                memory.release(group.bytes)
+                            }
                         }
                     }
                 }
             }
-            if (!blocking) return downstream
-            var result = top?.rows ?: outputs
-            if (distinct) {
-                val seen = mutableSetOf<Any>()
-                val unique = mutableListOf<OutputRow>()
-                for (row in result) {
-                    budget.step()
-                    if (seen.add(row.values.sqlRowKey())) {
-                        memory.retain(64L + row.values.sumOf(::valueBytes))
-                        unique += row
-                    }
-                }
-                result = unique
-            }
-            if (orderBy.isNotEmpty()) sqlStableSort(result, budget) { a, b -> compareRows(a, b, orderBy) }
-            for (row in result) if (!deliver(row.values)) break
+            if (outputs == null) return downstream
+            releaseInputs()
+            outputs.drain(::deliver)
             return downstream
         } finally {
-            aggregateGroups.values.forEach { (_, states) -> states.forEach { it.close() } }
-            memory.close()
+            releaseInputs()
+            outputs?.close()
         }
+    }
+
+    private data class AggregateGroup(val row: InputRow, val states: List<SqlAggregateState>, val bytes: Long)
+    private class RetainedGroup(var bytes: Long) {
+        val rows = mutableListOf<InputRow>()
+    }
+    private class SetCount(val bytes: Long, var remaining: Long = 0L, var onLeft: Boolean = false)
+
+    // Consume both operands in order before delivering rows. LIMIT must not skip
+    // errors in either operand. UNION ALL has its own streaming path above.
+    private suspend fun produceSet(
+        plan: BoundQuery, outerRow: InputRow, memory: SqlMemory, ordered: Boolean,
+        accept: suspend (List<SqlValue>) -> Boolean,
+    ) {
+        val (left, right) = plan.setOperands!!
+        val operation = plan.query.setOperation!!
+        val intersect = operation.operator == SqlSetOperator.INTERSECT
+        suspend fun consume(operand: BoundQuery, visit: suspend (List<SqlValue>) -> Boolean) {
+            // An independent side of a correlated expression is shared across outer rows.
+            if (outerRow.isNotEmpty() && operand.externalColumns.isEmpty()) {
+                for (values in subqueryRows(operand, emptyMap()).values) if (!visit(values)) break
+            } else produce(operand, outerRow = outerRow, emit = visit)
+        }
+        if (operation.operator == SqlSetOperator.UNION) {
+            // The same DISTINCT buffer handles a single projection and both UNION inputs.
+            consume(left, accept)
+            consume(right, accept)
+            return
+        }
+        if (operation.all) {
+            // Start with right counts so a tiny right operand needs only a tiny index.
+            // Switch once to left keys before the index outgrows the retained rows.
+            val rows = SqlRowBuffer(memory, List<SqlValue>::rowBytes)
+            var available = 0L
+            consume(left) { values ->
+                rows.add(values)
+                available += values.rowBytes()
+                true
+            }
+            SqlMemory(budget).use { indexMemory ->
+                val counts = SqlRowIndex<SetCount>(indexMemory)
+                var indexedLeft = false
+                consume(right) { values ->
+                    budget.step()
+                    val count = counts[values]
+                    if (count != null) {
+                        count.remaining++
+                    } else if (!indexedLeft) {
+                        val bytes = values.rowBytes()
+                        if (bytes <= available && counts.values.size < rows.values.size) {
+                            counts.insert(values, SetCount(bytes, remaining = 1))
+                            available -= bytes
+                        } else {
+                            // Preserve earlier matches without briefly holding two indexes.
+                            for (row in rows.values) {
+                                budget.step()
+                                counts[row]?.onLeft = true
+                            }
+                            counts.removeWhere(budget) { if (it.onLeft) null else it.bytes }
+                            for (row in rows.values) {
+                                budget.step()
+                                counts.getOrPut(row) { SetCount(row.rowBytes()) }
+                            }
+                            indexedLeft = true
+                            counts[values]?.let { it.remaining++ }
+                        }
+                    }
+                    true
+                }
+                fun include(values: List<SqlValue>): Boolean {
+                    val count = counts[values]
+                    val matched = count != null && count.remaining > 0
+                    if (matched) count.remaining--
+                    return matched == intersect
+                }
+                if (!ordered) {
+                    rows.drain { values ->
+                        budget.step()
+                        !include(values) || accept(values)
+                    }
+                    return
+                }
+                // Sorting requires every match. Compact in order, then release the
+                // counts before the sort starts retaining the selected rows.
+                rows.retainWhere(budget, ::include)
+            }
+            rows.drain(accept)
+            return
+        }
+
+        val entries = SqlDistinctRows(memory)
+        consume(left) { values ->
+            budget.step()
+            entries.remember(values)
+            true
+        }
+        consume(right) { values ->
+            budget.step()
+            entries.match(values)
+            true
+        }
+        entries.drain(budget, intersect, accept)
     }
 
     private suspend fun sourceRows(
         plan: BoundQuery, source: BoundSource, requiredInputs: List<CatalogColumn>, evaluator: SqlEvaluator,
-        lookupKeys: List<SqlValue.Key>? = null, emit: suspend (InputRow) -> Boolean,
+        lookupKeys: List<SqlValue.Key>? = null, scanLimit: Long = Long.MAX_VALUE,
+        preserveLookupOrder: Boolean = false, emit: suspend (InputRow) -> Boolean,
     ): Boolean {
         val inputs = requiredInputs.filter { it.sourceId == source.id }
         if (source.unnest != null) {
@@ -441,12 +572,25 @@ internal class SqlRuntime(
         }
         val relation = source.relation
         if (relation != null) {
+            suspend fun accept(values: List<SqlValue>): Boolean {
+                budget.step()
+                return emit(inputs.inputRow { values[it.outputIndex!!] })
+            }
+            // An inline relation has one consumer. A CTE or an independent source
+            // inside a correlated query can be reused and must keep its first read.
+            if (source.derived && plan.externalColumns.isEmpty() && evaluator.outerRow.isEmpty()) {
+                var more = true
+                produce(relation) { values ->
+                    // Finish the relation even when the parent has reached its LIMIT.
+                    // Later expressions in the relation can still fail.
+                    if (more) more = accept(values)
+                    true
+                }
+                return more
+            }
             val result = subqueryRows(relation, evaluator.outerRow)
             try {
-                for (values in result.values) {
-                    budget.step()
-                    if (!emit(inputs.inputRow { values[it.outputIndex!!] })) return false
-                }
+                for (values in result.values) if (!accept(values)) return false
                 return true
             } finally { result.close() }
         }
@@ -477,10 +621,13 @@ internal class SqlRuntime(
                     budget.checkpoint()
                     snapshot()
                     budget.request()
-                    val page = fetch(table.model.get(*batch.toTypedArray(), select = select, where = where, toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted))
+                    val request = table.model.get(*batch.toTypedArray(), select = select, where = where,
+                        toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted)
+                    val page = fetch(request).checkedGet(request)
                     budget.fetched(page.values.size)
                     budget.accessed("${table.schema}.${table.name}", SqlAccessPath.GET, null, page.values.size)
-                    if (!emitRecords(page.values, inputs, emit)) return false
+                    val records = if (preserveLookupOrder) page.values.inLookupOrder(batch) else page.values
+                    if (!emitRecords(records, inputs, emit)) return false
                 }
                 return true
             } finally { memory.close() }
@@ -490,20 +637,26 @@ internal class SqlRuntime(
             val candidates = uniqueTextKeys(plan, table, evaluator)
             if (candidates != null) {
                 if (order == Order.descending) candidates.reverse()
-                return sourceRows(plan, source, requiredInputs, evaluator, candidates, emit)
+                return sourceRows(plan, source, requiredInputs, evaluator, candidates, preserveLookupOrder = order != null, emit = emit)
             }
         }
         if (!sql.options.allowTableScan && where == null && (order == null || order is Order && order.propertyReference == null)) {
             throw SqlException(SqlErrorCode.UNSUPPORTED, "This query requires a table scan; enable SqlOptions.allowTableScan with appropriate budgets")
         }
-        var cursor: ScanCursor? = null
-        do {
+        budget.checkpoint()
+        snapshot()
+        var remaining = scanLimit
+        fun pageLimit() = minOf(sql.options.pageSize.toLong(), remaining).toUInt()
+        val query = table.model.scan(select = select, where = where, order = order, limit = pageLimit(),
+            toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted, allowTableScan = sql.options.allowTableScan)
+            .withByteLimitedPages()
+        val progress = ScanPageProgress(query)
+        var request = query
+        while (true) {
             budget.checkpoint()
-            snapshot()
             budget.request()
             val page = try {
-                fetch(table.model.scan(select = select, where = where, order = order, limit = sql.options.pageSize.toUInt(), cursor = cursor,
-                    toVersion = budget.snapshotVersion, filterSoftDeleted = readOptions.filterSoftDeleted, allowTableScan = sql.options.allowTableScan))
+                fetch(request)
             } catch (error: StorageException) {
                 if (!sql.options.allowTableScan && error.message?.contains("minimum key scan bytes") == true) throw SqlException(SqlErrorCode.UNSUPPORTED, "No fitting indexed/key access path; table scans are disabled", cause = error)
                 throw error
@@ -515,11 +668,26 @@ internal class SqlRuntime(
                 is FetchByTableScan -> SqlAccessPath.TABLE_SCAN
                 else -> SqlAccessPath.UNKNOWN_SCAN
             }, (fetch as? FetchByIndexScan)?.index?.let { Bytes(it).toString() }, page.values.size)
+            // Progress validates against the opening page. The final request can be smaller.
+            if (page.values.size.toUInt() > request.limit) {
+                throw SqlException(SqlErrorCode.CONSISTENCY, "Scan returned more rows than requested")
+            }
+            val next = progress.validate(page)
             if (!emitRecords(page.values, inputs, emit)) return false
-            cursor = page.nextCursor
-        } while (cursor != null)
-        return true
+            remaining -= page.values.size
+            if (remaining <= 0) return true
+            request = query.withPage(next ?: return true, limit = pageLimit())
+        }
     }
+
+    private fun <DM : IsRootDataModel> ScanPageProgress<DM>.validate(page: ValuesResponse<DM>) = try {
+        advance(page)
+    } catch (error: RequestException) {
+        throw SqlException(SqlErrorCode.CONSISTENCY, error.message ?: "Invalid scan response", cause = error)
+    }
+
+    private suspend fun <DM : IsRootDataModel> fetchSinglePage(request: ScanRequest<DM>): ValuesResponse<DM> =
+        fetch(request).also { val _ = ScanPageProgress(request).validate(it) }
 
     // A native equality lookup can resolve a live unique text claim without
     // scanning the table. Preserve key order and let the usual GET path
@@ -565,7 +733,7 @@ internal class SqlRuntime(
                 snapshot()
                 budget.request()
                 val projected = table.model.graph { listOf(this[column.indices.single()]!!) }
-                val page = fetch(table.model.scan(select = projected, limit = prefix.toUInt(),
+                val page = fetchSinglePage(table.model.scan(select = projected, limit = prefix.toUInt(),
                     toVersion = budget.snapshotVersion, allowTableScan = true))
                 budget.fetched(page.values.size)
                 budget.accessed("${table.schema}.${table.name}", SqlAccessPath.TABLE_SCAN, null, page.values.size)
@@ -583,7 +751,7 @@ internal class SqlRuntime(
                 budget.checkpoint()
                 snapshot()
                 budget.request()
-                val page = fetch(table.model.scan(select = select, where = filter, limit = 1u,
+                val page = fetchSinglePage(table.model.scan(select = select, where = filter, limit = 1u,
                     toVersion = budget.snapshotVersion, allowTableScan = false))
                 budget.fetched(page.values.size)
                 budget.accessed("${table.schema}.${table.name}", SqlAccessPath.UNKNOWN_SCAN, null, page.values.size)
@@ -597,10 +765,18 @@ internal class SqlRuntime(
         } finally { memory.close() }
     }
 
+    // Only the unique-text shortcut promises native key order for a Get. The
+    // validated reply can omit keys or reorder them. At most 128 distinct keys
+    // participate, so a reordered page needs no second retained index.
+    private fun List<ValuesWithMetaData<*>>.inLookupOrder(keys: List<Key<*>>): Iterable<ValuesWithMetaData<*>> {
+        if (size < 2 || size == keys.size && indices.all { this[it].key == keys[it] }) return this
+        return keys.asSequence().mapNotNull { key -> firstOrNull { it.key == key } }.asIterable()
+    }
+
     // Keep the per-record loop shared by GET and scan pages, separately
     // from request preparation, paging and cursor management.
     private suspend fun emitRecords(
-        records: List<ValuesWithMetaData<*>>,
+        records: Iterable<ValuesWithMetaData<*>>,
         inputs: List<CatalogColumn>,
         emit: suspend (InputRow) -> Boolean,
     ): Boolean {
@@ -615,89 +791,77 @@ internal class SqlRuntime(
     }
 
     private suspend fun joinRows(plan: BoundQuery, inputs: List<CatalogColumn>, evaluator: SqlEvaluator, emit: suspend (InputRow) -> Boolean) {
-        if (plan.joins.isEmpty()) { sourceRows(plan, plan.sources.first(), inputs, evaluator, emit = emit); return }
         if (lookupJoin(plan, inputs, evaluator, emit)) return
         val memory = SqlMemory(budget)
-        val hashMemories = mutableListOf<SqlMemory>()
+        val indexes = mutableListOf<JoinIndex?>()
         try {
-        val rightRows = mutableListOf<List<InputRow>>()
-        val keys = mutableListOf<List<Pair<CatalogColumn, CatalogColumn>>>()
-        val hashes = mutableListOf<Map<Any, List<InputRow>>?>()
-        val unnestInputs = plan.joins.map { join ->
-            if (join.source.unnest == null) emptyList() else inputs.filter { it.sourceId == join.source.id }
-        }
-        for ((joinIndex, join) in plan.joins.withIndex()) {
-            if (join.source.unnest != null) { rightRows += emptyList<InputRow>(); keys += emptyList<Pair<CatalogColumn, CatalogColumn>>(); hashes += null; continue }
-            val rows = mutableListOf<InputRow>()
-            sourceRows(plan, join.source, inputs, evaluator) { row ->
-                memory.retain(128L + row.values.sumOf(::valueBytes))
-                rows += row
-                true
+            val rightRows = mutableListOf<List<InputRow>>()
+            val unnestInputs = plan.joins.map { join ->
+                if (join.source.unnest == null) emptyList() else inputs.filter { it.sourceId == join.source.id }
             }
-            rightRows += rows
-            val pairs = mutableListOf<Pair<CatalogColumn, CatalogColumn>>()
-            val nullExtendedSources = plan.joins.take(joinIndex).filter { it.type == SqlJoinType.LEFT }.map { it.source.id }.toSet()
-            fun equi(expression: SqlExpr, preserveUnknown: Boolean) {
-                if (expression is SqlExpr.Binary && expression.operator == "=") {
-                    val l = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
-                    val r = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
-                    if (l != null && r != null) {
-                        if (preserveUnknown && (l.column.nullable || r.column.nullable ||
-                                    l.sourceId in nullExtendedSources || r.sourceId in nullExtendedSources)) return
-                        if (l.sourceId == join.source.id && r.sourceId != join.source.id && plan.sources.any { it.id == r.sourceId }) pairs += r to l
-                        if (r.sourceId == join.source.id && l.sourceId != join.source.id && plan.sources.any { it.id == l.sourceId }) pairs += l to r
+            for ((joinIndex, join) in plan.joins.withIndex()) {
+                if (join.source.unnest != null) {
+                    rightRows += emptyList<InputRow>()
+                    indexes += null
+                    continue
+                }
+                val rows = SqlRowBuffer(memory, InputRow::inputBytes)
+                sourceRows(plan, join.source, inputs, evaluator) { row ->
+                    rows.add(row)
+                    true
+                }
+                rightRows += rows.values
+                val pairs = mutableListOf<Pair<CatalogColumn, CatalogColumn>>()
+                val nullExtendedSources = plan.joins.take(joinIndex).filter { it.type == SqlJoinType.LEFT }.map { it.source.id }.toSet()
+                fun equi(expression: SqlExpr, preserveUnknown: Boolean) {
+                    if (expression is SqlExpr.Binary && expression.operator == "=") {
+                        val l = (expression.left as? SqlExpr.Column)?.let { plan.references[it] }
+                        val r = (expression.right as? SqlExpr.Column)?.let { plan.references[it] }
+                        if (l != null && r != null) {
+                            if (preserveUnknown && (l.column.nullable || r.column.nullable ||
+                                        l.sourceId in nullExtendedSources || r.sourceId in nullExtendedSources)) return
+                            if (l.sourceId == join.source.id && r.sourceId != join.source.id && plan.sources.any { it.id == r.sourceId }) pairs += r to l
+                            if (r.sourceId == join.source.id && l.sourceId != join.source.id && plan.sources.any { it.id == l.sourceId }) pairs += l to r
+                        }
                     }
                 }
-            }
-            join.condition?.takeUnless { hasDynamicOperand(it, plan) }?.let { condition ->
-                visitPrunableConjuncts(condition, visit = ::equi)
-            }
-            keys += pairs
-            if (pairs.isEmpty()) hashes += null else {
-                val hash = mutableMapOf<Any, MutableList<InputRow>>()
-                val hashMemory = SqlMemory(budget)
-                hashMemories += hashMemory
-                var fits = true
-                for (row in rows) {
-                    budget.step()
-                    val key = row.joinKey(pairs) { it.second } ?: continue
-                    val bucket = hash[key]
-                    val bytes = 8L + if (bucket != null) 0L else 64L + pairs.sumOf { valueBytes(row.getValue(it.second)) }
-                    if (bytes > sql.options.maxBufferedBytes - budget.retainedBytes) { fits = false; break }
-                    hashMemory.retain(bytes)
-                    if (bucket == null) hash[key] = mutableListOf(row) else bucket += row
+                join.condition?.takeUnless { hasDynamicOperand(it, plan) }?.let { condition ->
+                    visitPrunableConjuncts(condition, visit = ::equi)
                 }
-                if (fits) hashes += hash else { hashMemory.close(); hashes += null }
+                val index = if (pairs.isEmpty()) null else JoinIndex(rows.values, pairs, budget)
+                indexes += index
+                index?.build()
             }
-        }
-        suspend fun expand(row: InputRow, index: Int): Boolean {
-            budget.step()
-            if (index == plan.joins.size) return emit(row)
-            val join = plan.joins[index]
-            val hash = hashes[index]
-            val matches = if (join.source.unnest != null) collectionRows(unnestInputs[index], evaluator.eval(join.source.unnest, row)) else if (hash == null) rightRows[index] else {
-                row.joinKey(keys[index]) { it.first }?.let(hash::get).orEmpty()
-            }
-            var matched = false
-            for (right in matches) {
+            suspend fun expand(row: InputRow, index: Int): Boolean {
                 budget.step()
-                val combined = when {
-                    right.isEmpty() -> row
-                    row.isEmpty() -> right
-                    else -> row + right
+                if (index == plan.joins.size) return emit(row)
+                val join = plan.joins[index]
+                val matches = if (join.source.unnest != null) {
+                    collectionRows(unnestInputs[index], evaluator.eval(join.source.unnest, row))
+                } else indexes[index]?.matches(row) ?: rightRows[index]
+                var matched = false
+                for (right in matches) {
+                    budget.step()
+                    val combined = when {
+                        right.isEmpty() -> row
+                        row.isEmpty() -> right
+                        else -> row + right
+                    }
+                    if (join.condition != null && evaluator.eval(join.condition, combined).truth() != true) continue
+                    matched = true
+                    if (!expand(combined, index + 1)) return false
                 }
-                if (join.condition != null && evaluator.eval(join.condition, combined).truth() != true) continue
-                matched = true
-                if (!expand(combined, index + 1)) return false
+                if (!matched && join.type == SqlJoinType.LEFT) {
+                    // Source IDs are unique across scopes. Absent bindings read as NULL.
+                    return expand(row, index + 1)
+                }
+                return true
             }
-            if (!matched && join.type == SqlJoinType.LEFT) {
-                // Source IDs are unique across scopes. Absent bindings read as NULL.
-                return expand(row, index + 1)
-            }
-            return true
+            sourceRows(plan, plan.sources.first(), inputs, evaluator) { expand(it, 0) }
+        } finally {
+            indexes.forEach { it?.close() }
+            memory.close()
         }
-        sourceRows(plan, plan.sources.first(), inputs, evaluator) { expand(it, 0) }
-        } finally { hashMemories.forEach { it.close() }; memory.close() }
     }
 
     /** A reference-to-key equijoin uses bounded batched Get requests instead of scanning its target. */
@@ -720,7 +884,7 @@ internal class SqlRuntime(
             val lookupKeys = batch.mapNotNull { it[left] as? SqlValue.Key }
             val found = mutableMapOf<SqlValue, InputRow>()
             sourceRows(plan, join.source, inputs, evaluator, lookupKeys) { row ->
-                memory.retain(128L + row.values.sumOf(::valueBytes))
+                memory.retain(row.inputBytes())
                 found[row.getValue(right)] = row
                 true
             }
@@ -736,7 +900,7 @@ internal class SqlRuntime(
         }
         try {
             sourceRows(plan, plan.sources.first(), inputs, evaluator) { row ->
-                memory.retain(128L + row.values.sumOf(::valueBytes))
+                memory.retain(row.inputBytes())
                 batch += row
                 if (batch.size < sql.options.pageSize) true else flush().also { more = it }
             }
@@ -745,6 +909,61 @@ internal class SqlRuntime(
         return true
     }
 
+}
+
+/** A disposable index into the already buffered right side. The ON clause always rechecks candidates. */
+private class JoinIndex(
+    private val rows: List<InputRow>,
+    private val pairs: List<Pair<CatalogColumn, CatalogColumn>>,
+    private val budget: SqlBudget,
+) {
+    private val heads = mutableMapOf<Any, Int>()
+    private var links: IntArray? = null
+    private val memory = budget.buffers.Optional {
+        heads.clear()
+        links = null
+    }
+
+    suspend fun build() {
+        if (rows.isEmpty() || !memory.tryRetain(rows.size * Int.SIZE_BYTES.toLong())) return
+        val next = IntArray(rows.size)
+        // Prepend in reverse so equal keys retain their source order.
+        for (i in rows.indices.reversed()) {
+            budget.step()
+            val row = rows[i]
+            val key = row.joinKey(pairs) { it.second } ?: continue
+            val previous = heads[key]
+            if (previous == null && !memory.tryRetain(64L + pairs.sumOf { valueBytes(row.getValue(it.second)) })) {
+                close()
+                return
+            }
+            next[i] = previous ?: rows.size
+            heads[key] = i
+        }
+        links = next
+    }
+
+    fun matches(row: InputRow): Iterable<InputRow> {
+        if (links == null) return rows
+        val key = row.joinKey(pairs) { it.first } ?: return emptyList()
+        val start = heads[key] ?: return emptyList()
+        return Iterable {
+            object : Iterator<InputRow> {
+                private var position = start
+                override fun hasNext() = position < rows.size
+                override fun next(): InputRow {
+                    if (!hasNext()) throw NoSuchElementException()
+                    val current = position
+                    // A downstream operator can evict the index mid-bucket. Continue
+                    // linearly after the pending candidate without replaying earlier rows.
+                    position = links?.get(current) ?: current + 1
+                    return rows[current]
+                }
+            }
+        }
+    }
+
+    fun close() = memory.close()
 }
 
 private inline fun InputRow.joinKey(
@@ -769,13 +988,6 @@ private tailrec fun rejectsRowsWithoutEvaluation(expression: SqlExpr?): Boolean 
     else -> false
 }
 
-internal class SqlMemory(private val budget: SqlBudget) {
-    private var retained = 0L
-    fun retain(bytes: Long) { budget.retain(bytes); retained += bytes }
-    fun release(bytes: Long) { budget.release(bytes); retained -= bytes }
-    fun close() { budget.release(retained); retained = 0 }
-}
-
 internal fun nonNegative(value: SqlValue, label: String): Long = exactLong(value, label).also {
     if (it < 0) throw SqlException(SqlErrorCode.TYPE, "$label cannot be negative")
 }
@@ -793,44 +1005,6 @@ private class ProjectedRow(
     }
     override val values get() = cells.asList()
     override val entries get() = columns.indices.associate { columns[it] to cells[it] }.entries
-}
-
-private data class OutputRow(val values: List<SqlValue>, val order: List<SqlValue>, val sequence: Long = 0) {
-    val bytes get() = 96L + values.sumOf(::valueBytes) + order.sumOf(::valueBytes)
-}
-
-/** A max heap retains only LIMIT + OFFSET rows; equal keys retain their original order. */
-private class SqlTopRows(private val count: Int, private val orders: List<SqlOrder>, private val budget: SqlBudget, private val memory: SqlMemory) {
-    val rows = mutableListOf<OutputRow>()
-    private fun compare(a: OutputRow, b: OutputRow): Int = compareRows(a, b, orders)
-    suspend fun add(row: OutputRow) {
-        if (count == 0) return
-        if (rows.size < count) {
-            memory.retain(row.bytes)
-            rows += row
-            var index = rows.lastIndex
-            while (index > 0) {
-                budget.step()
-                val parent = (index - 1) / 2
-                if (compare(rows[index], rows[parent]) <= 0) break
-                val swap = rows[parent]; rows[parent] = rows[index]; rows[index] = swap
-                index = parent
-            }
-        } else if (compare(row, rows[0]) < 0) {
-            memory.release(rows[0].bytes)
-            memory.retain(row.bytes)
-            rows[0] = row
-            var index = 0
-            while (index * 2 + 1 < rows.size) {
-                budget.step()
-                var child = index * 2 + 1
-                if (child + 1 < rows.size && compare(rows[child + 1], rows[child]) > 0) child++
-                if (compare(rows[index], rows[child]) >= 0) break
-                val swap = rows[index]; rows[index] = rows[child]; rows[child] = swap
-                index = child
-            }
-        }
-    }
 }
 
 /** Stream eager aggregate expressions; keep lazy branches and potentially hidden failures on the reference path. */
@@ -879,8 +1053,7 @@ internal suspend fun <T> sqlStableSort(rows: MutableList<T>, budget: SqlBudget, 
         }
         return
     }
-    budget.retain(rows.size * 8L)
-    try {
+    budget.buffers.withScratch(rows.size * 8L) {
         var source = rows
         var target = rows.toMutableList()
         var width = 1
@@ -911,10 +1084,8 @@ internal suspend fun <T> sqlStableSort(rows: MutableList<T>, budget: SqlBudget, 
             if (i % 1024 == 0) budget.checkpoint()
             rows[i] = source[i]
         }
-    } finally { budget.release(rows.size * 8L) }
+    }
 }
-
-private fun compareRows(left: OutputRow, right: OutputRow, orders: List<SqlOrder>): Int = compareOrderValues(left.order, right.order, orders).takeIf { it != 0 } ?: left.sequence.compareTo(right.sequence)
 
 internal fun compareOrderValues(left: List<SqlValue>, right: List<SqlValue>, orders: List<SqlOrder>): Int {
     for (index in orders.indices) {

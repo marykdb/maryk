@@ -2,10 +2,15 @@ package maryk.sql
 
 import maryk.core.models.RootDataModel
 import maryk.core.models.DataModel
+import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
+import maryk.core.query.requests.GetRequest
+import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.responses.AtomicStatus
+import maryk.core.query.responses.IsResponse
 import maryk.core.query.responses.TransactionStatus
+import maryk.core.query.responses.ValuesResponse
 import maryk.datastore.memory.InMemoryDataStore
 import maryk.datastore.shared.IsDataStore
 import kotlin.test.Test
@@ -135,6 +140,54 @@ class SqlAtomicWriteTest {
     }
 
     @Test
+    fun uniqueMembershipOrdersReversedGetPagesBeforeLimitAndOffset() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
+        try {
+            val options = SqlOptions(allowTableScan = true, pageSize = 4)
+            val sql = MarykSql.create(store, options = options)
+            val values = (1..8).joinToString { "('code-$it', 'label-$it')" }
+            sql.execute("INSERT INTO SqlUniqueRecord (code, label) VALUES $values")
+            val ascending = sql.query("SELECT code FROM SqlUniqueRecord ORDER BY __key").rows.map { it[0] }
+            var sparse = false
+            var duplicate = false
+            var reversedPages = 0
+            val transport = object : IsDataStore by store {
+                @Suppress("UNCHECKED_CAST")
+                override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
+                    if (request !is GetRequest<*>) return store.execute(request)
+                    return reorder(store.execute(request)) as RP
+                }
+
+                private fun <DM : IsRootDataModel> reorder(page: ValuesResponse<DM>): ValuesResponse<DM> {
+                    assertEquals(4, page.values.size)
+                    reversedPages++
+                    val rows = page.values.filterIndexed { index, _ -> !sparse || index != 1 }.reversed()
+                    return page.copy(values = if (duplicate) listOf(rows.first(), rows.first()) else rows)
+                }
+            }
+            val reordered = MarykSql.create(transport, sql.catalog, options)
+            val args = ascending.reversed() + ascending.first() + SqlValue.Text("missing")
+            val query = "SELECT code FROM SqlUniqueRecord WHERE code IN (" +
+                List(args.size) { "?" }.joinToString() + ") ORDER BY __key"
+            for (direction in listOf("ASC", "DESC")) {
+                val ordered = if (direction == "ASC") ascending else ascending.reversed()
+                sparse = false
+                reversedPages = 0
+                assertEquals(ordered.take(1), reordered.query("$query $direction LIMIT 1", args).rows.map { it[0] })
+                assertEquals(1, reversedPages)
+                sparse = true
+                reversedPages = 0
+                val expected = ordered.filterIndexed { index, _ -> index % 4 != 1 }.drop(2).take(3)
+                assertEquals(expected, reordered.query("$query $direction LIMIT 3 OFFSET 2", args).rows.map { it[0] })
+                assertEquals(2, reversedPages)
+            }
+            duplicate = true
+            val error = assertFailsWith<SqlException> { reordered.query("$query DESC LIMIT 1", args) }
+            assertEquals(SqlErrorCode.CONSISTENCY, error.code)
+        } finally { store.close() }
+    }
+
+    @Test
     fun uniqueMembershipHandlesClusteredScatteredAndMissingClaims() = sqlTest {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
         try {
@@ -170,6 +223,23 @@ class SqlAtomicWriteTest {
                 assertEquals(0, tx.execute(prefix + "DO NOTHING").affectedRows)
             } finally { tx.rollback() }
             assertTrue(sql.query("SELECT code FROM SqlUniqueRecord").rows.isEmpty())
+        } finally { store.close() }
+    }
+
+    @Test
+    fun uniqueConflictLookupsReleaseCompletedPages() = sqlTest {
+        val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlUniqueRecord))
+        try {
+            val sql = MarykSql.create(store, options = SqlOptions(allowTableScan = true))
+            fun insert(label: String) = "INSERT INTO SqlUniqueRecord (code, label) VALUES " +
+                (1..32).joinToString { "('item-$it', '$label')" }
+            assertEquals(32, sql.execute(insert("old")).affectedRows)
+            // All input values and duplicate checks fit, along with two pending claims.
+            for (size in listOf(1, 2)) {
+                val bounded = MarykSql.create(store, options = sql.options.copy(pageSize = size, maxBufferedBytes = 7000))
+                assertEquals(0, bounded.execute(insert("new") + " ON CONFLICT (code) DO NOTHING").affectedRows)
+            }
+            assertEquals(List(32) { SqlValue.Text("old") }, sql.query("SELECT label FROM SqlUniqueRecord").rows.map { it[0] })
         } finally { store.close() }
     }
 

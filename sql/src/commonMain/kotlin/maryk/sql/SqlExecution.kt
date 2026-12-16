@@ -42,7 +42,7 @@ class SqlExecution internal constructor(
     private val completion = CompletableDeferred<SqlExecutionSummary>()
     private val budget = SqlBudget(options)
 
-    internal fun retainCollectedRow(row: SqlRow) = budget.retain(64L + row.values.sumOf(::valueBytes))
+    internal fun retainCollectedRow(row: SqlRow) = budget.buffers.retain(row.values.rowBytes())
 
     val rows: Flow<SqlRow> = flow {
         if (!claimed.compareAndSet(false, true)) throw SqlException(SqlErrorCode.EXECUTION_STATE, "An execution's rows can only be collected once; execute the prepared query again")
@@ -61,7 +61,7 @@ class SqlExecution internal constructor(
             failure = error
             throw error
         } finally {
-            budget.clearPredicates()
+            budget.buffers.discardOptional()
             job.value = null
             completion.complete(summary(failure))
         }

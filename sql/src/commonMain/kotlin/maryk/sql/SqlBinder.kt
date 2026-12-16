@@ -16,7 +16,17 @@ import maryk.sql.syntax.SqlTableSource
 
 internal data class ExpressionInfo(val type: SqlType, val nullable: Boolean = true, val domain: CatalogColumn? = null)
 
-internal class BoundSource(val id: Int, val qualifier: SqlName, val table: SqlTable?, val relation: BoundQuery?, val columns: List<CatalogColumn>, val schemaQualified: Boolean = false, val unnest: SqlExpr? = null, val withOrdinality: Boolean = false)
+internal class BoundSource(
+    val id: Int,
+    val qualifier: SqlName,
+    val table: SqlTable?,
+    val relation: BoundQuery?,
+    val columns: List<CatalogColumn>,
+    val schemaQualified: Boolean = false,
+    val unnest: SqlExpr? = null,
+    val withOrdinality: Boolean = false,
+    val derived: Boolean = false,
+)
 internal class BoundJoin(val source: BoundSource, val type: SqlJoinType, val condition: SqlExpr?)
 internal class BindingState {
     var nodes = 0
@@ -257,7 +267,7 @@ internal class SqlBinder(
         }
         val id = state.sourceId++
         val columns = (relation?.outputBindings ?: table!!.bindings).map { it.copy(sourceId = id, column = it.column.copy(nullable = nullable || it.column.nullable)) }
-        return BoundSource(id, qualifier, table, relation, columns, source.alias == null)
+        return BoundSource(id, qualifier, table, relation, columns, source.alias == null, derived = source.derived != null)
     }
 
     private fun bindCompound(parsed: SqlQuery): BoundQuery {

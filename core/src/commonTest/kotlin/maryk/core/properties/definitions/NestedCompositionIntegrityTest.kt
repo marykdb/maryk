@@ -298,6 +298,21 @@ class NestedCompositionIntegrityTest {
     }
 
     @Test
+    fun continuedCollectionsRejectConflictsWithinTheNewFragment() {
+        val definition = EmbeddedValuesDefinition(dataModel = { CompositionRecord })
+        val previous = CompositionRecord.create(setDefaults = false) { items with listOf("earlier") }
+        val marker = field(EMPTY_COLLECTION_TAG_OFFSET + 6u, byteArrayOf())
+        val incoming = encode(CompositionRecord.create(setDefaults = false) { items with listOf("later") })
+        for (bytes in listOf(marker + incoming, incoming + marker, marker + marker)) {
+            var offset = 0
+            assertFailsWith<ParseException> {
+                definition.readTransportBytes(bytes.size, { bytes[offset++] }, earlierValue = previous)
+            }
+            assertEquals(listOf("earlier"), previous { items })
+        }
+    }
+
+    @Test
     fun emptyEmbeddedFragmentsDoNotEraseCollectionsOrDependOnFragmentOrder() {
         val definition = EmbeddedValuesDefinition(dataModel = { CompositionRecord })
         val nonempty = CompositionRecord.create(setDefaults = false) { items with listOf("one") }

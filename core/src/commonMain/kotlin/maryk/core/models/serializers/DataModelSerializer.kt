@@ -392,21 +392,36 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
                 model[index]?.capture(context, valueMap[index]!!)
             }
         }
-        val emptyCollections = mutableSetOf<UInt>()
-        val seenFields = mutableSetOf<UInt>()
+        // A fresh message already records every decoded field in valueMap. Only
+        // continuations need to distinguish inherited values from this fragment.
+        val fragmentFields = if (continuation != null) mutableSetOf<UInt>() else null
+        var emptyCollections: MutableSet<UInt>? = null
         val byteReader = BoundedProtoBufReader.create(reader, length, "ProtoBuf field exceeds declared length")
 
         while (byteReader.remaining > 0) {
-            readProtoBufField(
-                valueMap,
-                ProtoBuf.readKey(byteReader.read),
-                byteReader.read,
-                context,
-                emptyCollections,
-                seenFields
-            ) {
-                byteReader.remaining
+            val key = ProtoBuf.readKey(byteReader.read)
+            (context as? RequestContext)?.consumeProtoBufField()
+            if (key.tag > EMPTY_COLLECTION_TAG_OFFSET && key.tag < EMPTY_COLLECTION_TAG_OFFSET * 2u) {
+                val index = key.tag - EMPTY_COLLECTION_TAG_OFFSET
+                val wrapper = model[index]
+                val definition = wrapper?.definition
+                val empty = definition?.emptyTransportCollection(context)
+                if (empty != null) {
+                    if (key.wireType != LENGTH_DELIMITED || readProtoBufValueLength(key, byteReader) != 0) {
+                        throw ParseException("Empty collection marker must be length-delimited with zero length")
+                    }
+                    val previous = valueMap[index]
+                    val firstInFragment = fragmentFields?.add(index) ?: (previous == null)
+                    if (!firstInFragment) throw ParseException("Empty collection marker conflicts with an earlier value")
+                    // An empty fragment contributes no elements to a continued embedded message.
+                    if (previous == null) valueMap[index] = empty
+                    if (emptyCollections == null) emptyCollections = mutableSetOf()
+                    emptyCollections.add(index)
+                    requireNotNull(wrapper).capture(context, previous ?: empty)
+                    continue
+                }
             }
+            readProtoBufField(valueMap, key, byteReader, context, emptyCollections, fragmentFields)
         }
 
         if (byteReader.remaining != 0) {
@@ -418,21 +433,20 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
 
     private fun readProtoBufValueLength(
         key: ProtoBufKey,
-        byteReader: () -> Byte,
-        remainingLength: () -> Int
+        byteReader: BoundedProtoBufReader
     ): Int {
-        val valueLength = ProtoBuf.getLength(key.wireType, byteReader)
-        if (valueLength > remainingLength()) {
+        val valueLength = ProtoBuf.getLength(key.wireType, byteReader.read)
+        if (valueLength > byteReader.remaining) {
             throw ParseException("ProtoBuf field exceeds declared length")
         }
         return valueLength
     }
 
-    private fun skipUnknownField(key: ProtoBufKey, byteReader: () -> Byte, remainingLength: () -> Int) {
-        val valueLength = readProtoBufValueLength(key, byteReader, remainingLength)
+    private fun skipUnknownField(key: ProtoBufKey, byteReader: BoundedProtoBufReader) {
+        val valueLength = readProtoBufValueLength(key, byteReader)
         when {
-            valueLength >= 0 -> repeat(valueLength) { val _ = byteReader() }
-            else -> ProtoBuf.skipField(key, byteReader)
+            valueLength >= 0 -> repeat(valueLength) { val _ = byteReader.read() }
+            else -> ProtoBuf.skipField(key, byteReader.read)
         }
     }
 
@@ -443,30 +457,11 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
     private fun readProtoBufField(
         values: MutableValueItems,
         key: ProtoBufKey,
-        byteReader: () -> Byte,
+        byteReader: BoundedProtoBufReader,
         context: CX?,
-        emptyCollections: MutableSet<UInt>,
-        seenFields: MutableSet<UInt>,
-        remainingLength: () -> Int
+        emptyCollections: Set<UInt>?,
+        fragmentFields: MutableSet<UInt>?
     ) {
-        (context as? RequestContext)?.consumeProtoBufField()
-        if (key.tag > EMPTY_COLLECTION_TAG_OFFSET && key.tag < EMPTY_COLLECTION_TAG_OFFSET * 2u) {
-            val index = key.tag - EMPTY_COLLECTION_TAG_OFFSET
-            val wrapper = model[index]
-            val definition = wrapper?.definition
-            val empty = definition?.emptyTransportCollection(context)
-            if (empty != null) {
-                if (key.wireType != LENGTH_DELIMITED || readProtoBufValueLength(key, byteReader, remainingLength) != 0) {
-                    throw ParseException("Empty collection marker must be length-delimited with zero length")
-                }
-                if (!seenFields.add(index)) throw ParseException("Empty collection marker conflicts with an earlier value")
-                // An empty fragment contributes no elements to a continued embedded message.
-                if (values[index] == null) values[index] = empty
-                emptyCollections.add(index)
-                requireNotNull(wrapper).capture(context, values[index]!!)
-                return
-            }
-        }
         val dataObjectPropertyDefinition = model[key.tag]
         val propertyDefinition = dataObjectPropertyDefinition?.definition
 
@@ -474,32 +469,32 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
             if (context is RequestContext && context.rejectUnknownProtoBufFields) {
                 throw ParseException("Unknown property ${key.tag} cannot be decoded without data loss")
             }
-            skipUnknownField(key, byteReader, remainingLength)
+            skipUnknownField(key, byteReader)
         } else {
-            if (key.tag in emptyCollections) throw ParseException("Empty collection marker conflicts with another value")
+            if (emptyCollections?.contains(key.tag) == true) throw ParseException("Empty collection marker conflicts with another value")
             if (context is RequestContext && context.rejectUnknownProtoBufFields &&
                 propertyDefinition.isScalarProtoBufAssignment() && values[key.tag] != null
             ) {
                 throw ParseException("Duplicate scalar value for property '${dataObjectPropertyDefinition.name}'")
             }
-            seenFields.add(key.tag)
+            fragmentFields?.add(key.tag)
             if (!propertyDefinition.acceptsProtoBufWireType(key.wireType, context)) {
                 throw ParseException("Unexpected wire type ${key.wireType} for property '${dataObjectPropertyDefinition.name}'")
             }
-            val valueLength = readProtoBufValueLength(key, byteReader, remainingLength)
+            val valueLength = readProtoBufValueLength(key, byteReader)
             values[key.tag] =
                 when (propertyDefinition) {
                     is IsEmbeddedObjectDefinition<Any, *, CX, *> ->
                         propertyDefinition.readTransportBytesToValues(
                             valueLength,
-                            byteReader,
+                            byteReader.read,
                             context,
                             values[key.tag]
                         )
                     else ->
                         propertyDefinition.readTransportBytes(
                             valueLength,
-                            byteReader,
+                            byteReader.read,
                             context,
                             values[key.tag]
                         )

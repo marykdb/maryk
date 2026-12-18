@@ -21,11 +21,17 @@ import maryk.datastore.shared.scanPage
 import maryk.datastore.test.assertMapValueProjection
 import maryk.datastore.test.assertScanPageContract
 import maryk.datastore.test.assertReadViews
+import maryk.datastore.test.assertRevisionComparison
 import maryk.datastore.test.scanPageModels
 import maryk.datastore.test.assertSelectionIntegrity
 import maryk.deleteFolder
 
 class SelectionIntegrityTest {
+    @Test
+    fun compareProjectedRevisions() = runTest {
+        withStore { assertRevisionComparison(it) }
+    }
+
     @Test
     fun successiveCellsDecodeOnlyTheirOwnBytesWhenWidthsChange() = runTest(timeout = 3.minutes) {
         withStore { store ->

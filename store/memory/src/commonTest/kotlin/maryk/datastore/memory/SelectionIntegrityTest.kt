@@ -14,12 +14,23 @@ import maryk.datastore.test.assertMapValueProjection
 import maryk.datastore.test.assertScanPageContract
 import maryk.datastore.test.assertSelectionIntegrity
 import maryk.datastore.test.assertReadViews
+import maryk.datastore.test.assertRevisionComparison
 import maryk.datastore.test.scanPageModels
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
 class SelectionIntegrityTest {
+    @Test
+    fun compareProjectedRevisions() = runTest {
+        val store = InMemoryDataStore.open(dataModelsById = scanPageModels, keepAllVersions = true)
+        try {
+            assertRevisionComparison(store)
+        } finally {
+            store.close()
+        }
+    }
+
     @Test
     fun scalarAndCollectionRowsKeepIndependentValuesWithinAScan() = runTest {
         val store = InMemoryDataStore.open(dataModelsById = scanPageModels)

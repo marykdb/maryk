@@ -147,6 +147,44 @@ omit them. A missing record has its own `DoesNotExist` status. Review the
 latest record before deciding whether to reapply an edit. Transaction
 conflicts have separate [retry semantics](transactions.md#retries-and-commit-recovery).
 
+### Compare a projection across revisions
+
+Keep the exact whole-record `lastVersion` returned when the editor opened.
+If other properties can change independently, compare the selected values
+before constructing a guarded write.
+
+```kotlin
+import maryk.core.models.graph
+import maryk.core.query.requests.changeIfCurrent
+import maryk.datastore.shared.getIfUnchanged
+
+val names = Person.graph { listOf(lastName) }
+val current = dataStore.getIfUnchanged(Person, personKey, originalVersion, names)
+if (current != null) {
+    val result = dataStore.execute(current.changeIfCurrent(Change(Person.ref { lastName } with "Lee")))
+    // Handle a concurrent write after the comparison just like any other stale guard.
+    println(result.statuses.single())
+}
+```
+
+Include all values the edit depends on and write only the intended properties.
+A missing or deleted row, a new lifetime, or a baseline that cannot be matched
+returns null. The comparison reads the current selection once. If the version
+advanced, it needs retained history and reads the original projection directly.
+Store failures propagate. A successful comparison does not reserve the row.
+
+- `hasDifferences(model, key, afterVersion, select)` checks for a net difference.
+  For example, adding another map key leaves a selected entry unchanged.
+- `hasChanges(model, key, afterVersion, select)` also detects a change followed
+  by a revert. It walks retained revisions backwards until a difference or the
+  baseline, with one projected read per revision. Use
+  `getIfUnchanged(..., includeIntermediate = true)` for the same check before a write.
+
+Both predicates return true when the original live revision cannot be matched.
+Use an exact record revision, never a global snapshot watermark. Comparisons use
+Maryk values, so include edit metadata only when it matters. A changes response
+can contain a structural replacement even when the projected values are equal.
+
 ### Read generated incrementing-map keys
 
 On a successful change, `success.addedKeys(mapRef)` returns the typed keys for

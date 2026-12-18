@@ -28,6 +28,12 @@ val store = RocksDBDataStore.open(
 Close the store after use. See the [module overview](../README.md) for a complete
 opening and cleanup example.
 
+With retained history, incremental `getChanges` and `scanChanges` reads with a
+positive `fromVersion` include field removal markers even when `toVersion` is
+omitted and `maxVersions` is one. That limit still applies per property. A map
+replacement can replay an unchanged entry. For edit checks, [compare the
+selected values](../../../core/docs/query/reads-writes.md#compare-a-projection-across-revisions).
+
 ## Revision paging
 
 For finite, newest-first revision pages, use `getUpdateHistory(key, ...)` or

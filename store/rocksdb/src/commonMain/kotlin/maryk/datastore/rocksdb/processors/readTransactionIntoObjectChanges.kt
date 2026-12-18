@@ -19,6 +19,7 @@ import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.Key
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.query.changes.VersionedChanges
+import maryk.core.query.requests.IsChangesRequest
 import maryk.datastore.rocksdb.DBAccessor
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.DBIterator
@@ -36,6 +37,12 @@ import maryk.rocksdb.ReadOptions
 import maryk.datastore.shared.readStoredValue
 import maryk.datastore.shared.readStoredCount
 import maryk.datastore.shared.withReplayWatermarks
+
+// Current qualifiers no longer contain deleted fields. For an incremental
+// request use retained markers up to the iterator's snapshot, even at depth one.
+internal fun IsChangesRequest<*, *>.changeReadVersion(families: TableColumnFamilies): ULong? =
+    if (toVersion == null && fromVersion > 0uL && families is HistoricTableColumnFamilies) ULong.MAX_VALUE
+    else toVersion
 
 /** Process values for [key] from transaction to a DataObjectWithChanges object */
 internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(

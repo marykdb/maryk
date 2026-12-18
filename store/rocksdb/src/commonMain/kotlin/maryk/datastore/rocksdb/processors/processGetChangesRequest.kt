@@ -43,7 +43,8 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetChangesRequest(
         val dbIndex = getDataModelId(getRequest.dataModel)
         val columnFamilies = getColumnFamilies(dbIndex)
 
-        val columnToScan = if ((getRequest.toVersion != null || getRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
+        val changeVersion = getRequest.changeReadVersion(columnFamilies)
+        val columnToScan = if ((changeVersion != null || getRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
             columnFamilies.historic.table
         } else columnFamilies.table
         dbAccessor.getIterator(sequentialReadOptions, columnToScan).use { iterator ->
@@ -96,7 +97,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processGetChangesRequest(
                                 key,
                                 getRequest.select,
                                 getRequest.fromVersion,
-                                getRequest.toVersion,
+                                changeVersion,
                                 getRequest.maxVersions,
                                 null,
                                 cacheReader,

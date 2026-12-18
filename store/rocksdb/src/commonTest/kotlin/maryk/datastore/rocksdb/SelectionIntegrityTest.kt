@@ -7,10 +7,21 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.test.runTest
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.embed
 import maryk.core.models.graph
 import maryk.core.models.key
 import maryk.test.models.AnyValueSetIndexModel
 import maryk.core.properties.graph.eachValueGraph
+import maryk.core.properties.graph.graph
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.change
+import maryk.core.query.requests.getChanges
+import maryk.core.query.requests.scanChanges
+import maryk.core.query.responses.statuses.ChangeSuccess
+import kotlin.test.assertIs
 import maryk.core.query.requests.add
 import maryk.core.query.requests.delete
 import maryk.core.query.requests.scan
@@ -25,6 +36,10 @@ import maryk.datastore.test.assertRevisionComparison
 import maryk.datastore.test.scanPageModels
 import maryk.datastore.test.assertSelectionIntegrity
 import maryk.deleteFolder
+
+private object ChangeProjectionModel : RootDataModel<ChangeProjectionModel>(minimumKeyScanByteRange = 0u) {
+    val details by embed(1u, required = false, dataModel = { SelectionIntegrityLeaf })
+}
 
 class SelectionIntegrityTest {
     @Test
@@ -75,10 +90,44 @@ class SelectionIntegrityTest {
         withStore(indexedHistory = true) { assertReadViews(it) }
     }
 
+    @Test
+    fun incrementalChangesIncludeRemovedFieldsAndParents() = runTest {
+        withStore { store ->
+            val model = ChangeProjectionModel
+            val leaf = SelectionIntegrityLeaf.create {
+                first with "selected"
+                second with "sibling"
+            }
+            val added = assertIs<AddSuccess<ChangeProjectionModel>>(
+                store.execute(model.add(model.create { details with leaf })).statuses.single()
+            )
+            val select = model.graph { listOf(graph(details) { listOf(first) }) }
+            suspend fun verify(removal: Change, previous: ULong): ULong {
+                val changed = assertIs<ChangeSuccess<*>>(
+                    store.execute(model.change(added.key.change(removal))).statuses.single()
+                )
+                val start = previous + 1uL
+                val expected = store.execute(model.getChanges(
+                    added.key, fromVersion = start, select = select, toVersion = changed.version
+                )).changes.single().changes
+                assertEquals(changed.version, expected.single().version)
+                assertEquals(expected, store.execute(model.getChanges(
+                    added.key, fromVersion = start, select = select
+                )).changes.single().changes)
+                assertEquals(expected, store.execute(model.scanChanges(
+                    fromVersion = start, select = select
+                )).changes.single().changes)
+                return changed.version
+            }
+            val cleared = verify(Change(model.ref { details { first } } with null), added.version)
+            verify(Change(model.ref { details } with null), cleared)
+        }
+    }
+
     private suspend fun withStore(indexedHistory: Boolean = false, block: suspend (IsDataStore) -> Unit) {
         val folder = createTestDBFolder("selection-integrity")
         val store = RocksDBDataStore.open(
-            relativePath = folder, dataModelsById = scanPageModels, keepAllVersions = true,
+            relativePath = folder, dataModelsById = scanPageModels + (3u to ChangeProjectionModel), keepAllVersions = true,
             keepUpdateHistoryIndex = indexedHistory,
         )
         try {

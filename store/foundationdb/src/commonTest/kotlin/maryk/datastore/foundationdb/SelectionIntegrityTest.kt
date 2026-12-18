@@ -8,10 +8,16 @@ import maryk.datastore.shared.IsDataStore
 import maryk.datastore.test.assertMapValueProjection
 import maryk.datastore.test.assertScanPageContract
 import maryk.datastore.test.assertReadViews
-import maryk.datastore.test.scanPageModels
+import maryk.datastore.test.revisionComparisonModels
+import maryk.datastore.test.assertRevisionComparison
 import maryk.datastore.test.assertSelectionIntegrity
 
 class SelectionIntegrityTest {
+    @Test
+    fun compareProjectedRevisions() = runTest {
+        withStore { assertRevisionComparison(it) }
+    }
+
     @Test
     fun finiteAndObservedReadViews() = runTest(timeout = 3.minutes) {
         withStore(indexedHistory = true) { assertReadViews(it) }
@@ -21,7 +27,7 @@ class SelectionIntegrityTest {
         val store = FoundationDBDataStore.open(
             fdbClusterFilePath = "./fdb.cluster",
             directoryPath = listOf("maryk", "selection-integrity-${Random.nextInt()}"),
-            dataModelsById = scanPageModels, keepAllVersions = true,
+            dataModelsById = revisionComparisonModels, keepAllVersions = true,
             keepUpdateHistoryIndex = indexedHistory,
         )
         try {

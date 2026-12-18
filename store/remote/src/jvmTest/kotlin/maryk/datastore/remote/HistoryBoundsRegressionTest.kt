@@ -46,6 +46,8 @@ import maryk.datastore.test.assertOrderedReconnectSchedules
 import maryk.datastore.test.assertOrderedReplayStateMachine
 import maryk.datastore.test.assertHistoryWindowSoftDelete
 import maryk.datastore.test.assertPaginatedMultiEntryPlanMatchesPrimary
+import maryk.datastore.test.revisionComparisonModels
+import maryk.datastore.test.assertRevisionComparison
 import maryk.datastore.test.assertSelectionIntegrity
 import maryk.datastore.test.assertOrderedReconnectAfterSameRevisionRestore
 import maryk.datastore.test.assertOrderedReconnectAfterOlderRestore
@@ -471,6 +473,16 @@ class HistoryBoundsRegressionTest {
     @Test
     fun pointUpdatesKeepHardDeleteAfterCompactionAndKeyReuse() = runBoundedIntegrationTest {
         cases.pointUpdatesKeepHardDeleteAfterCompactionAndKeyReuse()
+    }
+
+    @Test
+    fun compareProjectedRevisions() = runBoundedIntegrationTest {
+        val store = openRemote(true, revisionComparisonModels)
+        try {
+            assertRevisionComparison(store)
+        } finally {
+            store.close()
+        }
     }
 
     @Test

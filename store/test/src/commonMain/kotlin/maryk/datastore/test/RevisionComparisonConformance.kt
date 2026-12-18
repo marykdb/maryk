@@ -1,5 +1,9 @@
 package maryk.datastore.test
 
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.embed
+import maryk.core.query.requests.getChanges
+import maryk.core.query.requests.scanChanges
 import maryk.core.models.graph
 import maryk.core.properties.graph.graph
 import maryk.core.properties.references.dsl.at
@@ -27,7 +31,14 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+private object ChangeProjectionModel : RootDataModel<ChangeProjectionModel>(minimumKeyScanByteRange = 0u) {
+    val details by embed(1u, required = false, dataModel = { SelectionIntegrityLeaf })
+}
+
+val revisionComparisonModels = scanPageModels + (3u to ChangeProjectionModel)
+
 suspend fun assertRevisionComparison(store: IsDataStore) {
+    assertIncrementalRemovals(store)
     val model = SelectionIntegrityModel
     val leaf = SelectionIntegrityLeaf.create { first with "original"; second with "keep" }
     val entries = mapOf("a" to leaf)
@@ -66,4 +77,35 @@ suspend fun assertRevisionComparison(store: IsDataStore) {
     val live = store.getOrThrow(model, key)
     store.execute(model.delete(key))
     assertNull(store.getIfUnchanged(model, key, live.lastVersion, selection))
+}
+
+private suspend fun assertIncrementalRemovals(store: IsDataStore) {
+    val model = ChangeProjectionModel
+    val leaf = SelectionIntegrityLeaf.create {
+        first with "selected"
+        second with "sibling"
+    }
+    val added = assertIs<AddSuccess<ChangeProjectionModel>>(
+        store.execute(model.add(model.create { details with leaf })).statuses.single()
+    )
+    val select = model.graph { listOf(graph(details) { listOf(first) }) }
+    suspend fun verify(removal: Change, previous: ULong): ULong {
+        val changed = assertIs<ChangeSuccess<*>>(
+            store.execute(model.change(added.key.change(removal))).statuses.single()
+        )
+        val start = previous + 1uL
+        val expected = store.execute(model.getChanges(
+            added.key, fromVersion = start, select = select, toVersion = changed.version
+        )).changes.single().changes
+        assertEquals(changed.version, expected.single().version)
+        assertEquals(expected, store.execute(model.getChanges(
+            added.key, fromVersion = start, select = select
+        )).changes.single().changes)
+        assertEquals(expected, store.execute(model.scanChanges(
+            fromVersion = start, select = select
+        )).changes.single().changes)
+        return changed.version
+    }
+    val cleared = verify(Change(model.ref { details { first } } with null), added.version)
+    verify(Change(model.ref { details } with null), cleared)
 }

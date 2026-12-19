@@ -16,12 +16,13 @@ import maryk.datastore.shared.IsDataStore
 
 private const val pageSize = 8
 private const val rowCount = 256
+private const val recentRows = 3 * pageSize
 
 /** Sample during execution, while a blocking operator still owns its state. */
 private class TrackingStore(private val store: IsDataStore, private val retainPages: Boolean) : IsDataStore by store {
     private val payloads = mutableListOf<WeakReference<String>>()
     private val retained = mutableListOf<Any>()
-    val samples = mutableListOf<Int>()
+    val oldInputSamples = mutableListOf<Int>()
 
     @Suppress("UNCHECKED_CAST")
     override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
@@ -32,7 +33,9 @@ private class TrackingStore(private val store: IsDataStore, private val retainPa
         // the tracked objects, even when it shares its stored strings with readers.
         if (payloads.size == 64 || payloads.size == rowCount - pageSize) {
             collectGarbage()
-            samples += payloads.count { it.get() != null }
+            // Active coroutine frames can keep recent pages live across a fetch.
+            // Measure earlier input so the bound does not depend on JVM local liveness.
+            oldInputSamples += payloads.subList(0, payloads.size - recentRows).count { it.get() != null }
         }
         val fresh = page.copy(values = page.values.map { row ->
             val text = String(requireNotNull(row.values { category }).toCharArray())
@@ -69,16 +72,16 @@ class SqlRetentionTest {
                 val execution = sql.prepare(statement).execute()
                 execution.rows.collect { }
                 assertEquals(rowCount.toLong(), execution.awaitCompletion().fetchedRows, statement)
-                assertEquals(2, tracker.samples.size, statement)
-                return tracker.samples
+                assertEquals(2, tracker.oldInputSamples.size, statement)
+                return tracker.oldInputSamples
             }
             fun checkBound(statement: String, samples: List<Int>) {
-                // At most four categories, a three-row prefix and two pages in flight.
-                assertTrue(samples.all { it <= 4 + 3 + 2 * pageSize }, "$statement retained $samples input strings")
+                // Blocking operators need at most four categories and a three-row prefix.
+                assertTrue(samples.all { it <= 4 + 3 }, "$statement retained $samples older input strings")
             }
             val control = "SELECT category FROM SqlTestModel"
             val leaked = run(control, retainPages = true)
-            assertEquals(listOf(64, rowCount - pageSize), leaked)
+            assertEquals(listOf(64 - recentRows, rowCount - pageSize - recentRows), leaked)
             assertFailsWith<AssertionError> { checkBound(control, leaked) }
 
             for (source in listOf("SqlTestModel", "(SELECT id, category FROM SqlTestModel) d")) {

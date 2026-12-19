@@ -1,15 +1,14 @@
 package io.maryk.app.data
 
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import kotlinx.datetime.number
-import kotlinx.datetime.offsetAt
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Instant
 import maryk.core.clock.HLC
 
 internal fun formatHlcTimestamp(version: ULong, includeOffset: Boolean = false): String {
     val epochMillis = HLC(version).toPhysicalUnixTime().toLong()
-    val zone = TimeZone.currentSystemDefault()
+    val zone = TimeZoneContext.System.currentTimeZone()
     val instant = Instant.fromEpochMilliseconds(epochMillis)
     val dateTime = instant.toLocalDateTime(zone)
     return buildString {

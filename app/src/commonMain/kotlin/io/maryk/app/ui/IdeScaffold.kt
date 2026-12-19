@@ -67,7 +67,7 @@ import io.maryk.app.state.BrowserState
 import io.maryk.app.state.BrowserUiState
 import kotlinx.coroutines.delay
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Clock
@@ -571,7 +571,7 @@ private fun TimeTravelTimeField(
     )
 
     if (showPicker) {
-        val initialTime = remember { parsedTime?.time ?: Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()).time }
+        val initialTime = remember { parsedTime?.time ?: Clock.System.now().toLocalDateTime(TimeZoneContext.System.currentTimeZone()).time }
         val clock = remember { DesktopClockState(initialTime) }
         DesktopPickerDialog(
             title = "Select time",

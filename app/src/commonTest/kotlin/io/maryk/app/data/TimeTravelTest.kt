@@ -1,7 +1,8 @@
 package io.maryk.app.data
 
+import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import maryk.core.clock.HLC
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -9,7 +10,7 @@ import kotlin.test.assertNull
 import kotlin.time.Instant
 
 class TimeTravelTest {
-    private val zone = TimeZone.of("Europe/Amsterdam")
+    private val zone = TimeZoneContext.System.get("Europe/Amsterdam")
 
     @Test
     fun autumnOverlapOffersBothInstantsInOrder() {
@@ -44,6 +45,9 @@ class TimeTravelTest {
 
     @Test
     fun fieldsAndQueriesShareTheSameTimeValidation() {
+        assertEquals(LocalDate(2024, 2, 29), parseTimeTravelDate("2024-2-29"))
+        assertNull(parseTimeTravelDate("2026-02-29"))
+        assertNull(parseTimeTravelTime("24:00"))
         assertEquals(TimeTravelWallTime(LocalTime(9, 0), false), parseTimeTravelTime("9"))
         assertEquals(TimeTravelWallTime(LocalTime(9, 30, 42), true), parseTimeTravelTime("93042"))
         assertNull(parseTimeTravelTime("09:30:invalid"))

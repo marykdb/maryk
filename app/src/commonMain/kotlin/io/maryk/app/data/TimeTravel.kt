@@ -1,14 +1,13 @@
 package io.maryk.app.data
 
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.LocalDateTimeOffsetInfo
 import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.UtcOffset
 import kotlinx.datetime.atTime
 import kotlinx.datetime.toInstant
 import maryk.core.clock.HLC
-import maryk.datastore.shared.runCatchingNonFatal
 
 internal data class TimeTravelWallTime(val time: LocalTime, val includesSeconds: Boolean)
 
@@ -25,7 +24,7 @@ internal fun parseTimeTravelDate(value: String): LocalDate? {
     val year = parts[0].toIntOrNull() ?: return null
     val month = parts[1].toIntOrNull() ?: return null
     val day = parts[2].toIntOrNull() ?: return null
-    return runCatchingNonFatal { LocalDate(year, month, day) }.getOrNull()
+    return LocalDate.orNull(year, month, day)
 }
 
 internal fun parseTimeTravelTime(value: String): TimeTravelWallTime? {
@@ -42,19 +41,20 @@ internal fun parseTimeTravelTime(value: String): TimeTravelWallTime? {
     val hour = parts[0].toInt()
     val minute = parts.getOrNull(1)?.toIntOrNull() ?: 0
     val second = parts.getOrNull(2)?.toIntOrNull() ?: 0
-    return runCatchingNonFatal {
-        TimeTravelWallTime(LocalTime(hour, minute, second), includesSeconds = parts.size == 3)
-    }.getOrNull()
+    val time = LocalTime.orNull(hour, minute, second) ?: return null
+    return TimeTravelWallTime(time, includesSeconds = parts.size == 3)
 }
 
 internal fun resolveTimeTravel(dateText: String, timeText: String, zone: TimeZone): TimeTravelResolution {
     val date = parseTimeTravelDate(dateText) ?: return TimeTravelResolution(emptyList(), invalidTimeTravelInput)
     val wallTime = parseTimeTravelTime(timeText) ?: return TimeTravelResolution(emptyList(), invalidTimeTravelInput)
     val (time, includesSeconds) = wallTime
-    val dateTime = date.atTime(LocalTime(time.hour, time.minute, if (includesSeconds) time.second else 59, 999_999_999))
-    val offsets = validTimeTravelOffsets(dateTime, zone)
-    if (offsets.isEmpty()) {
-        return TimeTravelResolution(emptyList(), "This local time does not exist in ${zone.id}.")
+    val dateTime = date.atTime(time.hour, time.minute, if (includesSeconds) time.second else 59, 999_999_999)
+    val offsets = when (val info = zone.offsetInfoFor(dateTime)) {
+        is LocalDateTimeOffsetInfo.Regular -> listOf(info.offset)
+        is LocalDateTimeOffsetInfo.Overlap -> listOf(info.offsetBefore, info.offsetAfter)
+        is LocalDateTimeOffsetInfo.Gap ->
+            return TimeTravelResolution(emptyList(), "This local time does not exist in ${zone.id}.")
     }
     val maxMillis = HLC(ULong.MAX_VALUE).toPhysicalUnixTime()
     val choices = offsets.mapNotNull { offset ->
@@ -66,5 +66,3 @@ internal fun resolveTimeTravel(dateText: String, timeText: String, zone: TimeZon
 }
 
 internal fun UtcOffset.travelLabel(): String = if (totalSeconds == 0) "UTC" else "UTC$this"
-
-internal expect fun validTimeTravelOffsets(time: LocalDateTime, zone: TimeZone): List<UtcOffset>

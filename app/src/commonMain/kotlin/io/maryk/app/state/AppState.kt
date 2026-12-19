@@ -61,9 +61,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import kotlinx.datetime.UtcOffset
-import kotlinx.datetime.offsetAt
 import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 import maryk.core.aggregations.AggregationsResponse
@@ -838,7 +837,7 @@ class BrowserState(
 
     private fun setDefaultTimeTravelFields(version: ULong) {
         val instant = Instant.fromEpochMilliseconds(HLC(version).toPhysicalUnixTime().toLong())
-        val zone = TimeZone.currentSystemDefault()
+        val zone = TimeZoneContext.System.currentTimeZone()
         val dateTime = instant.toLocalDateTime(zone)
         val offset = zone.offsetAt(instant)
         preferredTimeTravelOffset = offset
@@ -881,7 +880,7 @@ class BrowserState(
     }
 
     private fun resolveTimeTravelInput(): ULong? {
-        val resolution = resolveTimeTravel(timeTravelDate, timeTravelTime, TimeZone.currentSystemDefault())
+        val resolution = resolveTimeTravel(timeTravelDate, timeTravelTime, TimeZoneContext.System.currentTimeZone())
         val choices = resolution.choices
         timeTravelOffsets = if (choices.size > 1) choices.map { it.offset } else emptyList()
         val chosen = choices.singleOrNull() ?: choices.firstOrNull { it.offset == preferredTimeTravelOffset }

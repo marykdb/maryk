@@ -8,7 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.TimeZoneContext
 import maryk.core.clock.HLC
 import maryk.core.models.RootDataModel
 import maryk.core.models.key
@@ -114,7 +114,7 @@ class HistoricalBrowserConsistencyTest {
     }
 
     private suspend fun openSeededStore(path: Path): RocksDBDataStore {
-        val browserCutoff = resolveTimeTravel(CUTOFF_DATE, CUTOFF_TIME, TimeZone.currentSystemDefault()).choices.single().version
+        val browserCutoff = resolveTimeTravel(CUTOFF_DATE, CUTOFF_TIME, TimeZoneContext.System.currentTimeZone()).choices.single().version
         val millis = HLC(browserCutoff).toPhysicalUnixTime()
         val before = HLC(millis - 1_000uL, 0u).timestamp
         val after = HLC(millis + 1_000uL, 0u).timestamp

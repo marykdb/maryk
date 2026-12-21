@@ -6,6 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.runBlocking
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.ScanRequest
@@ -61,7 +62,9 @@ private class TrackingStore(private val store: IsDataStore, private val retainPa
 }
 
 class SqlRetentionTest {
-    @Test fun boundedPipelinesReleaseOldInputWithoutRelyingOnSqlCounters() = sqlTest {
+    // Keep the query on one thread with real timeouts. On Dispatchers.Default a later
+    // page can be sampled while an earlier worker still holds a page on its stack.
+    @Test fun boundedPipelinesReleaseOldInputWithoutRelyingOnSqlCounters() = runBlocking {
         val store = InMemoryDataStore.open(dataModelsById = mapOf(1u to SqlTestModel))
         try {
             val rows = (1..rowCount).joinToString { "($it, 'g${it % 4}')" }

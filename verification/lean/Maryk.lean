@@ -75,6 +75,7 @@ import Maryk.Sql.SqlBagOperations
 import Maryk.Storage.ChunkedStorage
 import Maryk.Replay.JournalPageIntegrity
 import Maryk.Indexes.IndexOrderPlanning
+import Maryk.Indexes.EqualityIndexPlanning
 import Maryk.Storage.ProjectedCollectionCounts
 import Maryk.Storage.StoredCollectionCount
 import Maryk.Replay.SubscriptionQueryOwnership

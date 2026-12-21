@@ -1201,6 +1201,64 @@
       "method": "exclusiveDescendingIndexBoundarySurvivesRemoteTransport"
     }
   ],
+  "Maryk.Indexes.EqualityIndexPlanning": [
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/OptimizeTableScanKtTest.kt",
+      "class": "OptimizeTableScanKtTest",
+      "method": "equalityPlanMatchesExhaustiveSelection"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/OptimizeTableScanKtTest.kt",
+      "class": "OptimizeTableScanKtTest",
+      "method": "wildcardAncestorDoesNotExtendAnEqualityIndex"
+    },
+    {
+      "project": "store/shared",
+      "task": "jvmTest",
+      "source": "store/shared/src/commonTest/kotlin/maryk/datastore/shared/OptimizeTableScanKtTest.kt",
+      "class": "OptimizeTableScanKtTest",
+      "method": "repeatedEncodingDoesNotCountAsAnotherBoundProperty"
+    },
+    {
+      "project": "store/memory",
+      "task": "jvmTest",
+      "source": "store/memory/src/commonTest/kotlin/maryk/datastore/memory/CareQueryRegressionTest.kt",
+      "class": "CareQueryRegressionTest",
+      "method": "equalityKeepsRowsWithoutSearchTokens"
+    },
+    {
+      "project": "store/rocksdb",
+      "task": "jvmTest",
+      "source": "store/rocksdb/src/jvmTest/kotlin/maryk/datastore/rocksdb/CareQueryRegressionTest.kt",
+      "class": "CareQueryRegressionTest",
+      "method": "equalityKeepsRowsWithoutSearchTokens"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
+      "source": "store/foundationdb/src/jvmTest/kotlin/maryk/datastore/foundationdb/CareQueryRegressionTest.kt",
+      "class": "CareQueryRegressionTest",
+      "method": "equalityKeepsRowsWithoutSearchTokens"
+    },
+    {
+      "project": "store/indexeddb",
+      "task": "jsBrowserTest",
+      "source": "store/indexeddb/src/commonTest/kotlin/maryk/datastore/indexeddb/CareQueryRegressionTest.kt",
+      "class": "CareQueryRegressionTest",
+      "method": "equalityKeepsRowsWithoutSearchTokens"
+    },
+    {
+      "project": "core",
+      "task": "jvmTest",
+      "source": "core/src/commonTest/kotlin/maryk/core/query/requests/ScanRequestTest.kt",
+      "class": "ScanRequestTest",
+      "method": "rejectFormerTokenBoundaryForWholeValueEquality"
+    }
+  ],
   "Maryk.Indexes.IndexOrderPlanning": [
     {
       "project": "store/shared",

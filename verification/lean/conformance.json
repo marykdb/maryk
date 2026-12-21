@@ -475,6 +475,20 @@
     "command": "./gradlew :store:remote:jvmTest --tests '*HistoryBoundsRegressionTest.exclusiveDescendingIndexBoundarySurvivesRemoteTransport'",
     "assumptions": "The Remote test checks execution uses an exclusive index scan and verifies its output. The mixed_frame gap witnesses exercise both directions in the same logical model. Physical comparisons preserve unsigned byte order. The backends test current and historical scans, exact boundaries, continuations and fetch metadata. The Core fixture round-trips the hierarchy of index descriptors."
   },
+  "Maryk.Indexes.EqualityIndexPlanning": {
+    "failure": "An equality scan loses rows without search tokens or stops before a better eligible tuple.",
+    "theorem": "early_exit_matches_exhaustive",
+    "kotlin": [
+      "store/shared/src/commonMain/kotlin/maryk/datastore/shared/optimizeTableScan.kt",
+      "optimizeTableScan"
+    ],
+    "test": [
+      "store/shared/src/commonTest/kotlin/maryk/datastore/shared/OptimizeTableScanKtTest.kt",
+      "equalityPlanMatchesExhaustiveSelection"
+    ],
+    "command": "./gradlew :store:shared:jvmTest --tests '*OptimizeTableScanKtTest.equalityPlanMatchesExhaustiveSelection'",
+    "assumptions": "Start with the first bound ordered index and consider later composite tuples in declaration order. Source IDs represent whole property paths and encoding IDs distinguish transformations. Each matching row emits a compatible posting for each bound non-split component. selected_has_postings preserves this requirement. Physical tuple encoding, residual filtering, paging, named searches and geographic scans are outside this model."
+  },
   "Maryk.Indexes.IndexOrderPlanning": {
     "failure": "Skipping a pinned index component changes logical order or the key tie-break.",
     "theorem": "skip_pinned_fields_preserves_tuple_order",

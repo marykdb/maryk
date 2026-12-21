@@ -292,7 +292,7 @@ class AtomicRequestTest {
         } finally { store.close() }
     }
     @Test
-    fun nativeValueLimitReportsRejectionAndRollsBackEarlierMember() = runTest {
+    fun largeValueSharesAnAtomicCommitWithEarlierMember() = runTest {
         val store = FoundationDBDataStore.open(fdbClusterFilePath = "./fdb.cluster",
             directoryPath = listOf("maryk", "atomic-value-limit", Random.nextInt().toString()), dataModelsById = dataModelsForTests)
         try {
@@ -300,11 +300,17 @@ class AtomicRequestTest {
                 SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-first" }),
                 SimpleMarykModel.add(SimpleMarykModel.create { value with ("ha" + "x".repeat(100_000)) }))
             val result = store.executeAtomic(request)
-            assertEquals(AtomicStatus.Rejected, result.status)
-            assertEquals(AtomicFailureCode.LimitExceeded, result.failure?.code)
-            assertEquals("storageValueBytes", result.failure?.limit)
-            assertEquals(100_000uL, result.failure?.maximum)
-            assertTrue(store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.isEmpty())
+            assertEquals(AtomicStatus.Committed, result.status)
+            assertEquals(result.status, store.executeAtomic(request).status)
+            assertEquals(2, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
+
+            val oversized = store.executeAtomic(AtomicRequest("large-value-over-budget",
+                SimpleMarykModel.add(SimpleMarykModel.create { value with "haha-second" }),
+                SimpleMarykModel.add(SimpleMarykModel.create { value with ("ha" + "x".repeat(1_048_576)) })))
+            assertEquals(AtomicStatus.Rejected, oversized.status)
+            assertEquals(AtomicFailureCode.LimitExceeded, oversized.failure?.code)
+            assertEquals("requestBytes", oversized.failure?.limit)
+            assertEquals(2, store.execute(SimpleMarykModel.scan(allowTableScan = true)).values.size)
         } finally { store.close() }
     }
 

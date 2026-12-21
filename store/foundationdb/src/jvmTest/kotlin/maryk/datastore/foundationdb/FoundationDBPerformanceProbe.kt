@@ -9,6 +9,11 @@ import maryk.core.query.requests.scan
 import maryk.core.properties.definitions.string
 import maryk.core.query.pairs.with
 import maryk.core.query.requests.add
+import maryk.core.query.requests.get
+import maryk.core.query.requests.change
+import maryk.core.query.changes.Change
+import maryk.core.query.changes.change
+import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.foundationdb.processors.helpers.awaitResult
 import maryk.datastore.foundationdb.processors.helpers.nextBlocking
@@ -38,10 +43,11 @@ private object PerformanceAfter : RootDataModel<PerformanceAfter>(name = "Perfor
 /** Opt-in local probe. It reports distributions and verifies results; timings are never test assertions. */
 fun main(args: Array<String>) = runBlocking {
     when (args.firstOrNull()) {
+        "fields" -> { runFieldProbe(); return@runBlocking }
         "reads" -> { runFoundationDBReadAllocationProbe(); return@runBlocking }
         "receipts" -> { runFoundationDBReceiptAllocationProbe(); return@runBlocking }
         null -> Unit
-        else -> error("Expected no arguments, 'reads', or 'receipts'")
+        else -> error("Expected no arguments, 'fields', 'reads', or 'receipts'")
     }
     val store = FoundationDBDataStore.open(
         fdbClusterFilePath = "./fdb.cluster",
@@ -144,5 +150,50 @@ fun main(args: Array<String>) = runBlocking {
             } finally { after.close() }
         }
         for ((workers, times) in samples) println("maintenance records=256 payload=16000 history=$history workers=$workers median_us=${times.sorted()[times.size / 2]}")
+    }
+}
+
+/** Compare the same record just below and above the physical threshold, then at larger sizes. */
+private suspend fun runFieldProbe() {
+    val model = PerformanceRecord
+    val labelOnly = model.graph { listOf(label) }
+    for (history in listOf(false, true)) {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "performance-fields", Uuid.random().toString()),
+            dataModelsById = mapOf(1u to model), keepAllVersions = history, keepUpdateHistoryIndex = history,
+        )
+        try {
+            val result = store.execute(model.add(model.create { label with "probe"; payload with "seed" }))
+            val key = (result.statuses.single() as AddSuccess<PerformanceRecord>).key
+            for (size in listOf(99_991, 99_992, 250_000, 786_432)) {
+                val text = "p".repeat(size - 1)
+                val timings = listOf("write", "get", "projection").associateWith { mutableListOf<Long>() }
+                repeat(25) { round ->
+                    val value = text + ('A' + round)
+                    val request = model.change(key.change(Change(model.payload.ref() with value)))
+                    val write = TimeSource.Monotonic.markNow()
+                    check(store.execute(request).statuses.single() is ChangeSuccess<*>)
+                    val writeTime = write.elapsedNow()
+                    val full = TimeSource.Monotonic.markNow()
+                    val actual = store.execute(model.get(key)).values.single().values { payload }
+                    val fullTime = full.elapsedNow()
+                    check(actual == value)
+                    val projected = TimeSource.Monotonic.markNow()
+                    val row = store.execute(model.get(key, select = labelOnly)).values.single()
+                    val projectionTime = projected.elapsedNow()
+                    check(row.values { label } == "probe" && row.values { payload } == null)
+                    if (round >= 5) {
+                        timings.getValue("write") += writeTime.inWholeMicroseconds
+                        timings.getValue("get") += fullTime.inWholeMicroseconds
+                        timings.getValue("projection") += projectionTime.inWholeMicroseconds
+                    }
+                }
+                for ((name, samples) in timings) {
+                    samples.sort()
+                    println("field history=$history bytes=$size op=$name median_us=${samples[10]} p95_us=${samples[18]}")
+                }
+            }
+        } finally { store.close() }
     }
 }

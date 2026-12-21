@@ -19,7 +19,17 @@ internal class TrackingTransactionContext(
     private val configure: (Transaction, FoundationDBTransactionContext) -> Unit = { _, _ -> },
 ) : TransactionContext {
     private val closing = atomic(false)
-    private class TransactionState { val mutations = atomic(0) }
+    private class TransactionState {
+        val mutations = atomic(0)
+        val writesChunks = atomic(false)
+    }
+
+    // register() creates fresh state for each native attempt, including onError retries.
+    fun markChunkWrite(transaction: Transaction): Boolean =
+        activeTransactions.value[transaction]?.writesChunks?.compareAndSet(false, true) ?: true
+
+    fun mayHaveWrittenChunks(transaction: Transaction): Boolean =
+        activeTransactions.value[transaction]?.writesChunks?.value ?: true
     private val activeTransactions = atomic<Map<Transaction, TransactionState>>(emptyMap())
     private val activeFutures = atomic<Set<FdbFuture<*>>>(emptySet())
     internal val peakActiveTransactions = atomic(0)

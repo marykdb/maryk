@@ -9,13 +9,15 @@ internal fun setValue(
     keyBytes: ByteArray,
     reference: ByteArray,
     version: ByteArray,
-    value: ByteArray
+    value: ByteArray,
+    initial: Boolean = false,
 ) {
     rememberIncrementingMapKeys(tr, tableDirs, keyBytes, reference, version, value)
+    val stored = tr.storeField(tableDirs, keyBytes, reference, version, value, initial)
     // Latest table value: (key, reference) -> (version || value)
     tr.set(
         packKey(tableDirs.tablePrefix, keyBytes, reference),
-        concatArrays(version, value)
+        concatArrays(version, stored)
     )
-    writeHistoricTable(tr, tableDirs, keyBytes, reference, version, value)
+    writeHistoricTable(tr, tableDirs, keyBytes, reference, version, stored)
 }

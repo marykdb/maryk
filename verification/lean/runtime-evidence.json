@@ -435,6 +435,13 @@
     {
       "project": "store/foundationdb",
       "task": "jvmTest",
+      "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/FieldChunksTest.kt",
+      "class": "FieldChunksTest",
+      "method": "physicalBoundariesAndCurrentOnlyReplacement"
+    },
+    {
+      "project": "store/foundationdb",
+      "task": "jvmTest",
       "source": "store/foundationdb/src/commonTest/kotlin/maryk/datastore/foundationdb/AtomicReceiptChunksTest.kt",
       "class": "AtomicReceiptChunksTest",
       "method": "currentChunksRejectMissingDataAndCannotPublishInvalidLengths"

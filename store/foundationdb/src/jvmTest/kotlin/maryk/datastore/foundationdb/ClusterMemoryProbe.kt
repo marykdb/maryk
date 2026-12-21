@@ -34,7 +34,9 @@ private suspend fun exercise(cluster: File, servers: List<Process>) {
 }
 
 /** Three local server processes with distinct machine and zone IDs and double replication. */
-fun main() = runBlocking {
+fun main(args: Array<String>) = runBlocking {
+    require(args.isEmpty() || args.toList() == listOf("fields"))
+    val fields = args.isNotEmpty()
     val root = Files.createTempDirectory("maryk-cluster-memory-").toRealPath().toFile()
     val servers = mutableListOf<Process>()
     val cluster = File(root, "probe.cluster")
@@ -57,11 +59,12 @@ fun main() = runBlocking {
             servers += ProcessBuilder(File(bin, "fdbserver").path, "-C", cluster.path, "-p", address,
                 "-d", File(directory, "data").path, "-L", directory.path,
                 "--locality-machineid", "machine$i", "--locality-zoneid", "zone$i",
-                "--memory", "512MiB", "--storage-memory", "256MiB", "--cache-memory", "64MiB",
+                "--memory", if (fields) "1GiB" else "512MiB", "--storage-memory", "256MiB", "--cache-memory", "64MiB",
                 "--knob_min_available_space_ratio=0.001", "--knob_disable_posix_kernel_aio=1")
                 .directory(directory).redirectErrorStream(true).redirectOutput(File(directory, "server.log")).start()
         }
-        cli("configure new double memory logs=2 commit_proxies=1 grv_proxies=1")
+        val engine = if (fields) "ssd" else "memory"
+        cli("configure new double $engine logs=2 commit_proxies=1 grv_proxies=1")
         val status = withTimeout(120_000L) {
             var report = cli("status details")
             while (!report.lineSequence().any { "Replication health" in it && "Healthy" in it }) {
@@ -74,7 +77,7 @@ fun main() = runBlocking {
         println(status.lines().filter { "Redundancy" in it || "processes" in it || "Machines" in it || "Replication health" in it })
         check(addresses.all { it in status } && status.lineSequence().any { "Redundancy mode" in it && "double" in it } &&
             status.lineSequence().any { "Zones" in it && it.trimEnd().endsWith("- 3") }) { status.take(2000) }
-        exercise(cluster, servers)
+        if (fields) runChunkWidthProbe(cluster) else exercise(cluster, servers)
     } finally {
         servers.forEach { it.destroy() }
         servers.forEach { if (!it.waitFor(5, TimeUnit.SECONDS)) it.destroyForcibly().waitFor() }

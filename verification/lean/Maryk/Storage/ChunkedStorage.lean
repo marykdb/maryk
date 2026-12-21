@@ -64,4 +64,23 @@ theorem missing_chunk_rejects_the_record (readChunk : Nat → Option (List α))
 
 example : chunkCount 160001 80000 = 3 ∧ chunkLength 160001 80000 2 = 1 := by decide
 
+/-- A field is split only after its complete encoded current cell exceeds the row budget.
+    History stores the same payload without the revision prefix. Sizes are in bytes. -/
+theorem inline_or_bounded_parts (payload revision limit width : Nat)
+    (positive : 0 < width) (fits : width ≤ limit) :
+    (payload + revision ≤ limit ∧ payload ≤ limit) ∨
+    (limit < payload + revision ∧ ∀ i < chunkCount payload width,
+      0 < chunkLength payload width i ∧ chunkLength payload width i ≤ limit) := by
+  by_cases small : payload + revision ≤ limit
+  · exact Or.inl ⟨small, by omega⟩
+  · refine Or.inr ⟨by omega, ?_⟩
+    intro i valid
+    obtain ⟨nonempty, bounded⟩ := each_chunk_is_positive_and_bounded payload width i positive valid
+    exact ⟨nonempty, Nat.le_trans bounded fits⟩
+
+example : chunkCount 99993 65536 = 2 ∧ chunkLength 99993 65536 1 = 34457 := by decide
+
+example : chunkCount 99993 98304 = 2 ∧ chunkLength 99993 98304 1 = 1689 := by decide
+example : chunkCount 786433 98304 = 9 ∧ chunkLength 786433 98304 8 = 1 := by decide
+
 end Maryk.ChunkedStorage

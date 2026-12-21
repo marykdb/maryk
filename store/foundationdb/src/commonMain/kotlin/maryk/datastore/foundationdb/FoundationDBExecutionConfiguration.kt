@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb
 
+import maryk.datastore.foundationdb.processors.helpers.FIELD_CHUNK_BYTES
+
 /** Budgets apply to decoded storage rows, including key/version bytes, before value decoding. */
 class FoundationDBExecutionConfiguration(
     val maxRecordReadBytes: Long = 16L * 1024 * 1024,
@@ -10,6 +12,13 @@ class FoundationDBExecutionConfiguration(
     /** Conservative staged-work budget; overwritten mutations count. Null preserves native admission. */
     val maxTransactionWorkBytes: Long? = null,
 ) {
+    // Internal tuning for isolated probes. Set only between batches with no outstanding work.
+    internal var fieldChunkBytes: Int = FIELD_CHUNK_BYTES
+        set(value) {
+            require(value in 4096..100_000)
+            field = value
+        }
+
     init {
         require(maxRecordReadBytes > 0 && maxRequestReadBytes >= maxRecordReadBytes)
         require(maintenancePartitionBytes > 0)

@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
+import maryk.datastore.foundationdb.processors.helpers.isFieldManifest
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -123,7 +125,10 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                 processValue = { storageType, reference, valueWithVersionReader ->
                     val currentVersion: ULong
                     val keyBytes = iterator.current.key
-                    val valueBytes = iterator.current.value
+                    val stored = iterator.current.value
+                    val valueBytes = if (stored.isFieldManifest(VERSION_BYTE_SIZE)) {
+                        tr.expandField(tableDirs, key.bytes, keyBytes.copyOfRange(prefixWithKeyRange.size, keyBytes.size), stored, budget = recordBudget)
+                    } else stored
 
                     val value = when (storageType) {
                         ObjectDelete -> {
@@ -276,7 +281,8 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoObjectChanges(
                             } else null
                         } else cachedRead(reference, currentVersion) {
                             fun readPayload(): ByteArray {
-                                val stored = historyReader?.value() ?: iterator.current.value
+                                val stored = tr.expandField(tableDirs, key.bytes, qualifier, historyReader?.value() ?: iterator.current.value,
+                                    0, recordBudget, currentVersion)
                                 return decryptValue?.invoke(tableDirs.modelId, stored, 0, stored.size, key.bytes, qualifier)
                                     ?: stored
                             }

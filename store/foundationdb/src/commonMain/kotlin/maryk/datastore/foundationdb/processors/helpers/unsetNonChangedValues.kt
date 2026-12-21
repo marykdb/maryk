@@ -23,6 +23,7 @@ internal fun unsetNonChangedValues(
     for ((qualifier, _) in currentValues) {
         val keep = qualifierSet.contains(qualifier.asByteArrayKey())
         if (!keep) {
+            tr.clearFieldChunks(tableDirs, key.bytes, qualifier, versionBytes)
             tr.clear(packKey(tableDirs.tablePrefix, key.bytes, qualifier))
             writeHistoricTable(tr, tableDirs, key.bytes, qualifier, versionBytes, HISTORIC_DELETE_MARKER)
             deleted = true

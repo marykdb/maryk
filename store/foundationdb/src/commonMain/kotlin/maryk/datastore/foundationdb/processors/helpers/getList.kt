@@ -37,7 +37,7 @@ internal fun <T : Any> Transaction.getList(
                 val row = iterator.nextBlocking()
                 val qualifier = row.key.copyOfRange(qualifierOffset, row.key.size)
                 currentQualifier = qualifier
-                currentValue = row.value
+                currentValue = expandField(tableDirs, key.bytes, qualifier, row.value)
                 requireVersionedValue(currentValue)
                 handler({ qualifier[it] }, qualifier.size)
                 true

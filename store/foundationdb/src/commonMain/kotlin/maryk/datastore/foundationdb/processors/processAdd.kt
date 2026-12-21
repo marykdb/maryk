@@ -187,14 +187,14 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
                         }
 
                         val encryptedValue = encryptValueIfSensitive(dataModelId, keyBytes, reference, valueBytes)
-                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, encryptedValue)
+                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, encryptedValue, initial = true)
                     }
 
                     ListSize,
                     SetSize,
                     MapSize -> {
                         val intSize = (value as Int).toVarBytes()
-                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, intSize)
+                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, intSize, initial = true)
                     }
 
                     TypeValue -> {
@@ -205,14 +205,15 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
                             tableDirs,
                             key,
                             reference,
-                            versionBytes
+                            versionBytes,
+                            initial = true,
                         )
                     }
 
                     Embed -> {
                         // Root marker for embedded value objects
                         val valueBytes = byteArrayOf(TypeIndicator.EmbedIndicator.byte, TRUE)
-                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, valueBytes)
+                        setValue(tr, tableDirs, keyBytes, reference, versionBytes, valueBytes, initial = true)
                     }
                 }
             }

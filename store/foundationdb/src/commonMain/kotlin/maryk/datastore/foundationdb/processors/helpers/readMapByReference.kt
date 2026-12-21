@@ -49,7 +49,9 @@ internal fun Transaction.readMapByReference(
         }
 
         try {
-            val stored = kv.value
+            val stored = if (kv.value.isFieldManifest(VERSION_BYTE_SIZE)) {
+                expandField(tableDirs, keyBytes, qualifier.copyOfRange(qualifierOffset, qualifier.size), kv.value)
+            } else kv.value
             val value = stored.withCurrentPayload(decryptValue, tableDirs.modelId, { keyBytes }, { qualifier.copyOfRange(qualifierOffset, qualifier.size) }) { payload, offset, length ->
                 var valueReadIndex = offset
                 readValue(mapValueDefinition, { payload[valueReadIndex++] }) { offset + length - valueReadIndex }

@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
+import maryk.datastore.foundationdb.processors.helpers.isFieldManifest
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.RequestException
 import maryk.core.exceptions.StorageException
@@ -68,7 +70,8 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
     val values: Values<DM> = if (toVersion == null) {
         val prefixWithKeyRange = packKey(tableDirs.tablePrefix, key.bytes)
 
-        val rows = (preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)).awaitRows()
+        val read = preparedRead ?: prepareRecordRead(tr, tableDirs, key.bytes, select, toVersion, readBudget)
+        val rows = read.awaitRows()
         val iterator = FDBIterator(rows.iterator())
 
         checkExistence(iterator, prefixWithKeyRange)
@@ -103,7 +106,10 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
                     Value -> {
                         currentVersion = value.readVersionBytes()
                         cachedRead(reference, currentVersion) {
-                            value.withCurrentPayload(decryptValue, tableDirs.modelId, { key.bytes }, { iterator.current.key.copyOfRange(prefixWithKeyRange.size, iterator.current.key.size) }) { payload, offset, length ->
+                            val expanded = if (value.isFieldManifest(VERSION_BYTE_SIZE)) {
+                                tr.expandField(tableDirs, key.bytes, iterator.current.key.copyOfRange(prefixWithKeyRange.size, iterator.current.key.size), value, budget = read.readBudget)
+                            } else value
+                            expanded.withCurrentPayload(decryptValue, tableDirs.modelId, { key.bytes }, { iterator.current.key.copyOfRange(prefixWithKeyRange.size, iterator.current.key.size) }) { payload, offset, length ->
                                 val definition = (reference.propertyDefinition as? IsDefinitionWrapper<*, *, *, *>)?.definition
                                     ?: reference.propertyDefinition
 
@@ -190,7 +196,10 @@ internal fun <DM : IsRootDataModel> DM.readTransactionIntoValuesWithMetaData(
                     getQualifier, select, prefixWithKeyRange.size, tableDirs.modelId, key, cachedRead, decryptValue,
                     currentVersion = { currentVersion },
                     currentKey = { qualifiers?.key ?: iterator.current.key },
-                    currentValue = { qualifiers?.value() ?: iterator.current.value },
+                    currentValue = { qualifier ->
+                        tr.expandField(tableDirs, key.bytes, qualifier, qualifiers?.value() ?: iterator.current.value,
+                            0, read.readBudget, currentVersion)
+                    },
                 )
             }
         } finally {
@@ -219,7 +228,7 @@ private fun <DM : IsRootDataModel> DM.readHistoricStorageValues(
     decryptValue: DecryptValue?,
     currentVersion: () -> ULong,
     currentKey: () -> ByteArray,
-    currentValue: () -> ByteArray,
+    currentValue: (ByteArray) -> ByteArray,
 ): Values<DM> = readStorageToValues(getQualifier, select) { storageType, reference ->
     if (storageType == ObjectDelete) return@readStorageToValues null
     val storedKey = currentKey()
@@ -227,7 +236,7 @@ private fun <DM : IsRootDataModel> DM.readHistoricStorageValues(
     val qualifier = decodeZeroFreeUsing01OrNull(storedKey, prefixSize, qualifierEnd - prefixSize)
         ?: return@readStorageToValues false
     cachedRead(reference, currentVersion()) {
-        val raw = currentValue()
+        val raw = currentValue(qualifier)
         val value = decryptValue?.invoke(modelId, raw, 0, raw.size, key.bytes, qualifier) ?: raw
         if (value.isHistoricDeleteMarker()) return@cachedRead null
         when (storageType) {

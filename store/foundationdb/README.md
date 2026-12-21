@@ -4,6 +4,10 @@ Distributed transactional storage for Maryk models, queries, history and live
 updates. The store uses FoundationDB's ordered keyspace and native transactions.
 It supports JVM and desktop Native targets where `libfdb_c` is available.
 
+The adapter splits [large encoded fields](docs/storage.md#large-field-values)
+automatically. Review the [layout 3 rollout requirements](../shared/docs/storage-format-upgrades.md#foundationdb-large-fields-in-the-upcoming-release)
+before upgrading a shared directory.
+
 ## Getting started
 
 Install a FoundationDB client that supports API **800** and connect to a running

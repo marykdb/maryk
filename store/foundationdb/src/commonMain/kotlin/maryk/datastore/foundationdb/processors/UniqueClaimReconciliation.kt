@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.types.Key
@@ -57,8 +58,8 @@ internal fun FoundationDBDataStore.captureCurrentUniqueClaims(
                     transaction.get(packVersionedKey(directories.historicTablePrefix, key,
                         encodeZeroFreeUsing01(reference), version = stored.value.copyOfRange(0, VERSION_BYTE_SIZE))).awaitResult()
                 } else null
-                val source = historicSource ?: stored.value
                 val sourceOffset = if (historicSource == null) VERSION_BYTE_SIZE else 0
+                val source = transaction.expandField(directories, key, reference, historicSource ?: stored.value, sourceOffset)
                 val candidates = withDecryptedValueIfNeeded(directories.modelId, key, reference, source,
                     sourceOffset, source.size - sourceOffset) { bytes, start, length ->
                     mapUniqueValueByteCandidates(directories.modelId, reference, bytes, start, length)

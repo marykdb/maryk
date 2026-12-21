@@ -10,7 +10,6 @@ import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
 import maryk.datastore.shared.migration.StorageMaintenanceMetadataKey
-import maryk.datastore.shared.migration.decodeStorageFormat
 import maryk.foundationdb.MutationType
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
@@ -104,7 +103,7 @@ internal class FoundationDBClockWatermarks(private val metadataPrefix: ByteArray
             transaction.set(layoutKey, clockLayoutVersion)
             return ClockOpening.Ready
         }
-        if (decodeStorageFormat(format, checkpoint) != StorageFormat.CURRENT) {
+        if (decodeFoundationDBStorageFormat(format, checkpoint) != StorageFormat.CURRENT) {
             throw StorageException("Finish the FoundationDB storage upgrade with the original runtime before migrating the clock")
         }
         return ClockOpening.Migrate

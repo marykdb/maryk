@@ -49,6 +49,76 @@ If `keepUpdateHistoryIndex = true`, we also create:
 
 All of the above are regular FDB subspaces created via the DirectoryLayer. They give us *prefix isolation* so we can read/write/scan per model efficiently.
 
+## Large field values
+
+A current cell fits inline when its eight revision bytes and complete encoded
+payload total at most 100,000 bytes. This check includes type markers and any
+encryption envelope. The first larger value activates FoundationDB layout 3 in
+the same native transaction. The schema codec stays at format 2. Small cells
+keep their original encoding and reads perform no additional lookup for them.
+The [layout rollout guide](../../shared/docs/storage-format-upgrades.md#foundationdb-large-fields-in-the-upcoming-release)
+explains how to upgrade a shared directory safely. The first chunked
+write in a transaction checks the format marker and upgrade checkpoint
+together. Conflicting metadata changes cause a retry or rejection.
+
+A large cell holds a versioned manifest in place of its payload. The manifest
+starts with six FF bytes followed by ASCII MK, version 1, big-endian four-byte
+payload length and chunk width, an eight-byte revision and a SHA-256 checksum
+of the encoded payload. Writers use [98,304-byte pieces](local-testing.md#field-chunk-widths).
+The width is stored so future choices do not require rewriting previous values. The last piece may
+be shorter. The model-local physical key is
+
+```text
+model prefix | 0x0e | fixed record key | qualifier length (4) | qualifier | revision (8) | ordinal (4)
+```
+
+With history enabled, the current cell and its matching historical cell share
+the same pieces. A replacement keeps earlier revisions and a soft delete
+keeps the retained history. Without history, a zero revision identifies the
+replaceable current set. A hard delete clears the entire record prefix.
+A read fetches only selected or otherwise required values in the same native
+transaction. It checks row order, count, lengths, checksum and materialization
+budget. A missing or malformed piece fails the read. Logical backups carry the
+decoded value, so restore applies the destination's normal storage policy.
+
+This is internal to the adapter. Model validation, key and index size limits,
+atomic request and response budgets and native transaction limits still apply.
+Use a bounded, independently addressed object for content beyond those limits.
+Atomic receipts and migration audit records keep their own encodings.
+The [chunk bounds and missing-part proofs](../../../verification/lean/Maryk/Storage/ChunkedStorage.lean)
+assume one consistent view and positive widths. The
+[runtime tests](../src/commonTest/kotlin/maryk/datastore/foundationdb/FieldChunksTest.kt)
+exercise the byte layout, encryption, history, cleanup, corruption and restore.
+
+## Measuring transaction work
+
+Counters are local to an open store and disabled by default.
+
+```kotlin
+store.workMetrics.enabled = true
+store.execute(request)
+val window = store.workMetrics.reset() // read and clear the counters atomically
+val latest = window.lastAttempt
+```
+
+`snapshot()` leaves the counters intact. `measuredAttempts` counts prepared
+ordinary writes, explicit commits and restores, including attempts later
+aborted or retried. Replaying a committed receipt adds no write sample.
+`estimatedNativeBytes` comes from
+[FoundationDB's transaction estimate](https://apple.github.io/foundationdb/api-c.html#c.fdb_transaction_get_approximate_size)
+and includes mutations and conflict ranges. `attemptsAboveOneMB` counts
+estimates over 1,000,000 bytes. It is advisory. `journalBytes` is the encoded
+transaction request length for an explicit commit and otherwise null.
+Instrumentation can add a native call and journal sizing. A failed
+measurement increments `failedMeasurements` without changing admission.
+
+`chunkWrites` counts sets staged for complete fields and `chunkReads` counts
+successfully reconstructed fields. Both include previews and retries. They
+report chunk rows, key bytes and encoded payload bytes, excluding manifests,
+range clears and native protocol overhead. These counters measure logical
+traffic. Use the backend's own metrics for physical disk and network use.
+No keys, values or request identifiers are retained.
+
 ## Keys and Qualifiers
 
 Maryk uses a “row/column” style: the full FDB key is the subspace prefix + the Maryk key + a “qualifier” representing a property (or property+collection item).

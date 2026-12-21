@@ -1,6 +1,7 @@
 package maryk.datastore.foundationdb
 
 import maryk.datastore.shared.asTransactionRequest
+import maryk.datastore.shared.encodedRequestSize
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.hasSecondaryIndexCoverage
 import maryk.datastore.shared.secondaryIndexCoverageStamp
@@ -427,6 +428,8 @@ class FoundationDBDataStore private constructor(
     internal val afterSecondaryIndexRepairFence = atomic<(() -> Unit)?>(null)
     internal val afterClusterTailBatch = atomic<((Int, Boolean) -> Unit)?>(null)
     internal val ordinaryReceiptReplays = atomic(0L)
+    /** Opt-in estimates and chunk traffic for this store. */
+    val workMetrics = FoundationDBWorkMetrics()
     internal val largestOrdinaryTransactionBytes = atomic(0L)
     internal val completedOrdinaryReceipts = PendingReceiptQueue()
 
@@ -515,9 +518,12 @@ class FoundationDBDataStore private constructor(
                         if (workLimit != null || preparedHook != null) {
                             val bytes = tr.getApproximateSize().await()
                             largestOrdinaryTransactionBytes.update { maxOf(it, bytes) }
+                            workMetrics.measure { FoundationDBWriteSample(FoundationDBTransactionKind.Request, bytes, null) }
                             if (workLimit != null && bytes > workLimit) {
                                 throw FoundationDBTransactionWorkLimitExceededException(bytes, workLimit)
                             }
+                        } else workMetrics.measure {
+                            FoundationDBWriteSample(FoundationDBTransactionKind.Request, tr.getApproximateSize().await(), null)
                         }
                         preparedHook?.invoke(tr)
                     }
@@ -3110,6 +3116,9 @@ class FoundationDBDataStore private constructor(
                     transaction.set(packKey(dirs.modelPrefix, legacyIncrementingMapProofKey(dirs.modelId, key.bytes)), byteArrayOf(1))
                 }
                 advanceTransactionRevision(transaction)
+                workMetrics.measure {
+                    FoundationDBWriteSample(FoundationDBTransactionKind.Atomic, transaction.getApproximateSize().awaitResult(), null)
+                }
                 updates = atomic.updates.toList()
             } finally {
                 atomicTransactions.update { it - transaction }
@@ -3268,6 +3277,10 @@ class FoundationDBDataStore private constructor(
                 if (localDeliveryReceipt != null && updates.isNotEmpty()) {
                     transaction.set(localDeliveryReceipt, ordinaryMutationReceiptValue)
                     localDeliveryPrepared = true
+                }
+                workMetrics.measure {
+                    FoundationDBWriteSample(FoundationDBTransactionKind.Atomic, transaction.getApproximateSize().awaitResult(),
+                        encodedRequestSize(request).requestBytes)
                 }
                 afterTransactionPrepared.value?.invoke(transaction)
                 result

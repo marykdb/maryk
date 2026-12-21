@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
 import maryk.foundationdb.Range
 import maryk.foundationdb.Transaction
 import maryk.core.exceptions.StorageException
@@ -323,7 +324,8 @@ private class HistoricStoreIndexValuesGetter(
                 }
 
                 // Decode stored value and reversed version
-                val valueBytes = kv.value
+                val valueBytes = tr.expandField(tableDirs, key, propertyReference.toStorageByteArray(), kv.value, 0,
+                    historicVersion = keyBytes.readReversedVersionBytes(versionOffset))
                 iterableReference.lastValue = valueBytes
                 val lastVersion = keyBytes.readReversedVersionBytes(versionOffset)
                 iterableReference.lastVersion = lastVersion

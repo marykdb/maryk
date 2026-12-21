@@ -67,6 +67,7 @@ kotlin {
                 api(projects.lib)
                 api(projects.core)
                 api(projects.store.shared)
+                implementation(libs.cryptography.core)
                 if (providers.gradleProperty("foundationDbBindingsPath").isPresent) {
                     api(project(":foundationdb-binding-dev"))
                 } else {
@@ -298,7 +299,7 @@ tasks.register<JavaExec>("runFoundationDBPerformanceProbe") {
 
 tasks.register<JavaExec>("runFoundationDBClusterMemoryProbe") {
     group = "verification"
-    description = "Exercise a disposable replicated cluster and track server and client memory."
+    description = "Exercise a disposable replicated cluster for memory or field chunk widths (--args=fields)."
     val compilation = kotlinExt.targets.getByName("jvm").compilations.getByName("test")
     classpath(compilation.output.allOutputs, configurations.getByName("jvmTestRuntimeClasspath"))
     mainClass.set("maryk.datastore.foundationdb.ClusterMemoryProbeKt")

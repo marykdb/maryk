@@ -40,7 +40,6 @@ import maryk.datastore.shared.migration.LegacyIncrementingMapRecovery
 import maryk.datastore.shared.migration.StorageFormatRow
 import maryk.datastore.shared.migration.StorageFormatUpgradeStore
 import maryk.datastore.shared.migration.StorageFormatWrite
-import maryk.datastore.shared.migration.decodeStorageFormat
 import maryk.datastore.shared.migration.upgradeStorageFormat
 import maryk.datastore.shared.tagReleasedTransactionReceipt
 import maryk.foundationdb.Range
@@ -58,7 +57,7 @@ internal val afterFoundationDbStorageFormatCheckpointForTests = atomic<(() -> Un
 
 internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(preparePublication: () -> Unit) {
     val prefix = storageFormatPrefix
-    if (tc.run { decodeStorageFormat(it.get(prefix + StorageFormatMetadataKey).awaitResult(), it.get(prefix + StorageFormatUpgradeStateKey).awaitResult()) } == StorageFormat.CURRENT) return
+    if (tc.run { decodeFoundationDBStorageFormat(it.get(prefix + StorageFormatMetadataKey).awaitResult(), it.get(prefix + StorageFormatUpgradeStateKey).awaitResult()) } == StorageFormat.CURRENT) return
     // Lease model id 0 is local to this isolated lease subspace, never an application-model id.
     val globalLease = FoundationDBMigrationLease(tc, mapOf(0u to prefix), this,
         migrationLeaseConfiguration.migrationLeaseTimeoutMs, migrationLeaseConfiguration.migrationLeaseHeartbeatMs)
@@ -66,7 +65,7 @@ internal suspend fun FoundationDBDataStore.upgradeFoundationDBStorageFormat(prep
     val acquiredModels = mutableListOf<UInt>()
     var modelLease: FoundationDBMigrationLease? = null
     try {
-        if (tc.run { decodeStorageFormat(it.get(prefix + StorageFormatMetadataKey).awaitResult(), it.get(prefix + StorageFormatUpgradeStateKey).awaitResult()) } == StorageFormat.CURRENT) return
+        if (tc.run { decodeFoundationDBStorageFormat(it.get(prefix + StorageFormatMetadataKey).awaitResult(), it.get(prefix + StorageFormatUpgradeStateKey).awaitResult()) } == StorageFormat.CURRENT) return
         val context = StoredModelDefinitionsContext()
         val models = linkedMapOf<UInt, IsRootDataModel>()
         val directories = linkedMapOf<UInt, IsTableDirectories>()

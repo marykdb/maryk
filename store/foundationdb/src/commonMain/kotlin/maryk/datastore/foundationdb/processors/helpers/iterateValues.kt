@@ -35,10 +35,12 @@ internal fun <R : Any> Transaction.iterateValues(
         while (matched == null) {
             val result = forEachInRangeBatch(Range(nextBegin, scanRange.end), reverse = false) { kv ->
                 val referenceBytes = kv.key
-                val value = kv.value
                 val refOffset = tablePrefix.size + keyLength
                 val refLength = referenceBytes.size - refOffset
                 if (refLength < 0) return@forEachInRangeBatch true
+                val value = if (kv.value.isFieldManifest(VERSION_BYTE_SIZE)) {
+                    expandField(tableDirectories, reference.copyOf(keyLength), referenceBytes.copyOfRange(refOffset, referenceBytes.size), kv.value)
+                } else kv.value
                 requireVersionedValue(value)
                 matched = if (decryptValue == null) {
                     handleValue(
@@ -118,12 +120,15 @@ internal fun <R : Any> Transaction.iterateValues(
                     lastEncodedQualifier = keyBytes
                     lastEncodedQualifierLength = encodedQualifierLength
 
-                    val value = kv.value
-                    if (value.isHistoricDeleteMarker()) return@forEachInRangeBatch true
+                    if (kv.value.isHistoricDeleteMarker()) return@forEachInRangeBatch true
                     val decodedQualifier = if (encodedQualifierLength > 0) {
                         decodeZeroFreeUsing01OrNull(keyBytes, encodedQualifierOffset, encodedQualifierLength)
                             ?: return@forEachInRangeBatch true
                     } else EMPTY_BYTEARRAY
+                    val value = if (kv.value.isFieldManifest(0)) {
+                        expandField(tableDirectories, reference.copyOf(keyLength), decodedQualifier, kv.value, 0,
+                            historicVersion = keyBytes.readReversedVersionBytes(versionOffset))
+                    } else kv.value
                     matched = if (decryptValue == null) {
                         handleValue(
                             decodedQualifier,

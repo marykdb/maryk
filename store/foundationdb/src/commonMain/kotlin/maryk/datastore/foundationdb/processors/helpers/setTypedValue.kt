@@ -23,6 +23,7 @@ internal fun setTypedValue(
     versionBytes: ByteArray,
     qualifiersToKeep: MutableList<ByteArray>? = null,
     shouldWrite: ((referenceBytes: ByteArray, valueBytes: ByteArray) -> Boolean)? = null,
+    initial: Boolean = false,
 ) {
     val properValue = if (value is MultiTypeEnum<*>) {
         value.invoke(Unit)
@@ -51,7 +52,8 @@ internal fun setTypedValue(
                 key.bytes,
                 reference,
                 versionBytes,
-                valueBytes
+                valueBytes,
+                initial = initial,
             )
         }
     } else {
@@ -76,7 +78,8 @@ internal fun setTypedValue(
                 key.bytes,
                 reference,
                 versionBytes,
-                valueBytes
+                valueBytes,
+                initial = initial,
             )
         }
     }

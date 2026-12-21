@@ -142,7 +142,8 @@ private fun FoundationDBDataStore.deleteCurrentUniqueIndexEntryForKey(
     versionBytes: ByteArray,
     allowRepairScan: Boolean,
 ) {
-    val stored = tr.get(packKey(tableDirs.tablePrefix, key, reference)).awaitResult() ?: return
+    val raw = tr.get(packKey(tableDirs.tablePrefix, key, reference)).awaitResult() ?: return
+    val stored = tr.expandField(tableDirs, key, reference, raw)
     requireVersionedValue(stored)
     val oldValue = decryptValueIfNeeded(tableDirs.modelId, key, reference, stored,
         VERSION_BYTE_SIZE, stored.size - VERSION_BYTE_SIZE)
@@ -171,7 +172,7 @@ private fun FoundationDBDataStore.deleteCurrentUniqueIndexEntryForKey(
         val historic = tr.get(packVersionedKey(tableDirs.historicTablePrefix, key,
             encodeZeroFreeUsing01(reference), version = stored.copyOfRange(0, VERSION_BYTE_SIZE))).awaitResult()
         if (historic != null && historic.isNotEmpty()) {
-            val source = decryptValueIfNeeded(tableDirs.modelId, key, reference, historic)
+            val source = decryptValueIfNeeded(tableDirs.modelId, key, reference, tr.expandField(tableDirs, key, reference, historic, 0))
             if (clearExact(source)) return
         }
     }

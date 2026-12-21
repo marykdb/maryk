@@ -22,6 +22,7 @@ internal fun deletePrefixWithTombstones(
 ) {
     val current = getCurrentValuesForPrefix(tr, tableDirs, key, referencePrefix)
     for ((qualifier, _) in current) {
+        tr.clearFieldChunks(tableDirs, key.bytes, qualifier, version)
         tr.clear(packKey(tableDirs.tablePrefix, key.bytes, qualifier))
         writeHistoricTable(tr, tableDirs, key.bytes, qualifier, version, HISTORIC_DELETE_MARKER)
     }

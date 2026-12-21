@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
 import maryk.core.exceptions.StorageException
 import maryk.core.properties.types.Bytes
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
@@ -60,7 +61,7 @@ internal fun FoundationDBDataStore.verifyLegacySensitiveTokenClaims(
         val owner = claim.value.copyOfRange(VERSION_BYTE_SIZE, claim.value.size)
         val token = claim.key.copyOfRange(currentPrefix.size, claim.key.size)
         val stored = transaction.get(packKey(directories.tablePrefix, owner, reference)).awaitResult() ?: incompatible()
-        val candidates = tokens(owner, stored, VERSION_BYTE_SIZE)
+        val candidates = tokens(owner, transaction.expandField(directories, owner, reference, stored), VERSION_BYTE_SIZE)
         if (candidates.none(token::contentEquals)) incompatible()
         val earlier = owners.put(Bytes(candidates.first()), Bytes(owner))
         if (earlier != null && earlier != Bytes(owner)) incompatible()
@@ -80,7 +81,7 @@ internal fun FoundationDBDataStore.verifyLegacySensitiveTokenClaims(
             val revision = claim.key.readReversedVersionBytes(versionOffset)
             val property = packKey(historicTablePrefix ?: incompatible(), claim.value, encodedReference)
             fun matches(at: ULong): Boolean = transaction.firstHistoricEntry(property, at)?.let {
-                tokens(claim.value, it.value, 0).any(token::contentEquals)
+                tokens(claim.value, transaction.expandField(directories, claim.value, reference, it.value, 0), 0).any(token::contentEquals)
             } == true
             // A legacy release row with an owner can refer to the value immediately before this revision.
             if (!matches(revision) && (revision == 0uL || !matches(revision - 1uL))) incompatible()

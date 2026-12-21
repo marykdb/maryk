@@ -11,6 +11,19 @@ release when needed. For earlier releases, consult their supported upgrade paths
 Storage format, application model versions, replication cursors and portable
 backup formats have separate compatibility requirements.
 
+## FoundationDB large fields in the upcoming release
+
+The FoundationDB adapter also opens layout 3. The first committed
+[large field](../../foundationdb/docs/storage.md#large-field-values) advances the
+store marker from 2 to 3. Small writes alone do not trigger this transition.
+Chunking is automatic. Inspect `store.storageLayout()` to check the persisted
+marker. Older runtimes reject the new marker on open. Stop older processes
+before upgrading a shared directory because the marker cannot protect an
+already-open client. A failed transaction does not publish the marker.
+Deleting the last large value leaves layout 3 active.
+To roll back, restore a verified pre-upgrade copy with the matching runtime.
+RocksDB, IndexedDB and the logical schema format are unchanged.
+
 ## Upgrade an existing store
 
 1. Stop all writers and settle in-flight work. Keep a recoverable copy of the

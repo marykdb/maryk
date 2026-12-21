@@ -1,5 +1,8 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
+import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
+import maryk.datastore.foundationdb.processors.helpers.fieldChunks
 import maryk.datastore.foundationdb.transactionReceiptFloorKey
 
 import maryk.core.clock.HLC
@@ -220,7 +223,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
                 val def = propRef.comparablePropertyDefinition
                 if (def is IsComparableDefinition<*, *> && def.unique) {
                     val reference = propRef.toStorageByteArray()
-                    val value = kv.value
+                    val value = tr.expandField(tableDirs, key.bytes, reference, kv.value)
                     // Stored as (version || value)
                     requireVersionedValue(value)
                     val uniqueValues = withDecryptedValueIfNeeded(
@@ -329,6 +332,7 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
 
             // Delete key and all values under it (including historic if present)
             tr.clear(packKey(tableDirs.keysPrefix, key.bytes))
+            tr.clear(FDBRange.startsWith(tableDirs.fieldChunks(key.bytes)))
             tr.clear(FDBRange.startsWith(packKey(tableDirs.tablePrefix, key.bytes)))
             history?.let { tr.clear(FDBRange.startsWith(packKey(it.historicTablePrefix, key.bytes))) }
         } else {
@@ -466,7 +470,9 @@ private fun FoundationDBDataStore.collectHistoricUniqueReferencesForHistoricalVa
     val prefix = packKey(tableDirs.historicTablePrefix, key, encodeZeroFreeUsing01(reference))
     val iterator = tr.getRange(FDBRange.startsWith(prefix)).iterator()
     while (iterator.hasNext()) {
-        val historicValue = iterator.nextBlocking().value
+        val row = iterator.nextBlocking()
+        val historicValue = tr.expandField(tableDirs, key, reference, row.value, 0,
+            historicVersion = row.key.readReversedVersionBytes(row.key.size - VERSION_BYTE_SIZE))
         val uniqueValues = withDecryptedValueIfNeeded(dbIndex, key, reference, historicValue) { value, offset, length ->
             mapUniqueValueByteCandidates(
                 dbIndex,

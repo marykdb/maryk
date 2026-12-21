@@ -82,6 +82,7 @@ internal fun <T : Any> FoundationDBDataStore.deleteByReference(
                     // Keep record for incrementing map; mark as deleted instead of clearing
                     setValue(tr, tableDirs, key.bytes, qualifier, versionBytes, StoredPropertyDeleteMarker)
                 } else {
+                    tr.clearFieldChunks(tableDirs, key.bytes, qualifier, versionBytes)
                     tr.clear(packKey(tableDirs.tablePrefix, key.bytes, qualifier))
                     writeHistoricTable(tr, tableDirs, key.bytes, qualifier, versionBytes, HISTORIC_DELETE_MARKER)
                 }
@@ -116,6 +117,7 @@ internal fun <T : Any> FoundationDBDataStore.deleteByReference(
             }
 
             // Delete single item
+            tr.clearFieldChunks(tableDirs, key.bytes, referenceBytes, versionBytes)
             tr.clear(packKey(tableDirs.tablePrefix, key.bytes, referenceBytes))
             writeHistoricTable(tr, tableDirs, key.bytes, referenceBytes, versionBytes, HISTORIC_DELETE_MARKER)
             return true

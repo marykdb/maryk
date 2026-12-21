@@ -22,7 +22,11 @@ internal fun <T : Any> Transaction.getValue(
     handleResult: (ByteArray, Int, Int) -> T?
 ): T? {
     return if (toVersion == null) {
-        val value = (preparedValue ?: get(packKey(tableDirs.tablePrefix, keyAndReference))).awaitResult() ?: return null
+        val raw = (preparedValue ?: get(packKey(tableDirs.tablePrefix, keyAndReference))).awaitResult() ?: return null
+        val value = if (raw.isFieldManifest(VERSION_BYTE_SIZE)) {
+            val split = keyLength ?: tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId).Meta.keyByteSize
+            expandField(tableDirs, keyAndReference.copyOfRange(0, split), keyAndReference.copyOfRange(split, keyAndReference.size), raw)
+        } else raw
         value.withCurrentPayload(
             decryptValue,
             tableDirs.modelId,
@@ -41,7 +45,12 @@ internal fun <T : Any> Transaction.getValue(
 
         val prefixForKey = packKey(historicDirs.historicTablePrefix, encodedRef)
 
-        val result = firstHistoricEntry(prefixForKey, toVersion)?.value ?: return null
+        val entry = firstHistoricEntry(prefixForKey, toVersion) ?: return null
+        val result = if (entry.value.isFieldManifest(0)) {
+            val split = keyLength ?: tableDirs.dataStore.dataModelsById.getValue(tableDirs.modelId).Meta.keyByteSize
+            expandField(tableDirs, keyAndReference.copyOfRange(0, split), keyAndReference.copyOfRange(split, keyAndReference.size),
+                entry.value, 0, historicVersion = entry.key.readReversedVersionBytes(entry.key.size - VERSION_BYTE_SIZE))
+        } else entry.value
         if (result.isHistoricDeleteMarker()) return null
         if (decryptValue == null) {
             handleResult(result, 0, result.size)
@@ -67,7 +76,7 @@ internal fun <T : Any> Transaction.getValue(
 ): T? {
     return if (toVersion == null) {
         val value = this.get(packKey(tableDirs.tablePrefix, keyBytes, referenceBytes)).awaitResult() ?: return null
-        value.handleCurrentValue(decryptValue, tableDirs.modelId, keyBytes, referenceBytes, handleResult)
+        expandField(tableDirs, keyBytes, referenceBytes, value).handleCurrentValue(decryptValue, tableDirs.modelId, keyBytes, referenceBytes, handleResult)
     } else {
         val historicDirs = tableDirs as? HistoricTableDirectories
             ?: throw RequestException("Cannot use toVersion on a non historic table")
@@ -77,7 +86,9 @@ internal fun <T : Any> Transaction.getValue(
             encodeZeroFreeSuffixUsing01(keyBytes, referenceBytes)
         )
 
-        val result = firstHistoricEntry(prefixForKey, toVersion)?.value ?: return null
+        val entry = firstHistoricEntry(prefixForKey, toVersion) ?: return null
+        val result = expandField(tableDirs, keyBytes, referenceBytes, entry.value, 0,
+            historicVersion = entry.key.readReversedVersionBytes(entry.key.size - VERSION_BYTE_SIZE))
         if (result.isHistoricDeleteMarker()) return null
         if (decryptValue == null) {
             handleResult(result, 0, result.size)

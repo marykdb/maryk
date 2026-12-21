@@ -23,6 +23,9 @@ internal val modelReplicationTombstoneBackfillCompleteKey = byteArrayOf(11)
 /** Per-live-record namespace for history verification across hard deletes and replays. */
 internal val modelUpdateHistoryLifetimePrefix = byteArrayOf(13)
 
+/** Out-of-line field data, grouped by the fixed-width owning record key. */
+internal val modelFieldChunksPrefix = byteArrayOf(14)
+
 internal val modelMigrationTargetKey = "maryk.migration/target-schema".encodeToByteArray()
 internal val modelInitializationSchemaKey = "maryk.migration/initial-schema".encodeToByteArray()
 internal val modelUpdateHistoryCoverageKey = "maryk.history/coverage".encodeToByteArray()

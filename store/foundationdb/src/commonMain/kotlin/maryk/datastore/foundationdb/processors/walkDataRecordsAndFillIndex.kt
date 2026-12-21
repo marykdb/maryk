@@ -1,5 +1,7 @@
 package maryk.datastore.foundationdb.processors
 
+import maryk.datastore.foundationdb.processors.helpers.expandField
+import maryk.datastore.foundationdb.processors.helpers.isFieldManifest
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.clock.HLC
 import maryk.core.exceptions.StorageException
@@ -217,7 +219,7 @@ private fun materializeRecord(
     val latestVersion = readCurrentLatestVersion(tc, recordPrefix, onReadTransaction)
     if (latestVersion == null && tableDirectories !is HistoricTableDirectories) return false
     val currentValues = RebuildValuesGetter.current(
-        tc, recordPrefix, keyBytes, tableDirectories.modelId, decryptValue, rowsPerReadTransaction, bytesPerReadTransaction, onReadTransaction,
+        tc, recordPrefix, keyBytes, tableDirectories, decryptValue, rowsPerReadTransaction, bytesPerReadTransaction, onReadTransaction,
     )
     val currentSnapshot = RebuildSnapshot(currentValues, currentValues.isDeleted())
     if (tableDirectories is HistoricTableDirectories && historicScratchPrefix != null) {
@@ -237,7 +239,7 @@ private fun materializeRecord(
         } }
         if (tableDirectories is HistoricTableDirectories) {
             replayHistoricIndexThroughScratch(
-                tc, indexable, indexReference, keyBytes, tableDirectories.modelId,
+                tc, indexable, indexReference, keyBytes, tableDirectories,
                 rowsPerReadTransaction, bytesPerReadTransaction, decryptValue,
                 requireNotNull(historicScratchPrefix), sink, verifyRebuildOwner, onReadTransaction,
                 scratchMutationsPerTransaction, scratchBytesPerTransaction, verify,
@@ -464,7 +466,7 @@ internal fun countUnexpectedHistoricalIndexEntries(
                 unexpected++
             } else if (active || !deleted) {
                 val values = RebuildValuesGetter.historical(
-                    tc, packKey(directories.historicTablePrefix, owner), owner, directories.modelId,
+                    tc, packKey(directories.historicTablePrefix, owner), owner, directories,
                     version, decryptValue, rowsPerRead, bytesPerRead,
                 )
                 val indexedValue = qualifier.copyOfRange(reference.size, qualifier.size)
@@ -510,7 +512,7 @@ private class RebuildValuesGetter private constructor(
     private val tc: TransactionContext,
     private val valuePrefix: ByteArray,
     private val keyBytes: ByteArray,
-    private val modelId: UInt,
+    private val fieldDirs: IsTableDirectories,
     private val historicState: Boolean,
     private val decryptValue: DecryptValue?,
     private val rowsPerTransaction: Int,
@@ -523,39 +525,39 @@ private class RebuildValuesGetter private constructor(
             tc: TransactionContext,
             recordPrefix: ByteArray,
             keyBytes: ByteArray,
-            modelId: UInt,
+            fieldDirs: IsTableDirectories,
             decryptValue: DecryptValue?,
             rowsPerTransaction: Int,
             bytesPerTransaction: Int,
             onReadTransaction: ((IndexRebuildReadTransaction) -> Unit)?,
         ) = RebuildValuesGetter(
-            tc, recordPrefix, keyBytes, modelId, false, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
+            tc, recordPrefix, keyBytes, fieldDirs, false, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
         )
 
         fun historicState(
             tc: TransactionContext,
             statePrefix: ByteArray,
             keyBytes: ByteArray,
-            modelId: UInt,
+            fieldDirs: IsTableDirectories,
             decryptValue: DecryptValue?,
             rowsPerTransaction: Int,
             bytesPerTransaction: Int,
             onReadTransaction: ((IndexRebuildReadTransaction) -> Unit)?,
         ) = RebuildValuesGetter(
-            tc, statePrefix, keyBytes, modelId, true, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
+            tc, statePrefix, keyBytes, fieldDirs, true, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
         )
 
         fun historical(
             tc: TransactionContext,
             recordPrefix: ByteArray,
             keyBytes: ByteArray,
-            modelId: UInt,
+            fieldDirs: IsTableDirectories,
             toVersion: ULong,
             decryptValue: DecryptValue?,
             rowsPerTransaction: Int,
             bytesPerTransaction: Int,
         ) = RebuildValuesGetter(
-            tc, recordPrefix, keyBytes, modelId, true, decryptValue, rowsPerTransaction, bytesPerTransaction, null, toVersion,
+            tc, recordPrefix, keyBytes, fieldDirs, true, decryptValue, rowsPerTransaction, bytesPerTransaction, null, toVersion,
         )
     }
 
@@ -570,6 +572,8 @@ private class RebuildValuesGetter private constructor(
             }
         } catch (error: Throwable) {
             error.rethrowIfFatal()
+            // Never repair an index by silently treating an unreadable large value as absent.
+            if (stored.isFieldManifest(if (historicState) 0 else VERSION_BYTE_SIZE)) throw error
             null
         }
     }
@@ -670,11 +674,15 @@ private class RebuildValuesGetter private constructor(
     }
 
     private inline fun <T> payload(stored: ByteArray, qualifier: ByteArray, process: (ByteArray, Int, Int) -> T): T {
+        val offset = if (historicState) 0 else VERSION_BYTE_SIZE
+        val expanded = if (stored.isFieldManifest(offset)) {
+            tc.run { tr -> tr.expandField(fieldDirs, keyBytes, qualifier, stored, offset) }
+        } else stored
         return if (historicState) {
-            val payload = decryptValue?.invoke(modelId, stored, 0, stored.size, keyBytes, qualifier) ?: stored
+            val payload = decryptValue?.invoke(fieldDirs.modelId, expanded, 0, expanded.size, keyBytes, qualifier) ?: expanded
             process(payload, 0, payload.size)
         } else {
-            stored.withCurrentPayload(decryptValue, modelId, keyBytes, qualifier, process)
+            expanded.withCurrentPayload(decryptValue, fieldDirs.modelId, keyBytes, qualifier, process)
         }
     }
 }
@@ -729,7 +737,7 @@ private fun replayHistoricIndexThroughScratch(
     indexable: IsIndexable,
     indexReference: ByteArray,
     keyBytes: ByteArray,
-    modelId: UInt,
+    fieldDirs: IsTableDirectories,
     rowsPerTransaction: Int,
     bytesPerTransaction: Int,
     decryptValue: DecryptValue?,
@@ -771,7 +779,7 @@ private fun replayHistoricIndexThroughScratch(
     fun flushVersion(version: ByteArray) {
         flushState()
         val values = RebuildValuesGetter.historicState(
-            tc, statePrefix, keyBytes, modelId, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
+            tc, statePrefix, keyBytes, fieldDirs, decryptValue, rowsPerTransaction, bytesPerTransaction, onReadTransaction,
         )
         val snapshot = RebuildSnapshot(values, values.isDeleted())
         val nextOutput = 1 - previousOutput

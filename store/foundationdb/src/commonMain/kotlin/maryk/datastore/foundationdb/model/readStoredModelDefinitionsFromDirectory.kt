@@ -11,7 +11,7 @@ import maryk.datastore.shared.loadStoredModelDefinitions
 import maryk.datastore.foundationdb.metadata.readStoredModelNames
 import maryk.datastore.shared.migration.StorageFormatMetadataKey
 import maryk.datastore.shared.migration.StorageFormatUpgradeStateKey
-import maryk.datastore.shared.migration.decodeStorageFormat
+import maryk.datastore.foundationdb.decodeFoundationDBStorageFormat
 import maryk.datastore.foundationdb.StorageFormatDirectoryPath
 import maryk.foundationdb.TransactionContext
 import maryk.foundationdb.runSuspend
@@ -74,7 +74,7 @@ suspend fun readStoredModelDefinitionsFromDirectory(
                     } else null
                     val format = formatDirectory?.let { tr.get(it.pack() + StorageFormatMetadataKey).await() }
                     val checkpoint = formatDirectory?.let { tr.get(it.pack() + StorageFormatUpgradeStateKey).await() }
-                    decodeStorageFormat(format, checkpoint)
+                    decodeFoundationDBStorageFormat(format, checkpoint)
                 }
             }
 

@@ -7,7 +7,7 @@ import maryk.core.properties.definitions.IncrementingMapDefinition
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.isStorageOrderReversed
-import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.hasSplitComponent
 import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.references.MapAnyKeyReference
 import maryk.core.properties.references.SetAnyValueReference
@@ -78,10 +78,11 @@ private fun matchOrder(
     var direction = keyOrder
     var matched = 0
     for (component in components) {
-        // Once the requested prefix matches, a primary scan already supplies native key order.
-        // A secondary index still compares every remaining component before the primary key.
-        if (matched == propertyCount && (keyOrder == null || primary)) break
-        if (component !is IsIndexablePropertyReference<*> || component is Split) return null
+        // Even an unused suffix can remove tokenless rows from a secondary index.
+        if (!primary && component.hasSplitComponent()) return null
+        if (matched == propertyCount && primary) break
+        if (matched == propertyCount && keyOrder == null) continue
+        if (component !is IsIndexablePropertyReference<*>) return null
         val next = orders.getOrNull(matched)?.propertyReference
         if (next != null && component.isForPropertyReference(next)) {
             val required = component.scanDirection(orders[matched++].direction)

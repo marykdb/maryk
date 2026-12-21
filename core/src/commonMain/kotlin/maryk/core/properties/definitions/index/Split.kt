@@ -18,6 +18,17 @@ import maryk.core.query.DefinitionsConversionContext
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
 
+/** A tokenized component can leave a record without an index entry, even after an ordered prefix. */
+fun IsIndexable.hasSplitComponent(): Boolean = when (this) {
+    is Split -> true
+    is Multiple -> references.any { it.hasSplitComponent() }
+    is AnyOf -> references.any { it.hasSplitComponent() }
+    is Normalize -> reference.hasSplitComponent()
+    is LegacyNormalize -> reference.hasSplitComponent()
+    is LegacyNormalizeV2 -> reference.hasSplitComponent()
+    else -> false
+}
+
 /** Class to split string values by [on] for [reference] in index. */
 data class Split private constructor(
     val reference: IsIndexablePropertyReference<String>,

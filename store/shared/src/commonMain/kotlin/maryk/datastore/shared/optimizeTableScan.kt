@@ -11,9 +11,9 @@ import maryk.core.processors.datastore.scanRange.KeyScanRanges
 import maryk.core.processors.datastore.scanRange.ScanRange
 import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
+import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
-import maryk.core.properties.definitions.index.Reversed
-import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.hasSplitComponent
 import maryk.core.properties.references.IsIndexablePropertyReference
 import maryk.core.properties.types.Bytes
 import maryk.core.query.filters.And
@@ -112,9 +112,7 @@ fun IsScanRequest<*, *>.primaryStartInEqualityIndex(indexScan: IndexScan, ranges
 /**
  * Try to find index scans for Table Scan since they can make the scan a lot shorter
  *
- * This compares on equal pairs for ordering indexes and named search matches for
- * search indexes. If user wants to scan over a specific ordering index, they should
- * use an Order to select that index.
+ * Only match whole-value equality on components that do not split text into tokens.
  */
 fun <DM: IsRootDataModel> DM.optimizeTableScan(
     tableScan: TableScan,
@@ -123,49 +121,28 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
     allowTableScan: Boolean = false,
 ): ScanType {
     val equalPairs = keyScanRanges.equalPairs
-    this.Meta.indexes?.let { indexes ->
-        indexWalk@ for (indexable in indexes) {
-            when (indexable) {
-                is Multiple -> {
-                    for (subIndexable in indexable.references) {
-                        if (subIndexable !is IsIndexablePropertyReference<*> ||
-                            !equalPairs.any { subIndexable.isForPropertyReference(it.reference) }
-                        ) {
-                            continue@indexWalk // no equal pair found so continue
-                        }
-                    }
-                    return IndexScan(indexable, tableScan.direction)
-                }
-                is Reversed<*> -> {
-                    if (!equalPairs.any { indexable.isForPropertyReference(it.reference) }) {
-                        continue@indexWalk // no equal pair found so continue
-                    }
-                    return IndexScan(indexable, tableScan.direction)
-                }
-                is IsIndexablePropertyReference<*> -> {
-                    if (!equalPairs.any { indexable.isForPropertyReference(it.reference) }) {
-                        continue@indexWalk // no equal pair found so continue
-                    }
-                    return IndexScan(indexable, tableScan.direction)
-                }
-                is AnyOf -> {
-                    if (!hasSupportedSearchMatch(indexable, filter)) {
-                        continue@indexWalk
-                    }
-                    return IndexScan(indexable, tableScan.direction)
-                }
-                is GeoHash -> {
-                    if (!hasSupportedGeoMatch(indexable, filter)) {
-                        continue@indexWalk
-                    }
-                    return IndexScan(indexable, tableScan.direction)
-                }
-                is Split -> continue@indexWalk
-                else -> throw TypeException("Indexable type of $indexable is not supported")
-            }
-        }
-    }
+    val indexes = Meta.indexes.orEmpty()
+    // Equality on the whole string need not produce a token, even in the first matching tuple.
+    fun binding(part: IsIndexable) = if (part is IsIndexablePropertyReference<*> && !part.hasSplitComponent()) {
+        equalPairs.firstOrNull { part.isForPropertyReference(it.reference) }?.reference
+    } else null
 
+    for (index in indexes) {
+        when (index) {
+            is Multiple -> if (index.references.any { binding(it) == null }) continue
+            is AnyOf -> {
+                if (hasSupportedSearchMatch(index, filter)) return IndexScan(index, tableScan.direction)
+                continue
+            }
+            is GeoHash -> {
+                if (hasSupportedGeoMatch(index, filter)) return IndexScan(index, tableScan.direction)
+                continue
+            }
+            is IsIndexablePropertyReference<*> -> if (binding(index) == null) continue
+            else -> throw TypeException("Indexable type of $index is not supported")
+        }
+        return IndexScan(index, tableScan.direction)
+    }
     return checkTableScanAllowed(tableScan, keyScanRanges, allowTableScan)
 }
 

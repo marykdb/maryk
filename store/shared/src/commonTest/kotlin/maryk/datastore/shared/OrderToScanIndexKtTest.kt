@@ -7,8 +7,12 @@ import maryk.core.models.key
 import maryk.core.processors.datastore.scanRange.createScanRange
 import maryk.core.properties.definitions.decimal
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.Reversed
+import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.SplitOn
 import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.string
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.toDecimal
 import maryk.core.query.ValueRange
@@ -43,7 +47,21 @@ private object DescendingStorageModel : RootDataModel<DescendingStorageModel>(
     val quantity by number(3u, type = SInt32, reversedStorage = true)
 }
 
+private object TokenSuffixOrder : RootDataModel<TokenSuffixOrder>(indexes = {
+    listOf(Multiple(TokenSuffixOrder.owner.ref(), Normalize(Split(TokenSuffixOrder.text.ref(), SplitOn.Whitespace))))
+}) {
+    val owner by string(1u)
+    val text by string(2u)
+}
+
 class OrderToScanIndexKtTest {
+    @Test
+    fun rejectOrderedPrefixWhenOnlyIndexCanOmitTokenlessRows() {
+        with(TokenSuffixOrder) {
+            assertFailsWith<RequestException> { orderToScanType(owner.ref().ascending(), emptyList()) }
+        }
+    }
+
     private val multipleIndex = TestMarykModel.run {
         Multiple(
             Reversed(dateTime.ref()),

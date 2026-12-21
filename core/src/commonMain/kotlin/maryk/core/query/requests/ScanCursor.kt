@@ -26,6 +26,7 @@ import maryk.core.properties.definitions.index.Normalize
 import maryk.core.properties.definitions.index.ReferenceToMax
 import maryk.core.properties.definitions.index.Reversed
 import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.hasSplitComponent
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
@@ -100,7 +101,7 @@ fun <DM : IsRootDataModel> ScanRequest<DM>.createCursor(
     originalWindow: IndexScanWindow?,
 ): ScanCursor = ScanCursor.create(
     modelName = dataModel.Meta.name,
-    queryFingerprint = queryFingerprint(),
+    queryFingerprint = queryFingerprint(orderKey != null),
     schemaFingerprint = dataModel.schemaFingerprint(bindIndexOrder = orderKey != null),
     key = key.bytes,
     orderKey = orderKey,
@@ -116,7 +117,7 @@ fun ScanRequest<*>.resolveCursor(): ScanContinuation? {
             "Scan cursor model `${payload.modelName}` does not match `${dataModel.Meta.name}`"
         )
     }
-    if (payload.queryFingerprint != queryFingerprint()) {
+    if (payload.queryFingerprint != queryFingerprint(payload.orderKey != null)) {
         throw RequestException("Scan cursor does not match this query")
     }
     if (payload.schemaFingerprint != dataModel.schemaFingerprint(bindIndexOrder = payload.orderKey != null)) {
@@ -143,7 +144,7 @@ private data class CursorPayload(
     val originalWindow: IndexScanWindow?,
 )
 
-private fun ScanRequest<*>.queryFingerprint(): ULong {
+private fun ScanRequest<*>.queryFingerprint(indexBoundary: Boolean): ULong {
     val fingerprintRequest = copyForFingerprint()
     val context = RequestContext(
         mapOf(dataModel.Meta.name to DataModelReference(dataModel)),
@@ -165,7 +166,15 @@ private fun ScanRequest<*>.queryFingerprint(): ULong {
     check(written == length)
     // Filtered and explicitly ordered scans can acquire a different access path or direction.
     // Bare table scans retain their original fingerprint and primary-key boundary.
-    return if (where == null && order == null) hash else (hash xor SCAN_PLAN_REVISION) * FNV_PRIME
+    if (where == null && order == null) return hash
+    // An older boundary may use a token instead of the full value.
+    val indexes = dataModel.Meta.indexes.orEmpty()
+    val revision = when {
+        !indexBoundary -> SCAN_PLAN_REVISION
+        indexes.any { it !is AnyOf && it !is Split && it.hasSplitComponent() } -> TOKEN_PLAN_REVISION
+        else -> SCAN_PLAN_REVISION
+    }
+    return (hash xor revision) * FNV_PRIME
 }
 
 internal fun IsRootDataModel.schemaFingerprint(bindIndexOrder: Boolean = false): ULong {
@@ -527,6 +536,7 @@ private const val CURSOR_HEADER_SIZE = 4 + 1 + 2 + ULong.SIZE_BYTES * 2 + 2 + In
 private const val SCAN_LAYOUT_FINGERPRINT_VERSION: Byte = 2
 private const val ORDERED_INDEX_FINGERPRINT_VERSION: Byte = 3
 private const val SCAN_PLAN_REVISION = 1uL
+private const val TOKEN_PLAN_REVISION = 3uL
 private const val LAYOUT_CYCLE: Byte = 0
 private const val LAYOUT_VALUE: Byte = 1
 private const val TYPE_REFERENCE_LAYOUT: UInt = 0u

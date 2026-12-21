@@ -1,5 +1,6 @@
 package maryk.datastore.test
 
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -21,6 +22,8 @@ import maryk.core.properties.definitions.dateTime
 import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.SplitOn
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
 import maryk.core.properties.types.Key
@@ -72,6 +75,29 @@ import maryk.test.models.Option
 
 /** The Care query shapes shared by the backend regression suites. */
 class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDataStore) {
+    suspend fun equalityKeepsRowsWithoutSearchTokens() = withStore("care-empty-tokens") { store ->
+        val note = TokenizedNote.create {
+            owner with "a"
+            text with "   "
+        }
+        val added = assertIs<AddSuccess<TokenizedNote>>(store.execute(TokenizedNote.add(note)).statuses.single())
+        val filter = Equals(
+            TokenizedNote.owner.ref() with "a",
+            TokenizedNote.text.ref() with "   ",
+        )
+        val ownerOrder = TokenizedNote.owner.ref().ascending()
+        for (request in listOf(
+            TokenizedNote.scan(where = filter),
+            TokenizedNote.scan(where = filter, order = ownerOrder),
+            TokenizedNote.scan(order = ownerOrder),
+        )) {
+            val result = store.boundedScan(request)
+            assertEquals(listOf(added.key), result.values.map { it.key })
+            assertContentEquals(TokenizedNote.owner.ref().referenceStorageByteArray.bytes,
+                assertIs<FetchByIndexScan>(result.dataFetchType).index)
+        }
+    }
+
     suspend fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = withContext(Dispatchers.Default) {
         withStore("care-equality-residual-membership") { store ->
             val matching = store.addRecord(status = Option.V1)
@@ -915,4 +941,16 @@ private object BoundaryRecord : RootDataModel<BoundaryRecord>(
     val ordinal by number(3u, type = UInt8, final = true)
 }
 
-val careQueryRegressionModels: Map<UInt, IsRootDataModel> = mapOf(1u to QueryRecord, 2u to AuditEvent, 3u to BoundaryRecord)
+private object TokenizedNote : RootDataModel<TokenizedNote>(indexes = {
+    listOf(
+        Multiple(TokenizedNote.owner.ref(), Split(TokenizedNote.text.ref(), SplitOn.Whitespace)),
+        TokenizedNote.owner.ref(),
+    )
+}) {
+    val owner by string(1u)
+    val text by string(2u)
+}
+
+val careQueryRegressionModels: Map<UInt, IsRootDataModel> = mapOf(
+    1u to QueryRecord, 2u to AuditEvent, 3u to BoundaryRecord, 4u to TokenizedNote,
+)

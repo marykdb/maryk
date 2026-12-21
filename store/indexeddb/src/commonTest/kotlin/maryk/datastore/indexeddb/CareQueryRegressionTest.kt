@@ -8,6 +8,11 @@ import kotlin.random.Random
 
 class CareQueryRegressionTest {
     @Test
+    fun equalityKeepsRowsWithoutSearchTokens() = runTest {
+        cases.equalityKeepsRowsWithoutSearchTokens()
+    }
+
+    @Test
     fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = runTest {
         cases.equalityPrefixWithResidualMembershipKeepsMatchingRows()
     }

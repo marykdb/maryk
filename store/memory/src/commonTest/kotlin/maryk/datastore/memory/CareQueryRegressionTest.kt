@@ -7,6 +7,11 @@ import kotlin.test.Test
 
 class CareQueryRegressionTest {
     @Test
+    fun equalityKeepsRowsWithoutSearchTokens() = runTest {
+        cases.equalityKeepsRowsWithoutSearchTokens()
+    }
+
+    @Test
     fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = runTest {
         cases.equalityPrefixWithResidualMembershipKeepsMatchingRows()
     }

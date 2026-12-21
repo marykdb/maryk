@@ -39,6 +39,12 @@ Those map naturally onto:
 - `ReferenceToMax`
 - `Multiple`
 
+Whole-value equality and explicit ordering skip indexes containing `Split`.
+For example, ordering by `owner` cannot use `(owner, Split(text))` because
+whitespace-only text yields no tokens. Use an index on `owner` for that scan.
+If no eligible index or primary key supports the requested order, the scan
+fails with `RequestException`.
+
 Each predicate on a collection wildcard can match a different member. Use a
 single `Range` when both bounds must match the same member. The planner can use
 the first applicable wildcard predicate to select index candidates and checks

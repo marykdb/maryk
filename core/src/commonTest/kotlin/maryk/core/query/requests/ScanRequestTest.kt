@@ -20,7 +20,10 @@ import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.set
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.index.AnyOf
+import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.ReferenceToMax
+import maryk.core.properties.definitions.index.Split
+import maryk.core.properties.definitions.index.SplitOn
 import maryk.core.properties.definitions.index.UUIDv4Key
 import maryk.core.properties.definitions.index.UUIDv7Key
 import maryk.core.properties.graph.IsPropRefGraphNode
@@ -29,6 +32,7 @@ import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.filters.Equals
+import maryk.core.query.orders.ascending
 import maryk.core.query.pairs.with
 import maryk.core.query.RequestContext
 import maryk.test.models.Measurement
@@ -219,7 +223,44 @@ private object CursorFanOutLayoutB : RootDataModel<CursorFanOutLayoutB>(
     )
 }
 
+private object CursorTokenModel : RootDataModel<CursorTokenModel>(indexes = {
+    listOf(
+        Multiple(CursorTokenModel.owner.ref(), Split(CursorTokenModel.text.ref(), SplitOn.Whitespace)),
+        CursorTokenModel.owner.ref(),
+    )
+}) {
+    val owner by string(1u)
+    val text by string(2u)
+}
+
 class ScanRequestTest {
+    @Test
+    fun rejectFormerTokenSuffixForOrderedPrefix() = with(CursorTokenModel) {
+        val request = scan(order = owner.ref().ascending())
+        // The old prefix match used (owner, Split(text)) even without a text filter.
+        val previous = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEEN1cnNvclRva2VuTW9kZWzIQe5l67qCTJpnAO7lrnDKABAAAAAAAAAAAAAAAAAAAAAAAAAAHAD_YQAAAP9iAAAFBQAAAAAAAAAAAAAAAAAAAAA")
+        }.toDataObject()
+        assertFailsWith<RequestException> { request.copy(cursor = previous).resolveCursor() }
+        Unit
+    }
+
+    @Test
+    fun rejectFormerTokenBoundaryForWholeValueEquality() = with(CursorTokenModel) {
+        val request = scan(where = Equals(owner.ref() with "a", text.ref() with "b"))
+        // Generated before excluding split components, using the first index and an all-zero key.
+        val previous = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEEN1cnNvclRva2VuTW9kZWwXifXr4yxl75pnAO7lrnDKABAAAAAAAAAAAAAAAAAAAAAAAAAAHAD_YQAAAP9iAAAFBQAAAAAAAAAAAAAAAAAAAAA")
+        }.toDataObject()
+        assertFailsWith<RequestException> { request.copy(cursor = previous).resolveCursor() }
+        val key = key(ByteArray(16))
+        val row = create { owner with "a"; text with "b" }
+        val order = Meta.indexes!!.last().toStorageByteArraysForIndex(row, key.bytes).single()
+        val current = request.createCursor(key, order)
+        assertNotNull(request.copy(cursor = current).resolveCursor())
+        Unit
+    }
+
     private val context = RequestContext(mapOf(
         SimpleMarykModel.Meta.name to DataModelReference(SimpleMarykModel)
     ))

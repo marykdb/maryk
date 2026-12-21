@@ -52,6 +52,11 @@ import kotlin.test.assertTrue
 /** Standalone reproductions of the engine queries reported by Care on Maryk 0.12.1. */
 class CareQueryRegressionTest {
     @Test
+    fun equalityKeepsRowsWithoutSearchTokens() = runTest {
+        withBoundaryCases { it.equalityKeepsRowsWithoutSearchTokens() }
+    }
+
+    @Test
     fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = runTest {
         withBoundaryCases { it.equalityPrefixWithResidualMembershipKeepsMatchingRows() }
     }

@@ -6,6 +6,7 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.IncrementingMapDefinition
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.definitions.index.isStorageOrderReversed
 import maryk.core.properties.definitions.index.hasSplitComponent
 import maryk.core.properties.references.IsIndexablePropertyReference
@@ -46,7 +47,7 @@ fun IsRootDataModel.orderToScanType(
             return TableScan(it)
         }
         for (index in Meta.indexes.orEmpty()) {
-            matchOrder(index, orders, propertyCount, keyOrder, fixed, primary = false)?.let {
+            matchOrder(index, orders, propertyCount, keyOrder, fixed, primary = false, tokenPairs = equalPairs)?.let {
                 return IndexScan(index, it)
             }
         }
@@ -73,13 +74,18 @@ private fun matchOrder(
     keyOrder: Direction?,
     equalPairs: List<ReferenceValuePair<*>>,
     primary: Boolean,
+    tokenPairs: List<ReferenceValuePair<*>> = emptyList(),
 ): Direction? {
     val components = if (indexable is Multiple) indexable.references else listOf(indexable)
     var direction = keyOrder
     var matched = 0
     for (component in components) {
-        // Even an unused suffix can remove tokenless rows from a secondary index.
-        if (!primary && component.hasSplitComponent()) return null
+        // A trailing split can omit rows unless the query itself requires a token.
+        if (!primary && component.hasSplitComponent()) {
+            if (matched != propertyCount || keyOrder != null ||
+                component !is Split || !component.hasTokenEquality(tokenPairs)) return null
+            continue
+        }
         if (matched == propertyCount && primary) break
         if (matched == propertyCount && keyOrder == null) continue
         if (component !is IsIndexablePropertyReference<*>) return null

@@ -487,7 +487,7 @@
       "equalityPlanMatchesExhaustiveSelection"
     ],
     "command": "./gradlew :store:shared:jvmTest --tests '*OptimizeTableScanKtTest.equalityPlanMatchesExhaustiveSelection'",
-    "assumptions": "Start with the first bound ordered index and consider later composite tuples in declaration order. Source IDs represent whole property paths and encoding IDs distinguish transformations. Each matching row emits a compatible posting for each bound non-split component. selected_has_postings preserves this requirement. Physical tuple encoding, residual filtering, paging, named searches and geographic scans are outside this model."
+    "assumptions": "Start with the first bound whole-value index and consider later composite tuples in declaration order. Source IDs represent whole property paths and encoding IDs distinguish transformations. Each matching row emits a compatible posting for each bound non-split component. selected_has_postings preserves this requirement. Token lookups return before this optimization. Physical tuple encoding, residual filtering, paging, named searches and geographic scans are outside this model."
   },
   "Maryk.Indexes.IndexOrderPlanning": {
     "failure": "Skipping a pinned index component changes logical order or the key tie-break.",

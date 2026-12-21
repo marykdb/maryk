@@ -13,7 +13,9 @@ import maryk.core.properties.definitions.index.AnyOf
 import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
+import maryk.core.properties.definitions.index.Split
 import maryk.core.properties.definitions.index.hasSplitComponent
+import maryk.core.properties.definitions.index.splitStringForIndex
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsFuzzyReference
 import maryk.core.properties.references.IsIndexablePropertyReference
@@ -30,6 +32,7 @@ import maryk.core.query.filters.MatchesRegEx
 import maryk.core.query.filters.Or
 import maryk.core.query.orders.Direction
 import maryk.core.query.orders.Direction.ASC
+import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.query.responses.FetchByTableScan
 import maryk.core.query.requests.IndexScanWindow
 import maryk.core.query.requests.IsScanRequest
@@ -146,9 +149,20 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
         return true
     }
 
-    for ((position, index) in indexes.withIndex()) {
+    indexLoop@ for ((position, index) in indexes.withIndex()) {
         when (index) {
-            is Multiple -> if (index.references.any { binding(it) == null }) continue
+            is Multiple -> {
+                var tokenLookup = false
+                for (part in index.references) {
+                    if (part is Split && part.hasTokenEquality(equalPairs)) tokenLookup = true
+                    else if (binding(part) == null) continue@indexLoop
+                }
+                if (tokenLookup) return IndexScan(index, tableScan.direction)
+            }
+            is Split -> {
+                if (index.hasTokenEquality(equalPairs)) return IndexScan(index, tableScan.direction)
+                continue
+            }
             is AnyOf -> {
                 if (hasSupportedSearchMatch(index, filter)) return IndexScan(index, tableScan.direction)
                 continue
@@ -176,6 +190,12 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
         return IndexScan(best, tableScan.direction)
     }
     return checkTableScanAllowed(tableScan, keyScanRanges, allowTableScan)
+}
+
+/** Only an exact token predicate requires a posting. Whole strings can produce zero or many tokens. */
+internal fun Split.hasTokenEquality(pairs: List<ReferenceValuePair<*>>): Boolean {
+    val value = pairs.firstOrNull { isForPropertyReference(it.reference) }?.value as? String ?: return false
+    return splitStringForIndex(value, on).singleOrNull() == value
 }
 
 private fun AnyPropertyReference.hasWildcard(): Boolean {

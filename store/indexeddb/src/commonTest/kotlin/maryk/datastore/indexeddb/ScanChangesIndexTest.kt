@@ -25,6 +25,7 @@ import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanChanges
 import maryk.core.query.requests.scanUpdateHistory
+import maryk.core.query.responses.FetchByIndexScan
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.core.query.responses.statuses.ChangeSuccess
 import maryk.datastore.indexeddb.processors.ChangeHistoryEncodingException
@@ -35,6 +36,7 @@ import maryk.datastore.indexeddb.processors.unserializableChangeLogMarker
 import maryk.test.models.AnyValueIncMapIndexModel
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -42,7 +44,10 @@ import kotlin.test.assertTrue
 
 private object SplitIndexRecord : RootDataModel<SplitIndexRecord>(
     keyDefinition = { SplitIndexRecord.id.ref() },
-    indexes = { listOf(Multiple(SplitIndexRecord.rank.ref(), Split(SplitIndexRecord.label.ref(), SplitOn.Whitespace))) },
+    indexes = { listOf(
+        Multiple(SplitIndexRecord.rank.ref(), Split(SplitIndexRecord.label.ref(), SplitOn.Whitespace)),
+        SplitIndexRecord.rank.ref(), // Unfiltered history scans must include rows without tokens.
+    ) },
     minimumKeyScanByteRange = 0u,
 ) {
     val id by number(1u, type = UInt32, final = true)
@@ -74,6 +79,8 @@ class ScanChangesIndexTest {
             val expectedOrder = listOf(secondAdded.key, firstAdded.key)
             for (version in listOf(null, secondAdded.version)) {
                 val values = store.execute(model.scan(where = filter, order = order, toVersion = version))
+                assertContentEquals(model.Meta.indexes!!.first().referenceStorageByteArray.bytes,
+                    assertIs<FetchByIndexScan>(values.dataFetchType).index)
                 assertEquals(expectedOrder, values.values.map { it.key })
 
                 val page = store.execute(model.scanChanges(where = filter, order = order, toVersion = version, limit = 1u))

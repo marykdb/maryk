@@ -96,6 +96,19 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
             assertContentEquals(TokenizedNote.owner.ref().referenceStorageByteArray.bytes,
                 assertIs<FetchByIndexScan>(result.dataFetchType).index)
         }
+
+        val words = TokenizedNote.create {
+            owner with "a"
+            text with "alpha beta"
+        }
+        val indexed = assertIs<AddSuccess<TokenizedNote>>(store.execute(TokenizedNote.add(words)).statuses.single())
+        val token = Equals(TokenizedNote.owner.ref() with "a", TokenizedNote.text.ref() with "beta")
+        for (order in listOf(null, ownerOrder)) {
+            val result = store.boundedScan(TokenizedNote.scan(where = token, order = order))
+            assertEquals(listOf(indexed.key), result.values.map { it.key })
+            assertContentEquals(TokenizedNote.Meta.indexes!!.first().referenceStorageByteArray.bytes,
+                assertIs<FetchByIndexScan>(result.dataFetchType).index)
+        }
     }
 
     suspend fun longerEqualityIndexPreservesPaging() = withStore("care-equality-prefix") { store ->

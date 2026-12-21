@@ -7,6 +7,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import maryk.core.models.IsRootDataModel
 import maryk.core.query.requests.IsStoreRequest
 import maryk.core.query.requests.ScanRequest
@@ -29,6 +30,9 @@ private class TrackingStore(private val store: IsDataStore, private val retainPa
     override suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> execute(request: RQ): RP {
         val response = store.execute(request)
         if (request !is ScanRequest<*>) return response
+        // A fast store can return several pages without suspending. Resume once
+        // per page so the query's continuation cannot keep an older result live.
+        yield()
         val page = response as ValuesResponse<SqlTestModel>
         // Sample before returning the final page. The source store must never own
         // the tracked objects, even when it shares its stored strings with readers.

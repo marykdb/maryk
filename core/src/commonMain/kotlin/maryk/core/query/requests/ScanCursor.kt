@@ -167,11 +167,12 @@ private fun ScanRequest<*>.queryFingerprint(indexBoundary: Boolean): ULong {
     // Filtered and explicitly ordered scans can acquire a different access path or direction.
     // Bare table scans retain their original fingerprint and primary-key boundary.
     if (where == null && order == null) return hash
-    // An older boundary may use a token instead of the full value.
+    // An older boundary may use a shorter equality prefix or a token instead of the full value.
     val indexes = dataModel.Meta.indexes.orEmpty()
     val revision = when {
         !indexBoundary -> SCAN_PLAN_REVISION
         indexes.any { it !is AnyOf && it !is Split && it.hasSplitComponent() } -> TOKEN_PLAN_REVISION
+        where != null && (1 until indexes.size).any { indexes[it] is Multiple } -> EQUALITY_PREFIX_PLAN_REVISION
         else -> SCAN_PLAN_REVISION
     }
     return (hash xor revision) * FNV_PRIME
@@ -536,6 +537,7 @@ private const val CURSOR_HEADER_SIZE = 4 + 1 + 2 + ULong.SIZE_BYTES * 2 + 2 + In
 private const val SCAN_LAYOUT_FINGERPRINT_VERSION: Byte = 2
 private const val ORDERED_INDEX_FINGERPRINT_VERSION: Byte = 3
 private const val SCAN_PLAN_REVISION = 1uL
+private const val EQUALITY_PREFIX_PLAN_REVISION = 2uL
 private const val TOKEN_PLAN_REVISION = 3uL
 private const val LAYOUT_CYCLE: Byte = 0
 private const val LAYOUT_VALUE: Byte = 1

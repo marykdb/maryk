@@ -15,6 +15,8 @@ Use the [operator reference](index-reference.md) for constructor details and
 
 Compose an ordered tuple in the same leading-field order as the query. Scalar
 indexes normally produce one key per record; collection indexes can fan out.
+When several indexes cover the same equality filters, declaration order can
+affect [which index Maryk selects](index-recipes.md#automatic-equality-scans).
 
 ### Search indexes
 

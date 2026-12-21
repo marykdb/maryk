@@ -14,7 +14,10 @@ import maryk.core.properties.definitions.index.GeoHash
 import maryk.core.properties.definitions.index.IsIndexable
 import maryk.core.properties.definitions.index.Multiple
 import maryk.core.properties.definitions.index.hasSplitComponent
+import maryk.core.properties.references.AnyPropertyReference
+import maryk.core.properties.references.IsFuzzyReference
 import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.properties.references.IsPropertyReferenceWithParent
 import maryk.core.properties.types.Bytes
 import maryk.core.query.filters.And
 import maryk.core.query.filters.IsFilter
@@ -112,7 +115,10 @@ fun IsScanRequest<*, *>.primaryStartInEqualityIndex(indexScan: IndexScan, ranges
 /**
  * Try to find index scans for Table Scan since they can make the scan a lot shorter
  *
- * Only match whole-value equality on components that do not split text into tokens.
+ * A fully equality-bound superset of the first matching index can narrow
+ * the candidates without changing primary-key order. Component order does
+ * not matter when every component is fixed.
+ * Unrelated indexes and ties retain declaration priority. Use Order to guide scans.
  */
 fun <DM: IsRootDataModel> DM.optimizeTableScan(
     tableScan: TableScan,
@@ -127,7 +133,20 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
         equalPairs.firstOrNull { part.isForPropertyReference(it.reference) }?.reference
     } else null
 
-    for (index in indexes) {
+    fun hasDistinctBindings(parts: List<IsIndexable>): Boolean {
+        for (i in parts.indices) {
+            val reference = binding(parts[i]) ?: return false
+            if (reference.hasWildcard()) return false
+            // Short composite keys can check earlier components without building a set.
+            for (j in 0 until i) {
+                val earlier = parts[j]
+                if (earlier is IsIndexablePropertyReference<*> && earlier.isForPropertyReference(reference)) return false
+            }
+        }
+        return true
+    }
+
+    for ((position, index) in indexes.withIndex()) {
         when (index) {
             is Multiple -> if (index.references.any { binding(it) == null }) continue
             is AnyOf -> {
@@ -141,9 +160,31 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
             is IsIndexablePropertyReference<*> -> if (binding(index) == null) continue
             else -> throw TypeException("Indexable type of $index is not supported")
         }
-        return IndexScan(index, tableScan.direction)
+        var best = index
+        if (index.indexPartCount < equalPairs.size) {
+            for (i in position + 1 until indexes.size) {
+                val candidate = indexes[i] as? Multiple ?: continue
+                val parts = candidate.references
+                if (parts.size <= best.indexPartCount || parts.size > equalPairs.size) continue
+                val coversFirst = if (index is Multiple) parts.containsAll(index.references) else index in parts
+                if (!coversFirst || !hasDistinctBindings(parts)) continue
+                best = candidate
+                // Each component needs a distinct equality, so later indexes can at most tie.
+                if (parts.size == equalPairs.size) break
+            }
+        }
+        return IndexScan(best, tableScan.direction)
     }
     return checkTableScanAllowed(tableScan, keyScanRanges, allowTableScan)
+}
+
+private fun AnyPropertyReference.hasWildcard(): Boolean {
+    var current: AnyPropertyReference? = this
+    while (current != null) {
+        if (current is IsFuzzyReference) return true
+        current = (current as? IsPropertyReferenceWithParent<*, *, *, *>)?.parentReference
+    }
+    return false
 }
 
 /** Validate an explicitly required table scan without promoting it to an active-only index. */

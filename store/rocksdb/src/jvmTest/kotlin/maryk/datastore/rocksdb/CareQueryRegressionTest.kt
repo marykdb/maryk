@@ -57,6 +57,11 @@ class CareQueryRegressionTest {
     }
 
     @Test
+    fun longerEqualityIndexPreservesPaging() = runTest {
+        withBoundaryCases { it.longerEqualityIndexPreservesPaging() }
+    }
+
+    @Test
     fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = runTest {
         withBoundaryCases { it.equalityPrefixWithResidualMembershipKeepsMatchingRows() }
     }

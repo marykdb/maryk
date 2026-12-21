@@ -223,6 +223,13 @@ private object CursorFanOutLayoutB : RootDataModel<CursorFanOutLayoutB>(
     )
 }
 
+private object CursorPrefixModel : RootDataModel<CursorPrefixModel>(
+    indexes = { listOf(CursorPrefixModel.owner.ref(), Multiple(CursorPrefixModel.owner.ref(), CursorPrefixModel.kind.ref())) }
+) {
+    val owner by string(1u)
+    val kind by string(2u)
+}
+
 private object CursorTokenModel : RootDataModel<CursorTokenModel>(indexes = {
     listOf(
         Multiple(CursorTokenModel.owner.ref(), Split(CursorTokenModel.text.ref(), SplitOn.Whitespace)),
@@ -259,6 +266,23 @@ class ScanRequestTest {
         val current = request.createCursor(key, order)
         assertNotNull(request.copy(cursor = current).resolveCursor())
         Unit
+    }
+
+    @Test
+    fun rejectShorterEqualityIndexBoundaryFrom0150() {
+        // Generated with Maryk 0.15.0 for the same model, query and all-zero primary key.
+        val request = CursorPrefixModel.scan(where = Equals(
+            CursorPrefixModel.owner.ref() with "a",
+            CursorPrefixModel.kind.ref() with "b",
+        ))
+        val oldIndex = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEUN1cnNvclByZWZpeE1vZGVsEW65vQzNMQdXxasfcIPXUQAQAAAAAAAAAAAAAAAAAAAAAAAAABYA_2EAAAUAAAAAAAAAAAAAAAAAAAAA")
+        }.toDataObject()
+        val oldTable = ScanCursor.Model.create {
+            token with Bytes("TUtTQwIAEUN1cnNvclByZWZpeE1vZGVsEW65vQzNMQcPUraRCO0hbAAQAAAAAAAAAAAAAAAAAAAAAP____8")
+        }.toDataObject()
+        assertFailsWith<RequestException> { request.copy(cursor = oldIndex).resolveCursor() }
+        assertNotNull(request.copy(cursor = oldTable).resolveCursor())
     }
 
     private val context = RequestContext(mapOf(

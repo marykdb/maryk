@@ -98,6 +98,35 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
         }
     }
 
+    suspend fun longerEqualityIndexPreservesPaging() = withStore("care-equality-prefix") { store ->
+        val first = store.addRecord()
+        val second = store.addRecord()
+        store.addRecord(status = Option.V2)
+        val filter = Equals(
+            QueryRecord.participant.ref() with "participant",
+            QueryRecord.updatedAt.ref() with 1L,
+            QueryRecord.actor.ref() with "actor",
+            QueryRecord.status.ref() with Option.V1,
+        )
+        val expected = listOf(first.key, second.key).sorted()
+        for (order in listOf(null, Order.descending)) {
+            val request = QueryRecord.scan(where = filter, order = order, limit = 1u)
+            val fetch = assertIs<FetchByIndexScan>(store.boundedScan(request).dataFetchType)
+            assertContentEquals(QueryRecord.Meta.indexes!!.last().referenceStorageByteArray.bytes, fetch.index)
+            val ordered = if (order == null) expected else expected.reversed()
+            assertEquals(ordered, store.allPages(request))
+            assertEquals(ordered, store.allPages(request, rootKeyContinuation = true))
+        }
+        val partial = store.boundedScan(QueryRecord.scan(where = Equals(
+            QueryRecord.participant.ref() with "participant",
+            QueryRecord.updatedAt.ref() with 1L,
+            QueryRecord.actor.ref() with "actor",
+        )))
+        assertEquals(3, partial.values.size)
+        assertContentEquals(QueryRecord.Meta.indexes!![3].referenceStorageByteArray.bytes,
+            assertIs<FetchByIndexScan>(partial.dataFetchType).index)
+    }
+
     suspend fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = withContext(Dispatchers.Default) {
         withStore("care-equality-residual-membership") { store ->
             val matching = store.addRecord(status = Option.V1)

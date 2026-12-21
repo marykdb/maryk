@@ -39,11 +39,28 @@ Those map naturally onto:
 - `ReferenceToMax`
 - `Multiple`
 
+#### Automatic equality scans
+
+Suppose a model declares `(owner, kind)` followed by `(owner, kind, externalId)`.
+With equality filters on all three fields, Maryk can use the longer index
+to examine fewer records. With equality only on `owner` and `kind`, it uses
+the shorter index, which also covers records without an external ID.
+
+When optimizing a table scan, Maryk starts with the first eligible index.
 Whole-value equality and explicit ordering skip indexes containing `Split`.
 For example, ordering by `owner` cannot use `(owner, Split(text))` because
 whitespace-only text yields no tokens. Use an index on `owner` for that scan.
 If no eligible index or primary key supports the requested order, the scan
 fails with `RequestException`.
+For an equality lookup, it prefers the longest fully bound composite index
+that includes every component of that first match in any order. Each component
+must bind a distinct source property. Maryk skips longer candidates that
+repeat a property, split text into tokens or contain a wildcard anywhere
+in a property path, such as `entries.*.value`.
+Ties favor the earlier declaration. Inspect the response's `dataFetchType`
+to see which index Maryk used.
+
+#### Collection predicates
 
 Each predicate on a collection wildcard can match a different member. Use a
 single `Range` when both bounds must match the same member. The planner can use

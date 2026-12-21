@@ -45,7 +45,7 @@ import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.indexScanWindow
 import maryk.datastore.shared.frozenIndexStart
 import maryk.datastore.shared.matchesScanKey
-import maryk.datastore.shared.planTableScan
+import maryk.datastore.shared.planScan
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.compareTo
 import maryk.lib.extensions.compare.compareToRange
@@ -211,11 +211,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processScanReques
         uniqueLookupMissed = true
     }
 
-    val scanType = if (requestedScanType is TableScan && !uniqueLookupMissed) {
-        request.planTableScan(requestedScanType, keyScanRange)
-    } else {
-        requestedScanType
-    }
+    val scanType = request.planScan(requestedScanType, keyScanRange, storeAction.scanCapture, uniqueLookupMissed)
 
     if (scanType is IndexScan) {
         storeAction.response.complete(

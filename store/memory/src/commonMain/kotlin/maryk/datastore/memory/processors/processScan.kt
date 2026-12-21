@@ -26,7 +26,7 @@ import maryk.datastore.shared.ScanType.TableScan
 import maryk.datastore.shared.ScanType.UpdateHistoryScan
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.matchesScanKey
-import maryk.datastore.shared.planTableScan
+import maryk.datastore.shared.planScan
 import maryk.datastore.shared.orderToScanType
 
 /** Walk with [scanRequest] on [dataStore] and do [processRecord] */
@@ -95,9 +95,8 @@ internal fun <DM : IsRootDataModel> processScan(
                 return FetchByUniqueKey(firstReference.reference)
             }
 
-            val processedScanIndex = if (scanIndex is TableScan) {
-                scanRequest.planTableScan(scanIndex, keyScanRange, allowTableScanOverride || scanRequest.allowTableScan)
-            } else scanIndex
+            val processedScanIndex = scanRequest.planScan(scanIndex, keyScanRange, scanCapture,
+                allowTableScan = allowTableScanOverride || scanRequest.allowTableScan)
 
             scanSetup?.invoke(processedScanIndex)
 

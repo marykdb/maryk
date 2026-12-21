@@ -17,6 +17,8 @@ Compose an ordered tuple in the same leading-field order as the query. Scalar
 indexes normally produce one key per record; collection indexes can fan out.
 When several indexes cover the same equality filters, declaration order can
 affect [which index Maryk selects](index-recipes.md#automatic-equality-scans).
+Use [`scanPage(request).explain()`](query/reads-writes.md#continuing-after-part-of-a-page)
+to check the chosen index and the number of entries visited for a real page.
 
 ### Search indexes
 

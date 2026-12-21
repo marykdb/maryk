@@ -91,9 +91,31 @@ fun IsScanRequest<*, *>.planTableScan(
     ranges: KeyScanRanges,
     allowTableScan: Boolean = this.allowTableScan,
 ): ScanType {
-    if (!filterSoftDeleted) return dataModel.checkTableScanAllowed(tableScan, ranges, allowTableScan)
+    return planScan(tableScan, ranges, null, allowTableScan = allowTableScan)
+}
+
+/** The local engines use this exact decision for execution and optional page diagnostics. */
+fun IsScanRequest<*, *>.planScan(
+    requested: ScanType,
+    ranges: KeyScanRanges,
+    capture: ScanPageCapture?,
+    uniqueLookupMissed: Boolean = false,
+    allowTableScan: Boolean = this.allowTableScan,
+): ScanType {
+    if (requested !is TableScan) {
+        if (requested is IndexScan) capture?.reason = ScanPlanReason.RequestedOrder
+        return requested
+    }
+    if (uniqueLookupMissed) {
+        capture?.reason = ScanPlanReason.MissingUniqueFallback
+        return requested
+    }
+    if (!filterSoftDeleted) {
+        capture?.reason = ScanPlanReason.IncludeSoftDeleted
+        return dataModel.checkTableScanAllowed(requested, ranges, allowTableScan)
+    }
     // A search token or geographic cell orders candidates independently of their primary keys.
-    return dataModel.optimizeTableScan(tableScan, ranges, where.takeIf { order == null }, allowTableScan)
+    return dataModel.chooseScan(requested, ranges, where.takeIf { order == null }, allowTableScan, capture)
 }
 
 /** Seek within a fully equality-bound index using the requested primary key, even if the record is absent. */
@@ -128,7 +150,17 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
     keyScanRanges: KeyScanRanges,
     filter: IsFilter? = null,
     allowTableScan: Boolean = false,
+): ScanType = chooseScan(tableScan, keyScanRanges, filter, allowTableScan, null)
+
+private fun IsRootDataModel.chooseScan(
+    tableScan: TableScan, keyScanRanges: KeyScanRanges, filter: IsFilter?,
+    allowTableScan: Boolean, capture: ScanPageCapture?,
 ): ScanType {
+    fun chosen(index: IsIndexable, reason: ScanPlanReason): IndexScan {
+        capture?.reason = reason
+        return IndexScan(index, tableScan.direction)
+    }
+
     val equalPairs = keyScanRanges.equalPairs
     val indexes = Meta.indexes.orEmpty()
     // Equality on the whole string need not produce a token, even in the first matching tuple.
@@ -157,18 +189,18 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
                     if (part is Split && part.hasTokenEquality(equalPairs)) tokenLookup = true
                     else if (binding(part) == null) continue@indexLoop
                 }
-                if (tokenLookup) return IndexScan(index, tableScan.direction)
+                if (tokenLookup) return chosen(index, ScanPlanReason.TokenEquality)
             }
             is Split -> {
-                if (index.hasTokenEquality(equalPairs)) return IndexScan(index, tableScan.direction)
+                if (index.hasTokenEquality(equalPairs)) return chosen(index, ScanPlanReason.TokenEquality)
                 continue
             }
             is AnyOf -> {
-                if (hasSupportedSearchMatch(index, filter)) return IndexScan(index, tableScan.direction)
+                if (hasSupportedSearchMatch(index, filter)) return chosen(index, ScanPlanReason.TextSearch)
                 continue
             }
             is GeoHash -> {
-                if (hasSupportedGeoMatch(index, filter)) return IndexScan(index, tableScan.direction)
+                if (hasSupportedGeoMatch(index, filter)) return chosen(index, ScanPlanReason.GeographicFilter)
                 continue
             }
             is IsIndexablePropertyReference<*> -> if (binding(index) == null) continue
@@ -187,8 +219,13 @@ fun <DM: IsRootDataModel> DM.optimizeTableScan(
                 if (parts.size == equalPairs.size) break
             }
         }
-        return IndexScan(best, tableScan.direction)
+        if (best !== index) {
+            capture?.replacedIndexPosition = position
+            return chosen(best, ScanPlanReason.MoreSpecificEquality)
+        }
+        return chosen(best, ScanPlanReason.Equality)
     }
+    capture?.reason = ScanPlanReason.PrimaryRange
     return checkTableScanAllowed(tableScan, keyScanRanges, allowTableScan)
 }
 

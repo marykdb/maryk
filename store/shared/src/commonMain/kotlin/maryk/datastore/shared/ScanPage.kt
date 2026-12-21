@@ -10,6 +10,9 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.copyWithOwnedFetch
 import maryk.core.query.requests.createCursor
 import maryk.core.query.responses.FetchByIndexScan
+import maryk.core.query.responses.FetchByKey
+import maryk.core.query.responses.FetchByTableScan
+import maryk.core.query.responses.FetchByUniqueKey
 import maryk.core.query.responses.ValuesResponse
 
 /** Zero consumption is different from reaching the end of a scan. */
@@ -34,6 +37,21 @@ data class ScanReadStats(
     val rangeEntriesVisited: Long? = null,
 )
 
+/** What selected this access path. Unreported means the engine did not supply the decision. */
+enum class ScanPlanReason {
+    PrimaryKey, UniqueKey, RequestedOrder, Equality, MoreSpecificEquality, TokenEquality,
+    TextSearch, GeographicFilter, PrimaryRange, IncludeSoftDeleted, MissingUniqueFallback, Unreported,
+}
+
+/** Index positions are zero-based in the model's declared indexes. No key or predicate values. */
+data class ScanDiagnostics(
+    val reason: ScanPlanReason,
+    val indexPosition: Int?,
+    val indexParts: Int?,
+    val replacedIndexPosition: Int?,
+    val readStats: ScanReadStats,
+)
+
 /** A finite scan result. No datastore resources are retained. */
 class ScanPage<DM : IsRootDataModel> internal constructor(
     private val request: ScanRequest<DM>,
@@ -45,6 +63,24 @@ class ScanPage<DM : IsRootDataModel> internal constructor(
     val nextCursor get() = response.nextCursor
 
     val readStats: ScanReadStats
+
+    /** Explain this actual page without replanning, issuing another read or serializing query values. */
+    fun explain(): ScanDiagnostics {
+        val fetch = response.dataFetchType
+        val indexBytes = (fetch as? FetchByIndexScan)?.index
+        val indexes = request.dataModel.Meta.indexes.orEmpty()
+        val position = indexBytes?.let { bytes ->
+            indexes.indexOfFirst { it.referenceStorageByteArray.bytes.contentEquals(bytes) }.takeIf { it >= 0 }
+        }
+        val reason = when (fetch) {
+            FetchByKey -> ScanPlanReason.PrimaryKey
+            is FetchByUniqueKey -> ScanPlanReason.UniqueKey
+            is FetchByTableScan, is FetchByIndexScan -> capture.reason ?: ScanPlanReason.Unreported
+            else -> ScanPlanReason.Unreported
+        }
+        return ScanDiagnostics(reason, position, position?.let { indexes[it].indexPartCount },
+            capture.replacedIndexPosition, readStats)
+    }
 
     init {
         request.checkPage(response)
@@ -133,6 +169,9 @@ class ScanPageCapture(val maxBytes: Int) {
     var window: IndexScanWindow? = null
         private set
 
+    internal var reason: ScanPlanReason? = null
+    internal var replacedIndexPosition: Int? = null
+
     // Keep counters unboxed in the iterator loops. A negative count is unavailable.
     private var candidates = -1L
     private var records = -1L
@@ -142,6 +181,8 @@ class ScanPageCapture(val maxBytes: Int) {
 
     /** Enable only the counters implemented by this engine. */
     fun measure(indexEntries: Boolean, hydration: Boolean, decoding: Boolean = false, rangeEntries: Boolean = false) {
+        reason = null
+        replacedIndexPosition = null
         candidates = if (indexEntries) 0L else -1L
         records = if (hydration) 0L else -1L
         qualifiers = if (decoding) 0L else -1L

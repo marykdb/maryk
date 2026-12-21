@@ -34,7 +34,7 @@ import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.matchesScanKey
-import maryk.datastore.shared.planTableScan
+import maryk.datastore.shared.planScan
 import maryk.datastore.shared.orderToScanType
 
 internal fun <DM : IsRootDataModel> FoundationDBDataStore.processScan(
@@ -174,9 +174,7 @@ private fun <DM : IsRootDataModel> FoundationDBDataStore.processScanInTransactio
     }
 
     // Keep the original primary-key order and range when checking a missing unique owner.
-    val processedScanIndex = if (scanIndex is ScanType.TableScan && !uniqueLookupMissed) {
-        scanRequest.planTableScan(scanIndex, keyScanRange)
-    } else scanIndex
+    val processedScanIndex = scanRequest.planScan(scanIndex, keyScanRange, scanCapture, uniqueLookupMissed)
 
     scanSetup?.invoke(processedScanIndex)
 

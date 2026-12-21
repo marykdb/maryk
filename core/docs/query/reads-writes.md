@@ -570,6 +570,18 @@ walking every qualifier. Counters exclude auxiliary probes, predicate-only
 reads and physical IO. Unavailable counters are null, including server-side
 work on Remote. The counters contain no keys, predicates or values.
 
+Use `val plan = candidates.explain()` to inspect the executed page without
+replanning. `plan.reason` distinguishes a key lookup, requested order,
+automatic equality, token, search or spatial selection, and table fallbacks.
+`MoreSpecificEquality` means a longer, fully bound index covered the first
+eligible equality index. `indexPosition` and `replacedIndexPosition` are
+zero-based positions in the model's declared indexes and can be null.
+`indexParts` gives the chosen index width. Compare
+`plan.readStats.rangeEntriesVisited` with `plan.readStats.returnedRows`
+to find scans that discard many candidates. The reason is `Unreported` when
+the engine does not supply a decision and the response cannot identify one.
+Diagnostics carry no query values and add no fields to the wire format.
+
 Use `dataStore.scanPageWithinBudget(request, maxRangeEntries = 10_000L)`
 to cap the main table and index entries examined per local page attempt,
 including candidates rejected by filters. The same call is available inside

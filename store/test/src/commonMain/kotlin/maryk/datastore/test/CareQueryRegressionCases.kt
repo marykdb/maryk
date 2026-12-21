@@ -69,6 +69,8 @@ import maryk.core.query.responses.updates.RemovalUpdate
 import maryk.core.query.responses.updates.RemovalReason.HardDelete
 import maryk.core.values.Values
 import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.ScanPlanReason
+import maryk.datastore.shared.scanPage
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.updates.UpdateListenerForScan
 import maryk.test.models.Option
@@ -124,20 +126,36 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
         val expected = listOf(first.key, second.key).sorted()
         for (order in listOf(null, Order.descending)) {
             val request = QueryRecord.scan(where = filter, order = order, limit = 1u)
-            val fetch = assertIs<FetchByIndexScan>(store.boundedScan(request).dataFetchType)
+            val page = store.boundedPage(request)
+            val fetch = assertIs<FetchByIndexScan>(page.response.dataFetchType)
             assertContentEquals(QueryRecord.Meta.indexes!!.last().referenceStorageByteArray.bytes, fetch.index)
+            val plan = page.explain()
+            assertEquals(ScanPlanReason.MoreSpecificEquality, plan.reason)
+            assertEquals(2, plan.replacedIndexPosition)
+            assertEquals(6, plan.indexPosition)
+            assertEquals(4, plan.indexParts)
+            assertEquals(1, plan.readStats.returnedRows)
+            assertTrue(assertNotNull(plan.readStats.indexEntriesVisited) >= 1)
+            assertTrue(assertNotNull(plan.readStats.rangeEntriesVisited) >= 1)
             val ordered = if (order == null) expected else expected.reversed()
             assertEquals(ordered, store.allPages(request))
             assertEquals(ordered, store.allPages(request, rootKeyContinuation = true))
         }
-        val partial = store.boundedScan(QueryRecord.scan(where = Equals(
+        val partial = store.boundedPage(QueryRecord.scan(where = Equals(
             QueryRecord.participant.ref() with "participant",
             QueryRecord.updatedAt.ref() with 1L,
             QueryRecord.actor.ref() with "actor",
         )))
         assertEquals(3, partial.values.size)
+        assertEquals(ScanPlanReason.Equality, partial.explain().reason)
+        assertEquals(3, partial.explain().indexPosition)
+        assertNull(partial.explain().replacedIndexPosition)
         assertContentEquals(QueryRecord.Meta.indexes!![3].referenceStorageByteArray.bytes,
-            assertIs<FetchByIndexScan>(partial.dataFetchType).index)
+            assertIs<FetchByIndexScan>(partial.response.dataFetchType).index)
+        val table = store.boundedPage(QueryRecord.scan(allowTableScan = true)).explain()
+        assertEquals(ScanPlanReason.PrimaryRange, table.reason)
+        assertNull(table.indexPosition)
+        assertEquals(3, table.readStats.returnedRows)
     }
 
     suspend fun equalityPrefixWithResidualMembershipKeepsMatchingRows() = withContext(Dispatchers.Default) {
@@ -153,7 +171,7 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
                     QueryRecord.ref { actor }.ascending(), QueryRecord.ref { status }.ascending(),
                 )
                 for (version in listOf(null, matching.version)) {
-                    val response = store.boundedScan(QueryRecord.scan(
+                    val response = store.boundedPage(QueryRecord.scan(
                         where = And(
                             Equals(QueryRecord.ref { participant } with "participant", QueryRecord.ref { updatedAt } with 1L),
                             ValueIn(QueryRecord.ref { status } with setOf(Option.V1)),
@@ -161,6 +179,7 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
                         order = order,
                         toVersion = version,
                     ))
+                    assertEquals(ScanPlanReason.RequestedOrder, response.explain().reason)
                     assertEquals(listOf(matching.key), response.values.map { it.key })
                 }
             }
@@ -887,6 +906,9 @@ class CareQueryRegressionCases(private val createStore: suspend (String) -> IsDa
         }
         error("Scan did not exhaust its scope within ten pages")
     }
+
+    private suspend fun <DM : IsRootDataModel> IsDataStore.boundedPage(request: ScanRequest<DM>) =
+        withContext(Dispatchers.Default) { withTimeout(10.seconds) { scanPage(request) } }
 
     private suspend fun <DM : IsRootDataModel> IsDataStore.boundedScan(request: ScanRequest<DM>): ValuesResponse<DM> =
         withContext(Dispatchers.Default) {

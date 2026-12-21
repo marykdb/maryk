@@ -39,7 +39,7 @@ import maryk.datastore.shared.TypeIndicator
 import maryk.datastore.shared.canSeekOrderedSingleton
 import maryk.datastore.shared.checkToVersion
 import maryk.datastore.shared.matchesScanKey
-import maryk.datastore.shared.planTableScan
+import maryk.datastore.shared.planScan
 import maryk.datastore.shared.orderToScanType
 import maryk.lib.extensions.compare.matchesRangePart
 import maryk.rocksdb.ReadOptions
@@ -173,9 +173,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScan(
             }
 
             // A missing owner may mean the derived row was lost. Use the primary range the caller allowed.
-            val processedScanIndex = if (scanIndex is TableScan && !uniqueLookupMissed) {
-                scanRequest.planTableScan(scanIndex, keyScanRange)
-            } else scanIndex
+            val processedScanIndex = scanRequest.planScan(scanIndex, keyScanRange, scanCapture, uniqueLookupMissed)
 
             scanSetup?.invoke(processedScanIndex)
 

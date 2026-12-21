@@ -36,6 +36,14 @@ bytes.
 
 Key parts must have predictable sizes. Numbers, dates, fixed bytes, references, enums, booleans, multi‑type type IDs and small value objects all qualify. Strings, flexible bytes, collections and embedded models cannot be used because their length varies.
 
+## Looking up a record by key
+
+If the key comes entirely from properties, use `Model.key(values)` with a
+complete record or [`Model.keyFrom`](query/reads-writes.md#looking-up-a-composite-key)
+with just the source references and their values. For a reversed timestamp,
+supply the original timestamp. If any part is a generated UUID, keep the
+key returned by Add.
+
 ## The Order of Keys
 
 Keys are stored in order. If the key begins with a reference, scans can jump directly to that reference.

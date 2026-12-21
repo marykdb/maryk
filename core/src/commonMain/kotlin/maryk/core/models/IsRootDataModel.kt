@@ -34,6 +34,7 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.properties.references.TypedValueReference
+import maryk.core.properties.references.TypeReference
 import maryk.core.properties.references.ListItemReference
 import maryk.core.properties.references.toListIndex
 import maryk.core.properties.types.Key
@@ -175,6 +176,46 @@ fun <DM : IsRootDataModel> DM.key(values: Values<DM>): Key<DM> {
     return Key(this.Meta.keyDefinition.toKeyStorageBytes(values, this.Meta.keyByteSize))
 }
 
+/**
+ * Build a lookup key from exactly its source references, in any order.
+ * Supply a multi type's typeRef() and its case without constructing a payload.
+ * Generated UUID keys have no source properties and cannot be reconstructed this way.
+ */
+fun <DM : IsRootDataModel> DM.keyFrom(vararg parts: ReferenceValuePair<*>): Key<DM> {
+    val values = KeyParts(parts)
+    val bytes = Meta.keyDefinition.toKeyStorageBytes(values, Meta.keyByteSize)
+    require(values.allUsed()) { "Unexpected key component for ${Meta.name}" }
+    return Key(bytes)
+}
+
+private class KeyParts(private val parts: Array<out ReferenceValuePair<*>>) : IsValuesGetter {
+    private val used = BooleanArray(parts.size)
+
+    fun allUsed() = used.all { it }
+
+    override fun <T : Any, D : IsPropertyDefinition<T>, C : Any> get(
+        propertyReference: IsPropertyReference<T, D, C>,
+    ): T = read(propertyReference)
+
+    fun <T : Any> read(reference: AnyPropertyReference): T {
+        // References compare by path. Check the definition too before using the pair's type.
+        var index = -1
+        for (i in parts.indices) {
+            val supplied = parts[i].reference
+            if (supplied != reference || supplied.propertyDefinition !== reference.propertyDefinition) continue
+            if (reference is TypeReference<*, *, *> &&
+                (supplied !is TypeReference<*, *, *> || supplied.multiTypeDefinition !== reference.multiTypeDefinition)
+            ) continue
+            require(index < 0) { "Duplicate key component: ${reference.completeName}" }
+            index = i
+        }
+        if (index < 0) throw RequiredException(reference)
+        used[index] = true
+        @Suppress("UNCHECKED_CAST")
+        return parts[index].value as T
+    }
+}
+
 /** Reject a record whose explicit key disagrees with its property-derived components. */
 fun IsRootDataModel.validateRecordIdentity(key: Key<*>, values: Values<*>) {
     if (values.dataModel !== this) throw InvalidValueException(null, "Record values belong to a different model")
@@ -231,8 +272,14 @@ private fun IsIndexable.toKeyStorageBytes(
     else -> throw TypeException("Unknown root key IsIndexable type: $this")
 }
 
-private fun <T : Any> IsIndexablePropertyReference<T>.writeKeyComponent(values: IsValuesGetter, writer: (Byte) -> Unit) =
-    encodeIndexValue(getValue(values)).forEach(writer)
+private fun <T : Any> IsIndexablePropertyReference<T>.writeKeyComponent(values: IsValuesGetter, writer: (Byte) -> Unit) {
+    // A normal Values lookup resolves a type through its parent TypedValue.
+    if (values is KeyParts) {
+        require(this !== UUIDv4Key && this !== UUIDv7Key) { "A generated key component has no source property" }
+    }
+    val value = if (values is KeyParts && this is TypeReference<*, *, *>) values.read<T>(this) else getValue(values)
+    encodeIndexValue(value).forEach(writer)
+}
 
 private fun encodeKeyBytes(
     expectedByteSize: Int,

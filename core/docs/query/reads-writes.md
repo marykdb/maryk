@@ -7,6 +7,30 @@ the request model. Field numbers are local to each model. For example, filtering
 books by a shelf description requires following a declared reference from the
 book to the shelf. The same rule applies to changes sent through `processUpdate`: each named field must belong to the model reached at that point in its path.
 
+## Looking up a composite key
+
+Use `keyFrom` when you know the [key components](../key.md) but only have
+part of the record. Suppose an event key combines the owner, the immutable
+type of `item` and the record ID. You can look up a note without constructing
+its payload.
+
+```kotlin
+import maryk.core.models.keyFrom
+import maryk.core.query.pairs.with
+import maryk.core.query.requests.get
+
+val key = Event.keyFrom(
+    Event.owner.ref() with ownerKey,
+    Event.item.typeRef() with EventType.Note,
+    Event.id.ref() with recordId,
+)
+val response = dataStore.execute(Event.get(key))
+```
+
+Provide each source reference once, in any order. Maryk applies the model's
+component order and encoders. Missing, extra and duplicate inputs fail.
+If any component is a generated UUID, keep the full key returned by Add.
+
 ## Reading alongside writes
 
 On RocksDB and FoundationDB, an ordinary Get or Scan can open its own committed

@@ -217,10 +217,38 @@ lower bound for the watch fallback.
 
 ## Snapshot lifetime and shutdown
 
-Ordinary read requests retain one coherent snapshot. After four seconds the
-store throws `FoundationDBSnapshotExpiredException`; retry with a smaller page
-and use the scan cursor to resume completed pages. Index scans are preferable
-for large filtered queries. State backups use a separate revision fence; see
+Each ordinary request uses its own snapshot. To read several current values
+together, use the FoundationDB extension on a `FoundationDBDataStore`:
+
+```kotlin
+import maryk.datastore.foundationdb.readAtNativeSnapshot
+
+val (person, appointments) = store.readAtNativeSnapshot {
+    getOrNull(Person, personKey) to execute(appointmentsQuery)
+}
+```
+
+Pass a current Get or Scan to `execute`. Only calls through this receiver
+participate. The first request pins a native FoundationDB version, and later
+requests reuse it, including a scan resumed with its cursor inside the block.
+Requests through the receiver run one at a time with separate byte budgets.
+No native transaction stays open between calls. This works with history disabled
+and creates no Maryk revision or receipt.
+
+Keep the group under four seconds from the first request. On
+`FoundationDBSnapshotExpiredException`, discard the group's results and restart
+the entire block in a fresh scope. Maryk never reruns the application block.
+Do not resume an expired view using its cursor in a new snapshot. The receiver
+closes when the block ends or a submitted read fails.
+
+This is a point-in-time view. It does not validate at commit or guard a later
+write. Use a [transaction](../../../core/docs/query/transactions.md) when a
+decision must be checked against intervening commits. For durable historical
+paging, use `readAtSnapshot(toVersion = cutoff)` with retained history and an
+application-coordinated Maryk cutoff. Native read versions cannot be used as
+Maryk versions or sync checkpoints.
+
+State backups use a separate revision fence; see
 [state capture limits](../../shared/docs/state-backups.md#capture-limits-that-affect-operation).
 
 Closing cancels active transactions and outstanding futures before releasing

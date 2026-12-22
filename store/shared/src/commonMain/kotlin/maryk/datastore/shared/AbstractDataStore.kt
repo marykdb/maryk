@@ -491,8 +491,19 @@ abstract class AbstractDataStore(
         }
     }
 
+    /** Route a backend-pinned read through the normal admission, ownership and shutdown checks. */
+    protected suspend fun <DM : IsRootDataModel> executeSnapshotRead(
+        request: IsFetchRequest<DM, ValuesResponse<DM>>,
+        snapshot: DeferredReadSnapshot,
+    ): ValuesResponse<DM> {
+        require(request is GetRequest<*> || request is ScanRequest<*>)
+        check(currentTransaction(this) == null) { "A native snapshot cannot join a transaction" }
+        return submit(request.snapshotQueryInput(), null, snapshot = snapshot)
+    }
+
     private suspend fun <DM : IsRootDataModel, RQ : IsStoreRequest<DM, RP>, RP : IsResponse> submit(
         owned: RQ, capture: ScanPageCapture?,
+        snapshot: DeferredReadSnapshot? = null,
         rowOutput: Channel<List<ValuesWithMetaData<DM>>>? = null,
         shareResidentStrings: Boolean = false,
         drainRows: (suspend () -> Unit)? = null,
@@ -518,14 +529,16 @@ abstract class AbstractDataStore(
         }
 
         val response = CompletableDeferred<RP>()
-        val action = StoreAction(submitted, response, null, null, requestExecutionContext())
+        val context = requestExecutionContext()
+        check(snapshot == null || context == null) { "A native snapshot cannot override a request context" }
+        val action = StoreAction(submitted, response, null, null, snapshot ?: context)
         action.rowOutput = rowOutput
         action.shareResidentStrings = shareResidentStrings
         if (capture != null) action.withScanCapture(capture)
         // A send to a channel with room need not suspend or check cancellation. Once
         // accepted, a mutation can still commit even if the caller loses its response.
         currentCoroutineContext().ensureActive()
-        if (action.executionContext == null && submitted.isOrdinaryRead && tryIndependentRead(action, drainRows)) {
+        if (context == null && submitted.isOrdinaryRead && tryIndependentRead(action, drainRows)) {
             currentCoroutineContext().ensureActive()
             ensureOpen()
             return response.await()

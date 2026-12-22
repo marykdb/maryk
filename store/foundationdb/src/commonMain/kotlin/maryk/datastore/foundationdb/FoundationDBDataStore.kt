@@ -813,6 +813,11 @@ class FoundationDBDataStore private constructor(
         }
     }
 
+    internal suspend fun <DM : IsRootDataModel> executeNativeRead(
+        request: IsFetchRequest<DM, ValuesResponse<DM>>,
+        context: FoundationDBReadContext,
+    ) = executeSnapshotRead(request, context)
+
     internal fun createReadContext(
         deferSnapshot: Boolean = false,
         retainImplicitSnapshot: Boolean = true,
@@ -1802,7 +1807,8 @@ class FoundationDBDataStore private constructor(
                     },
                 ) { storeAction, initialReadContext ->
                     val capture = currentCoroutineContext()[FoundationDBStateBackupContext]
-                    val readContext = if (capture == null) initialReadContext
+                    val nativeRead = storeAction.executionContext as? FoundationDBReadContext
+                    val readContext = nativeRead ?: if (capture == null) initialReadContext
                         else createReadContext(deferSnapshot = true, expectedStateBackupRevision = capture.revision)
                     val fetch = storeAction.request as? IsFetchRequest<*, *>
                     if (readContext != null && fetch != null) {

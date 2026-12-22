@@ -104,6 +104,15 @@ class FoundationDBReadMemoryTest {
                 SimpleMarykModel.create { value with text },
             )).statuses.single() as AddSuccess<SimpleMarykModel>
             assertEquals(text, store.execute(SimpleMarykModel.get(added.key)).values.single().values { value })
+            store.readAtNativeSnapshot {
+                repeat(8) {
+                    assertEquals(text, execute(SimpleMarykModel.get(added.key)).values.single().values { value })
+                }
+                assertFailsWith<FoundationDBReadLimitExceededException> {
+                    execute(SimpleMarykModel.get(*Array(8) { added.key }))
+                }
+                assertFailsWith<IllegalStateException> { execute(SimpleMarykModel.get(added.key)) }
+            }
             assertFailsWith<FoundationDBReadLimitExceededException> {
                 store.execute(SimpleMarykModel.get(*Array(8) { added.key }))
             }

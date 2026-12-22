@@ -10,10 +10,10 @@ import kotlin.time.TimeSource
 
 /**
  * A request kept its FoundationDB snapshot longer than the supported MVCC window.
- * Retry the request with a smaller page; scan cursors can resume completed pages.
+ * Retry a grouped snapshot from the start. For independent reads, reduce the page size.
  */
 class FoundationDBSnapshotExpiredException : RequestException(
-    "FoundationDB read snapshot expired; retry with a smaller page using the scan cursor",
+    "FoundationDB read snapshot expired; retry the complete snapshot with less work",
 )
 
 internal class FoundationDBReadContext(

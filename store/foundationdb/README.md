@@ -50,9 +50,10 @@ Use matching Maryk module versions when consuming published artifacts.
 - Ordinary multi-object writes commit each record independently and can partially
   succeed. Use an explicit [transaction or atomic request](../../core/docs/query.md#choosing-a-write-boundary)
   for one commit across records or models.
-- Reads use a consistent native snapshot with a short lifetime. Smaller pages
-  and projections help stay within snapshot and read-byte limits. See
-  [read limits and paging](docs/configuration.md#bounded-reads-bulk-import-and-maintenance).
+- Use [readAtNativeSnapshot](docs/configuration.md#snapshot-lifetime-and-shutdown)
+  to group short current Gets and Scans at one native read version, even without
+  history. Use smaller pages and projections to stay within the
+  [read limits](docs/configuration.md#bounded-reads-bulk-import-and-maintenance).
 - History queries require `keepAllVersions`; newest-first update-history pages
   also require `keepUpdateHistoryIndex` and a ready history index. Hard deletion
   permanently erases the record's current and historic values.

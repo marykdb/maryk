@@ -2489,7 +2489,7 @@ class RocksDBDataStore private constructor(
                 transaction.get(transactionMetadataHandle, defaultReadOptions, originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
             ) return transactionReceiptUnavailable()
             transaction.get(transactionMetadataHandle, defaultReadOptions, receiptKey)?.let { receipt ->
-                val fingerprints = codec.transactionFingerprints(request)
+                val fingerprints = codec.transactionFingerprints(request, receipt)
                 return codec.replayTransaction(openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider,
                     fingerprints.current), fingerprints, request)
             }

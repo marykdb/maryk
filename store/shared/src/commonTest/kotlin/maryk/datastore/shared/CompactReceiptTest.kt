@@ -87,7 +87,10 @@ class CompactReceiptTest {
             assertTrue(compact.size < full.size)
             for (bytes in listOf(full, compact)) {
                 assertEquals(42uL, readCommittedTransactionReceiptVersion(bytes))
-                assertEquals(response, codec.replayTransaction(bytes, fingerprint, request))
+                val selected = codec.transactionFingerprints(request, bytes)
+                assertEquals(null, selected.released)
+                assertContentEquals(fingerprint, selected.current)
+                assertEquals(response, codec.replayTransaction(bytes, selected, request))
                 val other = fingerprint.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
                 assertEquals(AtomicFailureCode.ChangeSetMismatch, codec.replayTransaction(bytes, other, request).failure?.code)
             }

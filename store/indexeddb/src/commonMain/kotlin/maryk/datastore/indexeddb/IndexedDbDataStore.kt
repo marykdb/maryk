@@ -831,7 +831,7 @@ class IndexedDbDataStore private constructor(
                     nativeByteStore.get("meta", originKey)?.contentEquals(requireNotNull(origin).toByteArray()) != true
                 ) return@withLock transactionReceiptUnavailable()
                 nativeByteStore.get("meta", receiptKey)?.let {
-                    val fingerprints = codec.transactionFingerprints(request)
+                    val fingerprints = codec.transactionFingerprints(request, it)
                     return@withLock codec.replayTransaction(
                         sensitiveFields.openReceipt(it, request.transactionId, fingerprints.current), fingerprints, request)
                 }

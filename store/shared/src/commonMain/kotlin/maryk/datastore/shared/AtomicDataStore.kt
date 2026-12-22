@@ -212,6 +212,12 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
     suspend fun transactionFingerprint(request: TransactionRequest): ByteArray =
         CryptographyProvider.Default.get(SHA256).hasher().hash(encode(TransactionRequest, request, "requestBytes"))
 
+    /** Only tagged v1 receipts need the released request encoding. Protected receipts
+     * contain v2 or v4. Untagged receipts still compare the complete current digest. */
+    suspend fun transactionFingerprints(request: TransactionRequest, receipt: ByteArray): TransactionFingerprints =
+        if (transactionReceiptVersion(receipt) == ReleasedReceiptVersion) transactionFingerprints(request)
+        else TransactionFingerprints(transactionFingerprint(request), null)
+
     suspend fun transactionFingerprints(request: TransactionRequest): TransactionFingerprints {
         val currentBytes = encode(TransactionRequest, request, "requestBytes")
         val hasher = CryptographyProvider.Default.get(SHA256).hasher()

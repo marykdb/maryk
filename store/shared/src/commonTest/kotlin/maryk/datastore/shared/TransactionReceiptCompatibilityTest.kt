@@ -59,9 +59,11 @@ class TransactionReceiptCompatibilityTest {
             listOf(AddResponse(ReceiptCompatibilityRecord, listOf(AddSuccess(key, 10uL, emptyList())))))
         val raw = oldHash + encodeResponse(response)
         val receipt = tagReleasedTransactionReceipt(raw)
-        val replay = codec.replayTransaction(receipt, fingerprints, request(-1.0))
+        val selected = codec.transactionFingerprints(request(-1.0), receipt)
+        assertContentEquals(oldHash, selected.released)
+        val replay = codec.replayTransaction(receipt, selected, request(-1.0))
         assertEquals(response, replay)
-        val mismatch = codec.replayTransaction(receipt, codec.transactionFingerprints(request(-2.0)), request(-2.0))
+        val mismatch = codec.replayTransaction(receipt, codec.transactionFingerprints(request(-2.0), receipt), request(-2.0))
         assertEquals(AtomicFailureCode.ChangeSetMismatch, mismatch.failure?.code)
         // A digest at a different codec boundary cannot establish an ambiguous legacy identity.
         val unsupported = codec.replayTransaction(receipt,

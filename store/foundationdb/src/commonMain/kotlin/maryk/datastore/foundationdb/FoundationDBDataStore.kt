@@ -3196,7 +3196,7 @@ class FoundationDBDataStore private constructor(
                     localDeliveryPrepared = localDeliveryPrepared && transaction.get(requireNotNull(localDeliveryReceipt)).awaitResult() != null
                     if (!localDeliveryPrepared) updates = emptyList()
                     return@runConfigured runBlocking(parentJob) {
-                        val fingerprints = codec.transactionFingerprints(request)
+                        val fingerprints = codec.transactionFingerprints(request, receipt)
                         val opened = openTransactionReceipt(receipt, request.transactionId, fieldEncryptionProvider, fingerprints.current)
                         codec.replayTransaction(opened, fingerprints, request)
                     }

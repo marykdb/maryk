@@ -167,6 +167,9 @@ serializable autocommit. Use `transaction` to group statements or
 | Resume after part of a page | [`scanPage` and `cursorAfter`](query/reads-writes.md#continuing-after-part-of-a-page) |
 | Bound local scan work and inspect it | [`scanPageWithinBudget` and `readStats`](query/reads-writes.md#continuing-after-part-of-a-page) |
 | Run several reads at one retained version | [`readAtSnapshot`](query/reads-writes.md#read-several-results-at-one-version) |
+| Capture an exclusive checkpoint for initial sync | [`captureSnapshotVersion`](versioning.md#sync-pattern) |
+| Share one short-lived FoundationDB view across current reads | [`readAtNativeSnapshot`](../../store/foundationdb/docs/configuration.md#snapshot-lifetime-and-shutdown) |
+| Validate reads against concurrent commits | [`transaction(readOnly = true)`](query/transactions.md#read-committed-rows-without-replaying-the-journal) |
 | Count, sum or group results | [Aggregations](aggregations.md) |
 | Run a report or ad hoc query | [Maryk SQL](../../sql/README.md) |
 

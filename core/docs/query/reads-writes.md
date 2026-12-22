@@ -489,6 +489,16 @@ Pass `readAtSnapshot(toVersion = cutoff)` to resume at the same inclusive
 version or to supply one on a store without a watermark provider. A conflicting
 request cutoff is rejected. Flows returned from the block retain the cutoff.
 
+Capture once for a group of reads. RocksDB and IndexedDB can amortize
+reservations across repeated captures, but the first capture after a write
+can still require durable I/O. Boundaries are ordered, not necessarily
+consecutive. FoundationDB requires an application-coordinated Maryk cutoff
+for historical reads. Its [readAtNativeSnapshot](../../../store/foundationdb/docs/configuration.md#snapshot-lifetime-and-shutdown)
+groups short current reads without history or a durable cutoff.
+For a short group of current reads requiring commit-time validation, a
+[read-only transaction](transactions.md) can instead validate the group at
+commit. Handle a conflict before using the results.
+
 Each call reads the retained history available when it runs. The block
 holds no engine snapshot or transaction open. Hard deletion, restoration
 or replay at earlier versions can change the available history.

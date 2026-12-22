@@ -125,9 +125,16 @@ that snapshot. The highest version on an arbitrary scan page is not a safe
 checkpoint: other pages can contain older records or concurrent writes.
 
 1. With retained history and snapshot support, call `captureSnapshotVersion()`
-   (from `maryk.datastore.shared`) and use that boundary as
-   `toVersion` for every initial scan page. Follow `nextCursor` until it is absent.
-2. Apply every page before persisting the captured snapshot boundary.
+   from `maryk.datastore.shared` once. The result is an exclusive boundary.
+   For a positive boundary, use `boundary - 1uL` as the inclusive `toVersion`
+   on every initial scan page. Follow `nextCursor` until it is absent. A zero
+   boundary has no earlier version to scan.
+2. Apply every page before persisting the exclusive boundary as the initial
+   checkpoint. For example, a boundary of 101 includes versions through 100
+   in the initial scan and starts catch-up at 101. If you already have the
+   inclusive `version` from [readAtSnapshot](query/reads-writes.md#read-several-results-at-one-version),
+   use it directly for the scan. A FoundationDB native read version cannot
+   serve as a Maryk sync checkpoint.
 3. Fetch subsequent chronological updates with
    `ScanUpdates(fromVersion = checkpoint, filterSoftDeleted = false)`.
    Enable the update-history index on a persistent source to include retained

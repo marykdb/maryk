@@ -74,6 +74,13 @@ datastore. A nested scope on a different datastore has its own commit or
 rollback. Requests sent to the outer datastore from within that scope still
 obey the outer transaction and its read-only setting.
 
+Use a read-only transaction when you need commit-time validation. For a
+short, consistent view of current FoundationDB data without that validation,
+use [readAtNativeSnapshot](../../../store/foundationdb/docs/configuration.md#snapshot-lifetime-and-shutdown).
+For historical pages that must resume later, use
+[readAtSnapshot](reads-writes.md#read-several-results-at-one-version) with
+retained history and a stable Maryk cutoff.
+
 ## Read committed rows without replaying the journal
 
 Use `tx.executeCommittedRead` for a Get or Scan that should ignore staged

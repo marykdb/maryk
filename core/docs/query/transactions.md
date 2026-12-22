@@ -339,6 +339,33 @@ checkpoint. For crash recovery use stable application identities and reconcile
 before replaying, or store the checkpoint together with the writes in an
 explicit transaction. Generated keys are stable only within this collection.
 
+For a known bounded set, compare a multi-object Add, `executeAtomic`, or
+`transactionWithRetry` with `stage`. The stream adds grouping and recovery
+overhead. Run the opt-in JVM comparison with the desired engine
+(`memory`, `rocksdb`, `foundationdb`, or `remote`):
+
+```sh
+MARYK_WRITE_STREAM_BENCHMARK=1 ./gradlew :store:memory:jvmTest --tests '*WriteStreamBenchmarkTest*' --rerun
+```
+
+The comparison rotates path order, warms up twice and reports seven samples
+per path. It reads back every value outside the timer. `orderedStream` hides
+atomic support to measure the ordered path on the same store as `stream`.
+The local engines also time statistics collection after all writes. Memory
+compares full and compact receipt sizes, encoding and replay on the same
+verified commits, using precomputed fingerprints to exclude request hashing.
+The codec measurements rotate order and use five warm-ups and seven samples.
+Separate 64-row Change, soft Delete and mixed Get/Change/hard Delete cases
+measure end-to-end commit and retry latency, with seed writes outside the
+timer. They also report the average retained key and value bytes on local
+stores. Mixed codec samples instead repeat Add/Get/Change/hard Delete per key.
+The opt-in FoundationDB run uses a 512 MiB storage budget for its disposable server so
+it can retain every round's history. Regular tests retain their 256 MiB budget.
+Single and multi-object
+ordinary adds and FoundationDB's concurrent `bulkAdd` allow individual failures.
+The other paths commit two atomic groups per run. Remote uses a loopback
+server backed by Memory.
+
 ## Capabilities and limits
 
 `store.transactionCapabilities` is null for unsupported adapters. The fixed

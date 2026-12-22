@@ -109,6 +109,13 @@ start_server() {
   # Ensure log file exists before redirect
   touch "$LOG_DIR/fdbserver.out" || true
 
+  # The opt-in stream comparison retains fresh rows and history for every path
+  # and round. The standard test storage budget stalls writes before it finishes.
+  local memory=512MiB storage_memory=256MiB
+  if [[ "${MARYK_WRITE_STREAM_BENCHMARK:-}" == 1 ]]; then
+    memory=1024MiB
+    storage_memory=512MiB
+  fi
   set -x
   "$FDBSERVER_BIN" \
     --cluster-file "$CLUSTER_FILE" \
@@ -124,8 +131,8 @@ start_server() {
     --knob_dd_storage_team_required=1 \
     --knob_disable_posix_kernel_aio=1 \
     --knob_min_available_space_ratio=0.001 \
-    --memory 512MiB \
-    --storage-memory 256MiB \
+    --memory "$memory" \
+    --storage-memory "$storage_memory" \
     --cache-memory 64MiB \
     >"$LOG_DIR/fdbserver.out" 2>&1 &
   set +x

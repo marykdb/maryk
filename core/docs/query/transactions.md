@@ -274,6 +274,71 @@ without local diagnostics return null. Query the server's backing store instead.
 - `totalBytes` adds those two byte counts. It excludes engine compression,
   indexes, clock metadata, origin bindings, delivery markers and allocator overhead.
 
+## Streaming writes
+
+Use `writeStream` for a flow of independent Add, Change or Delete requests when
+earlier groups may remain committed. Keep one business invariant in a single
+request or use an explicit transaction. Successive flow elements can commit
+separately, even when they arrive together.
+
+```kotlin
+import maryk.datastore.shared.WriteStreamOptions
+import maryk.datastore.shared.WriteStreamResult
+import maryk.datastore.shared.writeStream
+
+val result = store.writeStream(requests, WriteStreamOptions(maxItems = 100)) {
+    reportCommittedCount(it.committedItems)
+}
+when (result) {
+    is WriteStreamResult.Completed -> finish(result.progress)
+    is WriteStreamResult.Failed -> reportFailure(result.batchStart, result.failedItem, result.failure, result.cause)
+    is WriteStreamResult.OutcomeUnknown -> recover(result.transaction, result.batchSize)
+}
+```
+
+The collector freezes each request and its generated keys once. It collects the
+upstream flow once, with a rendezvous channel and a single writer. A pending
+send and the next request at a byte boundary can exist alongside a buffered
+group. The writer opens no transaction while waiting for input. Empty flows do
+no writes. Nested use inside the same store's transaction is rejected.
+
+On stores with atomic support, a group of distinct single-record adds,
+unconditional changes and soft deletes can commit in one submission. This
+uses the atomic journal and a shared commit version. A recovery handle for
+such a group has no preview and reports zero as its staging version. Avoid
+inferring per-record order from version numbers within a group.
+
+Repeated targets, checks, version conditions, hard deletes and multi-object
+requests use the ordered transaction path. Maryk selects the path before
+submission. Both paths use the same deadline, response validation, cancellation
+handle and exact-journal replay. An uncertain reply never triggers a switch
+to the other path.
+
+By default the writer flushes at 500 requests, 768 KiB of encoded journal
+members, 250 ms from the first buffered request, or normal source completion.
+Use `Duration.INFINITE` to disable the timer. The time bound controls buffering,
+not commit latency. One request can contain multiple objects and exceed the
+byte target. The store still checks the exact commit envelope, mutations,
+response and storage budgets. A confirmed aggregate limit rejection halves the
+group and lowers the next group size. The writer never subdivides a request.
+A single request exceeding a hard limit stops the stream.
+
+Only confirmed conflicts get fresh transactions, with the same three-attempt
+policy as `transactionWithRetry`. A lost acknowledgement triggers one
+`resolveCommit()` on the original transaction. If still uncertain, use the
+returned handle to resolve that same ID. Advance by `batchSize` only after a
+confirmed commit. Cancellation propagates, including
+`TransactionCancellationException` during commit recovery.
+
+Progress counts confirmed requests, groups and encoded commit bytes. Retries
+count conflict retries. A failure reports the first unconfirmed offset and,
+when available, the zero-based offending request. An upstream exception
+discards pending writes. A progress callback runs after publication, so its
+failure includes the just-committed group. The callback is not a durable
+checkpoint. For crash recovery use stable application identities and reconcile
+before replaying, or store the checkpoint together with the writes in an
+explicit transaction. Generated keys are stable only within this collection.
+
 ## Capabilities and limits
 
 `store.transactionCapabilities` is null for unsupported adapters. The fixed

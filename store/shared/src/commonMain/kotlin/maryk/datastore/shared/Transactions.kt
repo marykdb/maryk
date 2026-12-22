@@ -137,10 +137,17 @@ internal data class TransactionUsage(
 class Transaction internal constructor(
     private val store: IsDataStore,
     val id: String,
-    opened: TransactionResponse,
+    opened: TransactionResponse?,
     private val capabilities: TransactionCapabilities,
     val readOnly: Boolean,
+    private val directCommit: TransactionRequest? = null,
 ) {
+    init {
+        if (directCommit == null) require(opened?.revision != null && opened.version != null)
+        else require(opened == null && !readOnly && directCommit.transactionId == id &&
+            directCommit.initialStateChecks && directCommit.commit)
+    }
+
     private val lock = Mutex()
     private val started = TimeSource.Monotonic.markNow()
     private val journal = mutableListOf<IsStoreRequest<*, *>>()
@@ -151,9 +158,11 @@ class Transaction internal constructor(
     private var committedRequest: TransactionRequest? = null
     var state: TransactionState = TransactionState.Active
         private set
-    private val openingRevision = requireNotNull(opened.revision)
-    val stagingVersion: ULong = requireNotNull(opened.version)
-    val operationCount: Int get() = journal.size + usage.committedOperations
+    private val openingRevision = opened?.revision
+    /** One-shot atomic commits have no preview or provisional version and expose zero. */
+    val stagingVersion: ULong = opened?.version ?: 0uL
+    val operationCount: Int get() = directCommit?.requests?.size ?: (journal.size + usage.committedOperations)
+    internal val directCommitBytes = directCommit?.let { codecFor(it).transactionRequestBytes(it) }
     private var lastCommit: TransactionResponse? = null
     private var lastAbort: TransactionResponse? = null
 
@@ -354,7 +363,14 @@ class Transaction internal constructor(
             throw RequestException("stage supports Add, Change and Delete. Use execute to read results.")
         }
         // Freeze the caller's operands before waiting behind an in-flight preview.
-        val member = normalize(listOf(request))
+        return appendSnapshot(normalize(listOf(request)), null, added)
+    }
+
+    /** Only for a frozen, single write owned by the stream collector. */
+    internal suspend fun stagePrepared(write: PreparedWrite) =
+        appendSnapshot(write.member, write.bytes) { }
+
+    private suspend inline fun <T> appendSnapshot(member: TransactionRequest, memberBytes: Int?, added: (Int) -> T): T {
         return lock.withLock {
             active()
             requireBudget("operations", capabilities.maxOperations.toLong(), operationCount.toLong() + 1)
@@ -366,7 +382,7 @@ class Transaction internal constructor(
             // envelope once, remeasuring a prefix only when switching from an eager
             // preview. The actual submit still enforces the full encoded size.
             val bytes = if (journal.isEmpty()) commitBytes(member.requests)
-                else (usage.commitBytes ?: commitBytes(journal)) + codecFor(member).transactionMemberBytes(member)
+                else (usage.commitBytes ?: commitBytes(journal)) + (memberBytes ?: codecFor(member).transactionMemberBytes(member))
             requireBudget("requestBytes", requestByteLimit.toLong(), bytes)
             currentCoroutineContext().ensureActive()
             val normalized = member.requests.single()
@@ -513,7 +529,9 @@ class Transaction internal constructor(
         if (state == TransactionState.Committed) return@withLock requireNotNull(lastCommit)
         if (state == TransactionState.OutcomeUnknown) return@withLock resolveLocked(replay = true)
         active()
-        val prepared = request(true)
+        val prepared = directCommit?.also {
+            requireBudget("requestBytes", requestByteLimit.toLong(), requireNotNull(directCommitBytes).toLong())
+        } ?: request(true)
         // Neither an uncontended mutex nor request encoding has to suspend.
         currentCoroutineContext().ensureActive()
         committedRequest = prepared
@@ -579,8 +597,10 @@ suspend fun IsDataStore.beginTransaction(id: String = Uuid.random().toString(), 
     return Transaction(this, id, response, capabilities, readOnly)
 }
 
-suspend fun <T> IsDataStore.transaction(readOnly: Boolean = false, block: suspend (Transaction) -> T): TransactionResult<T> {
-    val tx = beginTransaction(readOnly = readOnly)
+suspend fun <T> IsDataStore.transaction(readOnly: Boolean = false, block: suspend (Transaction) -> T): TransactionResult<T> =
+    runTransaction(beginTransaction(readOnly = readOnly), block)
+
+private suspend fun <T> IsDataStore.runTransaction(tx: Transaction, block: suspend (Transaction) -> T): TransactionResult<T> {
     return try {
         val parent = currentCoroutineContext()[TransactionScopeContext]
         val completed = withContext(DISPATCHER + TransactionScopeContext(this, tx, parent)) {
@@ -620,11 +640,18 @@ private fun TransactionResponse.isRetryableConflict() =
     status == TransactionStatus.Aborted && failure?.code == AtomicFailureCode.Conflict
 
 /** Explicitly reruns the whole callback on a conflict, at most three attempts. Keep external effects outside this callback. */
-suspend fun <T> IsDataStore.transactionWithRetry(readOnly: Boolean = false, block: suspend (Transaction) -> T): TransactionResult<T> {
+suspend fun <T> IsDataStore.transactionWithRetry(readOnly: Boolean = false, block: suspend (Transaction) -> T): TransactionResult<T> =
+    retryTransaction({ beginTransaction(readOnly = readOnly) }, {}, block)
+
+internal suspend fun <T> IsDataStore.retryTransaction(
+    open: suspend () -> Transaction,
+    onRetry: () -> Unit,
+    block: suspend (Transaction) -> T,
+): TransactionResult<T> {
     repeat(3) { attempt ->
         var current: Transaction? = null
         try {
-            val result = transaction(readOnly) { tx ->
+            val result = runTransaction(open()) { tx ->
                 current = tx
                 block(tx)
             }
@@ -637,6 +664,7 @@ suspend fun <T> IsDataStore.transactionWithRetry(readOnly: Boolean = false, bloc
             ) throw error
         }
         delay(25L shl attempt)
+        onRetry()
     }
     error("Retry loop exhausted")
 }

@@ -40,6 +40,11 @@ For decisions based on reads and staged changes, use a
 [serializable transaction](../core/docs/query.md#serializable-transactions)
 on a supporting store.
 
+For a flow of independently replayable writes, use
+[`writeStream`](../core/docs/query/transactions.md#streaming-writes). It
+commits bounded groups in order and reports the confirmed prefix. Keep writes
+that must succeed together in one explicit transaction.
+
 ## If a write loses its reply
 
 A connection can break after the store commits. Repeating an add with a new

@@ -171,6 +171,9 @@ import maryk.datastore.shared.TransactionAbort
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
 import maryk.datastore.shared.MAX_ATOMIC_SCAN_ROWS
+import kotlinx.coroutines.yield
+import maryk.datastore.shared.ReceiptStorageStatistics
+import maryk.datastore.shared.ReceiptStorageStatisticsSource
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.AtomicMutationContext
 import maryk.datastore.shared.currentAtomicContext
@@ -211,7 +214,7 @@ class IndexedDbDataStore private constructor(
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
     internal val sensitiveFields: IndexedDbSensitiveFieldSupport,
-) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, HistoryBackupSnapshotSource, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
+) : AbstractDataStore(dataModelsById, DISPATCHER), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, HistoryBackupSnapshotSource, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier, ReceiptStorageStatisticsSource {
 
     private val nativeByteStore = byteStore
     internal val supportsBatchedIndexReads: Boolean get() = nativeByteStore is IndexedDbBatchReadStore
@@ -340,6 +343,21 @@ class IndexedDbDataStore private constructor(
             request.maxVersions.toInt() + 1,
             key.takeIf { keepUpdateHistoryIndex },
         ))
+    }
+
+    override suspend fun receiptStorageStatistics(): ReceiptStorageStatistics {
+        val prefix = "maryk.transaction/".encodeToByteArray()
+        val end = keyPrefixUpperBound(prefix)
+        var totals = ReceiptStorageStatistics()
+        var cursor = prefix
+        while (true) {
+            val rows = nativeByteStore.scan("meta", startKey = cursor, includeStart = false,
+                endKey = end, includeEnd = false, limit = 8u)
+            if (rows.isEmpty()) return totals
+            for ((key, bytes) in rows) totals = totals.withEntry(key.size, bytes)
+            cursor = rows.last().first
+            yield()
+        }
     }
 
     override val atomicCapabilities: AtomicCapabilities? = if (nativeByteStore is AtomicIndexedDbByteStore)
@@ -856,7 +874,7 @@ class IndexedDbDataStore private constructor(
                     if (fingerprint == null) return@withLock result
                     val committedVersion = requireNotNull(result.version)
                     val receipt = sensitiveFields.protectReceipt(
-                        codec.transactionReceipt(fingerprint, result), request.transactionId, committedVersion,
+                        codec.transactionReceipt(fingerprint, result, request), request.transactionId, committedVersion,
                     )
                     val clockFloor = maxOf(persistedClock, mutationClock.timestamp, committedVersion)
                     staged.put("meta", receiptKey, receipt)

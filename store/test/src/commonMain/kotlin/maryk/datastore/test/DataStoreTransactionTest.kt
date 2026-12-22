@@ -773,6 +773,7 @@ suspend fun createTransactionReceiptForReopen(
 ): Pair<TransactionRequest, TransactionResponse> {
     val values = SimpleMarykModel.create { value with "haha-durable-journal" }
     val key = SimpleMarykModel.key(values)
+    val deleted = SimpleMarykModel.key(values)
     val id = "journal-$key"
     val opened = store.executeTransaction(TransactionRequest(id))
     assertEquals(TransactionStatus.Staged, opened.status)
@@ -781,11 +782,15 @@ suspend fun createTransactionReceiptForReopen(
         SimpleMarykModel.get(key),
         SimpleMarykModel.change(key.change(Change(SimpleMarykModel.ref { value } with "haha-durable-final"), lastVersion = requireNotNull(opened.version) + 1uL)),
         Person.add(Person.create { firstName with "Journal"; surname with "Durable" }),
+        SimpleMarykModel.add(deleted to values),
+        SimpleMarykModel.delete(deleted, hardDelete = true),
+        SimpleMarykModel.get(deleted),
     ), opened.revision, opened.version, commit = true)
     val response = if (receiptOrigin == null) store.executeTransaction(request)
     else (store as TransactionReceiptDataStore).executeTransactionWithReceiptOrigin(request, receiptOrigin)
     assertEquals(TransactionStatus.Committed, response.status)
-    assertEquals(3, response.responses.size)
+    assertEquals(5, response.responses.size)
+    assertTrue(store.execute(SimpleMarykModel.get(deleted)).values.isEmpty())
     assertEquals("haha-durable-final", store.execute(SimpleMarykModel.get(key)).values.single().values[SimpleMarykModel.ref { value }])
     return request to response
 }

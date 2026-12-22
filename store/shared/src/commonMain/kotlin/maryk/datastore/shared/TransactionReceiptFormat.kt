@@ -15,6 +15,7 @@ private val ReceiptMagic = byteArrayOf(0x4d, 0x4b, 0x54, 0x52, 0x43)
 internal const val ReleasedReceiptVersion = 1
 internal const val CurrentReceiptVersion = 2
 private const val ProtectedReceiptVersion = 3
+internal const val CompactReceiptVersion = 4
 private const val ProtectedReceiptClockSize = 8
 
 /** The opening upgrade knows these opaque bytes were written with the released request codec. */
@@ -23,6 +24,9 @@ fun tagReleasedTransactionReceipt(bytes: ByteArray): ByteArray =
 
 internal fun tagCurrentTransactionReceipt(bytes: ByteArray): ByteArray =
     ReceiptMagic + byteArrayOf(CurrentReceiptVersion.toByte()) + bytes
+
+internal fun tagCompactReceipt(bytes: ByteArray): ByteArray =
+    ReceiptMagic + byteArrayOf(CompactReceiptVersion.toByte()) + bytes
 
 internal fun transactionReceiptVersion(bytes: ByteArray): Int? =
     if (bytes.size > ReceiptMagic.size && ReceiptMagic.indices.all { bytes[it] == ReceiptMagic[it] }) {
@@ -37,7 +41,7 @@ fun isProtectedTransactionReceipt(bytes: ByteArray): Boolean =
 private fun protectedReceiptContext(transactionId: String, clock: ByteArray) =
     FieldEncryptionContext(0u, transactionId.encodeToByteArray(), byteArrayOf(7, 1) + clock)
 
-/** Preserve the v2 payload inside a context-bound encrypted v3 envelope. */
+/** Preserve the full or compact payload inside a context-bound encrypted v3 envelope. */
 suspend fun protectTransactionReceipt(
     receipt: ByteArray,
     transactionId: String,
@@ -71,7 +75,8 @@ suspend fun openTransactionReceipt(
         protectedReceiptContext(transactionId, clock), receipt,
         start + ProtectedReceiptClockSize, receipt.size - start - ProtectedReceiptClockSize,
     )
-    if (transactionReceiptVersion(plain) != CurrentReceiptVersion ||
+    val format = transactionReceiptVersion(plain)
+    if ((format != CurrentReceiptVersion && format != CompactReceiptVersion) ||
         readCommittedTransactionReceiptVersion(plain) != clock.fold(0uL) { value, byte ->
             (value shl 8) or byte.toUByte().toULong()
         }
@@ -89,7 +94,7 @@ fun readCommittedTransactionReceiptVersion(bytes: ByteArray): ULong {
         return (TransactionReceiptHeaderSize until TransactionReceiptHeaderSize + ProtectedReceiptClockSize)
             .fold(0uL) { value, index -> (value shl 8) or bytes[index].toUByte().toULong() }
     }
-    if (format != ReleasedReceiptVersion && format != CurrentReceiptVersion) {
+    if (format != ReleasedReceiptVersion && format != CurrentReceiptVersion && format != CompactReceiptVersion) {
         throw ParseException("Unsupported transaction receipt format $format")
     }
     val start = TransactionReceiptHeaderSize + 32 // SHA-256 request fingerprint

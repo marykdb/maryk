@@ -47,7 +47,10 @@ class TransactionReceiptStorageUpgradeTest {
             val released = assertNotNull(fingerprints.released)
             assertFalse(released.contentEquals(fingerprints.current))
             val receiptKey = TransactionReceiptPrefix + request.transactionId.encodeToByteArray()
-            val current = assertNotNull(store.db.get(store.transactionMetadataHandle, receiptKey))
+            // The released fixture requires a complete response even when new writes are compact.
+            val current = AtomicReceiptCodec(mapOf(1u to ReceiptNanosRecord)).transactionReceipt(fingerprints.current, committed)
+            store.db.put(store.transactionMetadataHandle, receiptKey, current)
+            assertEquals(committed, store.executeTransaction(request))
             // Released storage has no envelope and hashes the actual released NANOS request codec.
             val raw = released + current.copyOfRange(tagReleasedTransactionReceipt(byteArrayOf()).size + 32, current.size)
             val legacyNonce = ByteArray(16) { (it + 7).toByte() }

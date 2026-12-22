@@ -269,6 +269,14 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
     fun transactionReceipt(fingerprint: ByteArray, response: TransactionResponse): ByteArray =
         tagCurrentTransactionReceipt(fingerprint + encode(TransactionResponse, withoutGeneratedRequestValues(response), "responseBytes"))
 
+    /** Keep the original response budget even when its durable representation is smaller. */
+    fun transactionReceipt(fingerprint: ByteArray, response: TransactionResponse, request: TransactionRequest): ByteArray {
+        if (fingerprint.size != 32 || !request.canCompact(response)) return transactionReceipt(fingerprint, response)
+        val size = transactionResponseBytes(response)
+        if (size > MAX_ATOMIC_BYTES) rejectAtomicLimit("responseBytes", MAX_ATOMIC_BYTES.toULong(), size.toULong())
+        return tagCompactReceipt(fingerprint + encode(TransactionResponse, response.copy(responses = emptyList()), "responseBytes"))
+    }
+
     private fun withoutGeneratedRequestValues(response: TransactionResponse) = response.copy(
         responses = response.responses.map { member ->
             if (member !is ChangeResponse<*>) member else {
@@ -300,7 +308,7 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         // happens to start with the envelope magic. Full digest equality is decisive.
         val rawCurrent = matches(0, fingerprints.current)
         val version = if (rawCurrent) null else transactionReceiptVersion(receipt)
-        if (version != null && version !in ReleasedReceiptVersion..CurrentReceiptVersion) {
+        if (version != null && version !in ReleasedReceiptVersion..CurrentReceiptVersion && version != CompactReceiptVersion) {
             throw RequestException("Unsupported transaction receipt format $version")
         }
         val start = if (version == null) 0 else TransactionReceiptHeaderSize
@@ -319,6 +327,10 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         val context = context()
         fun read() = TransactionResponse.Serializer.readProtoBuf(receipt.size - offset, { receipt[offset++] }, context).toDataObject()
         val response = if (version == ReleasedReceiptVersion) convertReleasedIndexMetadata(context.readLegacyTransportStorage(::read)) else read()
+        if (version == CompactReceiptVersion) {
+            if (fingerprints.current.size != 32) throw RequestException("Invalid compact receipt fingerprint size")
+            return restoreTransactionGeneratedValues(request.expandCompactReceipt(response), request)
+        }
         if (version != CurrentReceiptVersion) return restoreTransactionGeneratedValues(response, request, validateCommit = false)
         if (response.status != TransactionStatus.Committed) throw RequestException("Stored transaction receipt has an invalid status")
         return try {

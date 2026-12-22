@@ -48,7 +48,10 @@ class TransactionReceiptStorageUpgradeTest {
             val prefix = store.tc.run { transaction ->
                 store.rootDirectory.open(transaction, listOf("__meta__", "atomic_receipts")).awaitResult().pack()
             }
-            val current = assertNotNull(store.tc.run { readAtomicReceipt(it, prefix, request.transactionId) })
+            // The released fixture requires a complete response even when new writes are compact.
+            val current = AtomicReceiptCodec(mapOf(1u to ReceiptNanosRecord)).transactionReceipt(fingerprints.current, committed)
+            store.tc.run { writeAtomicReceipt(it, prefix, request.transactionId, current) }
+            assertEquals(committed, store.executeTransaction(request))
             val raw = released + current.copyOfRange(tagReleasedTransactionReceipt(byteArrayOf()).size + 32, current.size)
             store.tc.run { transaction ->
                 writeAtomicReceipt(transaction, prefix, request.transactionId, raw)

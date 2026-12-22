@@ -100,6 +100,10 @@ class AtomicRequestTest {
             val (request, committed) = createAtomicReceiptForReopen(store)
             val receiptOrigin = Uuid.random()
             val (journal, journalCommit) = createTransactionReceiptForReopen(store, receiptOrigin)
+            val totals = store.receiptStorageStatistics()
+            assertEquals(2L, totals.receiptCount)
+            assertEquals(2L, totals.compactCount)
+            assertEquals(2L, totals.entryCount)
             val receiptStoreId = requireNotNull(store.transactionReceiptStoreId)
             store.close()
             store = open()
@@ -107,6 +111,7 @@ class AtomicRequestTest {
             assertEquals(committed, store.executeAtomic(request))
             assertEquals(journalCommit, store.readTransactionReceipt(journal, receiptOrigin))
             assertEquals(journalCommit, store.executeTransaction(journal))
+            assertEquals(totals, store.receiptStorageStatistics())
         } finally { store.close(); deleteFolder(folder) }
     }
     @Test

@@ -212,6 +212,68 @@ deadline; it always resubmits the original request. If notification delivery fai
 after publication, live listeners terminate with an error so they cannot remain
 silently stale.
 
+### Receipt retention
+
+Each successful stream group has the same replay guarantee as an explicit
+transaction. Memory retains receipts until close. RocksDB, IndexedDB and
+FoundationDB persist them independently of record history. Deleting a record
+does not release its receipt. A late retry must still return the original
+acknowledgement without recreating that record.
+
+Maryk stores a compact v4 receipt when it can reproduce every acknowledgement
+from the verified request and commit header. This includes explicit-key Adds,
+Changes without extra results, soft and hard Deletes, and combinations of them.
+Atomic mutations share a version. Ordered journals assign a tick to each
+member, including Get and Scan. Reads have no slot in the committed reply.
+For example, Add → Get → Change → Delete ending at version 104 returns
+mutation versions 101, 103 and 104. All targets of one member share its tick.
+
+Recovery verifies the full fingerprint before rebuilding the reply. It never
+reads current rows or reruns queries. A single unexpected version (such as a
+no-op), check-only Change, allocated map key or index update keeps the entire
+receipt in full form. IndexedDB now includes secondary index updates in
+ChangeSuccess alongside generated changes, matching the other stores. Existing
+receipts retain their original responses. The full response byte limit applies.
+
+The reader accepts untagged receipts and the released (v1), full (v2),
+protected (v3) and compact (v4) formats. Protected stores wrap either v2
+or v4 in the same context-bound v3 envelope. No existing receipt is rewritten.
+Upgrade every process that opens the database before enabling writes from this
+version. Earlier readers cannot resolve v4 receipts, including encrypted ones.
+
+Budget for storage keys, encryption and backend metadata. FoundationDB stores a manifest and chunks of up to 80,000
+bytes. Its short-lived delivery markers have a separate cleanup lifecycle.
+Remote also binds recovery to the accepting server and backing store.
+
+There is no automatic expiry. Removing receipts by age would let an old commit
+ID execute again. Retain them with their store. A portable data restore starts
+a new lineage, so reconcile pending work before resuming imports there.
+
+### Receipt storage statistics
+
+```kotlin
+import maryk.datastore.shared.receiptStorageStatistics
+
+val stats = store.receiptStorageStatistics()
+if (stats != null) {
+    println("Receipts ${stats.receiptCount}, logical bytes ${stats.totalBytes}")
+}
+```
+
+Memory updates totals at publication and counts UTF-8 bytes for transaction
+IDs. Persistent engines scan the retained namespace in bounded pages on demand.
+Use this diagnostic off the write path. Concurrent writes can appear between
+pages, so pause writers for an exact inventory. Remote clients and adapters
+without local diagnostics return null. Query the server's backing store instead.
+
+- `receiptCount` counts logical receipts, including legacy and encrypted ones.
+- `compactCount` counts visible v4 values. `protectedCount` counts encrypted
+  envelopes without decrypting them or counting their inner formats.
+- `entryCount` counts individual entries, including FoundationDB manifests and
+  chunks. `keyBytes` and `valueBytes` sum the raw stored keys and values.
+- `totalBytes` adds those two byte counts. It excludes engine compression,
+  indexes, clock metadata, origin bindings, delivery markers and allocator overhead.
+
 ## Capabilities and limits
 
 `store.transactionCapabilities` is null for unsupported adapters. The fixed
@@ -224,8 +286,8 @@ Memory bounds copied staging nodes to 100,000; RocksDB and IndexedDB
 bound staging work to 4 MiB. FoundationDB bounds each native attempt to 4.5 seconds
 and 4 MiB, with its 10,000-byte key and 100,000-byte value ceilings. Its native
 transaction exists only for a replay attempt. These limits fail explicitly;
-no transaction is split into multiple commits. Receipts are retained without
-automatic expiry, so they also consume storage (or process memory in Memory).
+no transaction is split into multiple commits. Include [retained
+receipts](#receipt-retention) in storage estimates.
 
 ### Measuring the journal
 

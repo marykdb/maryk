@@ -99,6 +99,9 @@ import maryk.core.query.responses.IsResponse
 import maryk.datastore.shared.TransactionAbort
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_WORK_BYTES
+import kotlinx.coroutines.yield
+import maryk.datastore.shared.ReceiptStorageStatistics
+import maryk.datastore.shared.ReceiptStorageStatisticsSource
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.openTransactionReceipt
 import maryk.datastore.shared.protectTransactionReceipt
@@ -302,7 +305,7 @@ class RocksDBDataStore private constructor(
     coroutineContext = Dispatchers.IO,
     maxConcurrentReads = maxConcurrentReads,
     readWorkerCoroutineContext = Dispatchers.IO.limitedParallelism(maxConcurrentReads),
-), MigrationAdmin, SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
+), MigrationAdmin, SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier, ReceiptStorageStatisticsSource {
     private val columnFamilyHandlesByDataModelIndex = mutableMapOf<UInt, TableColumnFamilies>()
     internal val transactionMetadataHandle get() = retainedColumnFamilyHandles.first()
     private var retainedColumnFamilyHandles: List<ColumnFamilyHandle> = emptyList()
@@ -2288,6 +2291,30 @@ class RocksDBDataStore private constructor(
         }
     }
 
+    override suspend fun receiptStorageStatistics(): ReceiptStorageStatistics = withContext(Dispatchers.IO) {
+        var totals = ReceiptStorageStatistics()
+        var start = TransactionReceiptPrefix
+        do {
+            val more = withSynchronousNativeResources {
+                DBIterator(db.newIterator(transactionMetadataHandle, maintenanceReadOptions)).use { iterator ->
+                    iterator.seek(start)
+                    var count = 0
+                    while (count++ < 256 && iterator.isValid()) {
+                        val key = iterator.key()
+                        if (!key.hasPrefix(TransactionReceiptPrefix)) return@use false
+                        totals = totals.withEntry(key.size, iterator.value())
+                        iterator.next()
+                    }
+                    if (!iterator.isValid()) return@use false
+                    start = iterator.key()
+                    true
+                }
+            }
+            yield()
+        } while (more)
+        totals
+    }
+
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxWorkBytes = MAX_ATOMIC_WORK_BYTES.toUInt())
     override val supportsAtomicRequests: Boolean = true
 
@@ -2491,7 +2518,7 @@ class RocksDBDataStore private constructor(
             }
             if (fingerprint != null) {
                 val receipt = protectTransactionReceipt(
-                    codec.transactionReceipt(fingerprint, result), request.transactionId,
+                    codec.transactionReceipt(fingerprint, result, request), request.transactionId,
                     requireNotNull(result.version), fieldEncryptionProvider,
                     sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
                 )

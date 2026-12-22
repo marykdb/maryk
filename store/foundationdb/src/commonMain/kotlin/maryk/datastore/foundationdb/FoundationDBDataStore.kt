@@ -99,6 +99,9 @@ import maryk.core.query.responses.IsResponse
 import maryk.datastore.shared.StoreAction
 import maryk.core.query.responses.IsDataModelResponse
 import maryk.datastore.shared.AtomicAbort
+import kotlinx.coroutines.yield
+import maryk.datastore.shared.ReceiptStorageStatistics
+import maryk.datastore.shared.ReceiptStorageStatisticsSource
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.openTransactionReceipt
 import maryk.datastore.shared.protectTransactionReceipt
@@ -326,7 +329,7 @@ class FoundationDBDataStore private constructor(
     coroutineContext = Dispatchers.IO,
     maxConcurrentReads = maxConcurrentReads,
     readWorkerCoroutineContext = Dispatchers.IO,
-), MigrationAdmin, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier {
+), MigrationAdmin, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, HistoryBackupCoverage, SecondaryIndexMaintenance, UpdateHistoryIndexMaintenance, RestoreTargetCreationVerifier, ReceiptStorageStatisticsSource {
     override val supportsFuzzyQualifierFiltering: Boolean = true
     override val hasAuthoritativeLiveNotices: Boolean get() = clusterUpdateLog != null
     override val supportsSubReferenceFiltering: Boolean = true
@@ -2937,6 +2940,29 @@ class FoundationDBDataStore private constructor(
     internal fun readStoredModelNamesById(): Map<UInt, String> =
         readStoredModelNames(tc, metadataPrefix)
 
+    override suspend fun receiptStorageStatistics(): ReceiptStorageStatistics = withContext(Dispatchers.IO) {
+        val range = Range.startsWith(atomicReceiptsPrefix)
+        var begin = range.begin
+        var totals = ReceiptStorageStatistics()
+        while (true) {
+            // Apply each page only after the retryable read completes. A retried native
+            // transaction must not add its first attempt to the reported totals.
+            val rows = runTransaction { tr ->
+                tr.getRange(Range(begin, range.end), 64, false).asList().awaitResult()
+            }
+            if (rows.isEmpty()) break
+            for (row in rows) {
+                val key = row.key
+                val tuple = Tuple.fromBytes(key, atomicReceiptsPrefix.size, key.size - atomicReceiptsPrefix.size)
+                val first = tuple.size == 2 && tuple.getLong(1) == 0L
+                totals = totals.withEntry(key.size, row.value, startsReceipt = first)
+            }
+            begin = rows.last().key + byteArrayOf(0)
+            yield()
+        }
+        totals
+    }
+
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxTransactionBytes = 4_194_304u, commitTimeoutMillis = FOUNDATION_DB_TRANSACTION_TIMEOUT_MS.toUInt(), maxRetries = 10u,
         maxStorageKeyBytes = 10_000u, maxStorageValueBytes = 100_000u)
     override val supportsAtomicRequests: Boolean = true
@@ -3258,7 +3284,7 @@ class FoundationDBDataStore private constructor(
                 if (fingerprint == null) throw TransactionPreview(result)
                 val receipt = runBlocking(parentJob) {
                     protectTransactionReceipt(
-                        codec.transactionReceipt(fingerprint, result), request.transactionId,
+                        codec.transactionReceipt(fingerprint, result, request), request.transactionId,
                         requireNotNull(result.version), fieldEncryptionProvider,
                         sensitiveReferencePrefixesByModelId.values.any { it.isNotEmpty() },
                     )

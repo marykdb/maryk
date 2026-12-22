@@ -314,11 +314,12 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     if (ignoreIfVersionNotNewer) operations.put("meta", updateHistoryReplayRevisionKey(modelId), Uuid.random().toByteArray())
                 }
 
+                val indexMetadata = if (indexChanges.isEmpty()) emptyList() else listOf(IndexChange(indexChanges))
                 val update = Update.Change(
                     request.dataModel,
                     objectChange.key,
                     version.timestamp,
-                    appliedChanges + indexChanges.takeUnless { it.isEmpty() }?.let { listOf(IndexChange(it)) }.orEmpty(),
+                    appliedChanges + indexMetadata,
                 )
                 val journalPayload = encodeChangeJournalPayload(
                     request.dataModel,
@@ -334,7 +335,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                 commitIndexedDbUpdate(operations, update, journalPayload)
                 statuses += ChangeSuccess(
                     version = version.timestamp,
-                    changes = materializedChanges.generatedChanges.ifEmpty { null }
+                    changes = (materializedChanges.generatedChanges + indexMetadata).ifEmpty { null }
                 )
             }
         } catch (e: ValidationUmbrellaException) {

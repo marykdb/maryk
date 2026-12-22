@@ -85,8 +85,12 @@ class FieldEncryptionTest {
             }
             val stored = assertNotNull(store.tc.run { readAtomicReceipt(it, prefix, request.transactionId) })
             assertTrue(isProtectedTransactionReceipt(stored))
+            val protectedTotals = store.receiptStorageStatistics()
+            assertEquals(1L, protectedTotals.protectedCount)
+            assertEquals(0L, protectedTotals.compactCount)
             store.close()
             store = open()
+            assertEquals(protectedTotals, store.receiptStorageStatistics())
             assertEquals(committed, store.executeTransaction(request))
         } finally { store.close() }
     }

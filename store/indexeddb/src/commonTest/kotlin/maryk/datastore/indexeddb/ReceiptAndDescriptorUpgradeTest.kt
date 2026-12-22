@@ -77,8 +77,12 @@ class ReceiptAndDescriptorUpgradeTest {
             assertEquals(TransactionStatus.Committed, committed.status)
             assertTrue(isProtectedTransactionReceipt(assertNotNull(store.byteStore.get("meta",
                 "maryk.transaction/protected-receipt".encodeToByteArray()))))
+            val protectedTotals = store.receiptStorageStatistics()
+            assertEquals(1L, protectedTotals.protectedCount)
+            assertEquals(0L, protectedTotals.compactCount)
             store.close()
             store = open()
+            assertEquals(protectedTotals, store.receiptStorageStatistics())
             assertEquals(committed, store.executeTransaction(request))
         } finally { store.close() }
     }
@@ -99,7 +103,10 @@ class ReceiptAndDescriptorUpgradeTest {
             val codec = AtomicReceiptCodec(mapOf(1u to ReceiptNanosRecord))
             val fingerprints = codec.transactionFingerprints(request(1))
             val receiptKey = "maryk.transaction/legacy-retry".encodeToByteArray()
-            val current = assertNotNull(store.byteStore.get("meta", receiptKey))
+            // Recreate a full v2 receipt, then synthesize the original untagged format from it.
+            val current = codec.transactionReceipt(fingerprints.current, original)
+            store.byteStore.put("meta", receiptKey, current)
+            assertEquals(original, store.executeTransaction(request(1)))
             val rawReleased = assertNotNull(fingerprints.released) + current.copyOfRange(
                 tagReleasedTransactionReceipt(byteArrayOf()).size + fingerprints.current.size, current.size,
             )

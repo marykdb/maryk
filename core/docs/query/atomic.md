@@ -51,7 +51,7 @@ request and successful response are each limited to 1 MiB; receipts add a
 with a 4.5-second native timeout setting and a retry limit of 10; each native attempt remains
 subject to FoundationDB's transaction lifetime and key/value limits. Receipts
 use a manifest and chunks of at most 80,000 bytes in the same transaction.
-The same receipt format is used for every request size.
+Both full and compact receipts use that storage layout.
 RocksDB and IndexedDB bound staged read/write work to 4 MiB. IndexedDB merges
 staged writes with pages of at most 256 stored rows, stopping at the requested
 result boundary; a scan may fetch at most 100,000 rows. Memory deep-copies only
@@ -105,10 +105,10 @@ during UTF-8 conversion.
 A successful receipt is recorded in the same commit as the mutations. Repeating
 an identical request with the same `changeSetId` returns the original committed
 result without rerunning its now-stale guards. Reusing that ID with different
-contents is rejected. Receipts contain a SHA-256 request digest, rather than a
-copy of potentially sensitive input values, plus the successful operation
-responses. Receipts are retained until the store is destroyed; Memory retains
-them only for its open instance. `OutcomeUnknown` reports an unusable or ambiguous execution result. A timeout,
+contents is rejected. Receipts retain a SHA-256 request digest and the result
+data needed to reproduce the successful responses. Eligible Add, Change, Delete and mixed groups use
+[compact receipts](transactions.md#receipt-retention). Persistent stores keep
+receipts until the store is destroyed. Memory retains them until close. `OutcomeUnknown` reports an unusable or ambiguous execution result. A timeout,
 cancellation, or lost connection is not evidence of rollback. Retry the original request with the original ID to
 establish its outcome; do not create a new ID for an uncertain retry.
 

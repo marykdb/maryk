@@ -110,6 +110,9 @@ import maryk.datastore.shared.rejectAtomicLimit
 import maryk.datastore.shared.TransactionAbort
 import maryk.datastore.shared.AtomicAbort
 import maryk.datastore.shared.MAX_ATOMIC_STAGED_NODES
+import kotlinx.coroutines.flow.MutableStateFlow
+import maryk.datastore.shared.ReceiptStorageStatistics
+import maryk.datastore.shared.ReceiptStorageStatisticsSource
 import maryk.datastore.shared.AtomicReceiptCodec
 import maryk.datastore.shared.updates.Update
 import maryk.datastore.shared.AbstractDataStore
@@ -143,9 +146,13 @@ class InMemoryDataStore private constructor(
     override val keepAllVersions: Boolean = false,
     override val keepUpdateHistoryIndex: Boolean = false,
     dataModelsById: Map<UInt, IsRootDataModel>,
-) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetCreationVerifier, RetainedDeletedHistorySource {
+) : AbstractDataStore(dataModelsById, Dispatchers.Default.limitedParallelism(1)), SnapshotVersionProvider, ReplicationTombstoneCompactor, HistoryBackupAllocationSource, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, ReceiptStorageStatisticsSource {
 
     override val sharesResidentStrings: Boolean get() = true
+    private val receiptTotals = MutableStateFlow(ReceiptStorageStatistics())
+
+    override suspend fun receiptStorageStatistics() = receiptTotals.value
+
     override val atomicCapabilities: AtomicCapabilities = AtomicCapabilities(maxStagedNodes = MAX_ATOMIC_STAGED_NODES.toUInt())
     override val supportsAtomicRequests: Boolean = true
     override val hasAuthoritativeLiveNotices: Boolean get() = true
@@ -158,6 +165,7 @@ class InMemoryDataStore private constructor(
         cancelAndJoinDataStoreScope()
         atomicDataStores.clear()
         atomicReceipts.clear()
+        receiptTotals.value = ReceiptStorageStatistics()
     }
 
     override val transactionCapabilities = TransactionCapabilities(atomicCapabilities)
@@ -366,11 +374,12 @@ class InMemoryDataStore private constructor(
                 response.await() as IsDataModelResponse<*>
             }
             if (fingerprint != null) {
-                val receipt = codec.transactionReceipt(fingerprint, result)
+                val receipt = codec.transactionReceipt(fingerprint, result, request)
                 // No suspension between publishing models and recording the receipt.
                 staged.values.forEach { it.finishAtomicCopy() }
                 atomicDataStores.putAll(staged)
                 atomicReceipts[request.transactionId] = StoredReceipt(receipt, origin)
+                receiptTotals.value = receiptTotals.value.withEntry(request.transactionId.encodeToByteArray().size, receipt)
                 if (request.hasMutations) transactionRevision = freshTransactionRevision()
                 committed = true
                 observeCommittedVersion(requireNotNull(result.version))

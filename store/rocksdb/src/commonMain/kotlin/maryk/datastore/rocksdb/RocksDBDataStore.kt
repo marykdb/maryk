@@ -337,15 +337,29 @@ class RocksDBDataStore private constructor(
     override val hasAuthoritativeLiveNotices: Boolean get() = true
     override val supportsSubReferenceFiltering: Boolean = true
 
-    override suspend fun captureSnapshotVersion(): ULong = withContext(Dispatchers.IO) {
-        withOpenNativeResources {
-            reserveSnapshotVersion { current ->
-                val boundary = if (current == ULong.MAX_VALUE) current else current + 1uL
-                WriteOptions().setSync(true).use { options ->
-                    db.put(transactionMetadataHandle, options, SnapshotVersionWatermarkKey, HLC.toStorageBytes(HLC(boundary)))
+    // Guarded by the mutation barrier. Only this open can spend the range. On restart
+    // initializeDurableClockWatermark skips the whole reservation, including unused ticks.
+    private var snapshotCeiling = 0uL
+    private var snapshotSequence = -1L
+
+    override suspend fun captureSnapshotVersion(): ULong = withOpenNativeResources {
+        reserveSnapshotVersion { current ->
+            val boundary = if (current == ULong.MAX_VALUE) current else current + 1uL
+            val sequence = db.getLatestSequenceNumber()
+            // Even a write inside the reserved range must be covered by a new WAL sync.
+            // Compare against the sequence expected for our one Put, not a later sample
+            // that could accidentally include an unrelated unsynced write.
+            if (boundary > snapshotCeiling || sequence != snapshotSequence) {
+                val ceiling = snapshotReservationEnd(boundary)
+                withContext(Dispatchers.IO) {
+                    WriteOptions().setSync(true).use { options ->
+                        db.put(transactionMetadataHandle, options, SnapshotVersionWatermarkKey, HLC.toStorageBytes(HLC(ceiling)))
+                    }
                 }
-                boundary
+                snapshotCeiling = ceiling
+                snapshotSequence = sequence + 1L
             }
+            boundary
         }
     }
 

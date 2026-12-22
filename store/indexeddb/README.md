@@ -167,6 +167,15 @@ and read the [storage upgrade guide](../shared/docs/storage-format-upgrades.md)
 before rollout. Some legacy collection/allocation states require authoritative
 recovery; do not remove upgrade metadata to bypass a failure.
 
+## Snapshot boundaries
+
+With retained history, `captureSnapshotVersion()` reserves up to 256 logical
+ticks under the browser writer fence. Only the reserving connection can use
+the remaining ticks. Each reuse checks the durable commit clock directly in
+IndexedDB. Another tab's reservation or commit invalidates the range even if
+notifications are disabled. The next reservation rechecks the clock inside
+the writer fence. Closing a connection can leave gaps in the version sequence.
+
 ## Portable backup and restore
 
 Use `backupState` / `restoreState` for current application data without requiring

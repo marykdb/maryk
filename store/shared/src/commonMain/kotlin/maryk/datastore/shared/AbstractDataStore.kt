@@ -197,6 +197,14 @@ abstract class AbstractDataStore(
         }
     }
 
+    /**
+     * Persist up to 256 logical ticks at once. Stay in the same HLC millisecond and
+     * reserve one at a time in the final millisecond to preserve clock exhaustion semantics.
+     */
+    protected fun snapshotReservationEnd(boundary: ULong): ULong =
+        if (HLC(boundary).toPhysicalUnixTime() == HLC(ULong.MAX_VALUE).toPhysicalUnixTime()) boundary
+        else boundary or 255uL
+
     /** Reserve the exclusive upper boundary used by historic-change reads. */
     protected suspend fun captureLocalSnapshotVersion(): ULong = reserveSnapshotVersion { current ->
         if (current == ULong.MAX_VALUE) current else current + 1uL

@@ -62,10 +62,13 @@ class IndexedDbSnapshotTest {
         val key = SimpleMarykModel.key(values)
         val futureVersion = HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp
         val original = IndexedDbDataStore.open(databaseName, models, keepAllVersions = true)
-        try {
+        val reserved = try {
             original.processUpdate(UpdateResponse(SimpleMarykModel, AdditionUpdate(
                 key, futureVersion, futureVersion, 0, false, values,
             )))
+            val first = original.captureSnapshotVersion()
+            repeat(260) { assertEquals(first + it.toULong() + 1uL, original.captureSnapshotVersion()) }
+            original.byteStore.get("meta", CommitClockMetadataKey)!!.readBigEndianULong()
         } finally {
             original.close()
         }
@@ -77,7 +80,8 @@ class IndexedDbSnapshotTest {
                 override suspend fun write(chunk: DataStoreBackupChunk) { chunks += chunk }
                 override suspend fun complete() = Unit
             })
-            assertTrue(manifest.snapshotVersion > futureVersion)
+            assertTrue(reserved > futureVersion)
+            assertTrue(manifest.snapshotVersion > reserved)
             assertEquals(key, chunks.single().records.single().key)
             assertEquals(futureVersion, chunks.single().records.single().changes.single().version)
         } finally {
@@ -110,13 +114,23 @@ class IndexedDbSnapshotTest {
             writer.processUpdate(UpdateResponse(SimpleMarykModel, AdditionUpdate(
                 key, futureVersion, futureVersion, 0, false, values,
             )))
+            val first = reader.captureSnapshotVersion()
+            val ceiling = reader.byteStore.get("meta", CommitClockMetadataKey)!!.readBigEndianULong()
             val snapshot = reader.captureSnapshotVersion()
+            assertEquals(first + 1uL, snapshot)
+            assertTrue(ceiling > snapshot)
+            assertEquals(ceiling, reader.byteStore.get("meta", CommitClockMetadataKey)!!.readBigEndianULong())
             assertTrue(snapshot > futureVersion)
             assertEquals(values, reader.execute(SimpleMarykModel.get(key, toVersion = snapshot)).values.single().values)
             val next = assertIs<AddSuccess<SimpleMarykModel>>(writer.execute(
                 SimpleMarykModel.add(SimpleMarykModel.create { value with "ha after snapshot" }),
             ).statuses.single())
-            assertTrue(next.version > snapshot)
+            assertTrue(next.version > ceiling)
+            val afterWrite = reader.captureSnapshotVersion()
+            assertTrue(afterWrite > next.version)
+            val peer = writer.captureSnapshotVersion()
+            assertTrue(peer > afterWrite)
+            assertTrue(reader.captureSnapshotVersion() > peer)
             assertTrue(reader.execute(SimpleMarykModel.get(next.key, toVersion = snapshot)).values.isEmpty())
         } finally {
             writer.close()

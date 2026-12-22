@@ -52,6 +52,24 @@ class ProcessCrashRecoveryTest {
     }
 
     @Test
+    fun killedWithPartiallySpentSnapshotRangeSkipsItOnReopen() = runTest(timeout = 2.minutes) {
+        val directory = Files.createTempDirectory("maryk-snapshot-crash").toFile()
+        val data = File(directory, "store")
+        try {
+            val signal = killRocksTestProcess(SnapshotProcessChild::class.java, "reserved", data, directory)
+            val boundary = signal.substringAfter('\t').toULong()
+            val store = RocksDBDataStore.open(relativePath = data.absolutePath, dataModelsById = interruptedAtomicModels,
+                fieldEncryptionProvider = AtomicInterruptionEncryptionProvider())
+            try {
+                val added = store.execute(InterruptedAtomicRecord.add(interruptedAtomicKey(3) to batchAddRecord(3)))
+                val status = assertIs<AddSuccess<InterruptedAtomicRecord>>(added.statuses.single())
+                assertTrue(status.version > (boundary or 255uL))
+                assertTrue(store.execute(InterruptedAtomicRecord.get(status.key, toVersion = boundary)).values.isEmpty())
+            } finally { store.close() }
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test
     fun killedDuringSecondBatchAddKeepsCommittedPrefixAndItsClock() = runTest(timeout = 2.minutes) {
         val directory = Files.createTempDirectory("maryk-batch-add-crash").toFile()
         val data = File(directory, "store")
@@ -229,6 +247,19 @@ private fun batchAddRecord(id: Int) = InterruptedAtomicRecord.create {
     items with listOf("first")
     allocated with mapOf(1u to "first")
     secret with "encrypted-$id"
+}
+
+object SnapshotProcessChild {
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        val (phase, path, barrier) = args
+        val store = RocksDBDataStore.open(relativePath = path, dataModelsById = interruptedAtomicModels,
+            fieldEncryptionProvider = AtomicInterruptionEncryptionProvider())
+        seedInterruptedAtomicRecords(store, HLC(HLC().toPhysicalUnixTime() + 86_400_000uL, 0u).timestamp)
+        repeat(10) { store.captureSnapshotVersion() }
+        publishRocksProcessBarrier(File(barrier), "$phase\t${store.captureSnapshotVersion()}")
+        awaitCancellation()
+    }
 }
 
 object BatchAddProcessChild {

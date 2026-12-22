@@ -906,13 +906,26 @@ class IndexedDbDataStore private constructor(
     override val hasAuthoritativeLiveNotices: Boolean get() = nativeByteStore is AtomicIndexedDbByteStore
     override val supportsSubReferenceFiltering: Boolean = true
 
+    // Only the connection which reserved this range may issue its remaining ticks.
+    // The local mutation barrier serializes consumers, but cannot fence other tabs.
+    private var snapshotCeiling = 0uL
+
     override suspend fun captureSnapshotVersion(): ULong = reserveSnapshotVersion { localVersion ->
+        // A peer writer or reservation must advance the durable clock beyond our ceiling.
+        // Check the database itself, even when notifications and journal polling are off.
+        if (localVersion < snapshotCeiling &&
+            nativeByteStore.get("meta", CommitClockMetadataKey)?.readBigEndianULong() == snapshotCeiling
+        ) return@reserveSnapshotVersion localVersion + 1uL
+
         byteStore.transaction(setOf("meta"), IndexedDbTransactionMode.READWRITE) { store ->
+            // Re-read under the writer fence. A peer may have committed since the check.
             val persistedVersion = store.get("meta", CommitClockMetadataKey)?.readBigEndianULong() ?: 0uL
             val latestVersion = maxOf(localVersion, persistedVersion)
-            val snapshotVersion = if (latestVersion == ULong.MAX_VALUE) latestVersion else latestVersion + 1uL
-            store.put("meta", CommitClockMetadataKey, snapshotVersion.toBigEndianBytes())
-            snapshotVersion
+            val boundary = if (latestVersion == ULong.MAX_VALUE) latestVersion else latestVersion + 1uL
+            val ceiling = snapshotReservationEnd(boundary)
+            store.put("meta", CommitClockMetadataKey, ceiling.toBigEndianBytes())
+            snapshotCeiling = ceiling
+            boundary
         }
     }
 

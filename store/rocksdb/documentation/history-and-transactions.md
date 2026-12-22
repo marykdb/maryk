@@ -55,6 +55,17 @@ ownership, replication ordering and scans that include deleted records.
 
 ## Snapshots and reopen
 
+With history enabled, use `readAtSnapshot` to share a cutoff across finite reads.
+`captureSnapshotVersion()` reserves an exclusive upper boundary. RocksDB syncs
+the end of an aligned range of up to 256 logical ticks before issuing the first
+boundary. Each further capture checks the RocksDB sequence number under the
+mutation barrier. A write or range exhaustion forces another synchronous
+reservation. The range stays within one physical clock millisecond.
+
+A restart skips unused ticks by reading the same snapshot watermark as before.
+Gaps in version numbers are expected. The first capture after a write can still
+pay the full sync cost. The optimization needs no storage migration.
+
 Committed atomic requests and transactions persist their version watermark with
 their data and receipt, so snapshots remain current after reopening, including
 when the configured models are a subset of the stored models. Read-only

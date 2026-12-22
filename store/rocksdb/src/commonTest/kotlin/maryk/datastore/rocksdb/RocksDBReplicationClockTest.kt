@@ -1,5 +1,8 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import maryk.core.clock.HLC
@@ -287,6 +290,31 @@ class RocksDBReplicationClockTest {
     @Test
     fun reopenedSnapshotIncludesTransactionCommits() = runTest {
         checkCommittedWatermark(useTransaction = true, repairLegacyWatermark = false)
+    }
+
+    @Test
+    fun concurrentCapturesShareDurableRangesUntilAWrite() = runTest {
+        val folder = createTestDBFolder("snapshot-clock-ranges")
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to Log))
+        try {
+            val before = store.db.getLatestSequenceNumber()
+            val boundaries = List(513) {
+                async(Dispatchers.Default) { store.captureSnapshotVersion() }
+            }.awaitAll().sorted()
+            assertTrue(boundaries.zipWithNext().all { (left, right) -> right == left + 1uL })
+            // 513 consecutive ticks always span three aligned 256-tick ranges.
+            assertEquals(before + 3L, store.db.getLatestSequenceNumber())
+            val value = Log("between captures", timestamp = LocalDateTime(2026, 2, 2, 0, 0))
+            val added = assertIs<AddSuccess<Log>>(store.execute(Log.add(value)).statuses.single())
+            assertTrue(added.version > boundaries.last())
+            val afterWrite = store.db.getLatestSequenceNumber()
+            assertTrue(store.captureSnapshotVersion() > added.version)
+            assertEquals(afterWrite + 1L, store.db.getLatestSequenceNumber())
+            assertTrue(store.execute(Log.get(added.key, toVersion = boundaries.last())).values.isEmpty())
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
     }
 
     @Test

@@ -480,10 +480,10 @@ class FoundationDBDataStore private constructor(
         val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this }
         currentAtomicContext(this)?.let { atomic ->
             val tr = atomic.transaction as Transaction
-            val bulkAdd = currentCoroutineContext()[FoundationDBBulkAddContext]?.takeIf { it.owner === this }
+            val bulkMutation = currentCoroutineContext()[FoundationDBBulkMutationContext]?.takeIf { it.owner === this }
             dataModelId?.let {
                 requireModelSchemaReadySuspending(tr, it, migrationRequest?.transactionGuard,
-                    schemaReadyChecked = bulkAdd?.schemaCheckedModels?.contains(it) == true)
+                    schemaReadyChecked = bulkMutation?.schemaCheckedModels?.contains(it) == true)
             }
             return block(tr)
         }
@@ -3210,11 +3210,11 @@ class FoundationDBDataStore private constructor(
                 val revision = transaction.readTransactionRevision(transactionRevisionKey, request.expectedRevision != null)
                 val readStoreClock = if (request.commit) request.stagingVersion != null else request.stagingVersion == null
                 var observedVersion = if (readStoreClock) clockWatermarks.readMaximum(transaction) else 0uL
-                // Atomic all-add requests have distinct targets, so the same initial reads
-                // can also serve their add processors. Mixed/repeated-write transactions do not
-                // reuse record reads: later members must see earlier mutations.
-                val bulkAdd = if (request.initialStateChecks && request.requests.all { it is AddRequest<*> })
-                    FoundationDBBulkAddContext(this@FoundationDBDataStore) else null
+                // Atomic targets are distinct. Only homogeneous batches can reuse these
+                // reads without hiding earlier mutations in an ordered journal.
+                val allAdds = request.initialStateChecks && request.requests.all { it is AddRequest<*> }
+                val allDeletes = request.initialStateChecks && request.requests.all { it is DeleteRequest<*> }
+                val bulkMutation = if (allAdds || allDeletes) FoundationDBBulkMutationContext(this@FoundationDBDataStore) else null
                 val pendingReads = mutableListOf<FdbFuture<*>>()
                 val recordReads = mutableListOf<FoundationDBAtomicRecordReads>()
                 try {
@@ -3222,29 +3222,38 @@ class FoundationDBDataStore private constructor(
                         val id = getDataModelId(model)
                         requireModelSchemaReady(transaction, id)
                         if (keys.isNotEmpty()) requireCrossModelMutationTarget(transaction, id, migrationRequest)
-                        bulkAdd?.schemaCheckedModels?.add(id)
+                        bulkMutation?.schemaCheckedModels?.add(id)
                         val dirs = getTableDirs(id)
                         for (key in keys) {
                             val current = transaction.get(packKey(dirs.tablePrefix, key.bytes)).also { pendingReads += it }
                             val tombstone = transaction.get(packKey(dirs.replicationTombstonePrefix, key.bytes)).also { pendingReads += it }
                             val receiptFloor = transaction.get(transactionReceiptFloorKey(dirs.modelPrefix, key.bytes)).also { pendingReads += it }
-                            val existing = bulkAdd?.let {
+                            val existing = bulkMutation?.let {
                                 transaction.get(packKey(dirs.keysPrefix, key.bytes)).also { pendingReads += it }
                             }
-                            val primary = if (bulkAdd == null) emptyList() else readPrimaryRecordRows(transaction, dirs, key.bytes)
+                            val primary = if (!allAdds) emptyList() else readPrimaryRecordRows(transaction, dirs, key.bytes)
                             pendingReads.addAll(primary)
                             recordReads += FoundationDBAtomicRecordReads(id, key, current, tombstone, receiptFloor, existing, primary)
                         }
                     }
                     for (read in recordReads) {
-                        val current = read.current.awaitResult()?.readHLCTimestampIfExact() ?: 0uL
+                        val latest = read.current.awaitResult()
+                        val current = latest?.readHLCTimestampIfExact() ?: 0uL
                         val tombstone = read.tombstone.awaitResult()?.readReplicationTombstoneVersion()
                         val acknowledged = read.receiptFloor.awaitResult()?.readReplicationTombstoneVersion()
                         observedVersion = maxOf(observedVersion, current, maxOf(tombstone ?: 0uL, acknowledged ?: 0uL))
                         read.existing?.let { existing ->
                             val directory = existing.awaitResult()
-                            val hasPrimaryRows = directory == null && read.primary.any { it.awaitResult().isNotEmpty() }
-                            bulkAdd!!.initialRecords[read.modelId to read.key] = FoundationDBInitialAddState(directory, tombstone, hasPrimaryRows)
+                            val batch = requireNotNull(bulkMutation)
+                            val target = read.modelId to read.key
+                            if (allAdds) {
+                                val hasPrimaryRows = directory == null && read.primary.any { it.awaitResult().isNotEmpty() }
+                                batch.initialAdds[target] = FoundationDBInitialAddState(directory, tombstone, hasPrimaryRows)
+                            } else {
+                                batch.initialDeletes[target] = FoundationDBInitialDeleteState(
+                                    tombstone, directory?.readHLCTimestampIfExact(), latest, acknowledged ?: 0uL,
+                                )
+                            }
                         }
                     }
                 } finally {
@@ -3261,7 +3270,7 @@ class FoundationDBDataStore private constructor(
                 )
                 atomicTransactions.update { it + transaction }
                 val result = try {
-                    runBlocking(parentJob + atomic + (bulkAdd ?: EmptyCoroutineContext) + (migrationRequest ?: EmptyCoroutineContext)) {
+                    runBlocking(parentJob + atomic + (bulkMutation ?: EmptyCoroutineContext) + (migrationRequest ?: EmptyCoroutineContext)) {
                         applyTransactionMembers(request, revision, executionVersion) { member, memberVersion ->
                             val response = CompletableDeferred<IsResponse>()
                             val action = StoreAction(member, response)

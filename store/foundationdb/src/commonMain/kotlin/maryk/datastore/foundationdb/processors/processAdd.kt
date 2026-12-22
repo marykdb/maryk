@@ -30,7 +30,7 @@ import maryk.core.query.responses.statuses.IsAddResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.values.Values
-import maryk.datastore.foundationdb.FoundationDBBulkAddContext
+import maryk.datastore.foundationdb.FoundationDBBulkMutationContext
 import maryk.datastore.foundationdb.FoundationDBDataStore
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.processors.helpers.VERSION_BYTE_SIZE
@@ -76,9 +76,9 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processAdd(
     dataModel.validateRecordIdentity(key, objectToAdd)
 
     var updateToEmit: Update<DM>? = null
-    val initialState = currentCoroutineContext()[FoundationDBBulkAddContext]
+    val initialState = currentCoroutineContext()[FoundationDBBulkMutationContext]
         ?.takeIf { it.owner === this }
-        ?.initialRecords?.remove(dataModelId to Bytes(keyBytes))
+        ?.initialAdds?.remove(dataModelId to Bytes(keyBytes))
 
     runRequestTransaction(dataModelId) { tr ->
         updateToEmit = null

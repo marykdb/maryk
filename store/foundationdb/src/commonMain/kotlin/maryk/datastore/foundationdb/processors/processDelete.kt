@@ -1,5 +1,6 @@
 package maryk.datastore.foundationdb.processors
 
+import kotlinx.coroutines.currentCoroutineContext
 import maryk.datastore.foundationdb.processors.helpers.expandField
 import maryk.datastore.foundationdb.processors.helpers.readReversedVersionBytes
 import maryk.datastore.foundationdb.processors.helpers.fieldChunks
@@ -22,7 +23,9 @@ import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.IsValuesGetter
+import maryk.datastore.foundationdb.FoundationDBBulkMutationContext
 import maryk.datastore.foundationdb.FoundationDBDataStore
+import maryk.datastore.foundationdb.FoundationDBInitialDeleteState
 import maryk.datastore.foundationdb.HistoricTableDirectories
 import maryk.datastore.foundationdb.IsTableDirectories
 import maryk.datastore.foundationdb.clusterlog.ClusterLogDeletion
@@ -82,25 +85,29 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processDelete(
     ignoreIfVersionNotNewer: Boolean = false,
 ): IsDeleteResponseStatus<DM> = try {
     var updateToEmit: Update<DM>? = null
+    val initialState = currentCoroutineContext()[FoundationDBBulkMutationContext]
+        ?.takeIf { it.owner === this && !ignoreIfVersionNotNewer && !hardDelete }
+        ?.initialDeletes?.remove(dbIndex to key)
     runRequestTransaction(dbIndex) { tr ->
         updateToEmit = null
         val keyBytes = key.bytes
         val tombstoneKey = packKey(tableDirs.replicationTombstonePrefix, keyBytes)
-        val tombstoneRead = tr.get(tombstoneKey)
-        val existsRead = tr.get(packKey(tableDirs.keysPrefix, keyBytes))
-        val versionRead = tr.get(packKey(tableDirs.tablePrefix, keyBytes))
-        val receiptFloor = if (ignoreIfVersionNotNewer) null else tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
-        val acknowledged: ULong
-        val (tombstoneVersion, creationVersion, latest) = try {
-            val tombstone = tombstoneRead.awaitResult()?.readReplicationTombstoneVersion()
-            val creation = existsRead.awaitResult()?.readHLCTimestampIfExact()
-            acknowledged = receiptFloor?.awaitResult()?.readReplicationTombstoneVersion() ?: 0uL
-            Triple(tombstone, creation, versionRead.awaitResult())
-        } finally {
-            tombstoneRead.cancel()
-            existsRead.cancel()
-            versionRead.cancel()
-            receiptFloor?.cancel()
+        val (tombstoneVersion, creationVersion, latest, acknowledged) = initialState ?: run {
+            val tombstoneRead = tr.get(tombstoneKey)
+            val existsRead = tr.get(packKey(tableDirs.keysPrefix, keyBytes))
+            val versionRead = tr.get(packKey(tableDirs.tablePrefix, keyBytes))
+            val receiptFloor = if (ignoreIfVersionNotNewer) null else tr.get(transactionReceiptFloorKey(tableDirs.modelPrefix, keyBytes))
+            try {
+                val tombstone = tombstoneRead.awaitResult()?.readReplicationTombstoneVersion()
+                val creation = existsRead.awaitResult()?.readHLCTimestampIfExact()
+                val acknowledged = receiptFloor?.awaitResult()?.readReplicationTombstoneVersion() ?: 0uL
+                FoundationDBInitialDeleteState(tombstone, creation, versionRead.awaitResult(), acknowledged)
+            } finally {
+                tombstoneRead.cancel()
+                existsRead.cancel()
+                versionRead.cancel()
+                receiptFloor?.cancel()
+            }
         }
         val exists = creationVersion != null
         checkRecordDirectory(keyBytes, exists, { latest != null || hasPrimaryRecordRows(tr, tableDirs, keyBytes) }) {

@@ -18,6 +18,7 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.key
 import maryk.core.query.createRequestContext
 import maryk.core.query.requests.AddRequest
+import maryk.core.query.requests.delete
 import maryk.core.query.requests.get
 import maryk.core.query.requests.change
 import maryk.core.query.changes.Change
@@ -71,6 +72,40 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 class AtomicRequestTest {
+    @Test
+    fun atomicDeletesValidateEveryTargetBeforePublicationAndReplayAfterKeyReuse() = runTest {
+        val store = FoundationDBDataStore.open(
+            fdbClusterFilePath = "./fdb.cluster",
+            directoryPath = listOf("maryk", "atomic-delete", Random.nextInt().toString()),
+            dataModelsById = dataModelsForTests,
+        )
+        try {
+            val model = SimpleMarykModel
+            val row = model.create { value with "ha-delete" }
+            val first = model.key(row)
+            val second = model.key(row)
+            val missing = model.key(row)
+            store.execute(model.add(first to row, second to row))
+            val initial = store.execute(model.get(first, second)).values.associate { it.key to it.lastVersion }
+            val deleteFirst = model.delete(first, lastVersion = initial.getValue(first))
+            val secondVersion = initial.getValue(second)
+            for (invalid in listOf(model.delete(missing), model.delete(second, lastVersion = secondVersion - 1uL))) {
+                val rejected = store.executeAtomic(AtomicRequest(Uuid.random().toString(), deleteFirst, invalid))
+                assertEquals(AtomicStatus.Rejected, rejected.status)
+                assertEquals(initial, store.execute(model.get(first, second)).values.associate { it.key to it.lastVersion })
+            }
+
+            val request = AtomicRequest("delete-both", deleteFirst, model.delete(second, lastVersion = secondVersion))
+            val committed = store.executeAtomic(request)
+            assertEquals(AtomicStatus.Committed, committed.status)
+            assertTrue(store.execute(model.get(first, second)).values.isEmpty())
+            store.execute(model.delete(first, hardDelete = true))
+            store.execute(model.add(first to row))
+            assertEquals(committed, store.executeAtomic(request))
+            assertEquals(first, store.execute(model.get(first, second)).values.single().key)
+        } finally { store.close() }
+    }
+
     @Test
     fun exhaustedRevisionStillReplaysReceipts() = runTest {
         val directory = listOf("maryk", "receipt-exhaustion", Random.nextInt().toString())

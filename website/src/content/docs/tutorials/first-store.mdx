@@ -23,6 +23,8 @@ If you already ran the Memory project, [compare the two reads](#how-the-two-read
 To build the example yourself, start in a new Kotlin/JVM project with a Gradle
 wrapper and JDK 21. Use the files below in place of any generated sample code.
 The Memory module brings in Maryk Core and the shared datastore APIs.
+Use the [same release](../../getting-started/#dependency) for `<maryk-version>`
+in every module. The downloadable project already has a dependency selected.
 
 ```kotlin title="build.gradle.kts"
 plugins {
@@ -35,7 +37,7 @@ repositories {
 }
 
 dependencies {
-    implementation("io.maryk:maryk-memory:0.16.0")
+    implementation("io.maryk:maryk-memory:<maryk-version>")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 }
 

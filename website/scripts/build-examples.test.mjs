@@ -16,6 +16,8 @@ test('all guides use the same release and each project opens only its chosen sto
         assert.match(build, /mainClass.set\("MainKt"\)/);
         assert.match(main, /^fun main\((?:args: Array<String>)?\)/m);
     }
+    const root = readFileSync(new URL('../../build.gradle.kts', import.meta.url), 'utf8');
+    assert.equal([...versions][0], root.match(/^version = "([^"]+)"$/m)[1].replace(/-SNAPSHOT$/, ''));
     assert.equal(versions.size, 1);
     assert.match([...versions][0], /^\d+\.\d+\.\d+$/);
     const core = projects['maryk-core'];
@@ -49,7 +51,7 @@ test('a live list uses one task model, the shared fixture and all three edit pat
 
 test('Core and Memory cannot silently publish different Maryk versions', () => {
     const source = readFileSync(new URL('../src/content/docs/getting-started.mdx', import.meta.url), 'utf8');
-    assert.throws(() => exampleProjects(source.replace(/maryk-core:[\d.]+/, 'maryk-core:0.0.1')), /same Maryk version/);
+    assert.throws(() => exampleProjects(source.replace(/maryk-core:<maryk-version>/, 'maryk-core:0.0.1')), /same Maryk version/);
 });
 
 test('the task and catalog projects assemble the intended runnable variants', () => {

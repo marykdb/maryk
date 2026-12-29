@@ -28,9 +28,10 @@ page, check that it is reachable through the sidebar on a phone as well as a des
 The links above each article use the sidebar's section names and parent routes.
 Narrow screens show just the nearest parent. The Markdown download appears in
 production builds and local previews once the build has generated the exports.
-The Core and Memory dependency snippets supply the version for every example.
-Update both when preparing a release. The site build checks that they agree
-with each other and, on a release build, with the root Gradle version.
+Keep the placeholder `<maryk-version>` in both dependency snippets. The example
+builder validates the placeholders and fills them from the root Gradle build
+for downloads. A development checkout previews the intended release coordinates.
+Only a build from a published tag establishes that the artifacts are available.
 
 ## Deployment and URLs
 

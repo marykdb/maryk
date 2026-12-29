@@ -32,15 +32,17 @@ export function exampleProjects(
     tasks = readGuide('guides/model-a-local-first-app.mdx'),
     live = readGuide('guides/build-an-editable-list.mdx'),
 ) {
-    const build = snippet(store, 'build.gradle.kts');
+    const template = snippet(store, 'build.gradle.kts');
     const main = snippet(store, 'src/main/kotlin/Main.kt');
-    const coreBuild = replaceOnce(build, /^repositories \{[\s\S]*?^\}\n(?=\napplication \{)/gm, snippet(core, 'build.gradle.kts'));
+    const coreTemplate = replaceOnce(template, /^repositories \{[\s\S]*?^\}\n(?=\napplication \{)/gm, snippet(core, 'build.gradle.kts'));
     // Pages checks out the release tag. Keep the two dependency examples and all ZIPs aligned.
     const version = readFileSync(resolve(site, '../build.gradle.kts'), 'utf8').match(/^version = "([^"]+)"$/m)?.[1];
     assert.ok(version, 'Missing Maryk project version');
-    const dependency = coreBuild.match(/"io\.maryk:maryk-core:([^"]+)"/)?.[1];
-    assert.ok(dependency && build.includes(`"io.maryk:maryk-memory:${dependency}"`), 'Use the same Maryk version for Core and Memory');
-    if (!version.endsWith('-SNAPSHOT')) assert.equal(dependency, version, 'Examples must match the Maryk release');
+    const release = version.replace(/-SNAPSHOT$/, '');
+    assert.ok(coreTemplate.includes('"io.maryk:maryk-core:<maryk-version>"')
+        && template.includes('"io.maryk:maryk-memory:<maryk-version>"'), 'Use the same Maryk version placeholder for Core and Memory');
+    const coreBuild = replaceOnce(coreTemplate, /<maryk-version>/g, release);
+    const build = replaceOnce(template, /<maryk-version>/g, release);
     const diskBuild = replaceOnce(build, /io\.maryk:maryk-memory:/g, 'io.maryk:maryk-rocksdb:');
     const diskSource = replaceOnce(main, /^import maryk\.datastore\.memory\.InMemoryDataStore$/gm,
         'import maryk.datastore.rocksdb.RocksDBDataStore');

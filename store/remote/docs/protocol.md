@@ -186,7 +186,7 @@ terminates the response without a successfully validated complete archive.
 
 Send `X-Maryk-Info-Version: 2` with `GET /v1/info` to request
 `supportsMapValueGraphs` and `supportsScanPages`. Without that opt-in the
-server omits both fields. This preserves the exact bytes that a 0.15.0 client
+server omits both fields. This preserves the exact bytes that a client using the original binding
 compares before recovering a transaction receipt after a server upgrade.
 Clients that received neither capability keep that original view when
 refreshing a binding. Open a new connection to discover added capabilities.

@@ -31,10 +31,10 @@ val remote = RemoteDataStore.connect(
 
 ## Recover a live query
 
-When upgrading from 0.14.0, update clients that maintain an ordered
-`ScanUpdates` view before relying on automatic reconnect. A 0.14.0 client
+Update older clients that maintain an ordered
+`ScanUpdates` view before relying on automatic reconnect. A client without ordered-view reset support
 can apply an addition to its old cache after a server restart and display
-the same row twice. If a client must stay on 0.14.0, discard the cached
+the same row twice. If an upgrade must wait, discard the cached
 view after an interruption and open a fresh subscription. A successful
 commit receipt only confirms the write. It cannot verify the client’s view.
 

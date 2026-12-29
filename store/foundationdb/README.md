@@ -5,7 +5,7 @@ updates. The store uses FoundationDB's ordered keyspace and native transactions.
 It supports JVM and desktop Native targets where `libfdb_c` is available.
 
 The adapter splits [large encoded fields](docs/storage.md#large-field-values)
-automatically. Review the [layout 3 rollout requirements](../shared/docs/storage-format-upgrades.md#foundationdb-large-fields-in-the-upcoming-release)
+automatically. Review the [layout 3 rollout requirements](../shared/docs/storage-format-upgrades.md#foundationdb-large-fields)
 before upgrading a shared directory.
 
 ## Getting started
@@ -57,6 +57,8 @@ Use matching Maryk module versions when consuming published artifacts.
 - History queries require `keepAllVersions`; newest-first update-history pages
   also require `keepUpdateHistoryIndex` and a ready history index. Hard deletion
   permanently erases the record's current and historic values.
+- For historical pagination across writers, enable [coordinated history](docs/configuration.md#coordinated-history)
+  when creating a dedicated directory. Every writer must participate.
 - `executeFlow` receives local-process updates by default. Cross-process updates
   require the optional [cluster update log](docs/cluster-updates.md).
 - A timeout or cancellation during commit does not prove rollback. Retain a

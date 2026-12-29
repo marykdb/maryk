@@ -1,17 +1,17 @@
 # Storage format upgrades
 
-Maryk **0.15.0** opens **storage format 2** directly. RocksDB and IndexedDB
-can upgrade the released unversioned layout from **Maryk 0.13.0** during
-startup. FoundationDB opens format 2 stores from **Maryk 0.14.0** after migrating
+Maryk opens **storage format 2** directly. RocksDB and IndexedDB
+can upgrade the legacy unversioned layout during
+startup. FoundationDB opens format 2 stores with legacy watermarks after migrating
 their [clock layout](../../foundationdb/docs/storage.md#opening-storage-format-2).
 Memory has no persisted layout, and Remote inherits its backend's behavior.
 
-For RocksDB and IndexedDB, Maryk **0.14.0** can be used as an intermediate
-release when needed. For earlier releases, consult their supported upgrade paths.
+For older layouts, check the upgrade path for the writer that created the store.
+Use an intermediate release that supports both layouts if necessary.
 Storage format, application model versions, replication cursors and portable
 backup formats have separate compatibility requirements.
 
-## FoundationDB large fields in the upcoming release
+## FoundationDB large fields
 
 The FoundationDB adapter also opens layout 3. The first committed
 [large field](../../foundationdb/docs/storage.md#large-field-values) advances the

@@ -276,6 +276,40 @@ The native client enforces final commit admission. Set `maxTransactionWorkBytes`
 to add a conservative staged-work budget. Its estimate counts overwritten
 mutations and can exceed the final commit size.
 
+## Coordinated history
+
+For applications that page through retained history across multiple servers,
+create a fresh directory with the same configuration on every writer.
+
+```kotlin
+val store = FoundationDBDataStore.open(
+    directoryPath = listOf("care", "history"),
+    dataModelsById = models,
+    keepAllVersions = true,
+    transactionConfiguration = FoundationDBTransactionConfiguration(),
+    executionConfiguration = FoundationDBExecutionConfiguration().withCoordinatedHistory(),
+)
+val cutoff = store.captureCoordinatedSnapshotVersion()
+```
+
+Reuse that exclusive `toVersion` for every page. Each capture reads the clock
+buckets and advances a shared key in the storage metadata. Transaction commits
+read the key before assigning a version. An ordinary write with an obsolete
+preallocated timestamp fails before it can commit below the cutoff. Use
+transactions for retryable application changes. An ordinary batch may have
+already committed other records. Capturing a boundary costs a transaction and
+can conflict with concurrent writes, so keep the cutoff in the page cursor.
+
+The mode is fixed at creation. Use only runtimes that understand the marker.
+Do not mix in legacy writers, raw database mutations, historical replay or
+schema maintenance while serving pages. Hard deletion still erases history.
+Use the native snapshot API for short reads that must survive hard deletion.
+Cross-process live notifications require the independent cluster update log.
+
+For an existing, exclusively owned single-writer directory, the owner can
+instead call `captureSingleWriterSnapshotVersion()`. It must exclude all other
+writers and historical replay itself.
+
 ## Update history
 
 `getUpdateHistory(key, ...)` and `scanUpdateHistory(...)` return finite,

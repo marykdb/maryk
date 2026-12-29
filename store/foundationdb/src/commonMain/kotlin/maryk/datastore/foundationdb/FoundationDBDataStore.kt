@@ -460,6 +460,58 @@ class FoundationDBDataStore private constructor(
         tc.markMutation(transaction)
     }
 
+    val coordinatedHistory: Boolean get() = executionConfiguration.coordinatedHistory
+
+    private lateinit var historyFenceKey: ByteArray
+
+    private fun historyFence(transaction: Transaction): ULong =
+        transaction.get(historyFenceKey).awaitResult()?.readHLCTimestampIfExact()
+            ?: throw StorageException("Missing or invalid FoundationDB history fence")
+
+    /**
+     * Exclusive historical cutoff across cooperating writers. The range read conflicts with
+     * earlier writes, and every later commit must read the new fence or retry. Hard deletion
+     * still erases history. This does not pin an FDB read version.
+     */
+    suspend fun captureCoordinatedSnapshotVersion(): ULong {
+        check(executionConfiguration.coordinatedHistory) { "Coordinated history is disabled" }
+        return reserveSnapshotVersion { current ->
+            val boundary = runTransaction { transaction ->
+                val latest = maxOf(maxOf(current, durableVersionFloor.value), clockWatermarks.readMaximum(transaction), historyFence(transaction))
+                check(latest < ULong.MAX_VALUE) { "Maryk clock exhausted" }
+                val reserved = latest + 1uL
+                transaction.set(historyFenceKey, HLC.toStorageBytes(HLC(reserved)))
+                transaction.addWriteConflictKey(historyFenceKey)
+                reserved
+            }
+            durableVersionFloor.update { maxOf(it, boundary) }
+            boundary
+        }
+    }
+
+    /**
+     * Reserve an exclusive Maryk history boundary for a directory with one writer.
+     * The caller must guarantee that this instance owns all writes, including across hosts,
+     * and must not replay historical versions. This is deliberately not a cluster-wide
+     * SnapshotVersionProvider. A native FDB read version is not a Maryk timestamp.
+     */
+    suspend fun captureSingleWriterSnapshotVersion(): ULong {
+        check(!executionConfiguration.coordinatedHistory) { "Use captureCoordinatedSnapshotVersion" }
+        check(keepAllVersions) { "A history boundary requires keepAllVersions" }
+        return reserveSnapshotVersion { current ->
+            val boundary = runTransaction { transaction ->
+                val latest = maxOf(current, durableVersionFloor.value, clockWatermarks.readMaximum(transaction))
+                check(latest < ULong.MAX_VALUE) { "Maryk clock exhausted" }
+                // Use the existing clock layout so a reopen observes the reservation too.
+                val reserved = latest + 1uL
+                clockWatermarks.recordReceipt(transaction, "single-writer-history", reserved)
+                reserved
+            }
+            durableVersionFloor.update { maxOf(it, boundary) }
+            boundary
+        }
+    }
+
     internal inline fun <T> runTransaction(
         dataModelId: UInt? = null,
         crossinline block: (Transaction) -> T
@@ -893,10 +945,27 @@ class FoundationDBDataStore private constructor(
             rootDirectory.createOrOpen(tr, StorageFormatDirectoryPath).awaitResult().pack()
         }
 
-        if (!onlyCheckModelVersion) {
+        historyFenceKey = storageFormatPrefix + "maryk.clock/history-fence-v1".encodeToByteArray()
+        if (onlyCheckModelVersion) {
+            check(!executionConfiguration.coordinatedHistory && runTransaction { it.get(historyFenceKey).awaitResult() == null }) {
+                "Coordinated history requires a full schema check"
+            }
+        } else {
             val identityKey = packKey(storageFormatPrefix, TRANSACTION_RECEIPT_STORE_ID_KEY.encodeToByteArray())
             transactionReceiptStoreId = runTransaction { transaction ->
-                val identity = transaction.get(identityKey).awaitResult()
+                val previous = transaction.get(identityKey).awaitResult()
+                val fence = transaction.get(historyFenceKey).awaitResult()
+                if (executionConfiguration.coordinatedHistory) {
+                    require(keepAllVersions) { "Coordinated history requires keepAllVersions" }
+                    if (fence == null) {
+                        check(previous == null && transaction.readStoredModelNames(metadataPrefix).isEmpty()) {
+                            "Coordinated history requires a new directory"
+                        }
+                        transaction.set(historyFenceKey, HLC.toStorageBytes(HLC(0uL)))
+                        transaction.addWriteConflictKey(historyFenceKey)
+                    } else check(fence.readHLCTimestampIfExact() != null) { "Invalid history fence" }
+                } else check(fence == null) { "This directory requires coordinated history" }
+                val identity = previous
                     ?: Uuid.random().toByteArray().also {
                         transaction.set(identityKey, it)
                         transaction.addWriteConflictKey(identityKey)
@@ -1825,7 +1894,11 @@ class FoundationDBDataStore private constructor(
                         if (storeAction.request.requestExecutionKind == RequestExecutionKind.Mutation) {
                             val observed = observedClusterHlc.value
                             val sourceVersion = (storeAction.request as? UpdateResponse<*>)?.update?.version
-                            val maxObserved = maxOf(observed, sourceVersion ?: 0uL, durableVersionFloor.value)
+                            val fence = if (executionConfiguration.coordinatedHistory) {
+                                check(sourceVersion == null) { "Historical replay is disabled with coordinated history" }
+                                runTransaction { historyFence(it) }
+                            } else 0uL
+                            val maxObserved = maxOf(observed, sourceVersion ?: fence, durableVersionFloor.value)
                             val next = if (maxObserved != 0uL) {
                                 clock.calculateMaxTimeStamp(HLC(maxObserved))
                             } else clock.calculateMaxTimeStamp()
@@ -3064,6 +3137,7 @@ class FoundationDBDataStore private constructor(
     }
 
     override suspend fun processRestoreVersionRequest(request: RestoreVersionRequest) = withContext(Dispatchers.IO) {
+        check(!executionConfiguration.coordinatedHistory) { "Historical restore requires a separate directory" }
         val parentJob = requireNotNull(currentCoroutineContext()[Job])
         val migrationRequest = currentCoroutineContext()[FoundationDBMigrationRequestContext]?.takeIf { it.owner === this@FoundationDBDataStore }
         var updates: List<Update<*>> = emptyList()
@@ -3216,6 +3290,9 @@ class FoundationDBDataStore private constructor(
                 val revision = transaction.readTransactionRevision(transactionRevisionKey, request.expectedRevision != null)
                 val readStoreClock = if (request.commit) request.stagingVersion != null else request.stagingVersion == null
                 var observedVersion = if (readStoreClock) clockWatermarks.readMaximum(transaction) else 0uL
+                if (executionConfiguration.coordinatedHistory) {
+                    observedVersion = maxOf(observedVersion, historyFence(transaction))
+                }
                 // Atomic targets are distinct. Only homogeneous batches can reuse these
                 // reads without hiding earlier mutations in an ordered journal.
                 val allAdds = request.initialStateChecks && request.requests.all { it is AddRequest<*> }
@@ -3401,6 +3478,14 @@ class FoundationDBDataStore private constructor(
         recordKey: ByteArray,
         versionBytes: ByteArray,
     ) {
+        // A non-atomic request may have allocated its version before another server
+        // captured a cutoff. Never let it commit below the cutoff, even after an FDB retry.
+        if (executionConfiguration.coordinatedHistory && transaction !in atomicTransactions.value) {
+            val fence = historyFence(transaction)
+            if (requireNotNull(versionBytes.readHLCTimestampIfExact()) <= fence) {
+                throw StorageException("Write crossed a FoundationDB history cutoff. Retry the request.")
+            }
+        }
         clockWatermarks.record(transaction, modelId, recordKey, versionBytes)
         if (!keepAllVersions) transaction.set(packKey(tableDirectories.modelPrefix, modelHistoryGapKey), byteArrayOf(1))
         // Only accepted data mutations advance the application revision. Reads,

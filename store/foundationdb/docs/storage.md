@@ -56,7 +56,7 @@ payload total at most 100,000 bytes. This check includes type markers and any
 encryption envelope. The first larger value activates FoundationDB layout 3 in
 the same native transaction. The schema codec stays at format 2. Small cells
 keep their original encoding and reads perform no additional lookup for them.
-The [layout rollout guide](../../shared/docs/storage-format-upgrades.md#foundationdb-large-fields-in-the-upcoming-release)
+The [layout rollout guide](../../shared/docs/storage-format-upgrades.md#foundationdb-large-fields)
 explains how to upgrade a shared directory safely. The first chunked
 write in a transaction checks the format marker and upgrade checkpoint
 together. Conflicting metadata changes cause a retry or rejection.
@@ -311,7 +311,7 @@ version inside their native transaction, including through an already-open
 connection. This per-key ordering guarantee does not make the receipt a
 cluster-wide snapshot.
 
-To upgrade an existing Maryk 0.14.0 store, stop all old Maryk processes before
+To upgrade a store with the legacy clock layout, stop all old Maryk processes before
 opening it with the new runtime. Opening takes the maximum of the legacy
 journal buckets and the per-model watermarks, including models omitted from
 the current configuration. It saves that maximum with the new layout marker

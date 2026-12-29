@@ -12,6 +12,18 @@ class FoundationDBExecutionConfiguration(
     /** Conservative staged-work budget; overwritten mutations count. Null preserves native admission. */
     val maxTransactionWorkBytes: Long? = null,
 ) {
+    var coordinatedHistory: Boolean = false
+        private set
+
+    /** Select at directory creation. All writers must use this mode and retain history. */
+    fun withCoordinatedHistory() = FoundationDBExecutionConfiguration(
+        maxRecordReadBytes, maxRequestReadBytes, maintenancePartitionBytes,
+        maintenanceConcurrency, watchFallbackMillis, maxTransactionWorkBytes,
+    ).also {
+        it.fieldChunkBytes = fieldChunkBytes
+        it.coordinatedHistory = true
+    }
+
     // Internal tuning for isolated probes. Set only between batches with no outstanding work.
     internal var fieldChunkBytes: Int = FIELD_CHUNK_BYTES
         set(value) {

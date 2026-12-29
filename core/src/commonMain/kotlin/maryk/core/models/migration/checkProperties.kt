@@ -13,7 +13,7 @@ import maryk.lib.synchronizedIteration
  * Properties only on new model will be checked if they are not required since old values cannot
  * be present without migration.
  * Removed properties and existing reservations must remain reserved. Returns whether
- * additions, removals or reservation changes require publishing the target schema.
+ * additions, removals, relaxed requiredness or reservation changes require publishing the target schema.
  */
 internal fun IsStorableDataModel<*>.checkProperties(
     storedDataModel: IsStorableDataModel<*>,
@@ -51,6 +51,9 @@ internal fun IsStorableDataModel<*>.checkProperties(
             newValue.index compareTo storedValue.index
         },
         { newProp, storedProp ->
+            // Publish the relaxed schema before writers can omit the field. Otherwise a
+            // later rollback would compare against a stale required definition.
+            if (storedProp.required && !newProp.required) requiresPublication = true
             newProp.compatibleWith(storedProp, checkedDataModelNames, handleMigrationReason)
         },
         { newProp ->

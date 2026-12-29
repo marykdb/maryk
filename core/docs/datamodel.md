@@ -227,3 +227,45 @@ object TimelineItem : RootDataModel<TimelineItem>(
 
 The type identifier participates in the key, so the item is final. If users
 need to change the type, keep it out of the key and consider a secondary index.
+
+## Check a schema before opening a store
+
+Validate the actual declarations in a common test. Keep a previous schema
+fixture independent of the current code, for example definitions loaded from
+the last released schema and paired with the original store IDs.
+
+```kotlin
+import maryk.core.models.IsRootDataModel
+import maryk.core.models.migration.checkCompatibility
+import maryk.core.models.migration.validateSchema
+import maryk.core.query.orders.ascending
+import maryk.core.query.orders.checkOrder
+
+fun checkPeople(previous: Map<UInt, IsRootDataModel>) {
+    val current = mapOf(1u to Person)
+    current.values.validateSchema()
+    val statuses = current.checkCompatibility(previous)
+    println(statuses.keys)
+    Person.checkOrder(Person.name.ref().ascending())
+}
+```
+
+The example assumes an index beginning with `Person.name`. Pass the complete
+set of registered models. The map overload guards the association between IDs
+and storage names. The collection overload matches by storage name only.
+Both compare evaluated definitions, including embedded fields and reservations.
+A removed model or a required migration raises an error. Compatible changes
+return a `MigrationStatus` per model, including any index rebuild work.
+
+For a new project, use `validateSchema()` alone. Compatibility already runs
+validation. Pass `requireUnchangedConstraints = true` to flag changes to size
+bounds, value bounds and regular expressions even when they relax a rule.
+For rollback, compare in the reverse direction as well. A relaxed
+constraint can accept data that an older reader rejects. A schema test cannot
+prove that every existing row satisfies a new constraint or that a custom
+conversion preserves its meaning.
+
+Changing a required field to optional publishes the relaxed schema before
+writers can omit that field. This also applies to embedded models. Restoring
+the required definition then needs a migration. Backfill missing values
+before tightening the constraint.

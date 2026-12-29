@@ -8,7 +8,9 @@ Define a model with Kotlin delegates. Use its fields to validate a value, query 
 the parts you need, change a nested property and read an earlier revision.
 
 Start with Core and a store. Use [typed paths](core/docs/query.md#select-fields-without-generating-records)
-for projections, filters and ordering directly on classic models.
+for projections, filters and ordering directly on classic models. Add
+[Kotlin records](serialization/README.md) per model when you need a serializer-backed constructor or
+a mapping to an existing transport type.
 
 Use Maryk when you want:
 
@@ -115,6 +117,7 @@ Platform support varies by module. The Kotlin/Native macOS target is ARM64.
 - [SQL (optional)](sql/README.md) – Bounded SQL queries and mutations for reporting, ad hoc queries, and tabular integrations.
 - [JSON](json/README.md) & [YAML](yaml/README.md) – Streaming parsers and writers.
 - [Generator](generator/README.md) – Code generation from YAML and JSON models.
+- [Kotlin serialization and object mappings](serialization/README.md) – Bind existing transport types to numbered fields and validate their mappings.
 - [Test Library](testlib/README.md) – Testing utilities and helpers.
 - [CLI](cli/README.md) – Interactive terminal client for browsing and editing stores.
 - [App](app/README.md) – Desktop UI for browsing and editing stores.

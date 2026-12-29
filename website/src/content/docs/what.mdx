@@ -18,11 +18,16 @@ flowchart TB
     accDescr: A Kotlin model defines validated values, serialization and typed requests. A datastore executes requests, and tools inspect the stored model and records.
     Model["Kotlin model"] --> Values["Validated values"]
     Model --> Requests["Typed requests"]
+    Model --> Records["Optional Kotlin records"]
+    Records --> Requests
     Values --> Serialization["JSON, YAML or ProtoBuf"]
     Values --> Requests
     Requests --> Store["Datastore"]
     Store --> Tools["Desktop browser and CLI"]
 ```
+
+Use [Kotlin object mappings](../data-modeling/records/) when a Kotlin constructor or
+a named result improves application code. A [typed projection](../guides/typed-queries/)
 
 ## From a field to a record
 

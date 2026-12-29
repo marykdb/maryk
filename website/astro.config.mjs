@@ -69,6 +69,7 @@ export default defineConfig({
                         {label: 'Design Sync-Friendly Keys', slug: 'guides/design-sync-friendly-keys'},
                         {label: 'Build a Searchable Catalog', slug: 'guides/build-searchable-catalog'},
                         {label: 'Typed Queries and Projections', slug: 'guides/typed-queries'},
+                        {label: 'Adopt Records Gradually', slug: 'guides/adopt-records'},
                         {label: 'Changing Models Safely', slug: 'guides/change-models-safely'},
                         {label: 'Inspect a Remote Store', slug: 'guides/expose-remote-store-and-inspect-it'},
                     ],
@@ -79,6 +80,7 @@ export default defineConfig({
                     items: [
                         {label: 'Overview', slug: 'data-modeling'},
                         {label: 'Data Design', slug: 'data-modeling/data-design'},
+                        {label: 'Kotlin Records', slug: 'data-modeling/records'},
                         {label: 'Data Models', slug: 'data-modeling/datamodels'},
                         {label: 'Keys', slug: 'data-modeling/keys'},
                         {label: 'Index Design', slug: 'data-modeling/index-design'},

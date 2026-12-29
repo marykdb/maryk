@@ -92,6 +92,14 @@ include(
     ":app",
 )
 
+// Include the optional Kotlin serialization adapter in development or when staging its publications.
+// The classic storage graph has no dependency on this module or its compiler plugin.
+if (providers.gradleProperty("maryk.includeSerialization").orNull != "false") {
+    include(
+        ":serialization",
+    )
+}
+
 // Compile local binding sources with Maryk's verified toolchain before release.
 providers.gradleProperty("foundationDbBindingsPath").orNull?.let {
     include(":foundationdb-binding-dev")

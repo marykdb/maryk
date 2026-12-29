@@ -10,7 +10,9 @@ const coreDocs = resolve(repoRoot, 'core', 'docs');
 
 export const map = [
   // Core concepts
+  ['src/content/docs/data-modeling/records.mdx', '../serialization/README.md'],
   ['src/content/docs/guides/typed-queries.mdx', 'typed-queries.md'],
+  ['src/content/docs/guides/adopt-records.mdx', '../serialization/docs/adoption.md'],
   ['src/content/docs/data-modeling/datamodels.mdx', 'datamodel.md'],
   ['src/content/docs/data-modeling/data-design.mdx', 'data-design.md'],
   ['src/content/docs/data-modeling/index-design.mdx', 'index-design.md'],

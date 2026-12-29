@@ -12,6 +12,15 @@ A field can carry a length limit, a range, or a reference to another model.
 Use the same definition in a form, on the server, and when reading a file.
 [Core](../getting-started/) works without a datastore.
 
+## Introduce records one model at a time
+
+A classic Kotlin model defines storage, validation and defaults. Use its
+typed paths to filter, order and select fields for a list view without code
+generation. Keep a full editor on native values. If an API already has a
+Kotlin class, bind its getters to numbered fields.
+Both readers can address the same record. The [adoption guide](../guides/adopt-records/)
+covers compatibility checks and the rollback boundary for transaction receipts.
+
 ## Read less and keep track of changes
 
 Fetch only the fields needed for a list with a [field selection](../querying/field-selections/).

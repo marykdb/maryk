@@ -14,6 +14,7 @@ src/content/docs/data-modeling/**
 src/content/docs/querying/**
 src/content/docs/serialization/**
 src/content/docs/stores/**
+src/content/docs/guides/adopt-records.mdx
 src/content/docs/guides/typed-queries.mdx
 
 # logs

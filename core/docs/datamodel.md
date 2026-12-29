@@ -2,7 +2,11 @@
 
 A model describes the fields of a record. In Kotlin, `Person` is the definition.
 `Person.create { ... }` produces one set of values for that definition. You can
-validate the values or serialize them before opening a store.
+validate the values or serialize them before opening a store. For constructor-based
+code, [bind an existing class](#bind-an-existing-data-class) or
+[reuse a Kotlin serializer](../../serialization/README.md) for construction.
+[Typed selections](typed-queries.md) reuse their field numbers to read
+part of a record. Existing native graphs and value-based code remain available.
 
 | Choose | When | Example |
 | --- | --- | --- |
@@ -235,7 +239,7 @@ Choose the model by how Maryk will use the data.
 - `DataModel` describes embedded values without a DTO.
 - `RootDataModel` owns the key, indexes and version of an independently stored row.
   `RootObjectDataModel` adds the same conversion contract through `MappedModel`.
-- `ObjectDataModel<D, M>` maps an embedded DTO.
+- `ObjectDataModel<D, M>` maps an embedded DTO. The constructor selects native getters or a numbered layout.
 
 Use the getter overloads from `maryk.core.models` for native fields. Both
 mapped classes infer requiredness from the Kotlin getter. Keys, indexes and
@@ -293,8 +297,15 @@ as well as the field bytes when replacing an existing embedded model.
 The storage view is cached per object model. It uses the object schema name,
 field numbers, names, aliases and native definitions. Nested object fields
 use embedded values with their own child model. A single getter reads only
-that field. Reading an embedded DTO constructs the child. Custom conversions
-and embedded defaults can require a separate native
+that field. Reading an embedded DTO constructs the child. Use the existing
+projection API when a field may be unselected and you need its selection status.
+
+For an explicit persisted name or representation, use the same
+`ObjectDataModel<D, M>` with `mappedLayout()` from the optional Serialization module.
+Its object serializer and datastore use the same numbered fields. Use
+`mapping(name, ...)` to bind a separate representation. Parameterized layouts
+need a concrete serializer before use. A handwritten decoder, custom serializer,
+conversion callbacks or embedded defaults can require a separate native
 `DataModel` with explicit bindings. Check the stored schema before replacing
 an existing mapping. Use `RootObjectDataModel` for keys, indexes and versions.
 
@@ -305,8 +316,9 @@ object model for an object field and a child mapped model for embedded values.
 Use native definitions for custom conversions and specialized storage options.
 
 A manual constructor controls which DTO members are used. Core checks that
-every registered property has a binding. A manual constructor is responsible
-for any DTO properties outside the storage model, including their defaults.
+every registered property has a binding. Checking for omitted DTO members,
+including defaulted members, requires a descriptor such as the one supplied
+by `serializedConstructor()` in the optional Serialization module.
 
 Both object model types implement `DtoModel<D, Row>`. Use `model.field(Entry::note)`
 to look up a getter and its persisted name and index. Shared code can round-trip
@@ -319,10 +331,11 @@ fun <D : Any, Row : Any> roundTrip(model: DtoModel<D, Row>, dto: D): D =
 
 `ObjectDataModel` keeps its object serializer and `ObjectValues`. A mapped model
 keeps the datastore's `Values`. Only a root declares its own key and indexes.
-Keep partial reads as values. Existing object models can keep
+Keep partial reads as values or projections. Existing object models can keep
 overriding `invoke(ObjectValues)`, including custom conversions and lambda
 getters. For automatic construction, pass a constructor after the object class
-and bind each property with a Kotlin property reference. Lambda getters cannot be
+and bind each property with a Kotlin property reference. Completeness is
+checked on first use with a serialized constructor. Lambda getters cannot be
 looked up by property reference. Automatic models infer requiredness from the
 getter type. The original definition imports still default to
 required fields, including nullable Kotlin getters.
@@ -351,6 +364,13 @@ data class Entry(val id: UInt, val note: String?) {
 }
 ```
 
+For a DTO annotated with `@Serializable`, the optional serialization adapter can build
+it without a manual field list. Import `maryk.serializedConstructor` and use
+`ObjectDataModel<Entry, Companion>(serializedConstructor())` with the same
+getters. The adapter checks every serialized property, including properties
+with defaults. It does not choose Maryk field numbers. Use `mappedConstructor`
+in Core when no Kotlin serializer is available or construction needs custom logic.
+
 Here `values[Entry::id]` returns `UInt` and `values[Entry::note]` returns
 `String?`. The registered getter identifies the field even when its stored
 name is `description`. The decoder uses the existing field conversion and
@@ -366,6 +386,11 @@ property reference unchanged.
 
 ### Mapping multiple representations
 
+For a serializable class with multiple representations the optional serialization
+module provides `ObjectDataModel<Details, DetailsModel>(mappedLayout())`.
+Its getter functions from `maryk` expose typed DTO references. Use separate
+`mapping(name, ...)` calls for different storage adapters. A generic declaration
+uses `parameterizedLayout` and a concrete serializer at each binding site.
 
 For native object fields, use a constructor and the Core getter imports.
 A root can embed this declaration using `embed(1u, Labels, Item::label)`.
@@ -388,7 +413,10 @@ object Labels : ObjectDataModel<Label, Labels>(
 
 The example needs no serializer or generated sources. Every native field must
 be bound. Kotlin checks getter types. The explicit constructor must account for
-any DTO-only defaults itself. Decode complete records only.
+any DTO-only defaults itself. For a DTO with a serializer the optional
+[serialization adapter](../../serialization/README.md#map-a-classic-model-directly) checks
+the full serialized field set. Decode complete records only. Use typed
+selections to distinguish unselected fields from missing stored values.
 
 ### Keep an existing model base class
 

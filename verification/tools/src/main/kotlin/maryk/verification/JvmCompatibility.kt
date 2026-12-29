@@ -56,7 +56,17 @@ private class JvmCompatibility(work: Path, private val run: Path, private val ex
                 if (processes.release == "0.15.0") remoteReceipt("candidate")
             }
             "portable-archive" -> portableArchive()
-            "rocksdb" -> upgrade("rocksdb", run.resolve("rocksdb").createDirectory())
+            "rocksdb" -> {
+                if (processes.release == "0.15.0") {
+                    val control = run.resolve("receipt-roundtrip").createDirectory()
+                    val versions = listOf("released", "candidate", "released", "candidate")
+                    for ((index, build) in versions.withIndex()) {
+                        command(build, "receipt-roundtrip", control.toString(), (index + 1).toString())
+                            .runChecked("$build RocksDB receipt replay ${index + 1}", 90)
+                    }
+                }
+                upgrade("rocksdb", run.resolve("rocksdb").createDirectory())
+            }
             "foundationdb" -> foundationDb()
             else -> error("Unknown case $name")
         }

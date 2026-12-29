@@ -32,6 +32,7 @@ import kotlin.test.Test
 import maryk.createTestDBFolder
 import maryk.deleteFolder
 import maryk.test.models.TestMarykModel
+import maryk.test.models.SimpleMarykModel
 
 class AtomicRequestTest {
     @Test
@@ -91,6 +92,52 @@ class AtomicRequestTest {
         val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = dataModelsForTests, keepAllVersions = true, keepUpdateHistoryIndex = true)
         try { assertTrue(store.supportsAtomicRequests); runAtomicDataStoreTests(store); runTransactionDataStoreTests(store) } finally { store.close(); deleteFolder(folder) }
     }
+    @Test
+    fun compactWritesAndLegacyReceiptsReplayAcrossReopens() = runTest {
+        val folder = createTestDBFolder("mixed-receipts")
+        val model = SimpleMarykModel
+        val models = mapOf(1u to model)
+        suspend fun reopenStore() = RocksDBDataStore.open(relativePath = folder, dataModelsById = models)
+        var store = reopenStore()
+        fun stored(id: String) = requireNotNull(store.db.get(
+            store.transactionMetadataHandle, TransactionReceiptPrefix + id.encodeToByteArray(),
+        ))
+        fun request(id: String): TransactionRequest {
+            val value = model.create { value with "ha-mixed" }
+            return TransactionRequest(id, listOf(model.add(model.key(value) to value)), commit = true, initialStateChecks = true)
+        }
+        try {
+            val first = request("compatible")
+            val full = store.executeTransaction(first)
+            assertEquals(TransactionStatus.Committed, full.status)
+            assertEquals(4, stored(first.transactionId)[5].toInt())
+            // Seed a full receipt as written by an older installation.
+            val codec = AtomicReceiptCodec(models)
+            store.db.put(
+                store.transactionMetadataHandle, TransactionReceiptPrefix + first.transactionId.encodeToByteArray(),
+                codec.transactionReceipt(codec.transactionFingerprint(first), full)
+            )
+            assertEquals(2, stored(first.transactionId)[5].toInt())
+            store.close()
+            store = RocksDBDataStore.open(relativePath = folder, dataModelsById = models)
+            assertEquals(full, store.executeTransaction(first))
+            val second = request("compact")
+            val compact = store.executeTransaction(second)
+            assertEquals(TransactionStatus.Committed, compact.status)
+            assertEquals(4, stored(second.transactionId)[5].toInt())
+            store.close()
+            store = reopenStore()
+            assertEquals(full, store.executeTransaction(first))
+            assertEquals(compact, store.executeTransaction(second))
+            assertEquals(2, stored(first.transactionId)[5].toInt())
+            assertEquals(4, stored(second.transactionId)[5].toInt())
+            assertEquals(2L, store.receiptStorageStatistics().receiptCount)
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun receiptSurvivesReopen() = runTest {
         val folder = createTestDBFolder("atomic-receipt")

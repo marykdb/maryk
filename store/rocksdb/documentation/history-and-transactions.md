@@ -85,5 +85,5 @@ RocksDB replays through a native optimistic transaction. Point reads and iterato
 
 The [shared contract](../../../core/docs/query/transactions.md) describes
 read-your-own-writes, savepoints, conservative revision conflicts, deadlines and
-commit resolution. Query and mutation APIs shipped in 0.12.1 retain their existing
+commit resolution. Existing query and mutation APIs retain their existing
 contracts outside an explicit transaction.

@@ -81,8 +81,8 @@ class CompactReceiptTest {
             }, version = 42uL)
             val fingerprint = codec.transactionFingerprint(request)
             val full = codec.transactionReceipt(fingerprint, response)
-            val compact = codec.transactionReceipt(fingerprint, response, request)
             assertEquals(CurrentReceiptVersion, transactionReceiptVersion(full))
+            val compact = codec.transactionReceipt(fingerprint, response, request)
             assertEquals(CompactReceiptVersion, transactionReceiptVersion(compact))
             assertTrue(compact.size < full.size)
             for (bytes in listOf(full, compact)) {

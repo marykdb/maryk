@@ -227,7 +227,7 @@ FoundationDB persist them independently of record history. Deleting a record
 does not release its receipt. A late retry must still return the original
 acknowledgement without recreating that record.
 
-Maryk stores a compact v4 receipt when it can reproduce every acknowledgement
+Stores automatically write a compact v4 receipt when they can reproduce every acknowledgement
 from the verified request and commit header. This includes explicit-key Adds,
 Changes without extra results, soft and hard Deletes, and combinations of them.
 Atomic mutations share a version. Ordered journals assign a tick to each
@@ -245,8 +245,7 @@ receipts retain their original responses. The full response byte limit applies.
 The reader accepts untagged receipts and the released (v1), full (v2),
 protected (v3) and compact (v4) formats. Protected stores wrap either v2
 or v4 in the same context-bound v3 envelope. No existing receipt is rewritten.
-Upgrade every process that opens the database before enabling writes from this
-version. Earlier readers cannot resolve v4 receipts, including encrypted ones.
+Current readers replay both full and compact receipts. Earlier readers may reject compact receipts, including encrypted ones. Upgrade every reader before writing or use a separate cluster. Keep a pre-upgrade backup if rollback is required.
 
 Budget for storage keys, encryption and backend metadata. FoundationDB stores a manifest and chunks of up to 80,000
 bytes. Its short-lived delivery markers have a separate cleanup lifecycle.

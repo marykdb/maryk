@@ -276,8 +276,12 @@ class AtomicReceiptCodec(private val models: Map<UInt, IsRootDataModel>) {
         tagCurrentTransactionReceipt(fingerprint + encode(TransactionResponse, withoutGeneratedRequestValues(response), "responseBytes"))
 
     /** Keep the original response budget even when its durable representation is smaller. */
-    fun transactionReceipt(fingerprint: ByteArray, response: TransactionResponse, request: TransactionRequest): ByteArray {
-        if (fingerprint.size != 32 || !request.canCompact(response)) return transactionReceipt(fingerprint, response)
+    fun transactionReceipt(
+        fingerprint: ByteArray, response: TransactionResponse, request: TransactionRequest,
+    ): ByteArray {
+        if (fingerprint.size != 32 || !request.canCompact(response)) {
+            return transactionReceipt(fingerprint, response)
+        }
         val size = transactionResponseBytes(response)
         if (size > MAX_ATOMIC_BYTES) rejectAtomicLimit("responseBytes", MAX_ATOMIC_BYTES.toULong(), size.toULong())
         return tagCompactReceipt(fingerprint + encode(TransactionResponse, response.copy(responses = emptyList()), "responseBytes"))

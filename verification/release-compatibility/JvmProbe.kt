@@ -35,6 +35,7 @@ import maryk.core.query.requests.scan
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.responses.ChangeResponse
+import maryk.core.query.responses.AddResponse
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.query.responses.TransactionStatus
 import maryk.core.query.responses.UpdateResponse
@@ -83,6 +84,7 @@ fun main(args: Array<String>) = runBlocking {
             "server" -> server(File(args[1]))
             "client" -> client(args[1], File(args[2]))
             "receipt-server" -> receiptServer(File(args[1]), args[2].toInt())
+            "receipt-roundtrip" -> receiptRoundTrip(File(args[1]), args[2].toInt())
             "receipt-client" -> receiptClient(args[1], File(args[2]))
             "archive-write" -> writePortableArchive(File(args[1]))
             "archive-restore" -> restorePortableArchive(File(args[1]), reopen = false)
@@ -165,6 +167,51 @@ private suspend fun client(port: String, control: File) {
         }
     } finally {
         remote.close()
+    }
+}
+
+/** An earlier reader must report an unknown outcome for a compact receipt.
+ * The final candidate replay verifies that neither add was applied twice. */
+private suspend fun receiptRoundTrip(control: File, step: Int) {
+    val store = RocksDBDataStore.open(
+        relativePath = control.resolve("database").also { it.mkdirs() }.absolutePath,
+        dataModelsById = mapOf(1u to Original),
+        keepAllVersions = true,
+    )
+    try {
+        for ((i, key) in listOf(firstKey, secondKey).take(step).withIndex()) {
+            val row = Original.create {
+                rank with "$i"
+                label with "receipt $i"
+                entries with emptyMap()
+            }
+            val request = TransactionRequest(
+                "roundtrip-$i", listOf(Original.add(key to row)), commit = true, initialStateChecks = true,
+            )
+            val result = store.executeTransaction(request)
+            if (step == 3 && i == 1) {
+                // The released reader still understands its own full receipt above.
+                assertEquals(TransactionStatus.OutcomeUnknown, result.status)
+                assertTrue(result.message.orEmpty().contains("Unsupported transaction receipt format 4"))
+                continue
+            }
+            assertEquals(TransactionStatus.Committed, result.status, result.message)
+            val added = assertIs<AddSuccess<*>>(assertIs<AddResponse<*>>(result.responses.single()).statuses.single())
+            assertEquals(key, added.key)
+            val version = assertNotNull(result.version)
+            val committed = control.resolve("version-$i")
+            if (i + 1 == step) {
+                check(committed.createNewFile())
+                committed.writeText(version.toString())
+            }
+            assertEquals(committed.readText(), version.toString())
+            val stored = store.execute(Original.get(key)).values.single()
+            assertEquals(added.version, stored.firstVersion)
+            assertEquals(stored.firstVersion, stored.lastVersion)
+            assertEquals(row, stored.values)
+        }
+    } finally {
+        store.close()
     }
 }
 

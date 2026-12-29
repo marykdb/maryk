@@ -3,6 +3,7 @@ package maryk.core.query.filters
 import maryk.core.models.ReferenceValuePairsDataModel
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Referenced values in [referenceValuePairs] should be equal given value */
 data class Equals internal constructor(
@@ -17,8 +18,7 @@ data class Equals internal constructor(
         pairGetter = Equals::referenceValuePairs,
         pairModel = ReferenceValuePair,
     ) {
-        override fun invoke(values: ObjectValues<Equals, Companion>) = Equals(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Equals, Companion>) =
+            values.construct(referenceValuePairs, ::Equals)
     }
 }

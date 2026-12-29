@@ -32,17 +32,14 @@ data class IndexUpdate(
             getter = IndexUpdate::indexKey
         )
 
-        val previousIndexKey by flexBytes(
+        val previousIndexKey by flexBytes<Bytes?, IndexUpdate>(
             index = 3u,
             getter = IndexUpdate::previousIndexKey,
             required = false
         )
 
-        override fun invoke(values: ObjectValues<IndexUpdate, Companion>) = IndexUpdate(
-            index = values(index.index),
-            indexKey = values(indexKey.index),
-            previousIndexKey = values(previousIndexKey.index)
-        )
+        override fun invoke(values: ObjectValues<IndexUpdate, Companion>) =
+            values.construct(index, indexKey, previousIndexKey, ::IndexUpdate)
     }
 }
 
@@ -64,9 +61,7 @@ data class IndexDelete(
             getter = IndexDelete::indexKey
         )
 
-        override fun invoke(values: ObjectValues<IndexDelete, Companion>) = IndexDelete(
-            index = values(index.index),
-            indexKey = values(indexKey.index)
-        )
+        override fun invoke(values: ObjectValues<IndexDelete, Companion>) =
+            values.construct(index, indexKey, ::IndexDelete)
     }
 }

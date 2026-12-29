@@ -11,6 +11,7 @@ import maryk.core.query.RequestContext
 import maryk.core.query.ValueRange
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Defines a pair of a [reference] and [range] of type [T] */
 data class ReferenceValueRangePair<T : Comparable<T>> internal constructor(
@@ -29,10 +30,11 @@ data class ReferenceValueRangePair<T : Comparable<T>> internal constructor(
             dataModel = { ValueRange }
         )
 
-        override fun invoke(values: ObjectValues<ReferenceValueRangePair<*>, Companion>) =
-            ReferenceValueRangePair<Comparable<Any>>(
-                reference = values(1u),
-                range = values(2u)
+        override fun invoke(values: ObjectValues<ReferenceValueRangePair<*>, Companion>): ReferenceValueRangePair<Comparable<Any>> =
+            values.construct(
+                ReferenceValueRangePair<Comparable<Any>>::reference,
+                ReferenceValueRangePair<Comparable<Any>>::range,
+                ::ReferenceValueRangePair
             )
     }
 }

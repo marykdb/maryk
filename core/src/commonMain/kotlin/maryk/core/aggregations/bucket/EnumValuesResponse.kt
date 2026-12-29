@@ -10,6 +10,7 @@ import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The [buckets] found for all enum values at [reference] */
 data class EnumValuesResponse<T: IndexedEnumComparable<T>>(
@@ -29,10 +30,11 @@ data class EnumValuesResponse<T: IndexedEnumComparable<T>>(
             default = emptyList()
         )
 
-        override fun invoke(values: SimpleObjectValues<EnumValuesResponse<*>>) =
-            EnumValuesResponse<IndexedEnumComparable<Any>>(
-                reference = values(of.index),
-                buckets = values(buckets.index)
+        override fun invoke(values: SimpleObjectValues<EnumValuesResponse<*>>): EnumValuesResponse<IndexedEnumComparable<Any>> =
+            values.construct(
+                EnumValuesResponse<IndexedEnumComparable<Any>>::reference,
+                EnumValuesResponse<IndexedEnumComparable<Any>>::buckets,
+                ::EnumValuesResponse
             )
     }
 }

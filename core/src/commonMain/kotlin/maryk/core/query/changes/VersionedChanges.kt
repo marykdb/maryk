@@ -34,9 +34,7 @@ data class VersionedChanges(
             fromSerializable = { it.value }
         )
 
-        override fun invoke(values: ObjectValues<VersionedChanges, Companion>) = VersionedChanges(
-            version = values(1u),
-            changes = values(2u)
-        )
+        override fun invoke(values: ObjectValues<VersionedChanges, Companion>) =
+            values.construct(VersionedChanges::version, VersionedChanges::changes, ::VersionedChanges)
     }
 }

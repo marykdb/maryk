@@ -15,6 +15,7 @@ import maryk.core.query.RequestContext
 import maryk.core.query.requests.RequestType.Delete
 import maryk.core.query.responses.DeleteResponse
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Creates a Request to delete [objectsToDelete] from [DM]. If [hardDelete] is false the data will still exist but is
@@ -80,11 +81,13 @@ data class DeleteRequest<DM : IsRootDataModel> internal constructor(
 
         val lastVersion by number(4u, DeleteRequest<*>::lastVersion, UInt64, required = false)
 
-        override fun invoke(values: ObjectValues<DeleteRequest<*>, Companion>) = DeleteRequest(
-            dataModel = values(1u),
-            keys = values(2u),
-            hardDelete = values(3u),
-            lastVersion = values(lastVersion.index),
-        )
+        override fun invoke(values: ObjectValues<DeleteRequest<*>, Companion>): DeleteRequest<IsRootDataModel> =
+            values.construct(
+                from,
+                DeleteRequest<IsRootDataModel>::keys,
+                DeleteRequest<IsRootDataModel>::hardDelete,
+                DeleteRequest<IsRootDataModel>::lastVersion,
+                ::DeleteRequest
+            )
     }
 }

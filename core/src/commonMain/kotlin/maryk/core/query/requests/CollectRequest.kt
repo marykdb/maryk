@@ -19,6 +19,7 @@ import maryk.json.JsonToken.FieldName
 import maryk.json.JsonToken.StartDocument
 import maryk.json.JsonToken.StartObject
 import maryk.lib.exceptions.ParseException
+import maryk.core.values.construct
 
 typealias AnyCollectRequest = CollectRequest<*, *>
 
@@ -49,10 +50,7 @@ data class CollectRequest<RQ : IsTransportableRequest<RP>, RP : IsResponse>(
         )
 
         override fun invoke(values: ObjectValues<CollectRequest<*, *>, Companion>): CollectRequest<*, *> =
-            CollectRequest<IsTransportableRequest<IsResponse>, IsResponse>(
-                name = values(1u),
-                request = values(2u)
-            )
+            values.construct(name, CollectRequest<IsTransportableRequest<IsResponse>, IsResponse>::request, ::CollectRequest)
 
         override val Serializer = object: ObjectDataModelSerializer<CollectRequest<*, *>, Companion, RequestContext, RequestContext>(this) {
             override fun createValues(

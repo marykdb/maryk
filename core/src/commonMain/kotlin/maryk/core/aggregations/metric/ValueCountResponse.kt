@@ -9,6 +9,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The response of the value count */
 data class ValueCountResponse<T: Any>(
@@ -21,10 +22,7 @@ data class ValueCountResponse<T: Any>(
         val of by addReference(ValueCountResponse<*>::reference)
         val value by number(2u, ValueCountResponse<*>::value, UInt64)
 
-        override fun invoke(values: SimpleObjectValues<ValueCountResponse<*>>) =
-            ValueCountResponse<Any>(
-                reference = values(1u),
-                value = values(2u)
-            )
+        override fun invoke(values: SimpleObjectValues<ValueCountResponse<*>>): ValueCountResponse<Any> =
+            values.construct(ValueCountResponse<Any>::reference, ValueCountResponse<Any>::value, ::ValueCountResponse)
     }
 }

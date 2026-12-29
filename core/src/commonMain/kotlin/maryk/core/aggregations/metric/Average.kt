@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Finds the average value for [reference] */
 data class Average<T: Comparable<T>>(
@@ -20,8 +21,7 @@ data class Average<T: Comparable<T>>(
     companion object : SimpleQueryModel<Average<*>>() {
         val of by addReference(Average<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<Average<*>>) = Average<Comparable<Any>>(
-            reference = values(of.index)
-        )
+        override fun invoke(values: SimpleObjectValues<Average<*>>): Average<Comparable<Any>> =
+            values.construct(Average<Comparable<Any>>::reference, ::Average)
     }
 }

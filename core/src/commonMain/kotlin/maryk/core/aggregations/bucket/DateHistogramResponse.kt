@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.list
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The [buckets] found for all dates separated by unit at [reference] */
 data class DateHistogramResponse<T: Comparable<*>>(
@@ -28,10 +29,11 @@ data class DateHistogramResponse<T: Comparable<*>>(
             )
         )
 
-        override fun invoke(values: SimpleObjectValues<DateHistogramResponse<*>>) =
-            DateHistogramResponse<Comparable<Any>>(
-                reference = values(of.index),
-                buckets = values(buckets.index)
+        override fun invoke(values: SimpleObjectValues<DateHistogramResponse<*>>): DateHistogramResponse<Comparable<Any>> =
+            values.construct(
+                DateHistogramResponse<Comparable<Any>>::reference,
+                DateHistogramResponse<Comparable<Any>>::buckets,
+                ::DateHistogramResponse
             )
     }
 }

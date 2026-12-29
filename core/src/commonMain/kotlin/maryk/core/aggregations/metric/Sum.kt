@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Does a sum over all values encountered at [reference] */
 data class Sum<T: Comparable<T>>(
@@ -20,8 +21,7 @@ data class Sum<T: Comparable<T>>(
     companion object : SimpleQueryModel<Sum<*>>() {
         val of by addReference(Sum<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<Sum<*>>) = Sum<Comparable<Any>>(
-            reference = values(of.index)
-        )
+        override fun invoke(values: SimpleObjectValues<Sum<*>>): Sum<Comparable<Any>> =
+            values.construct(Sum<Comparable<Any>>::reference, ::Sum)
     }
 }

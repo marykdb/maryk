@@ -15,6 +15,7 @@ import maryk.core.query.changes.mapOfChangeDefinitions
 import maryk.core.query.responses.statuses.addKey
 import maryk.core.query.responses.updates.UpdateResponseType.Change
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Update response describing a change to query results with [changes] at [key] */
 data class ChangeUpdate<DM: IsRootDataModel>(
@@ -42,11 +43,13 @@ data class ChangeUpdate<DM: IsRootDataModel>(
             fromSerializable = { it.value }
         )
 
-        override fun invoke(values: SimpleObjectValues<ChangeUpdate<*>>) = ChangeUpdate<IsRootDataModel>(
-            key = values(1u),
-            version = values(2u),
-            index = values(3u),
-            changes = values(4u)
-        )
+        override fun invoke(values: SimpleObjectValues<ChangeUpdate<*>>): ChangeUpdate<IsRootDataModel> =
+            values.construct(
+                ChangeUpdate<IsRootDataModel>::key,
+                ChangeUpdate<IsRootDataModel>::version,
+                ChangeUpdate<IsRootDataModel>::index,
+                ChangeUpdate<IsRootDataModel>::changes,
+                ::ChangeUpdate
+            )
     }
 }

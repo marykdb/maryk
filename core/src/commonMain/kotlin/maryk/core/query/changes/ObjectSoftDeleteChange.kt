@@ -32,8 +32,7 @@ data class ObjectSoftDeleteChange(
     internal companion object : SimpleQueryModel<ObjectSoftDeleteChange>() {
         val isDeleted by boolean(1u, ObjectSoftDeleteChange::isDeleted)
 
-        override fun invoke(values: SimpleObjectValues<ObjectSoftDeleteChange>) = ObjectSoftDeleteChange(
-            isDeleted = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<ObjectSoftDeleteChange>) =
+            values.construct(isDeleted, ::ObjectSoftDeleteChange)
     }
 }

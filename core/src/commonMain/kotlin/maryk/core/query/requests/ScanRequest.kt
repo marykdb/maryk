@@ -4,14 +4,15 @@ import maryk.core.aggregations.Aggregations
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKey
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKey
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.orders.IsOrder
 import maryk.core.query.requests.RequestType.Scan
@@ -122,11 +123,11 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
         val startKey by addStartKey(ScanRequest<*>::startKey)
         val select by embedObject(3u, ScanRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(ScanRequest<*>::where)
-        val toVersion by number(5u, ScanRequest<*>::toVersion, UInt64, required = false)
-        val filterSoftDeleted  by boolean(6u, ScanRequest<*>::filterSoftDeleted, default = true)
+        val toVersion by number(5u, UInt64, ScanRequest<*>::toVersion)
+        val filterSoftDeleted by boolean(6u, ScanRequest<*>::filterSoftDeleted, default = true)
         val aggregations by embedObject(7u, ScanRequest<*>::aggregations, dataModel = { Aggregations }, alternativeNames = setOf("aggs"))
         val order by addOrder(ScanRequest<*>::order)
-        val limit by number(9u, ScanRequest<*>::limit, type = UInt32, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
+        val limit by number(9u, UInt32, ScanRequest<*>::limit, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
         val includeStart by boolean(10u, ScanRequest<*>::includeStart, default = true)
         val allowTableScan by boolean(11u, ScanRequest<*>::allowTableScan, default = false)
         val cursor by embedObject(
@@ -135,19 +136,13 @@ data class ScanRequest<DM : IsRootDataModel> internal constructor(
             dataModel = { ScanCursor.Model },
         )
 
-        override fun invoke(values: ObjectValues<ScanRequest<*>, Companion>) = ScanRequest(
-            dataModel = values(1u),
-            startKey = values(2u),
-            select = values(3u),
-            where = values(4u),
-            toVersion = values(5u),
-            filterSoftDeleted = values(6u),
-            aggregations = values(7u),
-            order = values(8u),
-            limit = values(9u),
-            includeStart = values(10u),
-            allowTableScan = values(11u),
-            cursor = values(12u),
-        )
+        private val selection = select.selectionArgument()
+
+        override fun invoke(values: ObjectValues<ScanRequest<*>, Companion>) =
+            values.construct(
+                from, startKey.nullable(), selection, where.nullable(), order.nullable(), limit,
+                includeStart, toVersion, filterSoftDeleted, aggregations.nullable(),
+                allowTableScan, cursor.nullable(), ::ScanRequest,
+            )
     }
 }

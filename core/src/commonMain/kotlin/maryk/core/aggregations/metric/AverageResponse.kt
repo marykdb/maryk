@@ -15,6 +15,7 @@ import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The response of the find average value aggregation */
 data class AverageResponse<T: Comparable<T>>(
@@ -41,11 +42,12 @@ data class AverageResponse<T: Comparable<T>>(
         )
         val valueCount by number(3u, AverageResponse<*>::valueCount, type = UInt64)
 
-        override fun invoke(values: SimpleObjectValues<AverageResponse<*>>) =
-            AverageResponse<Comparable<Any>>(
-                reference = values(of.index),
-                value = values(value.index),
-                valueCount = values(valueCount.index)
+        override fun invoke(values: SimpleObjectValues<AverageResponse<*>>): AverageResponse<Comparable<Any>> =
+            values.construct(
+                AverageResponse<Comparable<Any>>::reference,
+                AverageResponse<Comparable<Any>>::value,
+                AverageResponse<Comparable<Any>>::valueCount,
+                ::AverageResponse
             )
     }
 }

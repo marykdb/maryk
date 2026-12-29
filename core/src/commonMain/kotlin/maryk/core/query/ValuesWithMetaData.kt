@@ -14,6 +14,7 @@ import maryk.core.properties.types.Key
 import maryk.core.properties.types.numeric.UInt64
 import maryk.core.values.ObjectValues
 import maryk.core.values.Values
+import maryk.core.values.construct
 
 data class ValuesWithMetaData<DM : IsRootDataModel>(
     val key: Key<DM>,
@@ -46,13 +47,14 @@ data class ValuesWithMetaData<DM : IsRootDataModel>(
         val lastVersion by number(4u, ValuesWithMetaData<*>::lastVersion, UInt64)
         val isDeleted by boolean(5u, ValuesWithMetaData<*>::isDeleted)
 
-        override fun invoke(values: ObjectValues<ValuesWithMetaData<*>, Companion>) =
-            ValuesWithMetaData<IsRootDataModel>(
-                key = values(key.index),
-                values = values(Companion.values.index),
-                firstVersion = values(firstVersion.index),
-                lastVersion = values(lastVersion.index),
-                isDeleted = values(isDeleted.index)
+        override fun invoke(values: ObjectValues<ValuesWithMetaData<*>, Companion>): ValuesWithMetaData<IsRootDataModel> =
+            values.construct(
+                ValuesWithMetaData<IsRootDataModel>::key,
+                ValuesWithMetaData<IsRootDataModel>::values,
+                ValuesWithMetaData<IsRootDataModel>::firstVersion,
+                ValuesWithMetaData<IsRootDataModel>::lastVersion,
+                ValuesWithMetaData<IsRootDataModel>::isDeleted,
+                ::ValuesWithMetaData
             )
     }
 }

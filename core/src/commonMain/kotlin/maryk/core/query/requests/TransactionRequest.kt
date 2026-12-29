@@ -11,6 +11,8 @@ import maryk.core.properties.definitions.flexBytes
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.string
+import maryk.core.properties.definitions.wrapper.listArgument
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.UInt64
@@ -20,6 +22,7 @@ import maryk.core.query.changes.IncMapChange
 import maryk.core.query.changes.ListChange
 import maryk.core.query.changes.ObjectSoftDeleteChange
 import maryk.core.query.changes.SetChange
+import maryk.core.query.members
 import maryk.core.query.responses.TransactionResponse
 import maryk.core.values.SimpleObjectValues
 
@@ -120,12 +123,14 @@ class TransactionRequest(
             valueDefinition = EmbeddedObjectDefinition(dataModel = { ChangeRequest }))
         val initialStateChecks by boolean(7u, TransactionRequest::initialStateChecks, default = false)
         val readOnly by boolean(8u, TransactionRequest::readOnly, default = false)
-        override fun invoke(values: SimpleObjectValues<TransactionRequest>) = TransactionRequest(
-            values(transactionId.index),
-            values<List<TypedValue<RequestType, Any>>>(requests.index).map { it.value as IsStoreRequest<*, *> },
-            values(expectedRevision.index), values(stagingVersion.index), values(commit.index),
-            values(initialGuards.index), values(initialStateChecks.index), values(readOnly.index),
-        )
+        private val operations = requests.members<TransactionRequest, IsStoreRequest<*, *>>()
+        private val guardList = initialGuards.listArgument()
+
+        override fun invoke(values: SimpleObjectValues<TransactionRequest>) =
+            values.construct(
+                transactionId, operations, expectedRevision.nullable(), stagingVersion.nullable(), commit,
+                guardList, initialStateChecks, readOnly, ::TransactionRequest,
+            )
     }
 }
 

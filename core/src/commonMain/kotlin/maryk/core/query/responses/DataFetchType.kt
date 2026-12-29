@@ -9,15 +9,17 @@ import maryk.core.properties.definitions.boolean
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.wrapper.FlexBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
+import maryk.core.properties.definitions.wrapper.nullable
+import maryk.core.properties.definitions.wrapper.orDefault
 import maryk.core.properties.enum.IndexedEnumImpl
 import maryk.core.properties.enum.IsCoreEnum
 import maryk.core.properties.enum.MultiTypeEnum
 import maryk.core.properties.enum.MultiTypeEnumDefinition
 import maryk.core.properties.types.Bytes
-import maryk.core.query.orders.Direction
-import maryk.core.query.requests.IndexScanWindow
-import maryk.core.query.orders.Direction.DESC
 import maryk.core.query.RequestContext
+import maryk.core.query.orders.Direction
+import maryk.core.query.orders.Direction.DESC
+import maryk.core.query.requests.IndexScanWindow
 import maryk.core.values.SimpleObjectValues
 import maryk.json.MapType
 
@@ -70,11 +72,11 @@ class FetchByTableScan(
         val startKey by byteArray(2u, FetchByTableScan::startKey, required = false)
         val stopKey by byteArray(3u, FetchByTableScan::stopKey, required = false)
 
-        override fun invoke(values: SimpleObjectValues<FetchByTableScan>) = FetchByTableScan(
-            direction = values(direction.index),
-            startKey = values(startKey.index),
-            stopKey = values(stopKey.index),
-        )
+        override fun invoke(values: SimpleObjectValues<FetchByTableScan>) =
+            values.construct(
+                FetchByTableScan::direction, FetchByTableScan::startKey,
+                FetchByTableScan::stopKey, ::FetchByTableScan
+            )
     }
 }
 
@@ -146,13 +148,13 @@ class FetchByIndexScan(
         val stopKey by byteArray(4u, FetchByIndexScan::stopKey, required = false)
         val startKeyExclusive by boolean(5u, { it.startKeyExclusive.takeIf { exclusive -> exclusive } }, required = false)
 
-        override fun invoke(values: SimpleObjectValues<FetchByIndexScan>) = FetchByIndexScan(
-            index = values(index.index),
-            direction = values(direction.index),
-            startKey = values(startKey.index),
-            stopKey = values(stopKey.index),
-            startKeyExclusive = values(startKeyExclusive.index) ?: false,
-        )
+        private val exclusive = startKeyExclusive.orDefault(false)
+
+        override fun invoke(values: SimpleObjectValues<FetchByIndexScan>) =
+            values.construct(
+                index.nullable(), direction, startKey.nullable(), stopKey.nullable(), exclusive,
+                ::FetchByIndexScan,
+            )
     }
 }
 
@@ -169,7 +171,7 @@ data class FetchByUpdateHistoryIndex(
         val direction by enum(1u, FetchByUpdateHistoryIndex::direction, Direction, default = DESC)
 
         override fun invoke(values: SimpleObjectValues<FetchByUpdateHistoryIndex>) =
-            FetchByUpdateHistoryIndex(values(direction.index))
+            values.construct(direction, ::FetchByUpdateHistoryIndex)
     }
 }
 
@@ -204,7 +206,7 @@ class FetchByUniqueKey(
         val uniqueIndex by byteArray(1u, FetchByUniqueKey::uniqueIndex)
 
         override fun invoke(values: SimpleObjectValues<FetchByUniqueKey>) =
-            FetchByUniqueKey(values(uniqueIndex.index))
+            values.construct(uniqueIndex, ::FetchByUniqueKey)
     }
 }
 

@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Finds the minimum value for [reference] */
 data class Min<T: Comparable<T>>(
@@ -20,8 +21,7 @@ data class Min<T: Comparable<T>>(
     companion object : SimpleQueryModel<Min<*>>() {
         val of by addReference(Min<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<Min<*>>) = Min<Comparable<Any>>(
-            reference = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<Min<*>>): Min<Comparable<Any>> =
+            values.construct(Min<Comparable<Any>>::reference, ::Min)
     }
 }

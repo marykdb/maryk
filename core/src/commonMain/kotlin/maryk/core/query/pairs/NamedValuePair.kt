@@ -22,10 +22,8 @@ data class NamedValuePair internal constructor(
             getter = NamedValuePair::value
         )
 
-        override fun invoke(values: ObjectValues<NamedValuePair, Companion>) = NamedValuePair(
-            name = values(1u),
-            value = values(2u)
-        )
+        override fun invoke(values: ObjectValues<NamedValuePair, Companion>) =
+            values.construct(name, value, ::NamedValuePair)
     }
 }
 

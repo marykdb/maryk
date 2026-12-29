@@ -63,7 +63,7 @@ data class IncMapKeyAdditions<K : Comparable<K>, V : Any>(
             IncMapKeyAdditions(
                 reference = values(reference.index),
                 addedKeys = values(addedKeys.index),
-                addedValues = values(addedValues.index)
+                addedValues = values.optional(addedValues)
             )
 
         override val Serializer = object: ObjectDataModelSerializer<IncMapKeyAdditions<out Comparable<Any>, out Any>, Companion, RequestContext, RequestContext>(this) {

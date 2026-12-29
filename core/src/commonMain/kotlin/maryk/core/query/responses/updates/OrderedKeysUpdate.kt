@@ -48,10 +48,10 @@ data class OrderedKeysUpdate<DM: IsRootDataModel>(
             valueDefinition = FlexBytesDefinition()
         )
 
-        override fun invoke(values: SimpleObjectValues<OrderedKeysUpdate<*>>) = OrderedKeysUpdate<IsRootDataModel>(
-            keys = values(keys.index),
-            version = values(version.index),
-            sortingKeys = values(sortingKeys.index)
-        )
+        override fun invoke(values: SimpleObjectValues<OrderedKeysUpdate<*>>): OrderedKeysUpdate<IsRootDataModel> =
+            values.construct(
+                OrderedKeysUpdate<*>::keys, OrderedKeysUpdate<*>::version,
+                OrderedKeysUpdate<*>::sortingKeys, ::OrderedKeysUpdate
+            )
     }
 }

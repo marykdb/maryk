@@ -17,6 +17,7 @@ import maryk.core.query.responses.statuses.addKey
 import maryk.core.query.responses.updates.UpdateResponseType.Addition
 import maryk.core.values.SimpleObjectValues
 import maryk.core.values.Values
+import maryk.core.values.construct
 
 /** Update response describing an addition to query result of [values] at [key] */
 data class AdditionUpdate<DM: IsRootDataModel>(
@@ -64,15 +65,17 @@ data class AdditionUpdate<DM: IsRootDataModel>(
 
         val recordVersion by number(7u, AdditionUpdate<*>::recordVersion, UInt64, required = false)
 
-        override fun invoke(values: SimpleObjectValues<AdditionUpdate<*>>) = AdditionUpdate<IsRootDataModel>(
-            key = values(1u),
-            version = values(2u),
-            firstVersion = values(3u),
-            insertionIndex = values(4u),
-            isDeleted = values(5u),
-            values = values(6u),
-            recordVersion = values(7u)
-        )
+        override fun invoke(values: SimpleObjectValues<AdditionUpdate<*>>): AdditionUpdate<IsRootDataModel> =
+            values.construct(
+                AdditionUpdate<IsRootDataModel>::key,
+                AdditionUpdate<IsRootDataModel>::version,
+                AdditionUpdate<IsRootDataModel>::firstVersion,
+                AdditionUpdate<IsRootDataModel>::insertionIndex,
+                AdditionUpdate<IsRootDataModel>::isDeleted,
+                AdditionUpdate<IsRootDataModel>::values,
+                AdditionUpdate<IsRootDataModel>::recordVersion,
+                ::AdditionUpdate
+            )
     }
 }
 

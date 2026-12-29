@@ -16,6 +16,7 @@ import maryk.core.query.DefinedByReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Defines a pair of a [reference] and [type] of type [E] */
 data class ReferenceTypePair<E : TypeEnum<Any>> internal constructor(
@@ -42,10 +43,12 @@ data class ReferenceTypePair<E : TypeEnum<Any>> internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<ReferenceTypePair<*>, Companion>) = ReferenceTypePair(
-            reference = values(1u),
-            type = values(2u)
-        )
+        override fun invoke(values: ObjectValues<ReferenceTypePair<*>, Companion>): ReferenceTypePair<TypeEnum<Any>> =
+            values.construct(
+                ReferenceTypePair<TypeEnum<Any>>::reference,
+                ReferenceTypePair<TypeEnum<Any>>::type,
+                ::ReferenceTypePair
+            )
     }
 }
 

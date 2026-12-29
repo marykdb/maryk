@@ -17,6 +17,7 @@ import maryk.core.query.responses.updates.ProcessResponse
 import maryk.core.query.responses.updates.UpdateResponseType
 import maryk.core.query.responses.updates.mapOfUpdateResponses
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Received an update response
@@ -59,10 +60,11 @@ data class UpdateResponse<DM: IsRootDataModel>(
                 fromSerializable = { it?.value }
             ).also(::addSingle)
 
-        override fun invoke(values: ObjectValues<UpdateResponse<*>, IsObjectDataModel<UpdateResponse<*>>>) =
-            UpdateResponse(
-                dataModel = values(1u),
-                update = values(2u)
+        override fun invoke(values: ObjectValues<UpdateResponse<*>, IsObjectDataModel<UpdateResponse<*>>>): UpdateResponse<IsRootDataModel> =
+            values.construct(
+                dataModel,
+                UpdateResponse<IsRootDataModel>::update,
+                ::UpdateResponse
             )
     }
 }

@@ -54,9 +54,7 @@ data class ChangeSuccess<DM : IsRootDataModel>(
             fromSerializable = { it.value }
         )
 
-        override fun invoke(values: SimpleObjectValues<ChangeSuccess<*>>) = ChangeSuccess<IsRootDataModel>(
-            version = values(version.index),
-            changes = values(changes.index)
-        )
+        override fun invoke(values: SimpleObjectValues<ChangeSuccess<*>>): ChangeSuccess<IsRootDataModel> =
+            values.construct(ChangeSuccess<*>::version, ChangeSuccess<*>::changes, ::ChangeSuccess)
     }
 }

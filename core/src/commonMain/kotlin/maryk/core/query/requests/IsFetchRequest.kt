@@ -4,6 +4,8 @@ import maryk.core.aggregations.Aggregations
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.properties.definitions.internalMultiType
+import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.SelectionArgument
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.filters.FilterType
@@ -36,3 +38,6 @@ internal fun <DM : IsFetchRequest<*, *>> IsObjectDataModel<DM>.addFilter(getter:
             typedValue?.value
         }
     )
+
+internal fun <D : IsFetchRequest<*, *>> IsDefinitionWrapper<*, RootPropRefGraph<*>, *, D>.selectionArgument() =
+    SelectionArgument(this)

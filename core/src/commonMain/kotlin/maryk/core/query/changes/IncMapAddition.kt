@@ -17,6 +17,7 @@ import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.core.values.mutableValueCreator
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeWriter
 
 /** Defines [additions] to incrementing maps  */
@@ -133,9 +134,7 @@ data class IncMapAddition(
         )
 
         override fun invoke(values: ObjectValues<IncMapAddition, Companion>): IncMapAddition =
-            IncMapAddition(
-                additions = values(additions.index)
-            )
+            values.construct(additions, ::IncMapAddition)
 
         override val Serializer = object: ReferenceMappedDataModelSerializer<IncMapAddition, IncMapKeyAdditions<out Comparable<Any>, out Any>, Companion, IncMapKeyAdditions.Companion>(
             this,

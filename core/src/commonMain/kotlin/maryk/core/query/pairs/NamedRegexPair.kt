@@ -33,10 +33,10 @@ data class NamedRegexPair internal constructor(
         )
 
         override fun invoke(values: ObjectValues<NamedRegexPair, Companion>): NamedRegexPair {
-            val source = values.original(2u).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
+            val source = values.original(regex.index).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
             (source as? String)?.let { values.context?.validateRegexPattern?.invoke(it) }
             (source as? Regex)?.let { values.context?.validateRegexPattern?.invoke(it.pattern) }
-            return NamedRegexPair(name = values(1u), regex = values(2u))
+            return values.construct(name, regex, ::NamedRegexPair)
         }
     }
 }

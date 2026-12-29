@@ -83,10 +83,7 @@ data class Order internal constructor(
         )
 
         override fun invoke(values: ObjectValues<Order, Model>): Order =
-            Order(
-                propertyReference = values(1u),
-                direction = values(2u)
-            )
+            values.construct(Order::propertyReference, Order::direction, ::Order)
 
         override val Serializer = object : ObjectDataModelSerializer<Order, Model, RequestContext, RequestContext>(this) {
             override fun writeObjectAsJson(

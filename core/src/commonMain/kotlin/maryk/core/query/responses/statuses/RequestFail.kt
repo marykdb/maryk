@@ -17,9 +17,7 @@ data class RequestFail<DM : IsRootDataModel>(
     internal companion object : SimpleQueryModel<RequestFail<*>>() {
         val reason by string(1u, RequestFail<*>::reason)
 
-        override fun invoke(values: SimpleObjectValues<RequestFail<*>>) =
-            RequestFail<IsRootDataModel>(
-                values(reason.index)
-            )
+        override fun invoke(values: SimpleObjectValues<RequestFail<*>>): RequestFail<IsRootDataModel> =
+            values.construct(reason, ::RequestFail)
     }
 }

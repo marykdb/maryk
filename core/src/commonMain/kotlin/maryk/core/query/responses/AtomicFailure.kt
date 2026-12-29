@@ -1,10 +1,10 @@
 package maryk.core.query.responses
 
 import maryk.core.models.TypedObjectDataModel
+import maryk.core.models.getters.enum
+import maryk.core.models.getters.number
+import maryk.core.models.getters.string
 import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.definitions.enum
-import maryk.core.properties.definitions.number
-import maryk.core.properties.definitions.string
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.IsCoreEnum
@@ -24,13 +24,12 @@ data class AtomicFailure(
     val maximum: ULong? = null,
     val actual: ULong? = null,
 ) {
-    companion object : TypedObjectDataModel<AtomicFailure, AtomicFailure.Companion, IsPropertyContext, IsPropertyContext>() {
+    companion object : TypedObjectDataModel<AtomicFailure, Companion, IsPropertyContext, IsPropertyContext>() {
         val code by enum(1u, AtomicFailure::code, enum = AtomicFailureCode)
-        val limit by string(2u, AtomicFailure::limit, required = false)
-        val maximum by number(3u, AtomicFailure::maximum, UInt64, required = false)
-        val actual by number(4u, AtomicFailure::actual, UInt64, required = false)
-        override fun invoke(values: ObjectValues<AtomicFailure, AtomicFailure.Companion>) = AtomicFailure(
-            code = values(code.index), limit = values(limit.index), maximum = values(maximum.index), actual = values(actual.index),
-        )
+        val limit by string(2u, AtomicFailure::limit)
+        val maximum by number(3u, UInt64, AtomicFailure::maximum)
+        val actual by number(4u, UInt64, AtomicFailure::actual)
+        override fun invoke(values: ObjectValues<AtomicFailure, Companion>) =
+            values.construct(code, limit, maximum, actual, ::AtomicFailure)
     }
 }

@@ -16,6 +16,7 @@ import maryk.core.query.requests.RequestType.Add
 import maryk.core.query.responses.AddResponse
 import maryk.core.values.ObjectValues
 import maryk.core.values.Values
+import maryk.core.values.construct
 
 /** Creates a Request to add multiple [objectToAdd] to a store defined by given DataModel */
 fun <DM : IsRootDataModel> DM.add(vararg objectToAdd: Values<DM>) =
@@ -73,11 +74,12 @@ data class AddRequest<DM : IsRootDataModel> internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<AddRequest<*>, Companion>) =
-            AddRequest(
-                dataModel = values(1u),
-                objects = values(2u),
-                keysForObjects = values(3u)
+        override fun invoke(values: ObjectValues<AddRequest<*>, Companion>): AddRequest<IsRootDataModel> =
+            values.construct(
+                to,
+                AddRequest<IsRootDataModel>::objects,
+                AddRequest<IsRootDataModel>::keysForObjects,
+                ::AddRequest
             )
     }
 }

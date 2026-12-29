@@ -4,16 +4,17 @@ import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.contextual.ContextualReferenceDefinition
 import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKey
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKey
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.responses.UpdatesResponse
@@ -69,16 +70,18 @@ data class GetUpdateHistoryRequest<DM : IsRootDataModel>(
         )
         val select by embedObject(3u, GetUpdateHistoryRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(GetUpdateHistoryRequest<*>::where)
-        val toVersion by number(5u, GetUpdateHistoryRequest<*>::toVersion, UInt64, required = false)
+        val toVersion by number(5u, UInt64, GetUpdateHistoryRequest<*>::toVersion)
         val filterSoftDeleted by boolean(6u, GetUpdateHistoryRequest<*>::filterSoftDeleted, default = true)
-        val limit by number(9u, GetUpdateHistoryRequest<*>::limit, UInt32, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
-        val fromVersion by number(11u, GetUpdateHistoryRequest<*>::fromVersion, UInt64)
+        val limit by number(9u, UInt32, GetUpdateHistoryRequest<*>::limit, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
+        val fromVersion by number(11u, UInt64, GetUpdateHistoryRequest<*>::fromVersion)
         val cursor by embedObject(12u, GetUpdateHistoryRequest<*>::cursor, dataModel = { UpdateHistoryCursor.Model })
 
-        override fun invoke(values: ObjectValues<GetUpdateHistoryRequest<*>, Companion>) = GetUpdateHistoryRequest(
-            dataModel = values(from.index), key = values(key.index), where = values(where.index),
-            limit = values(limit.index), fromVersion = values(fromVersion.index), toVersion = values(toVersion.index),
-            select = values(select.index), filterSoftDeleted = values(filterSoftDeleted.index), cursor = values(cursor.index),
-        )
+        private val selection = select.selectionArgument()
+
+        override fun invoke(values: ObjectValues<GetUpdateHistoryRequest<*>, Companion>) =
+            values.construct(
+                from, key, where.nullable(), limit, fromVersion, toVersion, selection,
+                filterSoftDeleted, cursor.nullable(), ::GetUpdateHistoryRequest,
+            )
     }
 }

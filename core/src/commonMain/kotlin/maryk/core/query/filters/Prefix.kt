@@ -6,6 +6,7 @@ import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.query.RequestContext
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Referenced values in [referenceValuePairs] should match with prefixes */
 data class Prefix internal constructor(
@@ -20,8 +21,7 @@ data class Prefix internal constructor(
         pairGetter = Prefix::referenceValuePairs,
         pairModel = ReferenceValuePair as ReferenceValuePairDataModel<ReferenceValuePair<String>, *, *, *, out IsDefinitionWrapper<String, String, RequestContext, ReferenceValuePair<String>>>,
     ) {
-        override fun invoke(values: ObjectValues<Prefix, Companion>) = Prefix(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Prefix, Companion>) =
+            values.construct(referenceValuePairs, ::Prefix)
     }
 }

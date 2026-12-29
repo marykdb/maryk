@@ -53,10 +53,7 @@ data class GeoWithinBox(
         val southWest by geoPoint(2u, GeoWithinBox::southWest)
         val northEast by geoPoint(3u, GeoWithinBox::northEast)
 
-        override fun invoke(values: ObjectValues<GeoWithinBox, Companion>) = GeoWithinBox(
-            reference = values(1u),
-            southWest = values(2u),
-            northEast = values(3u),
-        )
+        override fun invoke(values: ObjectValues<GeoWithinBox, Companion>) =
+            values.construct(reference, southWest, northEast, ::GeoWithinBox)
     }
 }

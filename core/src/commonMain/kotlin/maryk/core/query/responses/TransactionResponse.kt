@@ -1,15 +1,15 @@
 package maryk.core.query.responses
 
 import maryk.core.models.SimpleQueryModel
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.embed
+import maryk.core.models.getters.enum
+import maryk.core.models.getters.flexBytes
+import maryk.core.models.getters.number
+import maryk.core.models.getters.string
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.InternalMultiTypeDefinition
-import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.boolean
-import maryk.core.properties.definitions.enum
-import maryk.core.properties.definitions.flexBytes
 import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.number
-import maryk.core.properties.definitions.string
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.IsCoreEnum
@@ -17,6 +17,7 @@ import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.query.members
 import maryk.core.query.requests.RequestType
 import maryk.core.values.SimpleObjectValues
 
@@ -53,15 +54,18 @@ data class TransactionResponse(
             RequestType.Delete to EmbeddedObjectDefinition(dataModel = { DeleteResponse }),
             RequestType.Get to EmbeddedObjectDefinition(dataModel = { ValuesResponse }),
         )))
-        val revision by flexBytes(3u, TransactionResponse::revision, required = false, maxSize = 32u)
-        val version by number(4u, TransactionResponse::version, UInt64, required = false)
-        val failedRequestIndex by number(5u, TransactionResponse::failedRequestIndex, UInt32, required = false)
-        val message by string(6u, TransactionResponse::message, required = false)
-        val failure by embedObject(7u, TransactionResponse::failure, dataModel = { AtomicFailure }, required = false)
+        val revision by flexBytes(3u, TransactionResponse::revision, maxSize = 32u)
+        val version by number(4u, UInt64, TransactionResponse::version)
+        val failedRequestIndex by number(5u, UInt32, TransactionResponse::failedRequestIndex)
+        val message by string(6u, TransactionResponse::message)
+        val failure by embed(7u, { AtomicFailure }, TransactionResponse::failure)
         val failedGuard by boolean(8u, TransactionResponse::failedGuard, default = false)
-        override fun invoke(values: SimpleObjectValues<TransactionResponse>) = TransactionResponse(
-            values(status.index), values<List<TypedValue<RequestType, Any>>>(responses.index).map { it.value as IsDataModelResponse<*> },
-            values(revision.index), values(version.index), values(failedRequestIndex.index), values(message.index), values(failure.index), values(failedGuard.index),
-        )
+        private val results = responses.members<TransactionResponse, IsDataModelResponse<*>>()
+
+        override fun invoke(values: SimpleObjectValues<TransactionResponse>) =
+            values.construct(
+                status, results, revision, version, failedRequestIndex,
+                message, failure, failedGuard, ::TransactionResponse,
+            )
     }
 }

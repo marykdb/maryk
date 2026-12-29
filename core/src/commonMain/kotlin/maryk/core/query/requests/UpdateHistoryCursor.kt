@@ -21,7 +21,7 @@ class UpdateHistoryCursor private constructor(val token: Bytes) {
 
     object Model : TypedObjectDataModel<UpdateHistoryCursor, Model, RequestContext, RequestContext>() {
         val token by flexBytes(1u, UpdateHistoryCursor::token)
-        override fun invoke(values: ObjectValues<UpdateHistoryCursor, Model>) = UpdateHistoryCursor(values(token.index))
+        override fun invoke(values: ObjectValues<UpdateHistoryCursor, Model>) = values.construct(token, ::UpdateHistoryCursor)
     }
 
     companion object {

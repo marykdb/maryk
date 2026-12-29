@@ -11,6 +11,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceWithParent
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Checks if [references] exist on DataModel */
 data class Exists internal constructor(
@@ -50,8 +51,7 @@ data class Exists internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<Exists, Companion>) = Exists(
-            references = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Exists, Companion>) =
+            values.construct(references, ::Exists)
     }
 }

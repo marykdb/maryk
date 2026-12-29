@@ -24,6 +24,7 @@ import maryk.core.properties.types.TypedValue
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.query.requests.IsOperation
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken.EndObject
@@ -133,9 +134,8 @@ data class Definitions(
             toSerializable = { TypedValue(it.Meta.primitiveType, it) }
         )
 
-        override fun invoke(values: ObjectValues<Definitions, Companion>) = Definitions(
-            definitions = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Definitions, Companion>) =
+            values.construct(definitions, ::Definitions)
 
         override val Serializer = object: SingleValueDataModelSerializer<List<TypedValue<PrimitiveType, MarykPrimitive>>, List<MarykPrimitive>, Definitions, Companion, ContainsDefinitionsContext>(
             model = this,

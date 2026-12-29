@@ -11,6 +11,7 @@ import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The [buckets] found for all types at [reference] */
 data class TypesResponse<T: TypeEnum<*>>(
@@ -31,10 +32,11 @@ data class TypesResponse<T: TypeEnum<*>>(
             default = emptyList()
         )
 
-        override fun invoke(values: SimpleObjectValues<TypesResponse<*>>) =
-            TypesResponse<MultiTypeEnum<Any>>(
-                reference = values(of.index),
-                buckets = values(buckets.index)
+        override fun invoke(values: SimpleObjectValues<TypesResponse<*>>): TypesResponse<MultiTypeEnum<Any>> =
+            values.construct(
+                TypesResponse<MultiTypeEnum<Any>>::reference,
+                TypesResponse<MultiTypeEnum<Any>>::buckets,
+                ::TypesResponse
             )
     }
 }

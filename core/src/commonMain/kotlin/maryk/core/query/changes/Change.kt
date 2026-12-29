@@ -20,6 +20,7 @@ import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.query.pairs.ReferenceNullPair
 import maryk.core.values.ObjectValues
 import maryk.core.values.Values
+import maryk.core.values.construct
 
 /** Defines changes to properties defined by [referenceValuePairs] */
 data class Change internal constructor(
@@ -137,8 +138,7 @@ data class Change internal constructor(
         pairGetter = Change::referenceValuePairs,
         pairModel = IsReferenceValueOrNullPair,
     ) {
-        override fun invoke(values: ObjectValues<Change, Companion>) = Change(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Change, Companion>) =
+            values.construct(referenceValuePairs, ::Change)
     }
 }

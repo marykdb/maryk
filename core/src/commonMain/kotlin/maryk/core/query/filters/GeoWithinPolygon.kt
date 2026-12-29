@@ -5,10 +5,10 @@ import maryk.core.models.BaseDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.QueryModel
 import maryk.core.models.SimpleObjectModel
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
-import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.contextual.ContextualPropertyReferenceDefinition
+import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
@@ -60,10 +60,8 @@ data class GeoWithinPolygon(
             fromSerializable = { GeoPoint(it.latitude, it.longitude) },
         )
 
-        override fun invoke(values: ObjectValues<GeoWithinPolygon, Companion>) = GeoWithinPolygon(
-            reference = values<AnyPropertyReference>(1u),
-            vertices = values<List<GeoPoint>>(2u),
-        )
+        override fun invoke(values: ObjectValues<GeoWithinPolygon, Companion>) =
+            values.construct(GeoWithinPolygon::reference, GeoWithinPolygon::vertices, ::GeoWithinPolygon)
     }
 }
 
@@ -81,12 +79,10 @@ data class GeoPolygonVertex(
     val longitude: Double,
 ) {
     internal object Model : SimpleObjectModel<GeoPolygonVertex, IsObjectDataModel<GeoPolygonVertex>>() {
-        val latitude by number(1u, GeoPolygonVertex::latitude, Float64)
-        val longitude by number(2u, GeoPolygonVertex::longitude, Float64)
+        val latitude by number(1u, Float64, GeoPolygonVertex::latitude)
+        val longitude by number(2u, Float64, GeoPolygonVertex::longitude)
 
-        override fun invoke(values: SimpleObjectValues<GeoPolygonVertex>) = GeoPolygonVertex(
-            latitude = values(1u),
-            longitude = values(2u),
-        )
+        override fun invoke(values: SimpleObjectValues<GeoPolygonVertex>) =
+            values.construct(latitude, longitude, ::GeoPolygonVertex)
     }
 }

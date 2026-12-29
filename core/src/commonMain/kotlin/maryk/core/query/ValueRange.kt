@@ -12,6 +12,7 @@ import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.query.pairs.operandDefinition
 import maryk.core.values.MutableValueItems
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken
@@ -20,6 +21,8 @@ import maryk.lib.exceptions.ParseException
 import maryk.yaml.IsYamlReader
 import maryk.yaml.UnknownYamlTag
 import maryk.yaml.YamlWriter
+
+private typealias DecodedRange = ValueRange<Comparable<Any>>
 
 /**
  * Defines a range of [from] until [to] of type [T].
@@ -41,23 +44,6 @@ data class ValueRange<T : Comparable<T>>(
     }
 
     companion object : QueryModel<ValueRange<*>, Companion>() {
-
-        private class SerializedComparable : Comparable<SerializedComparable> {
-            override fun compareTo(other: SerializedComparable) = 0
-        }
-
-        @Suppress("UNCHECKED_CAST")
-        private fun <T : Comparable<T>> createValueRange(
-            from: Any,
-            to: Any,
-            inclusiveFrom: Boolean,
-            inclusiveTo: Boolean,
-        ) = ValueRange(
-            from = from as T,
-            to = to as T,
-            inclusiveFrom = inclusiveFrom,
-            inclusiveTo = inclusiveTo,
-        )
 
         val from by contextual(
             index = 1u,
@@ -87,11 +73,9 @@ data class ValueRange<T : Comparable<T>>(
         val inclusiveTo by boolean(4u, default = true, getter = ValueRange<*>::inclusiveTo)
 
         override fun invoke(values: ObjectValues<ValueRange<*>, Companion>): ValueRange<*> =
-            createValueRange<SerializedComparable>(
-                from = values(1u),
-                to = values(2u),
-                inclusiveFrom = values(3u),
-                inclusiveTo = values(4u),
+            values.construct(
+                DecodedRange::from, DecodedRange::to, DecodedRange::inclusiveFrom,
+                DecodedRange::inclusiveTo, ::ValueRange,
             )
 
         override val Serializer = object: ObjectDataModelSerializer<ValueRange<*>, Companion, RequestContext, RequestContext>(this) {

@@ -13,6 +13,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The response of the find maximum aggregation */
 data class MaxResponse<T: Comparable<T>>(
@@ -38,10 +39,7 @@ data class MaxResponse<T: Comparable<T>>(
             )
         )
 
-        override fun invoke(values: SimpleObjectValues<MaxResponse<*>>) =
-            MaxResponse<Comparable<Any>>(
-                reference = values(of.index),
-                value = values(value.index)
-            )
+        override fun invoke(values: SimpleObjectValues<MaxResponse<*>>): MaxResponse<Comparable<Any>> =
+            values.construct(MaxResponse<Comparable<Any>>::reference, MaxResponse<Comparable<Any>>::value, ::MaxResponse)
     }
 }

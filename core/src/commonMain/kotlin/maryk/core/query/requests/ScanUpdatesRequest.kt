@@ -5,17 +5,19 @@ import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.contextual.ContextualReferenceDefinition
 import maryk.core.properties.definitions.embedObject
 import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.nullable
+import maryk.core.properties.definitions.wrapper.optionalListArgument
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKey
-import maryk.core.properties.types.validateKeys
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKey
+import maryk.core.properties.types.validateKeys
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.orders.IsOrder
@@ -109,13 +111,13 @@ data class ScanUpdatesRequest<DM : IsRootDataModel> internal constructor(
         val startKey by addStartKey(ScanUpdatesRequest<*>::startKey)
         val select by embedObject(3u, ScanUpdatesRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(ScanUpdatesRequest<*>::where)
-        val toVersion by number(5u, ScanUpdatesRequest<*>::toVersion, UInt64, required = false)
-        val filterSoftDeleted  by boolean(6u, ScanUpdatesRequest<*>::filterSoftDeleted, default = true)
+        val toVersion by number(5u, UInt64, ScanUpdatesRequest<*>::toVersion)
+        val filterSoftDeleted by boolean(6u, ScanUpdatesRequest<*>::filterSoftDeleted, default = true)
         val order by addOrder(ScanUpdatesRequest<*>::order)
-        val limit by number(9u, ScanUpdatesRequest<*>::limit, type = UInt32, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
+        val limit by number(9u, UInt32, ScanUpdatesRequest<*>::limit, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
         val includeStart by boolean(10u, ScanUpdatesRequest<*>::includeStart, default = true)
-        val fromVersion by number(11u, ScanUpdatesRequest<*>::fromVersion, UInt64)
-        val maxVersions by number(12u, ScanUpdatesRequest<*>::maxVersions, UInt32, maxValue = 1000u)
+        val fromVersion by number(11u, UInt64, ScanUpdatesRequest<*>::fromVersion)
+        val maxVersions by number(12u, UInt32, ScanUpdatesRequest<*>::maxVersions, maxValue = 1000u)
         val orderedKeys by list(
             index = 13u, getter = ScanUpdatesRequest<*>::orderedKeys,
             maxSize = MAX_SCAN_LIMIT,
@@ -126,20 +128,14 @@ data class ScanUpdatesRequest<DM : IsRootDataModel> internal constructor(
             )
         )
 
+        private val selection = select.selectionArgument()
+        private val ordering = orderedKeys.optionalListArgument()
+
         override fun invoke(values: ObjectValues<ScanUpdatesRequest<*>, Companion>) =
-            ScanUpdatesRequest(
-                dataModel = values(from.index),
-                startKey = values(startKey.index),
-                select = values(select.index),
-                where = values(where.index),
-                toVersion = values(toVersion.index),
-                filterSoftDeleted = values(filterSoftDeleted.index),
-                order = values(order.index),
-                limit = values(limit.index),
-                includeStart = values(includeStart.index),
-                fromVersion = values(fromVersion.index),
-                maxVersions = values(maxVersions.index),
-                orderedKeys = values(orderedKeys.index)
+            values.construct(
+                from, startKey.nullable(), where.nullable(), order.nullable(), limit, includeStart,
+                fromVersion, toVersion, maxVersions, selection, filterSoftDeleted, ordering,
+                ::ScanUpdatesRequest,
             )
     }
 }

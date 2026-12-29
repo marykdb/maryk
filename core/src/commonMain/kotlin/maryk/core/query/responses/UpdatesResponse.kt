@@ -35,6 +35,7 @@ import maryk.core.values.AbstractValues
 import maryk.core.values.SimpleObjectValues
 import maryk.core.values.ValueItem
 import maryk.core.values.copyWithOwnedValues
+import maryk.core.values.construct
 import maryk.lib.exceptions.ParseException
 import kotlin.time.Instant
 
@@ -116,10 +117,8 @@ class UpdatesResponse<DM : IsRootDataModel>(
             ).also(::addSingle)
             val positions by list(2u, SharedView<*>::positions, valueDefinition = NumberDefinition(type = UInt32))
 
-            override fun invoke(values: SimpleObjectValues<SharedView<*>>) = SharedView(
-                remainder = values<InitialValuesUpdate<IsRootDataModel>>(remainder.index),
-                positions = values(positions.index),
-            )
+            override fun invoke(values: SimpleObjectValues<SharedView<*>>): SharedView<IsRootDataModel> =
+                values.construct(SharedView<IsRootDataModel>::remainder, SharedView<IsRootDataModel>::positions, ::SharedView)
         }
     }
 
@@ -200,10 +199,10 @@ class UpdatesResponse<DM : IsRootDataModel>(
             val shared = values<SharedView<IsRootDataModel>?>(sharedOrderedView.index)
             if (expanded != null && shared != null) throw ParseException("Update response contains two ordered views")
             return UpdatesResponse(
-                dataModel = values(1u),
+                dataModel = values.required(dataModel),
                 updates = events,
                 dataFetchType = values(dataFetchType.index),
-                nextCursor = values(nextCursor.index),
+                nextCursor = values.optional(nextCursor),
                 orderedView = expanded ?: shared?.let { expandOrderedView(events, it) },
             )
         }

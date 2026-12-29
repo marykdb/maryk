@@ -4,14 +4,15 @@ import maryk.core.aggregations.Aggregations
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKey
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKey
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.filters.singleReferenceInFilter
 import maryk.core.query.orders.IsOrder
@@ -120,27 +121,21 @@ data class ScanChangesRequest<DM : IsRootDataModel> internal constructor(
         val startKey by addStartKey(ScanChangesRequest<*>::startKey)
         val select by embedObject(3u, ScanChangesRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(ScanChangesRequest<*>::where)
-        val toVersion by number(5u, ScanChangesRequest<*>::toVersion, UInt64, required = false)
-        val filterSoftDeleted  by boolean(6u, ScanChangesRequest<*>::filterSoftDeleted, default = true)
+        val toVersion by number(5u, UInt64, ScanChangesRequest<*>::toVersion)
+        val filterSoftDeleted by boolean(6u, ScanChangesRequest<*>::filterSoftDeleted, default = true)
         val order by addOrder(ScanChangesRequest<*>::order)
-        val limit by number(9u, ScanChangesRequest<*>::limit, type = UInt32, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
+        val limit by number(9u, UInt32, ScanChangesRequest<*>::limit, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
         val includeStart by boolean(10u, ScanChangesRequest<*>::includeStart, default = true)
-        val fromVersion by number(11u, ScanChangesRequest<*>::fromVersion, UInt64)
-        val maxVersions by number(12u, ScanChangesRequest<*>::maxVersions, UInt32, maxValue = 1000u)
+        val fromVersion by number(11u, UInt64, ScanChangesRequest<*>::fromVersion)
+        val maxVersions by number(12u, UInt32, ScanChangesRequest<*>::maxVersions, maxValue = 1000u)
+
+        private val selection = select.selectionArgument()
 
         override fun invoke(values: ObjectValues<ScanChangesRequest<*>, Companion>) =
-            ScanChangesRequest(
-                dataModel = values(1u),
-                startKey = values(2u),
-                select = values(3u),
-                where = values(4u),
-                toVersion = values(5u),
-                filterSoftDeleted = values(6u),
-                order = values(8u),
-                limit = values(9u),
-                includeStart = values(10u),
-                fromVersion = values(11u),
-                maxVersions = values(12u)
+            values.construct(
+                from, startKey.nullable(), where.nullable(), order.nullable(), limit, includeStart,
+                fromVersion, toVersion, maxVersions, selection, filterSoftDeleted,
+                ::ScanChangesRequest,
             )
     }
 }

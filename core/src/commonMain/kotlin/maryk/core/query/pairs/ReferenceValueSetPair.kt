@@ -13,6 +13,7 @@ import maryk.core.query.DefinedByReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Compares given [values] set of type [T] against referenced value [reference] */
 data class ReferenceValueSetPair<T : Any> internal constructor(
@@ -38,10 +39,12 @@ data class ReferenceValueSetPair<T : Any> internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<ReferenceValueSetPair<*>, Companion>) = ReferenceValueSetPair<Any>(
-            reference = values(1u),
-            values = values(2u)
-        )
+        override fun invoke(values: ObjectValues<ReferenceValueSetPair<*>, Companion>): ReferenceValueSetPair<Any> =
+            values.construct(
+                ReferenceValueSetPair<Any>::reference,
+                ReferenceValueSetPair<Any>::values,
+                ::ReferenceValueSetPair
+            )
     }
 }
 

@@ -27,9 +27,7 @@ data class InitialChangesUpdate<DM: IsRootDataModel>(
             )
         )
 
-        override fun invoke(values: SimpleObjectValues<InitialChangesUpdate<*>>) = InitialChangesUpdate<IsRootDataModel>(
-            version = values(1u),
-            changes = values(2u)
-        )
+        override fun invoke(values: SimpleObjectValues<InitialChangesUpdate<*>>): InitialChangesUpdate<IsRootDataModel> =
+            values.construct(InitialChangesUpdate<*>::version, InitialChangesUpdate<*>::changes, ::InitialChangesUpdate)
     }
 }

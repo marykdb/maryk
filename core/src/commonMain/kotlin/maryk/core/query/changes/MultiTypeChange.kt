@@ -36,8 +36,7 @@ data class MultiTypeChange internal constructor(
         pairGetter = MultiTypeChange::referenceTypePairs,
         pairModel = ReferenceTypePair,
     ) {
-        override fun invoke(values: ObjectValues<MultiTypeChange, Companion>) = MultiTypeChange(
-            referenceTypePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<MultiTypeChange, Companion>) =
+            values.construct(MultiTypeChange::referenceTypePairs, ::MultiTypeChange)
     }
 }

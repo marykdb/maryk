@@ -14,6 +14,7 @@ import maryk.core.properties.exceptions.InjectException
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken
@@ -69,10 +70,8 @@ data class Inject<T : Any, D : IsPropertyDefinition<T>>(
             }
         )
 
-        override fun invoke(values: ObjectValues<AnyInject, Companion>) = Inject<Any, IsPropertyDefinition<Any>>(
-            collectionName = values(1u),
-            propertyReference = values(2u)
-        )
+        override fun invoke(values: ObjectValues<AnyInject, Companion>): Inject<Any, IsPropertyDefinition<Any>> =
+            values.construct(collectionName, Inject<Any, IsPropertyDefinition<Any>>::propertyReference, ::Inject)
 
         override val Serializer = object: ObjectDataModelSerializer<AnyInject, Companion, RequestContext, InjectionContext>(this) {
             override fun writeObjectAsJson(

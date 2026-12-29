@@ -42,9 +42,8 @@ data class Aggregations internal constructor(
             }
         )
 
-        override fun invoke(values: ObjectValues<Aggregations, Companion>) = Aggregations(
-            namedAggregations = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Aggregations, Companion>) =
+            values.construct(namedAggregations, ::Aggregations)
     }
 }
 

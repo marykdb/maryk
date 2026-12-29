@@ -5,6 +5,7 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.exceptions.RequestException
+import maryk.core.models.asValues
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.exceptions.InvalidSizeException
 import maryk.core.properties.exceptions.ValidationException
@@ -33,6 +34,15 @@ class ListChangeTest {
         ),
         dataModel = TestMarykModel
     )
+
+    @Test
+    fun constructorKeepsDeletesAndAppendsInTheirOwnSlots() {
+        val change = listPropertyChange.listValueChanges.single()
+        val decoded = ListValueChanges.asValues(change, context).toDataObject()
+        assertEquals(change, decoded)
+        assertEquals(listOf("three"), decoded.deleteValues)
+        assertEquals(listOf("four", "five"), decoded.addValuesToEnd)
+    }
 
     @Test
     fun mappedChangeCannotReplaceItsTargetInsideThePayload() {

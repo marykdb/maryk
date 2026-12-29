@@ -17,6 +17,7 @@ import maryk.core.query.DefinedByReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Changes for a list property containing values of type [T]
@@ -68,12 +69,14 @@ data class ListValueChanges<T : Any> internal constructor(
             valueDefinition = valueDefinition
         )
 
-        override fun invoke(values: ObjectValues<ListValueChanges<*>, Companion>) = ListValueChanges<Any>(
-            reference = values(reference.index),
-            addValuesToEnd = values(addValuesToEnd.index),
-            addValuesAtIndex = values(addValuesAtIndex.index),
-            deleteValues = values(deleteValues.index)
-        )
+        override fun invoke(values: ObjectValues<ListValueChanges<*>, Companion>): ListValueChanges<Any> =
+            values.construct(
+                ListValueChanges<Any>::reference,
+                ListValueChanges<Any>::deleteValues,
+                ListValueChanges<Any>::addValuesAtIndex,
+                ListValueChanges<Any>::addValuesToEnd,
+                ::ListValueChanges
+            )
     }
 }
 

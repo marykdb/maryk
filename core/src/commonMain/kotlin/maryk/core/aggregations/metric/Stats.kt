@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /**
  * Creates a stats overview for [reference] which is a combination of Value Count,
@@ -23,8 +24,7 @@ data class Stats<T: Comparable<T>>(
     companion object : SimpleQueryModel<Stats<*>>() {
         val of by addReference(Stats<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<Stats<*>>) = Stats<Comparable<Any>>(
-            reference = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<Stats<*>>): Stats<Comparable<Any>> =
+            values.construct(Stats<Comparable<Any>>::reference, ::Stats)
     }
 }

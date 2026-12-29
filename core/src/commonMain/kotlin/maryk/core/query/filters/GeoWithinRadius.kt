@@ -46,10 +46,7 @@ data class GeoWithinRadius(
         val center by geoPoint(2u, GeoWithinRadius::center)
         val radiusMeters by number(3u, GeoWithinRadius::radiusMeters, Float64, minValue = 0.0)
 
-        override fun invoke(values: ObjectValues<GeoWithinRadius, Companion>) = GeoWithinRadius(
-            reference = values(1u),
-            center = values(2u),
-            radiusMeters = values(3u),
-        )
+        override fun invoke(values: ObjectValues<GeoWithinRadius, Companion>) =
+            values.construct(reference, center, radiusMeters, ::GeoWithinRadius)
     }
 }

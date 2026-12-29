@@ -57,7 +57,7 @@ class ScanCursor private constructor(
         val token by flexBytes(1u, ScanCursor::token)
 
         override fun invoke(values: ObjectValues<ScanCursor, Model>) =
-            ScanCursor(values(token.index))
+            values.construct(token, ::ScanCursor)
     }
 
     companion object {

@@ -3,7 +3,6 @@ package maryk.core.query.responses
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.SimpleQueryModel
 import maryk.core.properties.definitions.list
-import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.responses.statuses.IsAddOrChangeResponseStatus
 import maryk.core.values.SimpleObjectValues
@@ -26,9 +25,7 @@ data class AddOrChangeResponse<DM : IsRootDataModel>(
             valueDefinition = statusesMultiType
         )
 
-        override fun invoke(values: SimpleObjectValues<AddOrChangeResponse<*>>) = AddOrChangeResponse(
-            dataModel = values(1u),
-            statuses = values<List<TypedValue<TypeEnum<IsAddOrChangeResponseStatus<IsRootDataModel>>, IsAddOrChangeResponseStatus<IsRootDataModel>>>?>(2u)?.map { it.value }.orEmpty()
-        )
+        override fun invoke(values: SimpleObjectValues<AddOrChangeResponse<*>>): AddOrChangeResponse<IsRootDataModel> =
+            values.construct(dataModel, statuses, ::AddOrChangeResponse)
     }
 }

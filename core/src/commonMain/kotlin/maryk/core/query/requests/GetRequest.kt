@@ -5,15 +5,17 @@ import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.contextual.ContextualReferenceDefinition
 import maryk.core.properties.definitions.embedObject
 import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.listArgument
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKeys
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKeys
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.requests.RequestType.Get
@@ -89,18 +91,17 @@ data class GetRequest<DM : IsRootDataModel> internal constructor(
         )
         val select by embedObject(3u, GetRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(GetRequest<*>::where)
-        val toVersion by number(5u, GetRequest<*>::toVersion, UInt64, required = false)
-        val filterSoftDeleted  by boolean(6u, GetRequest<*>::filterSoftDeleted, default = true)
+        val toVersion by number(5u, UInt64, GetRequest<*>::toVersion)
+        val filterSoftDeleted by boolean(6u, GetRequest<*>::filterSoftDeleted, default = true)
         val aggregations by embedObject(7u, GetRequest<*>::aggregations, dataModel = { Aggregations }, alternativeNames = setOf("aggs"))
 
-        override fun invoke(values: ObjectValues<GetRequest<*>, Companion>) = GetRequest(
-            dataModel = values(1u),
-            keys = values(2u),
-            select = values(3u),
-            where = values(4u),
-            toVersion = values(5u),
-            filterSoftDeleted = values(6u),
-            aggregations = values(7u)
-        )
+        private val selection = select.selectionArgument()
+        private val requestedKeys = keys.listArgument()
+
+        override fun invoke(values: ObjectValues<GetRequest<*>, Companion>) =
+            values.construct(
+                from, requestedKeys, selection, where.nullable(), toVersion, filterSoftDeleted,
+                aggregations.nullable(), ::GetRequest,
+            )
     }
 }

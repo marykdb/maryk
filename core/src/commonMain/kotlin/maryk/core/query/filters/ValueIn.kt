@@ -17,8 +17,7 @@ data class ValueIn internal constructor(
         pairGetter = ValueIn::referenceValuePairs,
         pairModel = ReferenceValueSetPair,
     ) {
-        override fun invoke(values: ObjectValues<ValueIn, Companion>) = ValueIn(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<ValueIn, Companion>) =
+            values.construct(ValueIn::referenceValuePairs, ::ValueIn)
     }
 }

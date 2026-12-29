@@ -73,10 +73,10 @@ data class DataObjectChange<out DM : IsRootDataModel> internal constructor(
 
         val lastVersion by number(3u, DataObjectChange<*>::lastVersion, type = UInt64)
 
-        override fun invoke(values: ObjectValues<DataObjectChange<*>, Companion>) = DataObjectChange<IsRootDataModel>(
-            key = values(key.index),
-            changes = values(changes.index),
-            lastVersion = values(lastVersion.index)
-        )
+        override fun invoke(values: ObjectValues<DataObjectChange<*>, Companion>): DataObjectChange<IsRootDataModel> =
+            values.construct(
+                DataObjectChange<*>::key, DataObjectChange<*>::changes,
+                DataObjectChange<*>::lastVersion, ::DataObjectChange
+            )
     }
 }

@@ -10,6 +10,7 @@ import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.responses.updates.UpdateResponseType.InitialValues
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Update containing the initial values for listeners which listen to a scan. */
 data class InitialValuesUpdate<DM: IsRootDataModel>(
@@ -31,9 +32,11 @@ data class InitialValuesUpdate<DM: IsRootDataModel>(
             getter = InitialValuesUpdate<*>::values
         ).also(::addSingle)
 
-        override fun invoke(values: SimpleObjectValues<InitialValuesUpdate<*>>) = InitialValuesUpdate<IsRootDataModel>(
-            version = values(1u),
-            values = values(2u)
-        )
+        override fun invoke(values: SimpleObjectValues<InitialValuesUpdate<*>>): InitialValuesUpdate<IsRootDataModel> =
+            values.construct(
+                InitialValuesUpdate<IsRootDataModel>::version,
+                InitialValuesUpdate<IsRootDataModel>::values,
+                ::InitialValuesUpdate
+            )
     }
 }

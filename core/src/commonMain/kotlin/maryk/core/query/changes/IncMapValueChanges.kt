@@ -10,6 +10,7 @@ import maryk.core.query.DefinedByReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Changes for an incrementing map property of [K] keys and [V] values referred by [reference] with [addValues]
@@ -34,10 +35,12 @@ data class IncMapValueChanges<K : Comparable<K>, V : Any> internal constructor(
             getter = IncMapValueChanges<*, *>::addValues
         )
 
-        override fun invoke(values: ObjectValues<IncMapValueChanges<out Comparable<Any>, out Any>, Companion>) = IncMapValueChanges<Comparable<Any>, Any>(
-            reference = values(1u),
-            addValues = values(2u)
-        )
+        override fun invoke(values: ObjectValues<IncMapValueChanges<out Comparable<Any>, out Any>, Companion>): IncMapValueChanges<Comparable<Any>, Any> =
+            values.construct(
+                IncMapValueChanges<Comparable<Any>, Any>::reference,
+                IncMapValueChanges<Comparable<Any>, Any>::addValues,
+                ::IncMapValueChanges
+            )
     }
 }
 

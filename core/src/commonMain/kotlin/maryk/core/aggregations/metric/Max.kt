@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Finds the maximum value for [reference] */
 data class Max<T: Comparable<T>>(
@@ -20,8 +21,7 @@ data class Max<T: Comparable<T>>(
     companion object : SimpleQueryModel<Max<*>>() {
         val of by addReference(Max<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<Max<*>>) = Max<Comparable<Any>>(
-            reference = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<Max<*>>): Max<Comparable<Any>> =
+            values.construct(Max<Comparable<Any>>::reference, ::Max)
     }
 }

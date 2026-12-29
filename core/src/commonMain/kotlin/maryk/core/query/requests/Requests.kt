@@ -83,10 +83,8 @@ data class Requests internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<Requests, Companion>)= Requests(
-            requests = values(1u),
-            injectables = values(2u)
-        )
+        override fun invoke(values: ObjectValues<Requests, Companion>) =
+            values.construct(Requests::requests, Requests::injectables, ::Requests)
 
         override val Serializer = object: SingleValueDataModelSerializer<TypedValue<RequestType, Any>, TypedValue<RequestType, Any>, Requests, Companion, RequestContext>(
             model = this,

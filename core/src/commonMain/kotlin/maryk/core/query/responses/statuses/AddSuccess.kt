@@ -13,6 +13,7 @@ import maryk.core.query.changes.IsChange
 import maryk.core.query.changes.mapOfChangeDefinitions
 import maryk.core.query.responses.statuses.StatusType.ADD_SUCCESS
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Successful add of given object with [key], [version] and added [changes] */
 data class AddSuccess<DM : IsRootDataModel>(
@@ -38,11 +39,12 @@ data class AddSuccess<DM : IsRootDataModel>(
             fromSerializable = { it.value }
         )
 
-        override fun invoke(values: SimpleObjectValues<AddSuccess<*>>) =
-            AddSuccess<IsRootDataModel>(
-                key = values(1u),
-                version = values(2u),
-                changes = values(3u)
+        override fun invoke(values: SimpleObjectValues<AddSuccess<*>>): AddSuccess<IsRootDataModel> =
+            values.construct(
+                AddSuccess<IsRootDataModel>::key,
+                AddSuccess<IsRootDataModel>::version,
+                AddSuccess<IsRootDataModel>::changes,
+                ::AddSuccess
             )
     }
 }

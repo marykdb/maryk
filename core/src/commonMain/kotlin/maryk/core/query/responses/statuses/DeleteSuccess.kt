@@ -16,8 +16,7 @@ data class DeleteSuccess<DM : IsRootDataModel>(
     internal companion object : SimpleQueryModel<DeleteSuccess<*>>() {
         val version by number(1u, DeleteSuccess<*>::version, type = UInt64)
 
-        override fun invoke(values: SimpleObjectValues<DeleteSuccess<*>>) = DeleteSuccess<IsRootDataModel>(
-            version = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<DeleteSuccess<*>>): DeleteSuccess<IsRootDataModel> =
+            values.construct(version, ::DeleteSuccess)
     }
 }

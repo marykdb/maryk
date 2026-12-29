@@ -12,6 +12,7 @@ import maryk.core.properties.types.DateUnit
 import maryk.core.query.DefinedByReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Bucket all together that are on same date/time for [reference] */
 data class DateHistogram<T: Comparable<*>>(
@@ -34,10 +35,12 @@ data class DateHistogram<T: Comparable<*>>(
             alternativeNames = setOf("aggs")
         )
 
-        override fun invoke(values: SimpleObjectValues<DateHistogram<*>>) = DateHistogram<Comparable<Any>>(
-            reference = values(of.index),
-            aggregations = values(aggregations.index),
-            dateUnit = values(dateUnit.index)
-        )
+        override fun invoke(values: SimpleObjectValues<DateHistogram<*>>): DateHistogram<Comparable<Any>> =
+            values.construct(
+                DateHistogram<Comparable<Any>>::reference,
+                DateHistogram<Comparable<Any>>::dateUnit,
+                DateHistogram<Comparable<Any>>::aggregations,
+                ::DateHistogram
+            )
     }
 }

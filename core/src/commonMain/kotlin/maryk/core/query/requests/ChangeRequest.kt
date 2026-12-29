@@ -9,6 +9,7 @@ import maryk.core.query.changes.DataObjectChange
 import maryk.core.query.requests.RequestType.Change
 import maryk.core.query.responses.ChangeResponse
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Creates a request to change DataObjects with [objectChanges] in a Store.
@@ -42,9 +43,11 @@ data class ChangeRequest<DM : IsRootDataModel> internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<ChangeRequest<*>, Companion>) = ChangeRequest(
-            dataModel = values(1u),
-            objects = values(2u)
-        )
+        override fun invoke(values: ObjectValues<ChangeRequest<*>, Companion>): ChangeRequest<IsRootDataModel> =
+            values.construct(
+                to,
+                ChangeRequest<IsRootDataModel>::objects,
+                ::ChangeRequest
+            )
     }
 }

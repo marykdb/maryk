@@ -8,6 +8,7 @@ import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Defines checks to properties defined by [referenceValuePairs] */
 data class Check internal constructor(
@@ -40,8 +41,7 @@ data class Check internal constructor(
         pairGetter = Check::referenceValuePairs,
         pairModel = ReferenceValuePair,
     ) {
-        override fun invoke(values: ObjectValues<Check, Companion>) = Check(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Check, Companion>) =
+            values.construct(referenceValuePairs, ::Check)
     }
 }

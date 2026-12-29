@@ -65,7 +65,7 @@ data class StatsResponse<T: Comparable<T>>(
         override fun invoke(values: SimpleObjectValues<StatsResponse<*>>) =
             StatsResponse<Comparable<Any>>(
                 reference = values(of.index),
-                valueCount = values(valueCount.index),
+                valueCount = values.required(valueCount),
                 average = values(average.index),
                 min = values(min.index),
                 max = values(max.index),

@@ -12,6 +12,7 @@ import maryk.core.query.DefinedByReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Changes for a set property of [T] referred by [reference] with [addValues]
@@ -32,10 +33,8 @@ data class SetValueChanges<T : Any> internal constructor(
             valueDefinition = valueDefinition
         )
 
-        override fun invoke(values: ObjectValues<SetValueChanges<out Any>, Companion>) = SetValueChanges<Any>(
-            reference = values(1u),
-            addValues = values(2u)
-        )
+        override fun invoke(values: ObjectValues<SetValueChanges<out Any>, Companion>): SetValueChanges<Any> =
+            values.construct(SetValueChanges<Any>::reference, SetValueChanges<Any>::addValues, ::SetValueChanges)
     }
 }
 

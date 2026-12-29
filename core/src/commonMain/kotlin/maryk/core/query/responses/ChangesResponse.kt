@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.wrapper.MultiTypeDefinitionWrapper
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.changes.DataObjectVersionedChange
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Response with [changes] with all versioned changes since version in request to [dataModel] */
 data class ChangesResponse<out DM : IsRootDataModel>(
@@ -34,10 +35,12 @@ data class ChangesResponse<out DM : IsRootDataModel>(
             fromSerializable = { it?.value },
         ).also(::addSingle)
 
-        override fun invoke(values: SimpleObjectValues<ChangesResponse<*>>) = ChangesResponse(
-            dataModel = values(dataModel.index),
-            changes = values(changes.index),
-            dataFetchType = values(dataFetchType.index),
-        )
+        override fun invoke(values: SimpleObjectValues<ChangesResponse<*>>): ChangesResponse<IsRootDataModel> =
+            values.construct(
+                dataModel,
+                ChangesResponse<IsRootDataModel>::changes,
+                ChangesResponse<IsRootDataModel>::dataFetchType,
+                ::ChangesResponse
+            )
     }
 }

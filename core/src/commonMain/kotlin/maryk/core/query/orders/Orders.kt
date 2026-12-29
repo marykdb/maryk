@@ -7,6 +7,7 @@ import maryk.core.query.RequestContext
 import maryk.core.query.orders.OrderType.ORDERS
 import maryk.core.query.orders.Orders.Companion.orders
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Defines multiple orders into one object */
 data class Orders(
@@ -28,8 +29,6 @@ data class Orders(
         )
 
         override fun invoke(values: ObjectValues<Orders, Companion>) =
-            Orders(
-                orders = values(1u)
-            )
+            values.construct(orders, ::Orders)
     }
 }

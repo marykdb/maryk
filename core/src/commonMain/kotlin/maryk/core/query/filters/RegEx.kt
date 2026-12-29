@@ -3,6 +3,7 @@ package maryk.core.query.filters
 import maryk.core.models.ReferenceValuePairsDataModel
 import maryk.core.query.pairs.ReferenceValueRegexPair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Referenced values in [referenceValuePairs] should match with regular expressions */
 data class RegEx internal constructor(
@@ -16,8 +17,7 @@ data class RegEx internal constructor(
         pairGetter = RegEx::referenceValuePairs,
         pairModel = ReferenceValueRegexPair,
     ) {
-        override fun invoke(values: ObjectValues<RegEx, Companion>) = RegEx(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<RegEx, Companion>) =
+            values.construct(referenceValuePairs, ::RegEx)
     }
 }

@@ -43,10 +43,7 @@ data class Bucket<out T: Any>(
         )
         val count by number(3u, Bucket<*>::count, type = UInt64)
 
-        override fun invoke(values: SimpleObjectValues<Bucket<*>>) = Bucket(
-            key = values(key.index),
-            aggregations = values(aggregations.index),
-            count = values(count.index)
-        )
+        override fun invoke(values: SimpleObjectValues<Bucket<*>>): Bucket<Any> =
+            values.construct(key, aggregations, count, ::Bucket)
     }
 }

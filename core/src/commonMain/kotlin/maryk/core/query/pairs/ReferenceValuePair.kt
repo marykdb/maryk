@@ -55,10 +55,8 @@ data class ReferenceValuePair<T : Any> internal constructor(
             ),
         )
 
-        override fun invoke(values: ObjectValues<ReferenceValuePair<Any>, Companion>) = ReferenceValuePair(
-            reference = values(1u),
-            value = values(2u)
-        )
+        override fun invoke(values: ObjectValues<ReferenceValuePair<Any>, Companion>): ReferenceValuePair<Any> =
+            values.construct(ReferenceValuePair<Any>::reference, ReferenceValuePair<Any>::value, ::ReferenceValuePair)
     }
 }
 

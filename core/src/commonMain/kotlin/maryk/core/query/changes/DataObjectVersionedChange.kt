@@ -64,11 +64,11 @@ data class DataObjectVersionedChange<out DM : IsRootDataModel>(
             )
         )
 
-        override fun invoke(values: ObjectValues<DataObjectVersionedChange<*>, Companion>) = DataObjectVersionedChange<IsRootDataModel>(
-            key = values(1u),
-            sortingKey = values(2u),
-            changes = values(3u)
-        )
+        override fun invoke(values: ObjectValues<DataObjectVersionedChange<*>, Companion>): DataObjectVersionedChange<IsRootDataModel> =
+            values.construct(
+                DataObjectVersionedChange<*>::key, DataObjectVersionedChange<*>::sortingKey,
+                DataObjectVersionedChange<*>::changes, ::DataObjectVersionedChange
+            )
     }
 }
 

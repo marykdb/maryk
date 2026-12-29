@@ -13,6 +13,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The response of the find minimum aggregation */
 data class MinResponse<T: Comparable<T>>(
@@ -38,10 +39,7 @@ data class MinResponse<T: Comparable<T>>(
             )
         )
 
-        override fun invoke(values: SimpleObjectValues<MinResponse<*>>) =
-            MinResponse<Comparable<Any>>(
-                reference = values(1u),
-                value = values(2u)
-            )
+        override fun invoke(values: SimpleObjectValues<MinResponse<*>>): MinResponse<Comparable<Any>> =
+            values.construct(MinResponse<Comparable<Any>>::reference, MinResponse<Comparable<Any>>::value, ::MinResponse)
     }
 }

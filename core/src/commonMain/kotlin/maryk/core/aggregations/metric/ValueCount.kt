@@ -7,6 +7,7 @@ import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Counts all values defined for [reference] */
 data class ValueCount<T: Comparable<T>>(
@@ -20,8 +21,7 @@ data class ValueCount<T: Comparable<T>>(
     companion object : SimpleQueryModel<ValueCount<*>>() {
         val of by addReference(ValueCount<*>::reference)
 
-        override fun invoke(values: SimpleObjectValues<ValueCount<*>>) = ValueCount<Comparable<Any>>(
-            reference = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<ValueCount<*>>): ValueCount<Comparable<Any>> =
+            values.construct(ValueCount<Comparable<Any>>::reference, ::ValueCount)
     }
 }

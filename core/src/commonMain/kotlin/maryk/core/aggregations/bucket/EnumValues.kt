@@ -10,6 +10,7 @@ import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Bucket all same enum values together for [reference] */
 data class EnumValues<T: IndexedEnumComparable<T>>(
@@ -30,9 +31,11 @@ data class EnumValues<T: IndexedEnumComparable<T>>(
             alternativeNames = setOf("aggs")
         )
 
-        override fun invoke(values: SimpleObjectValues<EnumValues<*>>) = EnumValues<IndexedEnumComparable<Any>>(
-            reference = values(1u),
-            aggregations = values(2u)
-        )
+        override fun invoke(values: SimpleObjectValues<EnumValues<*>>): EnumValues<IndexedEnumComparable<Any>> =
+            values.construct(
+                EnumValues<IndexedEnumComparable<Any>>::reference,
+                EnumValues<IndexedEnumComparable<Any>>::aggregations,
+                ::EnumValues
+            )
     }
 }

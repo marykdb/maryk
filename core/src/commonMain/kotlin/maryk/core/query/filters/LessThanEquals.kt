@@ -3,6 +3,7 @@ package maryk.core.query.filters
 import maryk.core.models.ReferenceValuePairsDataModel
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Referenced values in [referenceValuePairs] should be less than and not equal given value */
 data class LessThanEquals internal constructor(
@@ -17,8 +18,7 @@ data class LessThanEquals internal constructor(
         pairGetter = LessThanEquals::referenceValuePairs,
         pairModel = ReferenceValuePair,
     ) {
-        override fun invoke(values: ObjectValues<LessThanEquals, Companion>) = LessThanEquals(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<LessThanEquals, Companion>) =
+            values.construct(referenceValuePairs, ::LessThanEquals)
     }
 }

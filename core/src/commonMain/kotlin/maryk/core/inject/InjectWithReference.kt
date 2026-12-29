@@ -59,9 +59,7 @@ internal class InjectWithReference(
             )
         )
 
-        override fun invoke(values: ObjectValues<InjectWithReference, Companion>) = InjectWithReference(
-            inject = values(1u),
-            reference = values(2u)
-        )
+        override fun invoke(values: ObjectValues<InjectWithReference, Companion>) =
+            values.construct(inject, reference, ::InjectWithReference)
     }
 }

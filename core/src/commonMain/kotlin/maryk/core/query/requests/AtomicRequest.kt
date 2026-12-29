@@ -4,19 +4,21 @@ import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.SimpleQueryModel
 import maryk.core.models.key
-import maryk.core.properties.types.Key
-import maryk.core.query.changes.DataObjectChange
-import maryk.core.query.changes.change
-import maryk.core.values.Values
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.InternalMultiTypeDefinition
 import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.string
+import maryk.core.properties.definitions.wrapper.listArgument
+import maryk.core.properties.types.Key
 import maryk.core.properties.types.TypedValue
-import maryk.core.query.changes.ObjectCreate
 import maryk.core.query.changes.Check
+import maryk.core.query.changes.DataObjectChange
+import maryk.core.query.changes.ObjectCreate
+import maryk.core.query.changes.change
+import maryk.core.query.members
 import maryk.core.query.responses.AtomicResponse
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.Values
 import maryk.lib.bytes.calculateUTF8ByteLength
 
 const val MAX_ATOMIC_OPERATIONS = 1_000u
@@ -123,11 +125,11 @@ class AtomicRequest(
             default = emptyList(),
         )
 
-        override fun invoke(values: SimpleObjectValues<AtomicRequest>) = AtomicRequest(
-            changeSetId = values(changeSetId.index),
-            requests = values<List<TypedValue<RequestType, Any>>>(requests.index).map { it.value as IsStoreRequest<*, *> },
-            guards = values(guards.index),
-        )
+        private val operations = requests.members<AtomicRequest, IsStoreRequest<*, *>>()
+        private val guardList = guards.listArgument()
+
+        override fun invoke(values: SimpleObjectValues<AtomicRequest>) =
+            values.construct(changeSetId, operations, guardList, ::AtomicRequest)
     }
 }
 

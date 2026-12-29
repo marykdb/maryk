@@ -13,6 +13,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** The response of the sum aggregation */
 data class SumResponse<T: Any>(
@@ -38,10 +39,7 @@ data class SumResponse<T: Any>(
             )
         )
 
-        override fun invoke(values: SimpleObjectValues<SumResponse<*>>) =
-            SumResponse<Comparable<Any>>(
-                reference = values(1u),
-                value = values(2u)
-            )
+        override fun invoke(values: SimpleObjectValues<SumResponse<*>>): SumResponse<Comparable<Any>> =
+            values.construct(SumResponse<Comparable<Any>>::reference, SumResponse<Comparable<Any>>::value, ::SumResponse)
     }
 }

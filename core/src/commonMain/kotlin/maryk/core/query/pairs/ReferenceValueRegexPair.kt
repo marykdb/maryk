@@ -50,10 +50,10 @@ data class ReferenceValueRegexPair internal constructor(
         )
 
         override fun invoke(values: ObjectValues<ReferenceValueRegexPair, Companion>): ReferenceValueRegexPair {
-            val source = values.original(2u).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
+            val source = values.original(value.index).let { if (it is AnyInject) it.resolve(requireNotNull(values.context)) else it }
             (source as? String)?.let { values.context?.validateRegexPattern?.invoke(it) }
             (source as? Regex)?.let { values.context?.validateRegexPattern?.invoke(it.pattern) }
-            return ReferenceValueRegexPair(reference = values(1u), regex = values(2u))
+            return values.construct(ReferenceValueRegexPair::reference, ReferenceValueRegexPair::regex, ::ReferenceValueRegexPair)
         }
     }
 }

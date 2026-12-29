@@ -3,6 +3,7 @@ package io.maryk.app.ui.browser.editor
 import maryk.core.models.RootDataModel
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.ObjectDataModel
+import maryk.core.models.mappedConstructor
 import maryk.core.models.DataModel
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.BooleanDefinition
@@ -658,15 +659,14 @@ private object IncMapModel : RootDataModel<IncMapModel>(
 private data class PendingEntry(
     val text: String = "init",
 ) {
-    companion object : ObjectDataModel<PendingEntry, Companion>(PendingEntry::class) {
+    companion object : ObjectDataModel<PendingEntry, Companion>(
+        PendingEntry::class,
+        mappedConstructor { PendingEntry(text = it[PendingEntry::text]) }
+    ) {
         val text by string(
             index = 1u,
             getter = PendingEntry::text,
             default = "init",
-        )
-
-        override fun invoke(values: ObjectValues<PendingEntry, Companion>) = PendingEntry(
-            text = values(text.index),
         )
     }
 }

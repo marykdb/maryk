@@ -9,6 +9,7 @@ import maryk.core.properties.enum.TypeEnum
 import maryk.core.properties.references.TypeReference
 import maryk.core.query.addReference
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Bucket all types together for [reference] */
 data class Types<T: TypeEnum<*>>(
@@ -30,9 +31,7 @@ data class Types<T: TypeEnum<*>>(
             alternativeNames = setOf("aggs")
         )
 
-        override fun invoke(values: SimpleObjectValues<Types<*>>) = Types<TypeEnum<*>>(
-            reference = values(of.index),
-            aggregations = values(aggregations.index)
-        )
+        override fun invoke(values: SimpleObjectValues<Types<*>>): Types<TypeEnum<*>> =
+            values.construct(Types<TypeEnum<*>>::reference, Types<TypeEnum<*>>::aggregations, ::Types)
     }
 }

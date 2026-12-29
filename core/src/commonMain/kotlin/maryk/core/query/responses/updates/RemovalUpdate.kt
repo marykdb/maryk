@@ -12,6 +12,7 @@ import maryk.core.properties.types.numeric.UInt64
 import maryk.core.query.responses.statuses.addKey
 import maryk.core.query.responses.updates.UpdateResponseType.Removal
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /** Indexed type of update responses */
 enum class RemovalReason(override val index: UInt, override val alternativeNames: Set<String>? = null) : IndexedEnumComparable<RemovalReason>, IsCoreEnum {
@@ -35,10 +36,12 @@ data class RemovalUpdate<DM: IsRootDataModel>(
         val version by number(2u, getter = RemovalUpdate<*>::version, type = UInt64)
         val reason by enum(3u, getter = RemovalUpdate<*>::reason, enum = RemovalReason)
 
-        override fun invoke(values: SimpleObjectValues<RemovalUpdate<*>>) = RemovalUpdate<IsRootDataModel>(
-            key = values(1u),
-            version = values(2u),
-            reason = values(3u)
-        )
+        override fun invoke(values: SimpleObjectValues<RemovalUpdate<*>>): RemovalUpdate<IsRootDataModel> =
+            values.construct(
+                RemovalUpdate<IsRootDataModel>::key,
+                RemovalUpdate<IsRootDataModel>::version,
+                RemovalUpdate<IsRootDataModel>::reason,
+                ::RemovalUpdate
+            )
     }
 }

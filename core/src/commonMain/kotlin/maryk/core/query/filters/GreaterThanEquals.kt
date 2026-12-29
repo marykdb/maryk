@@ -3,6 +3,7 @@ package maryk.core.query.filters
 import maryk.core.models.ReferenceValuePairsDataModel
 import maryk.core.query.pairs.ReferenceValuePair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Referenced values in [referenceValuePairs] should be greater than and equal given value */
 data class GreaterThanEquals(
@@ -17,8 +18,7 @@ data class GreaterThanEquals(
         pairGetter = GreaterThanEquals::referenceValuePairs,
         pairModel = ReferenceValuePair,
     ) {
-        override fun invoke(values: ObjectValues<GreaterThanEquals, Companion>) = GreaterThanEquals(
-            referenceValuePairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<GreaterThanEquals, Companion>) =
+            values.construct(referenceValuePairs, ::GreaterThanEquals)
     }
 }

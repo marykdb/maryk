@@ -30,9 +30,7 @@ data class FailedActionResponse(
         val message by string(1u, FailedActionResponse::message)
         val failType by enum(2u, FailedActionResponse::failType, enum = FailType)
 
-        override fun invoke(values: SimpleObjectValues<FailedActionResponse>) = FailedActionResponse(
-            message = values(message.index),
-            failType = values(failType.index)
-        )
+        override fun invoke(values: SimpleObjectValues<FailedActionResponse>) =
+            values.construct(message, failType, ::FailedActionResponse)
     }
 }

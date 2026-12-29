@@ -19,6 +19,7 @@ import maryk.core.properties.types.numeric.NumberDescriptor
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.core.values.mutableValueCreator
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeWriter
 
 /** Defines [valueChanges] to incrementing maps  */
@@ -112,9 +113,7 @@ data class IncMapChange internal constructor(
         )
 
         override fun invoke(values: ObjectValues<IncMapChange, Companion>): IncMapChange =
-            IncMapChange(
-                valueChanges = values<List<IncMapValueChanges<out Comparable<Any>, out Any>>>(valueChanges.index)
-            )
+            values.construct(valueChanges, ::IncMapChange)
 
         override val Serializer = object : ReferenceMappedDataModelSerializer<IncMapChange, IncMapValueChanges<out Comparable<Any>, out Any>, Companion, IncMapValueChanges.Companion>(
             model = this,

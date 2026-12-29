@@ -18,9 +18,7 @@ data class ServerFail<DM : IsRootDataModel>(
             1u, ServerFail<*>::reason
         )
 
-        override fun invoke(values: SimpleObjectValues<ServerFail<*>>) =
-            ServerFail<IsRootDataModel>(
-                reason = values(reason.index)
-            )
+        override fun invoke(values: SimpleObjectValues<ServerFail<*>>): ServerFail<IsRootDataModel> =
+            values.construct(reason, ::ServerFail)
     }
 }

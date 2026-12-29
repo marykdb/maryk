@@ -4,9 +4,10 @@ import maryk.core.aggregations.Aggregations
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
@@ -148,23 +149,19 @@ class ScanUpdateHistoryRequest<DM : IsRootDataModel> internal constructor(
         val from by addDataModel { it.dataModel }
         val select by embedObject(3u, ScanUpdateHistoryRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(ScanUpdateHistoryRequest<*>::where)
-        val toVersion by number(5u, ScanUpdateHistoryRequest<*>::toVersion, UInt64, required = false)
+        val toVersion by number(5u, UInt64, ScanUpdateHistoryRequest<*>::toVersion)
         val filterSoftDeleted by boolean(6u, ScanUpdateHistoryRequest<*>::filterSoftDeleted, default = true)
-        val limit by number(9u, ScanUpdateHistoryRequest<*>::limit, type = UInt32, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
-        val fromVersion by number(11u, ScanUpdateHistoryRequest<*>::fromVersion, UInt64)
+        val limit by number(9u, UInt32, ScanUpdateHistoryRequest<*>::limit, minValue = 1u, maxValue = MAX_SCAN_LIMIT, default = 100u)
+        val fromVersion by number(11u, UInt64, ScanUpdateHistoryRequest<*>::fromVersion)
 
         val cursor by embedObject(12u, ScanUpdateHistoryRequest<*>::cursor, dataModel = { UpdateHistoryCursor.Model })
 
+        private val selection = select.selectionArgument()
+
         override fun invoke(values: ObjectValues<ScanUpdateHistoryRequest<*>, Companion>) =
-            ScanUpdateHistoryRequest(
-                dataModel = values(from.index),
-                select = values(select.index),
-                where = values(where.index),
-                toVersion = values(toVersion.index),
-                filterSoftDeleted = values(filterSoftDeleted.index),
-                limit = values(limit.index),
-                fromVersion = values(fromVersion.index),
-                cursor = values(cursor.index),
+            values.construct(
+                from, where.nullable(), limit, fromVersion, toVersion, selection,
+                filterSoftDeleted, cursor.nullable(), ::ScanUpdateHistoryRequest,
             )
     }
 }

@@ -11,6 +11,7 @@ import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Describes [changes] to index inside data stores
@@ -48,8 +49,6 @@ data class IndexChange(
         )
 
         override fun invoke(values: ObjectValues<IndexChange, Companion>) =
-            IndexChange(
-                changes = values(1u)
-            )
+            values.construct(changes, ::IndexChange)
     }
 }

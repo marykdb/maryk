@@ -9,6 +9,7 @@ import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.query.pairs.NamedRegexPair
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Named search index in [nameRegexPairs] should match given search regex */
 data class MatchesRegEx internal constructor(
@@ -29,8 +30,7 @@ data class MatchesRegEx internal constructor(
             )
         )
 
-        override fun invoke(values: ObjectValues<MatchesRegEx, Companion>) = MatchesRegEx(
-            nameRegexPairs = values(1u)
-        )
+        override fun invoke(values: ObjectValues<MatchesRegEx, Companion>) =
+            values.construct(nameRegexPairs, ::MatchesRegEx)
     }
 }

@@ -5,10 +5,12 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.ListDefinition
-import maryk.core.properties.definitions.embedObject
 import maryk.core.properties.definitions.MultiTypeDefinition
+import maryk.core.properties.definitions.embedObject
+import maryk.core.properties.definitions.wrapper.ConstructorArgument
 import maryk.core.properties.definitions.wrapper.MultiTypeDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectListDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.ValuesWithMetaData
 import maryk.core.query.requests.ScanCursor
@@ -58,13 +60,15 @@ data class ValuesResponse<DM : IsRootDataModel>(
             fromSerializable = { it?.value },
         ).also(::addSingle)
 
-        override fun invoke(values: ObjectValues<ValuesResponse<*>, Companion>) = ValuesResponse(
-            dataModel = values(1u),
-            // Protobuf omits an empty repeated field.
-            values = values<List<ValuesWithMetaData<IsRootDataModel>>?>(2u).orEmpty(),
-            aggregations = values(3u),
-            nextCursor = values(4u),
-            dataFetchType = values(dataFetchType.index),
-        )
+        // Protobuf omits an empty repeated field.
+        private val rows = ConstructorArgument(values) {
+            invoke<List<ValuesWithMetaData<IsRootDataModel>>?>(Companion.values.index).orEmpty()
+        }
+
+        override fun invoke(values: ObjectValues<ValuesResponse<*>, Companion>) =
+            values.construct(
+                dataModel, rows, aggregations.nullable(), dataFetchType.nullable(), nextCursor.nullable(),
+                ::ValuesResponse,
+            )
     }
 }

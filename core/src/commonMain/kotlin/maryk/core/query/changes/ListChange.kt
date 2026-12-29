@@ -20,6 +20,7 @@ import maryk.core.properties.references.toListIndex
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.core.values.mutableValueCreator
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeWriter
 
 /** Defines changes to a list by [listValueChanges] */
@@ -129,9 +130,7 @@ data class ListChange internal constructor(
         )
 
         override fun invoke(values: ObjectValues<ListChange, Companion>): ListChange =
-            ListChange(
-                listValueChanges = values(listValueChanges.index)
-            )
+            values.construct(listValueChanges, ::ListChange)
 
         override val Serializer = object :
             ReferenceMappedDataModelSerializer<ListChange, ListValueChanges<*>, Companion, ListValueChanges.Companion>(

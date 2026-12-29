@@ -5,16 +5,18 @@ import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.QueryModel
-import maryk.core.properties.definitions.boolean
+import maryk.core.models.getters.boolean
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.contextual.ContextualReferenceDefinition
 import maryk.core.properties.definitions.embedObject
 import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.number
+import maryk.core.properties.definitions.wrapper.listArgument
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.Key
-import maryk.core.properties.types.validateKeys
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.validateKeys
 import maryk.core.query.RequestContext
 import maryk.core.query.filters.IsFilter
 import maryk.core.query.requests.RequestType.GetChanges
@@ -90,21 +92,18 @@ data class GetChangesRequest<DM : IsRootDataModel> internal constructor(
         )
         val select by embedObject(3u, GetChangesRequest<*>::select, dataModel = { RootPropRefGraph })
         val where by addFilter(GetChangesRequest<*>::where)
-        val toVersion by number(5u, GetChangesRequest<*>::toVersion, UInt64, required = false)
+        val toVersion by number(5u, UInt64, GetChangesRequest<*>::toVersion)
         val filterSoftDeleted by boolean(6u, GetChangesRequest<*>::filterSoftDeleted, default = true)
-        val fromVersion by number(7u, GetChangesRequest<*>::fromVersion, UInt64)
-        val maxVersions by number(8u, GetChangesRequest<*>::maxVersions, UInt32, maxValue = 1000u)
+        val fromVersion by number(7u, UInt64, GetChangesRequest<*>::fromVersion)
+        val maxVersions by number(8u, UInt32, GetChangesRequest<*>::maxVersions, maxValue = 1000u)
+
+        private val selection = select.selectionArgument()
+        private val requestedKeys = keys.listArgument()
 
         override fun invoke(values: ObjectValues<GetChangesRequest<*>, Companion>) =
-            GetChangesRequest(
-                dataModel = values(from.index),
-                keys = values(keys.index),
-                select = values(select.index),
-                where = values(where.index),
-                toVersion = values(toVersion.index),
-                filterSoftDeleted = values(filterSoftDeleted.index),
-                fromVersion = values(fromVersion.index),
-                maxVersions = values(maxVersions.index)
+            values.construct(
+                from, requestedKeys, where.nullable(), fromVersion, toVersion, maxVersions,
+                selection, filterSoftDeleted, ::GetChangesRequest,
             )
     }
 }

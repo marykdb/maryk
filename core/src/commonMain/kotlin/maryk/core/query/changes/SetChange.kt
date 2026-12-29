@@ -18,6 +18,7 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeWriter
 
 /** Defines change to a set by [setValueChanges] */
@@ -105,9 +106,7 @@ data class SetChange internal constructor(
         )
 
         override fun invoke(values: ObjectValues<SetChange, Companion>): SetChange =
-            SetChange(
-                setValueChanges = values(setValueChanges.index)
-            )
+            values.construct(setValueChanges, ::SetChange)
 
         override val Serializer = object : ReferenceMappedDataModelSerializer<SetChange, SetValueChanges<*>, Companion, SetValueChanges.Companion>(
             model = this,

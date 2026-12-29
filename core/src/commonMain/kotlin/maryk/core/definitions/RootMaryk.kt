@@ -12,6 +12,7 @@ import maryk.core.query.RequestContext
 import maryk.core.query.requests.IsOperation
 import maryk.core.query.requests.Requests
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Root Maryk element for multiple definitions or requests */
 data class RootMaryk(
@@ -51,8 +52,7 @@ data class RootMaryk(
             )
         )
 
-        override fun invoke(values: ObjectValues<RootMaryk, Companion>) = RootMaryk(
-            operations = values(1u)
-        )
+        override fun invoke(values: ObjectValues<RootMaryk, Companion>) =
+            values.construct(operations, ::RootMaryk)
     }
 }

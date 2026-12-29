@@ -11,6 +11,7 @@ import maryk.core.query.RequestContext
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 
@@ -35,9 +36,7 @@ data class Or(
         )
 
         override fun invoke(values: ObjectValues<Or, Companion>) =
-            Or(
-                filters = values<List<IsFilter>>(1u)
-            )
+            values.construct(filters, ::Or)
 
         override val Serializer = object: ObjectDataModelSerializer<Or, Companion, RequestContext, RequestContext>(this) {
             override fun writeObjectAsJson(

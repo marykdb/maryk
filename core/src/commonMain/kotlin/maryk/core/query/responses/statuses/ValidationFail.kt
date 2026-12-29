@@ -60,10 +60,7 @@ data class ValidationFail<DM : IsRootDataModel>(
 
         val versionMismatch by embedObject(2u, ValidationFail<*>::versionMismatch, dataModel = { VersionMismatch }, required = false)
 
-        override fun invoke(values: SimpleObjectValues<ValidationFail<*>>) =
-            ValidationFail<IsRootDataModel>(
-                exceptions = values(exceptions.index),
-                versionMismatch = values(versionMismatch.index),
-            )
+        override fun invoke(values: SimpleObjectValues<ValidationFail<*>>): ValidationFail<IsRootDataModel> =
+            values.construct(ValidationFail<*>::exceptions, ValidationFail<*>::versionMismatch, ::ValidationFail)
     }
 }

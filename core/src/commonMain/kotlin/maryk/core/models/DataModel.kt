@@ -85,7 +85,7 @@ open class DataModel<DM: IsValuesDataModel>(
         ).also(this::addSingle)
 
         override fun invoke(values: ObjectValues<DataModel<*>, IsObjectDataModel<DataModel<*>>>): DataModel<*> =
-            DataModel<IsValuesDataModel>(meta = { values(meta.index) }).also {
+            DataModel<IsValuesDataModel>(meta = { values.required(meta) }).also {
                 values<Collection<AnyDefinitionWrapper>>(properties.index).forEach(it::addSingle)
             }
 

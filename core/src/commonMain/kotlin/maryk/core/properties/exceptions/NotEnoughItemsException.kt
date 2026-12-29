@@ -27,10 +27,7 @@ data class NotEnoughItemsException internal constructor(
         val _size by number(2u, NotEnoughItemsException::size, UInt32, name = "size")
         val minSize by number(3u, NotEnoughItemsException::minSize, UInt32)
 
-        override fun invoke(values: SimpleObjectValues<NotEnoughItemsException>) = NotEnoughItemsException(
-            reference = values(reference.index),
-            size = values(_size.index),
-            minSize = values(minSize.index)
-        )
+        override fun invoke(values: SimpleObjectValues<NotEnoughItemsException>) =
+            values.construct(reference, _size, minSize, ::NotEnoughItemsException)
     }
 }

@@ -30,7 +30,7 @@ import kotlin.reflect.KProperty
  */
 data class EmbeddedObjectDefinitionWrapper<
     EODO : Any,
-    TO : Any,
+    TO,
     DM : IsTypedObjectDataModel<EODO, *, CXI, CX>,
     CXI : IsPropertyContext, CX : IsPropertyContext, in DO : Any
 > internal constructor(
@@ -44,10 +44,11 @@ data class EmbeddedObjectDefinitionWrapper<
     override val fromSerializable: ((EODO?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
+    ConstructorField<DO, TO>,
     IsReferenceCreator<EmbeddedObjectPropertyRef<EODO, TO, DM, CXI, CX>>,
     IsEmbeddedObjectDefinition<EODO, DM, CXI, CX> by definition,
-    IsDefinitionWrapper<EODO, TO, CXI, DO> {
+    IsDefinitionWrapper<EODO, TO & Any, CXI, DO> {
     override val graphType = PropRef
 
     override fun ref(parentRef: AnyPropertyReference?) = cacheRef(parentRef) {

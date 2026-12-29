@@ -35,7 +35,7 @@ data class ReferenceDefinitionWrapper<TO : Any, DM: IsRootDataModel, out D : IsR
     override val fromSerializable: ((Key<DM>?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
     IsReferenceCreator<ObjectReferencePropertyReference<DM, TO, ReferenceDefinitionWrapper<TO, DM, D, DO>, AnyPropertyReference>>,
     IsReferenceDefinition<DM, IsPropertyContext> by definition,
     IsSensitiveValueDefinitionWrapper<Key<DM>, TO, IsPropertyContext, DO>,

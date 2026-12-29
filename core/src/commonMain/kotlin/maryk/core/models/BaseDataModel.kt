@@ -61,7 +61,13 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
 
     override operator fun get(name: String) = nameToDefinition[name]
 
-    override operator fun get(index: UInt) = indexToDefinition[index]
+    override operator fun get(index: UInt): AnyTypedDefinitionWrapper<DO>? {
+        val slot = index.toInt() - 1
+        val candidate = _allProperties.getOrNull(slot)
+        return if (candidate != null && candidate.index == index) candidate else indexToDefinition[index]
+    }
+
+    internal fun declaredAt(position: Int) = _allProperties.getOrNull(position)
 
     /** Helper for definition maps for multi types. Add enum/usableInMultiType [pair] to map */
     fun <E : TypeEnum<*>> definitionMap(vararg pair: Pair<E, IsUsableInMultiType<*, IsPropertyContext>>) =

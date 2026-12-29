@@ -32,7 +32,7 @@ import maryk.core.values.Values
  * It contains an [index] and [name] to which it is referred inside DataModel, and a [getter]
  * function to retrieve value on dataObject of [DO] in context [CX]
  */
-data class MultiTypeDefinitionWrapper<E : TypeEnum<T>, T: Any, TO : Any, in CX : IsPropertyContext, DO : Any> internal constructor(
+data class MultiTypeDefinitionWrapper<E : TypeEnum<T>, T: Any, TO, in CX : IsPropertyContext, DO : Any> internal constructor(
     override val index: UInt,
     override val name: String,
     override val definition: IsMultiTypeDefinition<E, T, CX>,
@@ -43,11 +43,12 @@ data class MultiTypeDefinitionWrapper<E : TypeEnum<T>, T: Any, TO : Any, in CX :
     override val fromSerializable: ((TypedValue<E, T>?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
+    ConstructorField<DO, TO>,
     IsReferenceCreator<MultiTypePropertyReference<E, T, TO, MultiTypeDefinitionWrapper<E, T, TO, CX, DO>, AnyPropertyReference>>,
     IsMultiTypeDefinition<E, T, CX> by definition,
     IsChangeableValueDefinition<TypedValue<E, T>, CX>,
-    IsDefinitionWrapper<TypedValue<E, T>, TO, CX, DO> {
+    IsDefinitionWrapper<TypedValue<E, T>, TO & Any, CX, DO> {
     override val graphType = PropRef
 
     override fun ref(parentRef: AnyPropertyReference?) = cacheRef(parentRef) {

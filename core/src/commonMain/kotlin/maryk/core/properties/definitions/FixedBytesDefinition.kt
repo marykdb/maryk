@@ -113,9 +113,9 @@ data class FixedBytesDefinition(
         val required by boolean(1u, FixedBytesDefinition::required, default = true)
         val final by boolean(2u, FixedBytesDefinition::final, default = false)
         val unique by boolean(3u, FixedBytesDefinition::unique, default = false)
-        val minValue by flexBytes(4u, FixedBytesDefinition::minValue)
-        val maxValue by flexBytes(5u, FixedBytesDefinition::maxValue)
-        val default by flexBytes(6u, FixedBytesDefinition::default)
+        val minValue by flexBytes<Bytes?, FixedBytesDefinition>(4u, FixedBytesDefinition::minValue)
+        val maxValue by flexBytes<Bytes?, FixedBytesDefinition>(5u, FixedBytesDefinition::maxValue)
+        val default by flexBytes<Bytes?, FixedBytesDefinition>(6u, FixedBytesDefinition::default)
         val byteSize by number(
             7u,
             getter = FixedBytesDefinition::byteSize,
@@ -133,15 +133,11 @@ data class FixedBytesDefinition(
             }
         )
 
-        override fun invoke(values: SimpleObjectValues<FixedBytesDefinition>) = FixedBytesDefinition(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values(4u),
-            maxValue = values(5u),
-            default = values(6u),
-            byteSize = values(7u)
-        )
+        override fun invoke(values: SimpleObjectValues<FixedBytesDefinition>) =
+            values.construct(
+                required, final, unique, minValue,
+                maxValue, default, byteSize, ::FixedBytesDefinition
+            )
     }
 }
 
@@ -167,7 +163,7 @@ fun IsValuesDataModel.fixedBytes(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.fixedBytes(
+fun <TO, DO: Any> IsObjectDataModel<DO>.fixedBytes(
     index: UInt,
     getter: (DO) -> TO?,
     byteSize: Int,
@@ -183,7 +179,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.fixedBytes(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<Bytes, TO, IsPropertyContext, FixedBytesDefinition, DO>, DO, IsPropertyContext> =
     fixedBytes(index, getter, byteSize, name, required, final, sensitive,  unique, minValue, maxValue, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.fixedBytes(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.fixedBytes(
     index: UInt,
     getter: (DO) -> TO?,
     byteSize: Int,

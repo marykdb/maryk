@@ -31,9 +31,9 @@ interface IsValueItemsImpl : IsValueItems {
     val list: List<ValueItem>
 
     override val size get() = list.size
-    override fun contains(index: UInt) = list.binarySearch { it.index compareTo index } >= 0
-    override operator fun get(index: UInt) = list.getOrNull(list.searchItemByIndex(index))?.value
-    override fun getValueItem(index: UInt) = list.getOrNull(list.searchItemByIndex(index))
+    override fun contains(index: UInt) = list.searchItemByIndex(index) >= 0
+    override operator fun get(index: UInt) = list.itemAtIndex(index)?.value
+    override fun getValueItem(index: UInt) = list.itemAtIndex(index)
     override fun iterator() = this.list.iterator()
 
     override fun copyAdding(toAdd: Iterable<ValueItem>): MutableValueItems {
@@ -50,7 +50,7 @@ interface IsValueItemsImpl : IsValueItems {
     override fun copySelecting(select: IsPropRefGraph<*>): MutableValueItems {
         val nodes = select.properties
         val source = list
-        val projected = ArrayList<ValueItem>()
+        val projected = ArrayList<ValueItem>(minOf(source.size, nodes.size))
         if (source.isEmpty()) return MutableValueItems(projected)
 
         fun project(item: ValueItem, node: IsPropRefGraphNode<*>) =
@@ -58,7 +58,12 @@ interface IsValueItemsImpl : IsValueItems {
             else ValueItem(item.index, projectSelectionValue(item.value, node.selectionReference(), select))
 
         // DSL and decoded graphs are sorted. Custom graphs can present nodes in any order.
-        var valuePosition = 0
+        // Seek once for a narrow selection near the end of a wide row.
+        val first = nodes.firstOrNull()?.index ?: return MutableValueItems(projected)
+        var valuePosition = if (source.size >= 32 && first > source[15].index) {
+            val position = source.searchItemByIndex(first)
+            if (position < 0) position.inv() else position
+        } else 0
         var previousIndex = 0u
         for (node in nodes) {
             val index = node.index
@@ -99,8 +104,40 @@ private fun List<ValueItem>.canCopyWithoutMerging(): Boolean {
     return true
 }
 
-internal fun List<ValueItem>.searchItemByIndex(index: UInt) =
-    binarySearch { it.index compareTo index }
+// Read dense rows in one access. Keep the insertion-point search for mutations.
+private fun List<ValueItem>.itemAtIndex(index: UInt): ValueItem? {
+    val slot = index.toInt() - 1
+    val item = getOrNull(slot)
+    if (item != null && item.index == index) return item
+    return findSparseItem(index)
+}
+
+private fun List<ValueItem>.findSparseItem(index: UInt): ValueItem? {
+    var high = lastIndex
+    if (high < 0) return null
+    val tail = this[high]
+    if (index >= tail.index) return if (index == tail.index) tail else null
+    high--
+    var low = 0
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        val item = this[mid]
+        when {
+            item.index < index -> low = mid + 1
+            item.index > index -> high = mid - 1
+            else -> return item
+        }
+    }
+    return null
+}
+
+internal fun List<ValueItem>.searchItemByIndex(index: UInt): Int {
+    // Most complete rows use consecutive field numbers starting at one.
+    // Always check the stored number, as projections and custom schemas have gaps.
+    val slot = index.toInt() - 1
+    if (slot >= 0 && slot < size && this[slot].index == index) return slot
+    return binarySearch { it.index compareTo index }
+}
 
 val EmptyValueItems: IsValueItems get() = MutableValueItems()
 @Suppress("FunctionName")

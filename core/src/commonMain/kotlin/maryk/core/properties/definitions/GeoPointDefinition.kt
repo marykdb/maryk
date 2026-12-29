@@ -78,13 +78,10 @@ data class GeoPointDefinition(
     object Model : SimpleObjectModel<GeoPointDefinition, IsObjectDataModel<GeoPointDefinition>>() {
         val required by boolean(1u, GeoPointDefinition::required, default = true)
         val final by boolean(2u, GeoPointDefinition::final, default = false)
-        val default by geoPoint(3u, GeoPointDefinition::default)
+        val default by geoPoint<GeoPoint?, GeoPointDefinition>(3u, GeoPointDefinition::default)
 
-        override fun invoke(values: SimpleObjectValues<GeoPointDefinition>) = GeoPointDefinition(
-            required = values(1u),
-            final = values(2u),
-            default = values(3u)
-        )
+        override fun invoke(values: SimpleObjectValues<GeoPointDefinition>) =
+            values.construct(required, final, default, ::GeoPointDefinition)
     }
 }
 
@@ -106,7 +103,7 @@ fun IsValuesDataModel.geoPoint(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.geoPoint(
+fun <TO, DO: Any> IsObjectDataModel<DO>.geoPoint(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -118,7 +115,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.geoPoint(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<GeoPoint, TO, IsPropertyContext, GeoPointDefinition, DO>, DO, IsPropertyContext> =
     geoPoint(index, getter, name, required, final, sensitive, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.geoPoint(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.geoPoint(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

@@ -4,12 +4,12 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.models.ObjectDataModel
+import maryk.core.models.mappedConstructor
 import maryk.core.properties.exceptions.ValidationUmbrellaException
 import maryk.core.protobuf.ProtoBuf
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsConversionContext
-import maryk.core.values.ObjectValues
 import maryk.json.JsonReader
 import maryk.json.JsonWriter
 import maryk.test.ByteCollector
@@ -24,15 +24,14 @@ internal class EmbeddedObjectDefinitionTest {
     private data class MarykObject(
         val string: String = "jur"
     ) {
-        companion object : ObjectDataModel<MarykObject, Companion>(MarykObject::class) {
+        companion object : ObjectDataModel<MarykObject, Companion>(
+            MarykObject::class,
+            mappedConstructor { MarykObject(string = it[MarykObject::string]) }
+        ) {
             val string by string(
                 1u,
                 getter = MarykObject::string,
                 regEx = "jur"
-            )
-
-            override fun invoke(values: ObjectValues<MarykObject, Companion>) = MarykObject(
-                values(string.index)
             )
         }
     }

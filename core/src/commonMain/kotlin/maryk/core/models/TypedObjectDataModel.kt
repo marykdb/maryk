@@ -47,14 +47,8 @@ abstract class TypedObjectDataModel<DO: Any, DM: IsObjectDataModel<DO>, CXI : Is
         setDefaults: Boolean = true,
         block: DM.() -> Unit
     ): ObjectValues<DO, DM> {
-        val items = ValuesCollectorContext.collect(typedThis, setDefaults) {
-            typedThis.block()
-        }
-        items.fillWithPairs(typedThis, emptyArray(), setDefaults)
+        val items = ValuesCollectorContext.build(typedThis, setDefaults, block)
         return ObjectValues(typedThis, items, context)
     }
 
-//    /** Convenience overload which applies defaults. */
-//    fun create(block: DM.() -> Unit): ObjectValues<DO, DM> =
-//        create(setDefaults = true, context = null, block = block)
 }

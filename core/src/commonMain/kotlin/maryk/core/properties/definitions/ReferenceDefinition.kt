@@ -10,8 +10,10 @@ import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextualModelReferenceDefinition
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.contextual.IsDataModelReference
+import maryk.core.properties.definitions.wrapper.ConstructorArgument
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.ReferenceDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
@@ -171,25 +173,20 @@ class ReferenceDefinition<DM : IsRootDataModel>(
             }
         )
 
-        override fun invoke(values: SimpleObjectValues<ReferenceDefinition<*>>) = ReferenceDefinition(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values<Bytes?>(4u)?.let {
-                Key(it.bytes)
-            },
-            maxValue = values<Bytes?>(5u)?.let {
-                Key(it.bytes)
-            },
-            default = values<Bytes?>(6u)?.let {
-                Key(it.bytes)
-            },
-            dataModelReference = values(7u),
-        )
+        // The wire representation is Bytes even when the Kotlin getter returns a Key.
+        private fun IsDefinitionWrapper<Bytes, *, *, ReferenceDefinition<*>>.keyArgument() =
+            ConstructorArgument(this) { invoke<Bytes?>(this@keyArgument.index)?.let { Key<IsRootDataModel>(it.bytes) } }
+
+        private val minimum = minValue.keyArgument()
+        private val maximum = maxValue.keyArgument()
+        private val initial = default.keyArgument()
+
+        override fun invoke(values: SimpleObjectValues<ReferenceDefinition<*>>) =
+            values.construct(required, final, unique, minimum, maximum, initial, dataModel, ::ReferenceDefinition)
     }
 }
 
-fun <DM: IsRootDataModel, TO: Any, DO: Any> IsObjectDataModel<DO>.reference(
+fun <DM: IsRootDataModel, TO, DO: Any> IsObjectDataModel<DO>.reference(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -227,7 +224,7 @@ fun <DM: IsRootDataModel> IsValuesDataModel.reference(
     )
 }
 
-fun <DM: IsRootDataModel, TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.reference(
+fun <DM: IsRootDataModel, TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.reference(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

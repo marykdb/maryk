@@ -7,6 +7,7 @@ import maryk.core.properties.exceptions.ValidationExceptionType.UMBRELLA
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.types.TypedValue
 import maryk.core.values.SimpleObjectValues
+import maryk.core.values.construct
 
 /**
  * Umbrella for Validation Exception for properties
@@ -34,10 +35,8 @@ data class ValidationUmbrellaException internal constructor(
             fromSerializable = { it.value }
         )
 
-        override fun invoke(values: SimpleObjectValues<ValidationUmbrellaException>) = ValidationUmbrellaException(
-            reference = values(1u),
-            exceptions = values(2u)
-        )
+        override fun invoke(values: SimpleObjectValues<ValidationUmbrellaException>) =
+            values.construct(reference, ValidationUmbrellaException::exceptions, ::ValidationUmbrellaException)
     }
 }
 

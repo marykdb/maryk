@@ -11,6 +11,7 @@ import maryk.core.properties.types.TypedValue
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /** Class to encode multiple [references] for key or other indexable usages */
 data class Multiple private constructor(
@@ -163,9 +164,8 @@ data class Multiple private constructor(
         SingleValueDataModel<List<TypedValue<IndexKeyPartType<*>, IsIndexable>>, List<IsIndexable>, Multiple, Model, DefinitionsConversionContext>(
             singlePropertyDefinitionGetter = { Model.references }
         ) {
-        override fun invoke(values: ObjectValues<Multiple, Model>) = Multiple(
-            references = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Multiple, Model>) =
+            values.construct(references, ::Multiple)
 
         val references by list(
             1u,
@@ -189,7 +189,7 @@ data class Multiple private constructor(
             singlePropertyDefinitionGetter = { LegacyModel.references }
         ) {
         override fun invoke(values: ObjectValues<Multiple, LegacyModel>) =
-            Multiple(references = values(1u), legacyDescriptor = true)
+            Multiple(references = values.required(references), legacyDescriptor = true)
 
         val references by list(
             1u,

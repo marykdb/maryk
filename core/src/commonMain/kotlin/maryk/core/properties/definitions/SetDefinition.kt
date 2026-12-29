@@ -4,14 +4,15 @@ import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.exceptions.RequestException
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsObjectDataModel
-import maryk.core.properties.IsPropertyContext
 import maryk.core.models.IsValuesDataModel
+import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextTransformerDefinition
 import maryk.core.properties.definitions.contextual.ContextualCollectionDefinition
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.SetDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
@@ -104,14 +105,13 @@ data class SetDefinition<T : Any, CX : IsPropertyContext> internal constructor(
             default = false,
         )
 
-        override fun invoke(values: ObjectValues<SetDefinition<*, *>, Model>) = SetDefinition(
-            required = values(1u),
-            final = values(2u),
-            minSize = values(3u),
-            maxSize = values(4u),
-            valueDefinition = values<IsValueDefinition<*, *>>(5u),
-            default = values(6u)
-        ).also { definition -> definition.canonicalUniqueMembers = definition.canonicalUniqueMembers && values(7u) }
+        override fun invoke(values: ObjectValues<SetDefinition<*, *>, Model>) =
+            values.construct(required, final, minSize.nullable(), maxSize.nullable(), valueDefinition) {
+                required, final, min, max, element ->
+                SetDefinition(required, final, min, max, element, values(default.index))
+            }.also { definition ->
+                definition.canonicalUniqueMembers = definition.canonicalUniqueMembers && values.required(canonicalUniqueMembers)
+            }
     }
 }
 

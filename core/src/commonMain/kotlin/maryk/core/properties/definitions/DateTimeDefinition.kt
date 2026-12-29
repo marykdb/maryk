@@ -1,5 +1,7 @@
 package maryk.core.properties.definitions
 
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone.Companion.UTC
@@ -14,37 +16,36 @@ import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
-import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.models.migration.writesReleasedTransportForFingerprint
+import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextualValueDefinition
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.exceptions.OutOfRangeException
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
 import maryk.core.properties.types.localDateTimeFromEpochSeconds
 import maryk.core.properties.types.quantizedNanosecond
-import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.writeBytes
 import maryk.core.protobuf.BoundedProtoBufReader
-import maryk.core.protobuf.WireType.VAR_INT
-import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.ProtoBuf
-import maryk.core.query.RequestContext
+import maryk.core.protobuf.WireType.LENGTH_DELIMITED
+import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.query.ContainsDefinitionsContext
+import maryk.core.query.RequestContext
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
-import maryk.yaml.YamlWriter
 import maryk.lib.exceptions.ParseException
-import kotlin.time.Clock
-import kotlin.time.Instant
+import maryk.yaml.YamlWriter
 
 /**
  * Definition for DateTime properties
@@ -229,18 +230,12 @@ data class DateTimeDefinition(
             )
         )
 
-        override fun invoke(values: ObjectValues<DateTimeDefinition, Model>): DateTimeDefinition {
-            val resolvedPrecision: TimePrecision = values(precision.index)
-            return DateTimeDefinition(
-                required = values(required.index),
-                final = values(final.index),
-                unique = values(unique.index),
-                precision = resolvedPrecision,
-                minValue = values<LocalDateTime?>(minValue.index),
-                maxValue = values<LocalDateTime?>(maxValue.index),
-                default = values<LocalDateTime?>(default.index)?.atPrecision(resolvedPrecision)
-            )
-        }
+        override fun invoke(values: ObjectValues<DateTimeDefinition, Model>): DateTimeDefinition =
+            values.construct(
+                required, final, unique, precision, minValue.nullable(), maxValue.nullable(), default.nullable()
+            ) { required, final, unique, precision, min, max, default ->
+                DateTimeDefinition(required, final, unique, precision, min, max, default?.atPrecision(precision))
+            }
     }
 
     companion object {
@@ -342,7 +337,7 @@ fun IsValuesDataModel.dateTime(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.dateTime(
+fun <TO, DO: Any> IsObjectDataModel<DO>.dateTime(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -358,7 +353,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.dateTime(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<LocalDateTime, TO, IsPropertyContext, DateTimeDefinition, DO>, DO, IsPropertyContext> =
     dateTime(index, getter, name, required, final, sensitive,  unique, precision, minValue, maxValue, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.dateTime(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.dateTime(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

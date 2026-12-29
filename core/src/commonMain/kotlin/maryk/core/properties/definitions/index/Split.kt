@@ -178,11 +178,8 @@ data class Split private constructor(
             default = LEGACY_SPLIT_ROWS,
         )
 
-        override fun invoke(values: ObjectValues<Split, Model>) = Split(
-            reference = values(1u)!!,
-            on = values(2u),
-            indexRowFormat = values(3u),
-        )
+        override fun invoke(values: ObjectValues<Split, Model>) =
+            values.construct(reference, on, rowFormat, ::Split)
     }
 }
 

@@ -17,8 +17,7 @@ data class RequiredException internal constructor(
     internal companion object : SimpleQueryModel<RequiredException>() {
         val reference by addReference(RequiredException::reference)
 
-        override fun invoke(values: SimpleObjectValues<RequiredException>) = RequiredException(
-            reference = values(1u)
-        )
+        override fun invoke(values: SimpleObjectValues<RequiredException>) =
+            values.construct(reference, ::RequiredException)
     }
 }

@@ -6,9 +6,10 @@ import maryk.core.exceptions.DefNotFoundException
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
+import maryk.core.models.ObjectDataModel
 import maryk.core.models.TypedValuesDataModel
-import maryk.core.models.validate
 import maryk.core.models.serializers.readProtoBufWithEarlier
+import maryk.core.models.validate
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.PropertyDefinitionType.Embed
 import maryk.core.properties.definitions.contextual.ContextualModelReferenceDefinition
@@ -16,6 +17,7 @@ import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.contextual.IsDataModelReference
 import maryk.core.properties.definitions.contextual.ModelContext
 import maryk.core.properties.definitions.contextual.embedContextual
+import maryk.core.properties.definitions.wrapper.ConstructorArgument
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.EmbeddedValuesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
@@ -31,6 +33,14 @@ import maryk.core.values.Values
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonWriter
+
+/** Embedded values for a DTO in a list, map, or MultiType branch. */
+fun <D : Any, M : IsObjectDataModel<D>> EmbeddedValuesDefinition(
+    dataModel: ObjectDataModel<D, M>,
+    required: Boolean = true,
+    final: Boolean = false,
+    default: D? = null
+) = EmbeddedValuesDefinition(required, final, { dataModel.storedModel }, default?.let(dataModel::toValues))
 
 /** Definition for embedded object to [dataModel] of type [DM] */
 class EmbeddedValuesDefinition<DM : IsValuesDataModel>(
@@ -194,15 +204,25 @@ class EmbeddedValuesDefinition<DM : IsValuesDataModel>(
             }
         )
 
+        private val initial = ConstructorArgument(default) {
+            invoke<Values<IsValuesDataModel>?>(default.index)
+        }
+
         override fun invoke(values: ObjectValues<EmbeddedValuesDefinition<*>, Model>) =
-            EmbeddedValuesDefinition<IsValuesDataModel>(
-                required = values(1u),
-                final = values(2u),
-                dataModel = values(3u),
-                default = values(4u)
-            )
+            values.construct(required, final, dataModel, initial, ::EmbeddedValuesDefinition)
     }
 }
+
+/** Use the same embedded row as ObjectDataModel.toValues, including for defaults. */
+fun <D : Any, M : IsObjectDataModel<D>> IsValuesDataModel.embed(
+    index: UInt,
+    dataModel: ObjectDataModel<D, M>,
+    name: String? = null,
+    required: Boolean = true,
+    final: Boolean = false,
+    default: D? = null,
+    alternativeNames: Set<String>? = null
+) = embed(index, { dataModel.storedModel }, name, required, final, default?.let(dataModel::toValues), alternativeNames)
 
 fun <DM : IsValuesDataModel> IsValuesDataModel.embed(
     index: UInt,

@@ -42,10 +42,9 @@ data class DataModelDefinition(
         )
 
         override fun invoke(values: ObjectValues<DataModelDefinition, IsObjectDataModel<DataModelDefinition>>) =
-            DataModelDefinition(
-                name = values(1u),
-                reservedIndices = values(2u),
-                reservedNames = values(3u)
+            values.construct(
+                DataModelDefinition::name, DataModelDefinition::reservedIndices,
+                DataModelDefinition::reservedNames, ::DataModelDefinition
             )
 
         override val Serializer = object: ObjectDataModelSerializer<DataModelDefinition, IsObjectDataModel<DataModelDefinition>, ContainsDefinitionsContext, ContainsDefinitionsContext>(this) {

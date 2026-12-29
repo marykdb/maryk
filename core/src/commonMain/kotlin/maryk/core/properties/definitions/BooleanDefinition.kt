@@ -68,13 +68,10 @@ data class BooleanDefinition(
     object Model : SimpleObjectModel<BooleanDefinition, IsObjectDataModel<BooleanDefinition>>() {
         val required by boolean(1u, BooleanDefinition::required, default = true)
         val final by boolean(2u, BooleanDefinition::final, default = false)
-        val default by boolean(3u, BooleanDefinition::default)
+        val default by boolean<Boolean?, BooleanDefinition, IsPropertyContext>(3u, BooleanDefinition::default)
 
-        override fun invoke(values: SimpleObjectValues<BooleanDefinition>) = BooleanDefinition(
-            required = values(1u),
-            final = values(2u),
-            default = values(3u)
-        )
+        override fun invoke(values: SimpleObjectValues<BooleanDefinition>) =
+            values.construct(required, final, default, ::BooleanDefinition)
     }
 }
 
@@ -109,7 +106,7 @@ fun <DO: Any> IsObjectDataModel<DO>.boolean(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<Boolean, Boolean, IsPropertyContext, BooleanDefinition, DO>, DO, IsPropertyContext> =
     boolean(index, getter, name, required, final, sensitive, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.boolean(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.boolean(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

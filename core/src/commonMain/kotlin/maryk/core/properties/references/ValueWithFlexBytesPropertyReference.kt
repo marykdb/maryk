@@ -13,15 +13,15 @@ import maryk.core.properties.types.Bytes
  */
 open class ValueWithFlexBytesPropertyReference<
     T : Any,
-    TO : Any,
+    TO,
     out D : FlexBytesDefinitionWrapper<T, TO, *, *, *>,
     out P : AnyPropertyReference
 > internal constructor(
     propertyDefinition: D,
     parentReference: P?
 ) :
-    PropertyReferenceForValues<T, TO, D, P>(propertyDefinition, parentReference),
-    IsValuePropertyReference<T, TO, D, P>,
+    PropertyReferenceForValues<T, TO & Any, D, P>(propertyDefinition, parentReference),
+    IsValuePropertyReference<T, TO & Any, D, P>,
     IsStorageBytesEncodable<T> by propertyDefinition {
     override val indexKeyPartType = IndexKeyPartType.Reference
     override val referenceStorageByteArray by lazy { Bytes(this.toReferenceStorageByteArray()) }

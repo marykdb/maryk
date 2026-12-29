@@ -115,18 +115,12 @@ data class DateDefinition(
         val required by boolean(1u, DateDefinition::required, default = true)
         val final by boolean(2u, DateDefinition::final, default = false)
         val unique by boolean(3u, DateDefinition::unique, default = false)
-        val minValue by date(4u, DateDefinition::minValue)
-        val maxValue by date(5u, DateDefinition::maxValue)
-        val default by date(6u, DateDefinition::default)
+        val minValue by date<LocalDate?, DateDefinition>(4u, DateDefinition::minValue)
+        val maxValue by date<LocalDate?, DateDefinition>(5u, DateDefinition::maxValue)
+        val default by date<LocalDate?, DateDefinition>(6u, DateDefinition::default)
 
-        override fun invoke(values: SimpleObjectValues<DateDefinition>) = DateDefinition(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values(4u),
-            maxValue = values(5u),
-            default = values(6u)
-        )
+        override fun invoke(values: SimpleObjectValues<DateDefinition>) =
+            values.construct(required, final, unique, minValue, maxValue, default, ::DateDefinition)
     }
 
     companion object {
@@ -158,7 +152,7 @@ fun IsValuesDataModel.date(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.date(
+fun <TO, DO: Any> IsObjectDataModel<DO>.date(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -173,7 +167,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.date(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<LocalDate, TO, IsPropertyContext, DateDefinition, DO>, DO, IsPropertyContext> =
     date(index, getter, name, required, final, sensitive,  unique, minValue, maxValue, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.date(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.date(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

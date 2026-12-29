@@ -19,7 +19,10 @@ import maryk.core.properties.types.TypedValue
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.lib.exceptions.ParseException
+
+private typealias DecodedMultiType = MultiTypeDefinition<MultiTypeEnum<Any>, Any>
 
 /**
  * Definition for objects which can be of multiple defined types.
@@ -137,12 +140,9 @@ data class MultiTypeDefinition<E : MultiTypeEnum<out T>, T: Any>(
         )
 
         override fun invoke(values: ObjectValues<MultiTypeDefinition<*, *>, Model>): MultiTypeDefinition<*, *> =
-            MultiTypeDefinition<MultiTypeEnum<Any>, Any>(
-                required = values(required.index),
-                final = values(final.index),
-                typeEnum = values(typeEnum.index),
-                typeIsFinal = values(typeIsFinal.index),
-                default = values(default.index)
+            values.construct(
+                DecodedMultiType::required, DecodedMultiType::final, DecodedMultiType::typeEnum,
+                DecodedMultiType::typeIsFinal, DecodedMultiType::default, ::MultiTypeDefinition,
             )
     }
 }
@@ -169,7 +169,7 @@ fun <E : MultiTypeEnum<out T>, T: Any> IsValuesDataModel.multiType(
     )
 }
 
-fun <E : MultiTypeEnum<out T>, T: Any, TO: Any, DO: Any> IsObjectDataModel<DO>.multiType(
+fun <E : MultiTypeEnum<out T>, T: Any, TO, DO: Any> IsObjectDataModel<DO>.multiType(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -182,7 +182,7 @@ fun <E : MultiTypeEnum<out T>, T: Any, TO: Any, DO: Any> IsObjectDataModel<DO>.m
 ): ObjectDefinitionWrapperDelegateLoader<MultiTypeDefinitionWrapper<E, T, TO, ContainsDefinitionsContext, DO>, DO, ContainsDefinitionsContext> =
     multiType(index, getter, name, required, final, typeEnum, typeIsFinal, default, alternativeNames, toSerializable = null)
 
-fun <E : MultiTypeEnum<out T>, T: Any, TO: Any, DO: Any, CX: ContainsDefinitionsContext> IsObjectDataModel<DO>.multiType(
+fun <E : MultiTypeEnum<out T>, T: Any, TO, DO: Any, CX: ContainsDefinitionsContext> IsObjectDataModel<DO>.multiType(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

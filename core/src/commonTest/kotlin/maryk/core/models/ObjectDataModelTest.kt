@@ -88,6 +88,16 @@ private const val PRETTY_JSON_WITH_SKIP = """{
 
 internal class ObjectDataModelTest {
     @Test
+    fun constructorHandlesTransportAndStorage() {
+        for (dto in listOf(testObject, testExtendedObject)) {
+            assertEquals(dto, TestMarykObject.decode(TestMarykObject.encode(dto)))
+            val stored = TestMarykObject.toValues(dto)
+            assertEquals(dto, TestMarykObject.fromValues(stored))
+        }
+        val nested = EmbeddedMarykObject("outer", EmbeddedMarykObject("inner"))
+        assertEquals(nested, EmbeddedMarykObject.fromValues(EmbeddedMarykObject.toValues(nested)))
+    }
+    @Test
     fun constructByMap() {
         expect(testObject) {
             TestMarykObject.create {

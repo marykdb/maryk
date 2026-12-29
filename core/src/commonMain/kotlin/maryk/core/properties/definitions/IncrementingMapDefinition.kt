@@ -8,20 +8,22 @@ import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.contextual.ContextTransformerDefinition
+import maryk.core.properties.definitions.wrapper.ConstructorArgument
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.IncMapDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.NumberDescriptor
 import maryk.core.properties.types.numeric.NumberType
 import maryk.core.properties.types.numeric.UInt32
-import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.protobuf.ByteLengthContainer
 import maryk.core.protobuf.ProtoBuf
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
+import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeWriter
 
@@ -119,17 +121,17 @@ data class IncrementingMapDefinition<K : Comparable<K>, V : Any, CX : IsProperty
             }
         )
 
+        private val keyType = ConstructorArgument(keyNumberDescriptor) {
+            NumberDefinition<Comparable<Any>>(type = invoke(keyNumberDescriptor.index), reversedStorage = true)
+        }
+        private val itemType = ConstructorArgument(valueDefinition) {
+            invoke<IsSubDefinition<Any, IsPropertyContext>>(valueDefinition.index)
+        }
+
         override fun invoke(values: ObjectValues<IncrementingMapDefinition<*, *, *>, Model>): IncrementingMapDefinition<*, *, *> =
-            IncrementingMapDefinition<Comparable<Any>, Any, IsPropertyContext>(
-                required = values(1u),
-                final = values(2u),
-                minSize = values(3u),
-                maxSize = values(4u),
-                keyDefinition = NumberDefinition(
-                    type = values(5u),
-                    reversedStorage = true
-                ),
-                valueDefinition = values(6u)
+            values.construct(
+                required, final, minSize.nullable(), maxSize.nullable(), keyType, itemType,
+                ::IncrementingMapDefinition,
             )
     }
 
@@ -165,7 +167,7 @@ fun <K : Comparable<K>, V : Any, CX : IsPropertyContext> IsValuesDataModel.incre
 }
 
 @Suppress("unused")
-fun <K : Comparable<K>, V : Any, TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.incrementingMap(
+fun <K : Comparable<K>, V : Any, TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.incrementingMap(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

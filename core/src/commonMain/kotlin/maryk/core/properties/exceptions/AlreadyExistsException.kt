@@ -39,9 +39,6 @@ data class AlreadyExistsException(
         )
 
         override fun invoke(values: SimpleObjectValues<AlreadyExistsException>) =
-            AlreadyExistsException(
-                reference = values(reference.index),
-                key = values(key.index)
-            )
+            values.construct(reference, key, ::AlreadyExistsException)
     }
 }

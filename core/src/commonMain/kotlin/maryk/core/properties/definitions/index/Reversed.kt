@@ -16,6 +16,7 @@ import maryk.core.properties.types.Bytes
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import kotlin.experimental.xor
 
 /** Class to reverse key parts of type [T] by [reference] in key. */
@@ -78,8 +79,7 @@ data class Reversed<T : Any>(
             )
         )
 
-        override fun invoke(values: ObjectValues<Reversed<out Any>, Model>) = Reversed<Any>(
-            reference = values(1u)
-        )
+        override fun invoke(values: ObjectValues<Reversed<out Any>, Model>): Reversed<Any> =
+            values.construct(Reversed<Any>::reference, ::Reversed)
     }
 }

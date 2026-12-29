@@ -14,6 +14,7 @@ import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.ObjectDataModel
+import maryk.core.models.mappedConstructor
 import maryk.core.models.RootDataModel
 import maryk.core.models.TypedValuesDataModel
 import maryk.core.models.migration.writeReleasedTransportForFingerprint
@@ -60,7 +61,10 @@ private val innerCase = MultiTypeEnum.invoke(1u, "Inner", leafTypedDefinition)
 private val outerTypes = MultiTypeEnumDefinition("CompositionOuterTypes", { listOf(innerCase) })
 
 private data class CompositionObject(val first: String, val second: Int) {
-    companion object : ObjectDataModel<CompositionObject, Companion>(CompositionObject::class) {
+    companion object : ObjectDataModel<CompositionObject, Companion>(
+        CompositionObject::class,
+        mappedConstructor { CompositionObject(first = it[CompositionObject::first], second = it[CompositionObject::second]) }
+    ) {
         val first by string(1u, CompositionObject::first)
         val second by number(2u, CompositionObject::second, type = SInt32)
         var reads = 0
@@ -70,7 +74,6 @@ private data class CompositionObject(val first: String, val second: Int) {
                 return super.readProtoBuf(length, reader, context)
             }
         }
-        override fun invoke(values: ObjectValues<CompositionObject, Companion>) = CompositionObject(values(first.index), values(second.index))
     }
 }
 

@@ -1,7 +1,7 @@
 package maryk.core.properties.exceptions
 
 import maryk.core.models.SimpleQueryModel
-import maryk.core.properties.definitions.string
+import maryk.core.models.getters.string
 import maryk.core.properties.exceptions.ValidationExceptionType.OUT_OF_RANGE
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.values.SimpleObjectValues
@@ -28,13 +28,9 @@ data class OutOfRangeException internal constructor(
         val reference by addReference(OutOfRangeException::reference)
         val value by string(2u, OutOfRangeException::value)
         val min by string(3u, OutOfRangeException::min, required = false)
-        val max by string(4u, OutOfRangeException::max)
+        val max by string(4u, OutOfRangeException::max, required = true)
 
-        override fun invoke(values: SimpleObjectValues<OutOfRangeException>) = OutOfRangeException(
-            reference = values(1u),
-            value = values(2u),
-            min = values(3u),
-            max = values(4u)
-        )
+        override fun invoke(values: SimpleObjectValues<OutOfRangeException>) =
+            values.construct(reference, value, min, max, ::OutOfRangeException)
     }
 }

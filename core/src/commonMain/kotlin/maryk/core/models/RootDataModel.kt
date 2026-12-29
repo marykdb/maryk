@@ -178,7 +178,7 @@ open class RootDataModel<DM: IsValuesDataModel> internal constructor(
         ).also(this::addSingle)
 
         override fun invoke(values: ObjectValues<RootDataModel<*>, IsObjectDataModel<RootDataModel<*>>>): RootDataModel<*> =
-            RootDataModel<IsValuesDataModel>(meta = { values(meta.index) }).also {
+            RootDataModel<IsValuesDataModel>(meta = { values.required(meta) }).also {
                 values<Collection<AnyDefinitionWrapper>>(properties.index).forEach(it::addSingle)
             }
 

@@ -26,10 +26,7 @@ data class TooManyItemsException internal constructor(
         val _size by number(2u, TooManyItemsException::size, UInt32, name = "size")
         val maxSize by number(3u, TooManyItemsException::maxSize, UInt32)
 
-        override fun invoke(values: SimpleObjectValues<TooManyItemsException>) = TooManyItemsException(
-            reference = values(reference.index),
-            size = values(_size.index),
-            maxSize = values(maxSize.index)
-        )
+        override fun invoke(values: SimpleObjectValues<TooManyItemsException>) =
+            values.construct(reference, _size, maxSize, ::TooManyItemsException)
     }
 }

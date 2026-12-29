@@ -182,6 +182,10 @@ interface IsPropertyReference<T : Any, out D : IsPropertyDefinition<T>, V : Any>
 
 /** Keep an intermediate collection intact for its next selector. Terminal projections collect their results. */
 internal fun AnyPropertyReference.resolvePath(start: Any, flattenTerminalCollections: Boolean = false): Any? {
+    // A direct field has no ancestors or fuzzy traversal. Keep custom resolution intact.
+    if (start is maryk.core.values.AbstractValues<*, *> &&
+        this is IsPropertyReferenceForValues<*, *, *, *> && parentReference == null
+    ) return resolve(start)
     var current = start
     val path = unwrap().iterator()
     while (path.hasNext()) {

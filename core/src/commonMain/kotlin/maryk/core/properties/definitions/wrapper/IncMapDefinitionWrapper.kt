@@ -20,7 +20,7 @@ import kotlin.reflect.KProperty
  * It contains an [index] and [name] to which it is referred inside DataModel, and a [getter]
  * function to retrieve value on dataObject of [DO] in context [CX]
  */
-data class IncMapDefinitionWrapper<K : Comparable<K>, V : Any, TO : Any, CX : IsPropertyContext, DO : Any> internal constructor(
+data class IncMapDefinitionWrapper<K : Comparable<K>, V : Any, TO, CX : IsPropertyContext, DO : Any> internal constructor(
     override val index: UInt,
     override val name: String,
     override val definition: IncrementingMapDefinition<K, V, CX>,
@@ -31,10 +31,11 @@ data class IncMapDefinitionWrapper<K : Comparable<K>, V : Any, TO : Any, CX : Is
     override val fromSerializable: ((Map<K, V>?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
+    ConstructorField<DO, TO>,
     IsReferenceCreator<IncMapReference<K, V, CX>>,
     IsMapDefinition<K, V, CX> by definition,
-    IsMapDefinitionWrapper<K, V, TO, CX, DO> {
+    IsMapDefinitionWrapper<K, V, TO & Any, CX, DO> {
     override val graphType = PropRef
 
     @Suppress("UNCHECKED_CAST")

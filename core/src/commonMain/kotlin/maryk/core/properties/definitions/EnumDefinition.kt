@@ -17,15 +17,18 @@ import maryk.core.properties.enum.IndexedEnum
 import maryk.core.properties.enum.IndexedEnumComparable
 import maryk.core.properties.enum.IndexedEnumDefinition
 import maryk.core.properties.enum.MAX_ENUM_INDEX
-import maryk.core.properties.exceptions.OutOfRangeException
 import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.properties.exceptions.OutOfRangeException
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.MapKeyReference
 import maryk.core.properties.references.SetItemReference
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.lib.exceptions.ParseException
+
+private typealias DecodedEnum = EnumDefinition<IndexedEnumComparable<Any>>
 
 /** Definition for Enum properties */
 data class EnumDefinition<E : IndexedEnumComparable<E>>(
@@ -241,15 +244,11 @@ data class EnumDefinition<E : IndexedEnumComparable<E>>(
             )
         )
 
-        override fun invoke(values: ObjectValues<EnumDefinition<*>, Model>): EnumDefinition<*> = EnumDefinition<IndexedEnumComparable<Any>>(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            enum = values(4u),
-            minValue = values(5u),
-            maxValue = values(6u),
-            default = values(7u)
-        )
+        override fun invoke(values: ObjectValues<EnumDefinition<*>, Model>): EnumDefinition<*> =
+            values.construct(
+                DecodedEnum::required, DecodedEnum::final, DecodedEnum::unique, DecodedEnum::minValue,
+                DecodedEnum::maxValue, DecodedEnum::default, DecodedEnum::enum, ::EnumDefinition,
+            )
     }
 }
 
@@ -304,7 +303,7 @@ fun <E : IndexedEnumComparable<E>> IsValuesDataModel.enum(
     )
 }
 
-fun <E : IndexedEnumComparable<E>, TO: Any, DO: Any> IsObjectDataModel<DO>.enum(
+fun <E : IndexedEnumComparable<E>, TO, DO: Any> IsObjectDataModel<DO>.enum(
     index: UInt,
     getter: (DO) -> TO?,
     enum: IndexedEnumDefinition<E>,
@@ -320,7 +319,7 @@ fun <E : IndexedEnumComparable<E>, TO: Any, DO: Any> IsObjectDataModel<DO>.enum(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<E, TO, IsPropertyContext, EnumDefinition<E>, DO>, DO, IsPropertyContext> =
     enum(index, getter, enum, name, required, final, sensitive,  unique, minValue, maxValue, default, alternativeNames, toSerializable = null)
 
-fun <E : IndexedEnumComparable<E>, TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.enum(
+fun <E : IndexedEnumComparable<E>, TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.enum(
     index: UInt,
     getter: (DO) -> TO?,
     enum: IndexedEnumDefinition<E>,

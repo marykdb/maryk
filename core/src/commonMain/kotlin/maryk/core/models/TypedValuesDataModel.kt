@@ -87,10 +87,7 @@ abstract class TypedValuesDataModel<DM: IsValuesDataModel> : BaseDataModel<Any>(
         block: DM.() -> Unit
     ): Values<DM> {
         val dm = this as DM
-        val items = ValuesCollectorContext.collect(dm, setDefaults) {
-            dm.block()
-        }
-        items.fillWithPairs(dm, emptyArray(), setDefaults)
+        val items = ValuesCollectorContext.build(dm, setDefaults, block)
         return Values(dm, items, context)
     }
 
@@ -104,6 +101,9 @@ abstract class TypedValuesDataModel<DM: IsValuesDataModel> : BaseDataModel<Any>(
         failOnMissingRequiredValues: Boolean,
     ) {
         createValidationUmbrellaException(refGetter) { addException ->
+            // A complete row in declaration order proves presence during the validation pass.
+            // Sparse, reordered and unknown fields still use the full missing-field check.
+            var matched = 0
             for ((index, orgValue) in values.values) {
                 val definition = this[index] ?:
                     if (failOnUnknownProperties) {
@@ -112,6 +112,7 @@ abstract class TypedValuesDataModel<DM: IsValuesDataModel> : BaseDataModel<Any>(
                     } else continue
 
                 try {
+                    if (declaredAt(matched) === definition) matched++
                     if (orgValue !is AnyInject && orgValue != Unit) {
                         definition.validateValueType(orgValue) { definition.ref(refGetter()) }
                     }
@@ -121,7 +122,7 @@ abstract class TypedValuesDataModel<DM: IsValuesDataModel> : BaseDataModel<Any>(
                     addException(e)
                 }
             }
-            if (failOnMissingRequiredValues) {
+            if (failOnMissingRequiredValues && matched != size) {
                 for (def in this) {
                     if (values.original(def.index) == null) {
                         try {

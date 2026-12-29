@@ -1,5 +1,6 @@
 package maryk.core.properties.definitions
 
+import kotlin.experimental.xor
 import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.extensions.bytes.MAX_BYTE
 import maryk.core.models.ContextualDataModel
@@ -7,9 +8,6 @@ import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.serializers.ObjectDataModelSerializer
 import maryk.core.properties.IsPropertyContext
-import maryk.core.properties.exceptions.InvalidValueException
-import maryk.core.properties.exceptions.serializableValidationReference
-import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.definitions.contextual.ContextualNumberDefinition
 import maryk.core.properties.definitions.contextual.NumericJsonValue
 import maryk.core.properties.definitions.contextual.readContextualNumber
@@ -17,31 +15,34 @@ import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
+import maryk.core.properties.exceptions.InvalidValueException
+import maryk.core.properties.exceptions.serializableValidationReference
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.numeric.Float32
 import maryk.core.properties.types.numeric.Float64
+import maryk.core.properties.types.numeric.NumberDescriptor
+import maryk.core.properties.types.numeric.NumberType
+import maryk.core.properties.types.numeric.SInt16
+import maryk.core.properties.types.numeric.SInt32
+import maryk.core.properties.types.numeric.SInt64
+import maryk.core.properties.types.numeric.SInt8
+import maryk.core.properties.types.numeric.UInt16
+import maryk.core.properties.types.numeric.UInt32
+import maryk.core.properties.types.numeric.UInt64
+import maryk.core.properties.types.numeric.UInt8
 import maryk.core.properties.types.numeric.asCanonicalString
 import maryk.core.properties.types.numeric.asTransportString
 import maryk.core.properties.types.numeric.asYamlFloatText
-import maryk.core.properties.types.numeric.NumberDescriptor
-import maryk.core.properties.types.numeric.UInt32
-import maryk.core.properties.types.numeric.UInt16
-import maryk.core.properties.types.numeric.UInt8
-import maryk.core.properties.types.numeric.SInt32
-import maryk.core.properties.types.numeric.SInt16
-import maryk.core.properties.types.numeric.SInt8
-import maryk.core.properties.types.numeric.NumberType
-import maryk.core.properties.types.numeric.SInt64
-import maryk.core.properties.types.numeric.UInt64
 import maryk.core.protobuf.WriteCacheReader
-import maryk.core.values.ObjectValues
 import maryk.core.values.MutableValueItems
+import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
-import maryk.json.JsonToken
 import maryk.json.IsJsonLikeWriter
+import maryk.json.JsonToken
+import maryk.lib.exceptions.ParseException
 import maryk.yaml.YamlDecimalValue
 import maryk.yaml.YamlWriter
-import maryk.lib.exceptions.ParseException
-import kotlin.experimental.xor
 
 /** Definition for Number properties */
 @Suppress("DEPRECATION")
@@ -267,16 +268,11 @@ data class NumberDefinition<T : Comparable<T>>(
         )
         val reversedStorage by boolean(8u, NumberDefinition<*>::reversedStorage, required = false)
 
-        override fun invoke(values: ObjectValues<NumberDefinition<*>, Model>) = NumberDefinition<Comparable<Any>>(
-            required = values(required.index),
-            final = values(final.index),
-            unique = values(unique.index),
-            type = values(type.index),
-            minValue = values(minValue.index),
-            maxValue = values(maxValue.index),
-            default = values(default.index),
-            reversedStorage = values(reversedStorage.index)
-        )
+        override fun invoke(values: ObjectValues<NumberDefinition<*>, Model>) =
+            values.construct(
+                required, final, unique, minValue.nullable(), maxValue.nullable(), default.nullable(),
+                reversedStorage.nullable(), type, ::NumberDefinition,
+            )
     }
 }
 
@@ -369,7 +365,7 @@ fun <T : Comparable<T>> IsValuesDataModel.number(
     )
 }
 
-fun <T : Comparable<T>, TO: Any, DO: Any> IsObjectDataModel<DO>.number(
+fun <T : Comparable<T>, TO, DO: Any> IsObjectDataModel<DO>.number(
     index: UInt,
     getter: (DO) -> TO?,
     type: NumberDescriptor<T>,
@@ -386,7 +382,7 @@ fun <T : Comparable<T>, TO: Any, DO: Any> IsObjectDataModel<DO>.number(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<T, TO, IsPropertyContext, NumberDefinition<T>, DO>, DO, IsPropertyContext> =
     number(index, getter, type, name, required, final, sensitive,  unique, minValue, maxValue, default, reversedStorage, alternativeNames, toSerializable = null)
 
-fun <T : Comparable<T>, TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.number(
+fun <T : Comparable<T>, TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.number(
     index: UInt,
     getter: (DO) -> TO?,
     type: NumberDescriptor<T>,

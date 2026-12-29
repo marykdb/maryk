@@ -61,8 +61,7 @@ class LegacyNormalize(
             fromSerializable = { it?.toStringIndexablePropertyReference() },
         )
 
-        override fun invoke(values: ObjectValues<LegacyNormalize, Model>) = LegacyNormalize(
-            reference = values(1u)!!,
-        )
+        override fun invoke(values: ObjectValues<LegacyNormalize, Model>) =
+            values.construct(reference, ::LegacyNormalize)
     }
 }

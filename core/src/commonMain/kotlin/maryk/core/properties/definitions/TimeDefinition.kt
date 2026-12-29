@@ -1,5 +1,6 @@
 package maryk.core.properties.definitions
 
+import kotlin.time.Clock
 import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -18,20 +19,20 @@ import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
-import maryk.core.properties.types.TimePrecision
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.references.IsPropertyReference
+import maryk.core.properties.types.TimePrecision
 import maryk.core.properties.types.byteSize
 import maryk.core.properties.types.fromByteReader
+import maryk.core.properties.types.quantizedNanosecond
 import maryk.core.properties.types.timeFromUnitsOfDay
 import maryk.core.properties.types.writeBytes
-import maryk.core.properties.types.quantizedNanosecond
 import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
 import maryk.lib.exceptions.ParseException
-import kotlin.time.Clock
 
 /** Definition for Time properties */
 data class TimeDefinition(
@@ -177,18 +178,12 @@ data class TimeDefinition(
             )
         )
 
-        override fun invoke(values: ObjectValues<TimeDefinition, Model>): TimeDefinition {
-            val resolvedPrecision: TimePrecision = values(precision.index)
-            return TimeDefinition(
-                required = values(required.index),
-                final = values(final.index),
-                unique = values(unique.index),
-                precision = resolvedPrecision,
-                minValue = values<LocalTime?>(minValue.index),
-                maxValue = values<LocalTime?>(maxValue.index),
-                default = values<LocalTime?>(default.index)?.atPrecision(resolvedPrecision)
-            )
-        }
+        override fun invoke(values: ObjectValues<TimeDefinition, Model>): TimeDefinition =
+            values.construct(
+                required, final, unique, precision, minValue.nullable(), maxValue.nullable(), default.nullable()
+            ) { required, final, unique, precision, min, max, default ->
+                TimeDefinition(required, final, unique, min, max, default?.atPrecision(precision), precision)
+            }
     }
 
     companion object {
@@ -235,7 +230,7 @@ fun IsValuesDataModel.time(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.time(
+fun <TO, DO: Any> IsObjectDataModel<DO>.time(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -251,7 +246,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.time(
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<LocalTime, TO, IsPropertyContext, TimeDefinition, DO>, DO, IsPropertyContext> =
     time(index, getter, name, required, final, sensitive,  unique, minValue, maxValue, default, precision, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.time(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.time(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

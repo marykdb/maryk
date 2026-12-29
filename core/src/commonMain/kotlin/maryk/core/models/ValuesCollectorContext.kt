@@ -31,6 +31,15 @@ object ValuesCollectorContext {
         }
     }
 
+    /** Both object and value models apply defaults after closing the active collection frame. */
+    internal inline fun <DM : IsTypedDataModel<*>> build(
+        model: DM, setDefaults: Boolean, block: DM.() -> Unit
+    ): MutableValueItems {
+        val items = collect(model, setDefaults) { model.block() }
+        items.fillWithPairs(model, emptyArray(), setDefaults)
+        return items
+    }
+
     fun currentItems(): MutableValueItems? = stack.lastOrNull()?.items
     fun currentSetDefaults(): Boolean = stack.lastOrNull()?.setDefaults ?: true
     fun pop(): MutableValueItems = stack.removeAt(stack.lastIndex).items

@@ -119,10 +119,8 @@ data class AnyOf(
             fromSerializable = { it.toStringIndexablePropertyReference() }
         )
 
-        override fun invoke(values: ObjectValues<AnyOf, Model>) = AnyOf(
-            name = values(1u),
-            references = values(2u)
-        )
+        override fun invoke(values: ObjectValues<AnyOf, Model>) =
+            values.construct(AnyOf::name, AnyOf::references, ::AnyOf)
     }
 }
 

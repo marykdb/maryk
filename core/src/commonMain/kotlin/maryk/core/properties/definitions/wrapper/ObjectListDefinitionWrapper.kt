@@ -38,7 +38,7 @@ data class ObjectListDefinitionWrapper<
     override val fromSerializable: ((List<ODO>?) -> List<TO>?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
     IsListDefinition<ODO, CX> by definition,
     IsListDefinitionWrapper<ODO, TO, ListDefinition<ODO, CX>, CX, DO> {
     override val graphType = PropRef

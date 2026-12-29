@@ -14,7 +14,7 @@ import maryk.core.values.AbstractValues
  */
 class EmbeddedObjectPropertyRef<
     DO : Any,
-    TO : Any,
+    TO,
     DM : IsTypedObjectDataModel<DO, *, CXI, CX>,
     CXI : IsPropertyContext,
     CX : IsPropertyContext
@@ -24,7 +24,7 @@ class EmbeddedObjectPropertyRef<
 ) : CanHaveComplexChildReference<DO, EmbeddedObjectDefinitionWrapper<DO, TO, DM, CXI, CX, *>, CanHaveComplexChildReference<*, *, *, *>, AbstractValues<*, *>>(
     propertyDefinition, parentReference
 ), HasEmbeddedPropertyReference<DO>,
-    IsPropertyReferenceForValues<DO, TO, EmbeddedObjectDefinitionWrapper<DO, TO, DM, CXI, CX, *>, CanHaveComplexChildReference<*, *, *, *>> {
+    IsPropertyReferenceForValues<DO, TO & Any, EmbeddedObjectDefinitionWrapper<DO, TO, DM, CXI, CX, *>, CanHaveComplexChildReference<*, *, *, *>> {
     override val name = this.propertyDefinition.name
 
     override val completeName by lazy(this::generateCompleteName)

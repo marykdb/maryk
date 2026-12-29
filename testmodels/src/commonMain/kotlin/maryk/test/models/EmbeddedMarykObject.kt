@@ -1,39 +1,39 @@
 package maryk.test.models
 
 import maryk.core.models.ObjectDataModel
-import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.string
-import maryk.core.values.ObjectValues
+import maryk.core.models.mappedConstructor
+import maryk.core.models.getters.embed
+import maryk.core.models.getters.string
 
 data class EmbeddedMarykObject(
     val value: String,
     val model: EmbeddedMarykObject? = null,
     val marykModel: TestMarykObject? = null
 ) {
-    companion object : ObjectDataModel<EmbeddedMarykObject, Companion>(EmbeddedMarykObject::class) {
+    companion object : ObjectDataModel<EmbeddedMarykObject, Companion>(
+        EmbeddedMarykObject::class,
+        mappedConstructor { values ->
+            EmbeddedMarykObject(
+                value = values[EmbeddedMarykObject::value],
+                model = values[EmbeddedMarykObject::model],
+                marykModel = values[EmbeddedMarykObject::marykModel]
+            )
+        }
+    ) {
         val value by string(
             index = 1u,
             getter = EmbeddedMarykObject::value
         )
-        val model by embedObject(
+        val model by embed(
             index = 2u,
             getter = EmbeddedMarykObject::model,
-            dataModel = { EmbeddedMarykObject },
-            required = false
+            dataModel = { EmbeddedMarykObject }
         )
-        val marykModel by embedObject(
+        val marykModel by embed(
             index = 3u,
             getter = EmbeddedMarykObject::marykModel,
-            dataModel = { TestMarykObject },
-            required = false
+            dataModel = { TestMarykObject }
         )
-
-        override fun invoke(values: ObjectValues<EmbeddedMarykObject, Companion>) =
-            EmbeddedMarykObject(
-                value = values(value.index),
-                model = values(model.index),
-                marykModel = values(marykModel.index)
-            )
 
         override fun equals(other: Any?) =
             other is ObjectDataModel<*, *> &&

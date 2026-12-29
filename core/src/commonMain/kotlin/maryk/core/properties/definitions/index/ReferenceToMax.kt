@@ -33,6 +33,7 @@ import maryk.core.properties.types.numeric.UInt8
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 
 /**
  * Index key part which fills missing values with the maximum
@@ -131,8 +132,7 @@ data class ReferenceToMax<T : Any>(
             )
         )
 
-        override fun invoke(values: ObjectValues<ReferenceToMax<out Any>, Model>) = ReferenceToMax<Any>(
-            reference = values(1u)
-        )
+        override fun invoke(values: ObjectValues<ReferenceToMax<out Any>, Model>): ReferenceToMax<Any> =
+            values.construct(ReferenceToMax<Any>::reference, ::ReferenceToMax)
     }
 }

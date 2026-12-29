@@ -4,28 +4,28 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import maryk.core.models.ObjectDataModel
+import maryk.core.models.mappedConstructor
+import maryk.core.models.getters.dateTime
+import maryk.core.models.getters.embed
+import maryk.core.models.getters.enum
+import maryk.core.models.getters.list
+import maryk.core.models.getters.map
+import maryk.core.models.getters.number
+import maryk.core.models.getters.reference
+import maryk.core.models.getters.set
+import maryk.core.models.getters.string
+import maryk.core.models.getters.valueObject
 import maryk.core.properties.definitions.DateDefinition
 import maryk.core.properties.definitions.NumberDefinition
 import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.TimeDefinition
 import maryk.core.properties.definitions.boolean
-import maryk.core.properties.definitions.dateTime
-import maryk.core.properties.definitions.embedObject
-import maryk.core.properties.definitions.enum
-import maryk.core.properties.definitions.list
-import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.multiType
-import maryk.core.properties.definitions.number
-import maryk.core.properties.definitions.reference
-import maryk.core.properties.definitions.set
-import maryk.core.properties.definitions.string
-import maryk.core.properties.definitions.valueObject
 import maryk.core.properties.types.Key
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.Float64
 import maryk.core.properties.types.numeric.SInt32
 import maryk.core.properties.types.numeric.UInt32
-import maryk.core.values.ObjectValues
 
 data class TestMarykObject(
     val string: String = "haha",
@@ -44,7 +44,28 @@ data class TestMarykObject(
     val reference: Key<TestMarykModel>? = null,
     val listOfString: List<String>? = null
 ) {
-    companion object : ObjectDataModel<TestMarykObject, Companion>(TestMarykObject::class) {
+    companion object : ObjectDataModel<TestMarykObject, Companion>(
+        TestMarykObject::class,
+        mappedConstructor { values ->
+            TestMarykObject(
+                string = values[TestMarykObject::string],
+                int = values[TestMarykObject::int],
+                uint = values[TestMarykObject::uint],
+                double = values[TestMarykObject::double],
+                dateTime = values[TestMarykObject::dateTime],
+                bool = values[TestMarykObject::bool],
+                enum = values[TestMarykObject::enum],
+                list = values[TestMarykObject::list],
+                set = values[TestMarykObject::set],
+                map = values[TestMarykObject::map],
+                valueObject = values[TestMarykObject::valueObject],
+                embeddedObject = values[TestMarykObject::embeddedObject],
+                multi = values[TestMarykObject::multi],
+                reference = values[TestMarykObject::reference],
+                listOfString = values[TestMarykObject::listOfString]
+            )
+        }
+    ) {
         val string by string(
             index = 1u,
             getter = TestMarykObject::string,
@@ -77,6 +98,7 @@ data class TestMarykObject(
             getter = TestMarykObject::dateTime
         )
 
+        // This historical schema requires the field even though the DTO allows null.
         val bool by boolean(
             index = 6u,
             getter = TestMarykObject::bool,
@@ -96,37 +118,32 @@ data class TestMarykObject(
             getter = TestMarykObject::list,
             valueDefinition = NumberDefinition(
                 type = SInt32
-            ),
-            required = false
+            )
         )
 
         val set by set(
             index = 9u,
             getter = TestMarykObject::set,
-            valueDefinition = DateDefinition(),
-            required = false
+            valueDefinition = DateDefinition()
         )
 
         val map by map(
             index = 10u,
             getter = TestMarykObject::map,
             keyDefinition = TimeDefinition(),
-            valueDefinition = StringDefinition(),
-            required = false
+            valueDefinition = StringDefinition()
         )
 
         val valueObject by valueObject(
             index = 11u,
             getter = TestMarykObject::valueObject,
-            dataModel = TestValueObject,
-            required = false
+            dataModel = TestValueObject
         )
 
-        val embeddedObject by embedObject(
+        val embeddedObject by embed(
             index = 12u,
             getter = TestMarykObject::embeddedObject,
-            dataModel = { EmbeddedMarykObject },
-            required = false
+            dataModel = { EmbeddedMarykObject }
         )
 
         val multi by multiType(
@@ -139,33 +156,13 @@ data class TestMarykObject(
         val reference by reference(
             index = 14u,
             getter = TestMarykObject::reference,
-            required = false,
             dataModel = { TestMarykModel }
         )
 
         val listOfString by list(
             index = 15u,
             getter = TestMarykObject::listOfString,
-            valueDefinition = StringDefinition(),
-            required = false
-        )
-
-        override fun invoke(values: ObjectValues<TestMarykObject, Companion>) = TestMarykObject(
-            string = values(string.index),
-            int = values(int.index),
-            uint = values(uint.index),
-            double = values(double.index),
-            dateTime = values(dateTime.index),
-            bool = values(bool.index),
-            enum = values(enum.index),
-            list = values(list.index),
-            set = values(set.index),
-            map = values(map.index),
-            valueObject = values(valueObject.index),
-            embeddedObject = values(embeddedObject.index),
-            multi = values(multi.index),
-            reference = values(reference.index),
-            listOfString = values(listOfString.index)
+            valueDefinition = StringDefinition()
         )
     }
 }

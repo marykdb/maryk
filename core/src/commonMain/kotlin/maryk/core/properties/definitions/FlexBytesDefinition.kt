@@ -81,22 +81,17 @@ data class FlexBytesDefinition(
         val required by boolean(1u, FlexBytesDefinition::required, default = true)
         val final by boolean(2u, FlexBytesDefinition::final, default = false)
         val unique by boolean(3u, FlexBytesDefinition::unique, default = false)
-        val minValue by flexBytes(4u, FlexBytesDefinition::minValue)
-        val maxValue by flexBytes(5u, FlexBytesDefinition::maxValue)
-        val default by flexBytes(6u, FlexBytesDefinition::default)
-        val minSize by number(7u, FlexBytesDefinition::minSize, type = UInt32)
-        val maxSize by number(8u, FlexBytesDefinition::maxSize, type = UInt32)
+        val minValue by flexBytes<Bytes?, FlexBytesDefinition>(4u, FlexBytesDefinition::minValue)
+        val maxValue by flexBytes<Bytes?, FlexBytesDefinition>(5u, FlexBytesDefinition::maxValue)
+        val default by flexBytes<Bytes?, FlexBytesDefinition>(6u, FlexBytesDefinition::default)
+        val minSize by number<UInt, UInt?, FlexBytesDefinition>(7u, FlexBytesDefinition::minSize, type = UInt32)
+        val maxSize by number<UInt, UInt?, FlexBytesDefinition>(8u, FlexBytesDefinition::maxSize, type = UInt32)
 
-        override fun invoke(values: SimpleObjectValues<FlexBytesDefinition>) = FlexBytesDefinition(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values(4u),
-            maxValue = values(5u),
-            default = values(6u),
-            minSize = values(7u),
-            maxSize = values(8u)
-        )
+        override fun invoke(values: SimpleObjectValues<FlexBytesDefinition>) =
+            values.construct(
+                required, final, unique, minValue,
+                maxValue, default, minSize, maxSize, ::FlexBytesDefinition
+            )
     }
 }
 
@@ -123,7 +118,7 @@ fun IsValuesDataModel.flexBytes(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.flexBytes(
+fun <TO, DO: Any> IsObjectDataModel<DO>.flexBytes(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -140,7 +135,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.flexBytes(
 ): ObjectDefinitionWrapperDelegateLoader<FlexBytesDefinitionWrapper<Bytes, TO, IsPropertyContext, FlexBytesDefinition, DO>, DO, IsPropertyContext> =
     flexBytes(index, getter, name, required, final, sensitive,  unique, minValue, maxValue, default, minSize, maxSize, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.flexBytes(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.flexBytes(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

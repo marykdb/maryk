@@ -118,24 +118,18 @@ data class StringDefinition(
         val required by boolean(1u, StringDefinition::required, default = true)
         val final by boolean(2u, StringDefinition::final, default = false)
         val unique by boolean(3u, StringDefinition::unique, default = false)
-        val minValue by string(4u, StringDefinition::minValue)
-        val maxValue by string(5u, StringDefinition::maxValue)
-        val default by string(6u, StringDefinition::default)
-        val minSize by number(7u, StringDefinition::minSize, type = UInt32)
-        val maxSize by number(8u, StringDefinition::maxSize, type = UInt32)
-        val regEx by string(9u, StringDefinition::regEx)
+        val minValue by string<String?, StringDefinition>(4u, StringDefinition::minValue)
+        val maxValue by string<String?, StringDefinition>(5u, StringDefinition::maxValue)
+        val default by string<String?, StringDefinition>(6u, StringDefinition::default)
+        val minSize by number<UInt, UInt?, StringDefinition>(7u, StringDefinition::minSize, type = UInt32)
+        val maxSize by number<UInt, UInt?, StringDefinition>(8u, StringDefinition::maxSize, type = UInt32)
+        val regEx by string<String?, StringDefinition>(9u, StringDefinition::regEx)
 
-        override fun invoke(values: SimpleObjectValues<StringDefinition>) = StringDefinition(
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values(4u),
-            maxValue = values(5u),
-            default = values(6u),
-            minSize = values(7u),
-            maxSize = values(8u),
-            regEx = values(9u)
-        )
+        override fun invoke(values: SimpleObjectValues<StringDefinition>) =
+            values.construct(
+                required, final, unique, minValue,
+                maxValue, default, minSize, maxSize, regEx, ::StringDefinition
+            )
     }
 }
 
@@ -181,7 +175,7 @@ fun IsValuesDataModel.string(
     )
 }
 
-fun <TO: Any, DO: Any> IsObjectDataModel<DO>.string(
+fun <TO, DO: Any> IsObjectDataModel<DO>.string(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,
@@ -199,7 +193,7 @@ fun <TO: Any, DO: Any> IsObjectDataModel<DO>.string(
 ): ObjectDefinitionWrapperDelegateLoader<FlexBytesDefinitionWrapper<String, TO, IsPropertyContext, StringDefinition, DO>, DO, IsPropertyContext> =
     string(index, getter, name, required, final, sensitive,  unique, minValue, maxValue, default, minSize, maxSize, regEx, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.string(
+fun <TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.string(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

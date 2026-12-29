@@ -4,6 +4,8 @@ import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
 import maryk.core.models.DataModel
+import maryk.core.properties.exceptions.NotEnoughItemsException
+import maryk.core.properties.exceptions.TooManyItemsException
 import maryk.core.properties.exceptions.ValidationUmbrellaException
 import maryk.core.protobuf.ProtoBuf
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
@@ -43,8 +45,33 @@ internal class EmbeddedValuesDefinitionTest {
     )
 
     @Test
+    fun embeddedListRetainsNativeValidationAndResolvesTheChildLazily() {
+        var resolved = false
+        val list = embeddedListDefinition(
+            dataModel = {
+                resolved = true
+                MarykModel
+            },
+            required = false,
+            minSize = 1u,
+            maxSize = 1u
+        )
+        assertFalse(resolved)
+        assertTrue(list.valueDefinition.required)
+        list.validateWithRef(newValue = null)
+        val valid = MarykModel.create { string with "jur" }
+        list.validateWithRef(newValue = listOf(valid))
+        assertTrue(resolved)
+        assertFailsWith<NotEnoughItemsException> { list.validateWithRef(newValue = emptyList()) }
+        assertFailsWith<TooManyItemsException> { list.validateWithRef(newValue = listOf(valid, valid)) }
+        assertFailsWith<ValidationUmbrellaException> {
+            list.validateWithRef(newValue = listOf(MarykModel.create { string with "wrong" }))
+        }
+    }
+
+    @Test
     fun emptyEmbeddedValueCollectionsRoundTripThroughYaml() {
-        val list = ListDefinition(valueDefinition = def)
+        val list = embeddedListDefinition(dataModel = { MarykModel })
         val output = buildString {
             list.writeJsonValue(emptyList(), YamlWriter(::append))
         }

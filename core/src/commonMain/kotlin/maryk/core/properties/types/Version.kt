@@ -50,11 +50,8 @@ data class Version(
         val minor by number(2u, Version::minor, type = UInt16)
         val patch by number(3u, Version::patch, type = UInt16)
 
-        override fun invoke(values: ObjectValues<Version, Companion>) = Version(
-            major = values<UShort>(1u),
-            minor = values(2u),
-            patch = values(3u)
-        )
+        override fun invoke(values: ObjectValues<Version, Companion>) =
+            values.construct(major, minor, patch, ::Version)
 
         override val Serializer = object: ValueDataModelSerializer<Version, Companion>(this) {
             override fun writeObjectAsJson(

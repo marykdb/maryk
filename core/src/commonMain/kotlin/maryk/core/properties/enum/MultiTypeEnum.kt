@@ -79,10 +79,10 @@ interface MultiTypeEnum<T: Any>: TypeEnum<T> {
                 )
 
             return invoke(
-                values(index.index),
-                values(name.index),
+                values.required(index),
+                values.required(name),
                 typedDefinition.value as IsUsableInMultiType<out Any, *>,
-                values(alternativeNames.index)
+                values.optional(alternativeNames)
             )
         }
 

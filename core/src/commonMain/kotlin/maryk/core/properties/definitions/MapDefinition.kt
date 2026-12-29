@@ -16,6 +16,9 @@ import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
+
+private typealias DecodedMap = MapDefinition<Any, Any, IsPropertyContext>
 
 /** Definition for Map property */
 data class MapDefinition<K : Any, V : Any, CX : IsPropertyContext> internal constructor(
@@ -116,15 +119,12 @@ data class MapDefinition<K : Any, V : Any, CX : IsPropertyContext> internal cons
             ) as IsContextualEncodable<Map<out Any, Any>, KeyValueDefinitionContext>
         )
 
-        override fun invoke(values: ObjectValues<MapDefinition<*, *, *>, Model>) = MapDefinition<Any, Any, IsPropertyContext>(
-            required = values(1u),
-            final = values(2u),
-            minSize = values(3u),
-            maxSize = values(4u),
-            keyDefinition = values(5u),
-            valueDefinition = values(6u),
-            default = values(7u)
-        )
+        override fun invoke(values: ObjectValues<MapDefinition<*, *, *>, Model>) =
+            values.construct(
+                DecodedMap::required, DecodedMap::final, DecodedMap::minSize, DecodedMap::maxSize,
+                DecodedMap::keyDefinition, DecodedMap::valueDefinition, DecodedMap::default,
+                ::MapDefinition,
+            )
     }
 }
 
@@ -164,7 +164,7 @@ fun <K : Any, V : Any, CX : IsPropertyContext> IsValuesDataModel.map(
     )
 }
 
-fun <K : Any, V : Any, TO: Any, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.map(
+fun <K : Any, V : Any, TO, DO: Any, CX: IsPropertyContext> IsObjectDataModel<DO>.map(
     index: UInt,
     getter: (DO) -> TO?,
     name: String? = null,

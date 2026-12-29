@@ -41,7 +41,7 @@ data class EmbeddedValuesDefinitionWrapper<
     override val fromSerializable: ((Values<DM>?) -> Values<DM>?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
     IsReferenceCreator<EmbeddedValuesPropertyRef<DM, CX>>,
     IsEmbeddedValuesDefinition<DM, CX> by definition,
     IsDefinitionWrapper<Values<DM>, Values<DM>, CX, Any> {

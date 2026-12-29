@@ -18,7 +18,9 @@ import maryk.core.properties.definitions.IsMultiTypeDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
 import maryk.core.properties.definitions.IsSetDefinition
 import maryk.core.properties.definitions.IsTransportablePropertyDefinitionType
+import maryk.core.properties.definitions.wrapper.AbstractDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.MissingIsNull
 import maryk.core.properties.exceptions.PropertyConversionDirection
 import maryk.core.properties.exceptions.PropertyConversionException
 import maryk.core.properties.enum.TypeEnum
@@ -68,23 +70,57 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
         value: Any?,
         nullAllowed: Boolean,
         isType: (Any?) -> Boolean
+    ): T = readChecked(valueDef, value, nullAllowed, isType)
+
+    // Inline only the type checks. Keep conversion and error paths shared across fields.
+    internal inline fun <T> readChecked(
+        valueDef: IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>,
+        value: Any?,
+        nullAllowed: Boolean,
+        isType: (Any?) -> Boolean
     ): T {
-        // Resolve Injects
-        val resolvedValue = if (value is AnyInject) {
-            value.resolve(this.context ?: throw ContextNotFoundException())
-        } else value
-
-        val transformedValue = valueDef.convertToCurrentValue(resolvedValue)
-
+        val transformedValue = converted(valueDef, value)
         @Suppress("UNCHECKED_CAST")
         return when {
             isType(transformedValue) -> transformedValue as T
             isType(value) -> value as T
-            value == null && nullAllowed -> null as T
+            else -> missingOrInvalid(valueDef, value, nullAllowed) as T
+        }
+    }
+
+    internal inline fun <reified V> readField(
+        definition: IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>, raw: Any?
+    ): V {
+        val value = converted(definition, raw)
+        if (value is V) return value
+        if (raw is V) return raw
+        return missingOrInvalid(definition, raw, null is V) as V
+    }
+
+    private fun converted(valueDef: IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>, value: Any?): Any? {
+        if (value == null && valueDef is AbstractDefinitionWrapper) {
+            val source = valueDef.defaultSource
+            if (source === MissingIsNull) return null
+            if (source != null) return convert(valueDef, source.copyDefaultValue() ?: return null)
+        }
+        val raw = if (value is AnyInject) value.resolve(context ?: throw ContextNotFoundException()) else value
+        return convert(valueDef, raw)
+    }
+
+    private fun convert(valueDef: IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>, value: Any?): Any? =
+        valueDef.convertToCurrentValue(value)
+
+    private fun missingOrInvalid(
+        valueDef: IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>,
+        value: Any?,
+        nullAllowed: Boolean
+    ): Nothing? {
+        return when {
+            value == null && nullAllowed -> null
             value == Unit -> {
                 if (valueDef.required) {
                     throw ParseException("Property '${valueDef.name}' with value '$value' should be non null because is required")
-                } else null as T
+                } else null
             }
             else -> throw ParseException(
                 "Property '${valueDef.name}' with value '$value' should be of type ${(valueDef.definition as? IsTransportablePropertyDefinitionType<*>)?.propertyDefinitionType?.name ?: "unknown"} ${valueDef.definition}"
@@ -105,6 +141,8 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
     }
 
     /** Get property from values with wrapper in [getProperty] and convert it to native usage */
+    @OptIn(kotlin.experimental.ExperimentalTypeInference::class)
+    @OverloadResolutionByLambdaReturnType
     inline operator fun <TI : Any, reified TO : Any> invoke(getProperty: DM.() -> IsDefinitionWrapper<TI, TO, *, DO>): TO? {
         val index = getProperty(this.dataModel).index
         val value = this.original(index)
@@ -253,22 +291,21 @@ abstract class AbstractValues<DO : Any, DM : IsTypedDataModel<DO>> : IsValues<DM
  */
 @Suppress("UNCHECKED_CAST")
 inline fun <reified T : Any, TO : Any> IsDefinitionWrapper<T, TO, *, *>.convertToCurrentValue(value: Any?): TO? {
-    val serialized = if (value == null && definition is HasDefaultValueDefinition<*>) {
-        (definition as HasDefaultValueDefinition<*>).copyDefaultValue() ?: return null
+    val serialized = if (value == null) {
+        val source = definition
+        if (source is HasDefaultValueDefinition<*>) source.copyDefaultValue() ?: return null else null
     } else value
-    return when {
-        serialized is ObjectValues<*, *> -> serialized.toDataObject() as TO?
-        this.fromSerializable == null -> serialized as? TO?
-        else -> try {
-            this.fromSerializable!!.invoke(serialized as T?)
-        } catch (error: ClassCastException) {
-            throw PropertyConversionException(
-                propertyName = name,
-                direction = PropertyConversionDirection.FROM_SERIALIZABLE,
-                inputType = serialized?.let { it::class.simpleName }.orEmpty().ifEmpty { "unknown" },
-                cause = error,
-            )
-        }
+    if (serialized is ObjectValues<*, *>) return serialized.toDataObject() as TO?
+    val convert = fromSerializable ?: return serialized as? TO?
+    return try {
+        convert(serialized as T?)
+    } catch (error: ClassCastException) {
+        throw PropertyConversionException(
+            propertyName = name,
+            direction = PropertyConversionDirection.FROM_SERIALIZABLE,
+            inputType = serialized?.let { it::class.simpleName }.orEmpty().ifEmpty { "unknown" },
+            cause = error,
+        )
     }
 }
 

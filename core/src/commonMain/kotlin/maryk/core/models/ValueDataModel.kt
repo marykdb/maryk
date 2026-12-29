@@ -80,7 +80,7 @@ abstract class ValueDataModel<DO: ValueDataObject, DM: IsValueDataModel<DO, *>> 
         ).also(this::addSingle)
 
         override fun invoke(values: ObjectValues<ValueDataModel<*, *>, IsObjectDataModel<ValueDataModel<*, *>>>): ValueDataModel<*, *> {
-            val meta: ValueDataModelDefinition = values(meta.index)
+            val meta: ValueDataModelDefinition = values.required(meta)
 
             return object : ValueDataModel<ValueDataObject, ValueDataModel<ValueDataObject, *>>(
                 meta.name

@@ -43,7 +43,7 @@ abstract class ValidationException internal constructor(
 internal fun <DO : ValidationException> IsObjectDataModel<DO>.addReference(
     getter: (DO) -> AnyPropertyReference?
 ) =
-    this.contextual(
+    this.contextual<AnyPropertyReference, AnyPropertyReference?, RequestContext, ContextualPropertyReferenceDefinition<RequestContext>, DO>(
         index = 1u,
         getter = { value -> serializableValidationReference(getter(value)) },
         definition = ContextualPropertyReferenceDefinition<RequestContext>(

@@ -18,16 +18,16 @@ import maryk.core.values.IsValuesGetter
  */
 open class ValueWithFixedBytesPropertyReference<
     T : Any,
-    TO : Any,
+    TO,
     out D : FixedBytesDefinitionWrapper<T, TO, *, *, *>,
     out P : AnyPropertyReference
 > internal constructor(
     propertyDefinition: D,
     parentReference: P?
 ) :
-    PropertyReferenceForValues<T, TO, D, P>(propertyDefinition, parentReference),
-    IsPropertyReferenceForValues<T, TO, D, P>,
-    IsValuePropertyReference<T, TO, D, P>,
+    PropertyReferenceForValues<T, TO & Any, D, P>(propertyDefinition, parentReference),
+    IsPropertyReferenceForValues<T, TO & Any, D, P>,
+    IsValuePropertyReference<T, TO & Any, D, P>,
     IsFixedBytesPropertyReference<T>,
     IsFixedStorageBytesEncodable<T> by propertyDefinition {
     override val byteSize = propertyDefinition.byteSize

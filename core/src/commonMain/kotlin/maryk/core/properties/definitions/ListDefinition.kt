@@ -12,6 +12,7 @@ import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.ListDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ContainsDefinitionsContext
@@ -88,14 +89,11 @@ data class ListDefinition<T : Any, CX : IsPropertyContext> internal constructor(
                 }
             )
         )
-        override fun invoke(values: ObjectValues<ListDefinition<*, *>, Model>) = ListDefinition(
-            required = values(1u),
-            final = values(2u),
-            minSize = values(3u),
-            maxSize = values(4u),
-            valueDefinition = values<IsValueDefinition<*, *>>(5u),
-            default = values(6u)
-        )
+        override fun invoke(values: ObjectValues<ListDefinition<*, *>, Model>) =
+            values.construct(required, final, minSize.nullable(), maxSize.nullable(), valueDefinition) {
+                required, final, min, max, element ->
+                ListDefinition(required, final, min, max, element, values(default.index))
+            }
     }
 }
 
@@ -107,6 +105,24 @@ class ListDefinitionContext(
         ListDefinition(valueDefinition = this.valueDefinition ?: throw ContextNotFoundException())
     }
 }
+
+/**
+ * Declare a list of embedded records without a delegated property. This uses the same native
+ * definition as [IsValuesDataModel.list] while keeping the element model lazy and required.
+ */
+fun <DM : IsValuesDataModel> embeddedListDefinition(
+    dataModel: () -> DM,
+    required: Boolean = true,
+    maxSize: UInt? = null,
+    minSize: UInt? = null,
+    final: Boolean = false
+) = ListDefinition(
+    required = required,
+    final = final,
+    minSize = minSize,
+    maxSize = maxSize,
+    valueDefinition = EmbeddedValuesDefinition(dataModel = dataModel)
+)
 
 fun <T: Any, CX: IsPropertyContext> IsValuesDataModel.list(
     index: UInt,

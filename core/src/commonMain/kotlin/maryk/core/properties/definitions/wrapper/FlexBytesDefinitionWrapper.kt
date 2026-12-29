@@ -13,7 +13,7 @@ import kotlin.reflect.KProperty
  * It contains an [index] and [name] to which it is referred inside DataModel, and a [getter]
  * function to retrieve value on dataObject of [DO] in context [CX]
  */
-data class FlexBytesDefinitionWrapper<T : Any, TO : Any, CX : IsPropertyContext, D : IsSerializableFlexBytesEncodable<T, CX>, DO : Any> internal constructor(
+data class FlexBytesDefinitionWrapper<T : Any, TO, CX : IsPropertyContext, D : IsSerializableFlexBytesEncodable<T, CX>, DO : Any> internal constructor(
     override val index: UInt,
     override val name: String,
     override val definition: D,
@@ -25,10 +25,11 @@ data class FlexBytesDefinitionWrapper<T : Any, TO : Any, CX : IsPropertyContext,
     override val fromSerializable: ((T?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
+    AbstractDefinitionWrapper(index, name, definition),
+    ConstructorField<DO, TO>,
     IsReferenceCreator<ValueWithFlexBytesPropertyReference<T, TO, FlexBytesDefinitionWrapper<T, TO, CX, D, DO>, AnyPropertyReference>>,
     IsSerializableFlexBytesEncodable<T, CX> by definition,
-    IsSensitiveValueDefinitionWrapper<T, TO, CX, DO> {
+    IsSensitiveValueDefinitionWrapper<T, TO & Any, CX, DO> {
     override val graphType = PropRef
 
     override fun ref(parentRef: AnyPropertyReference?) = cacheRef(parentRef) {

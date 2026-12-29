@@ -13,7 +13,7 @@ import kotlin.reflect.KProperty
  * It contains an [index] and [name] to which it is referred inside DataModel, and a [getter]
  * function to retrieve value on dataObject of [DO] in context [CX]
  */
-data class ContextualDefinitionWrapper<T : Any, TO : Any, CX : IsPropertyContext, D : IsContextualEncodable<T, CX>, DO : Any> internal constructor(
+data class ContextualDefinitionWrapper<T : Any, TO, CX : IsPropertyContext, D : IsContextualEncodable<T, CX>, DO : Any> internal constructor(
     override val index: UInt,
     override val name: String,
     override val definition: D,
@@ -24,11 +24,12 @@ data class ContextualDefinitionWrapper<T : Any, TO : Any, CX : IsPropertyContext
     override val fromSerializable: ((T?) -> TO?)? = null,
     override val shouldSerialize: ((Any) -> Boolean)? = null
 ) :
-    AbstractDefinitionWrapper(index, name),
-    IsReferenceCreator<PropertyReferenceForValues<T, TO, ContextualDefinitionWrapper<T, TO, CX, D, DO>, AnyPropertyReference>>,
-    IsDefinitionWrapper<T, TO, CX, DO>,
+    AbstractDefinitionWrapper(index, name, definition, convertsNull = fromSerializable != null),
+    ConstructorField<DO, TO>,
+    IsReferenceCreator<PropertyReferenceForValues<T, TO & Any, ContextualDefinitionWrapper<T, TO, CX, D, DO>, AnyPropertyReference>>,
+    IsDefinitionWrapper<T, TO & Any, CX, DO>,
     IsContextualEncodable<T, CX> by definition,
-    IsValueDefinitionWrapper<T, TO, CX, DO> {
+    IsValueDefinitionWrapper<T, TO & Any, CX, DO> {
     override val graphType = PropRef
 
     override fun ref(parentRef: AnyPropertyReference?) =
@@ -39,7 +40,7 @@ data class ContextualDefinitionWrapper<T : Any, TO : Any, CX : IsPropertyContext
     operator fun getValue(thisRef: Any?, property: KProperty<*>) = this
 }
 
-fun <T : Any, TO : Any, CX : IsPropertyContext, D : IsContextualEncodable<T, CX>, DO : Any> IsObjectDataModel<DO>.contextual(
+fun <T : Any, TO, CX : IsPropertyContext, D : IsContextualEncodable<T, CX>, DO : Any> IsObjectDataModel<DO>.contextual(
     index: UInt,
     name: String? = null,
     definition: D,

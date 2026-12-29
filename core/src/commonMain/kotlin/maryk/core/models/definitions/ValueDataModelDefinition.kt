@@ -22,9 +22,8 @@ data class ValueDataModelDefinition(
     internal object Model : DefinitionModel<ValueDataModelDefinition>() {
         val name by string(1u, ValueDataModelDefinition::name)
 
-        override fun invoke(values: ObjectValues<ValueDataModelDefinition, IsObjectDataModel<ValueDataModelDefinition>>) = ValueDataModelDefinition(
-            name = values(name.index),
-        )
+        override fun invoke(values: ObjectValues<ValueDataModelDefinition, IsObjectDataModel<ValueDataModelDefinition>>) =
+            values.construct(name, ::ValueDataModelDefinition)
 
         override val Serializer = object: ObjectDataModelSerializer<ValueDataModelDefinition, IsObjectDataModel<ValueDataModelDefinition>, ContainsDefinitionsContext, ContainsDefinitionsContext>(this) {
             override fun writeJson(

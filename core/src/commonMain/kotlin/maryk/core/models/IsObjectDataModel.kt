@@ -4,6 +4,7 @@ import maryk.core.models.serializers.IsObjectDataModelSerializer
 import maryk.core.properties.definitions.EmbeddedObjectDefinition
 import maryk.core.properties.definitions.IsEmbeddedObjectDefinition
 import maryk.core.properties.definitions.IsPropertyDefinition
+import maryk.core.properties.definitions.contextual.ContextualModelReferenceDefinition
 import maryk.core.properties.definitions.wrapper.ObjectListDefinitionWrapper
 import maryk.core.properties.exceptions.ValidationException
 import maryk.core.properties.exceptions.ValidationUmbrellaException
@@ -33,6 +34,10 @@ interface IsObjectDataModel<DO: Any>: IsTypedDataModel<DO> {
         dataObject: DO,
         refGetter: () -> IsPropertyReference<DO, IsPropertyDefinition<DO>, *>? = { null }
     ) {
+        if (this is ObjectDataModel<DO, *> && objectLayout != null) {
+            toValues(dataObject)
+            return
+        }
         createValidationUmbrellaException(refGetter) { addException ->
             for (it in this) {
                 try {
@@ -59,9 +64,15 @@ fun <DO : Any, DM : IsObjectDataModel<DO>> DM.asValues(
     dataObject: DO,
     context: RequestContext? = null
 ): ObjectValues<DO, DM> {
+    layoutRow(dataObject)?.let { return ObjectValues(this, it.values, context) }
     val mutableMap = MutableValueItems()
 
     for (property in this) {
+        // A request or response getter returns the model. Its decoder expects a model reference.
+        if (property.definition is ContextualModelReferenceDefinition<*, *, *> && property.toSerializable != null) {
+            property.getPropertyAndSerialize(dataObject, context)?.let { mutableMap[property.index] = it }
+            continue
+        }
         when (property) {
             is ObjectListDefinitionWrapper<out Any, *, *, *, DO> -> {
                 @Suppress("UNCHECKED_CAST")
@@ -87,3 +98,7 @@ fun <DO : Any, DM : IsObjectDataModel<DO>> DM.asValues(
 
     return ObjectValues(this, mutableMap, context)
 }
+
+/** Preserve the DTO type across the runtime check on the model's implementation. */
+internal fun <D : Any> IsObjectDataModel<D>.layoutRow(value: D) =
+    if (this is ObjectDataModel<D, *> && objectLayout != null) toValues(value) else null

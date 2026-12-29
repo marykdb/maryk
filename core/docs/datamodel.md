@@ -228,6 +228,192 @@ object TimelineItem : RootDataModel<TimelineItem>(
 The type identifier participates in the key, so the item is final. If users
 need to change the type, keep it out of the key and consider a secondary index.
 
+## Bind an existing data class
+
+Choose the model by how Maryk will use the data.
+
+- `DataModel` describes embedded values without a DTO.
+- `RootDataModel` owns the key, indexes and version of an independently stored row.
+  `RootObjectDataModel` adds the same conversion contract through `MappedModel`.
+- `ObjectDataModel<D, M>` maps an embedded DTO.
+
+Use the getter overloads from `maryk.core.models` for native fields. Both
+mapped classes infer requiredness from the Kotlin getter. Keys, indexes and
+queries use the original Maryk wrappers.
+
+```kotlin
+import maryk.core.models.RootObjectDataModel
+import maryk.core.models.mappedConstructor
+import maryk.core.models.number
+import maryk.core.models.string
+import maryk.core.properties.types.numeric.UInt32
+
+data class Entry(val id: UInt, val note: String?)
+
+object Entries : RootObjectDataModel<Entry, Entries>(
+    mappedConstructor { Entry(it[Entry::id], it[Entry::note]) },
+    keyDefinition = { Entries.id.ref() }
+) {
+    val id by number(1u, UInt32, Entry::id, final = true)
+    val note by string(2u, Entry::note, maxSize = 100u)
+}
+```
+
+### Reuse an object declaration for storage
+
+When the wire and embedded storage fields agree, define them once. This
+example reuses `Entry` and the getter imports above.
+
+```kotlin
+import maryk.core.models.ObjectDataModel
+import maryk.core.models.get
+
+object Transport : ObjectDataModel<Entry, Transport>(
+    Entry::class, mappedConstructor { Entry(it[Entry::id], it[Entry::note]) }
+) {
+    val id by number(1u, UInt32, Entry::id)
+    val note by string(2u, Entry::note, maxSize = 100u)
+}
+
+val entry = Entry(7u, null)
+val message = Transport.encode(entry)  // ObjectValues
+val row = Transport.toValues(entry)    // Values
+val id: UInt = row[Entry::id]
+val note: String? = message[Entry::note]
+val restored: Entry = Transport.fromValues(row)
+```
+
+A root can embed the same declaration directly. For a DTO with a property
+`val entry: Entry?`, use `val entry by embed(3u, Transport, Post::entry)` in
+`RootObjectDataModel<Post, Posts>` with `maryk.core.models.embed`. A classic
+`RootDataModel` uses `val entry by embed(3u, Transport, required = false)`
+with `maryk.core.properties.definitions.embed`. Check the child schema name
+as well as the field bytes when replacing an existing embedded model.
+
+The storage view is cached per object model. It uses the object schema name,
+field numbers, names, aliases and native definitions. Nested object fields
+use embedded values with their own child model. A single getter reads only
+that field. Reading an embedded DTO constructs the child. Custom conversions
+and embedded defaults can require a separate native
+`DataModel` with explicit bindings. Check the stored schema before replacing
+an existing mapping. Use `RootObjectDataModel` for keys, indexes and versions.
+
+The getter functions in `maryk.core.models` cover `string`, `boolean`, `number`, `decimal`, `date`, `time`,
+`dateTime`, `geoPoint`, `fixedBytes`, `flexBytes`, `enum`, `valueObject`, `list`,
+`set`, `map`, `incrementingMap`, `multiType`, `reference` and `embed`. Use a child
+object model for an object field and a child mapped model for embedded values.
+Use native definitions for custom conversions and specialized storage options.
+
+A manual constructor controls which DTO members are used. Core checks that
+every registered property has a binding. A manual constructor is responsible
+for any DTO properties outside the storage model, including their defaults.
+
+Both object model types implement `DtoModel<D, Row>`. Use `model.field(Entry::note)`
+to look up a getter and its persisted name and index. Shared code can round-trip
+complete rows without casting.
+
+```kotlin
+fun <D : Any, Row : Any> roundTrip(model: DtoModel<D, Row>, dto: D): D =
+    model.decode(model.encode(dto))
+```
+
+`ObjectDataModel` keeps its object serializer and `ObjectValues`. A mapped model
+keeps the datastore's `Values`. Only a root declares its own key and indexes.
+Keep partial reads as values. Existing object models can keep
+overriding `invoke(ObjectValues)`, including custom conversions and lambda
+getters. For automatic construction, pass a constructor after the object class
+and bind each property with a Kotlin property reference. Lambda getters cannot be
+looked up by property reference. Automatic models infer requiredness from the
+getter type. The original definition imports still default to
+required fields, including nullable Kotlin getters.
+
+### Typed getters for object models
+
+Import the functions you need from `maryk.core.models.getters` to infer
+requiredness from Kotlin properties in object models. This
+works on both `ObjectDataModel` and `TypedObjectDataModel` in Core.
+
+```kotlin
+import maryk.core.models.ObjectDataModel
+import maryk.core.models.getters.number
+import maryk.core.models.getters.string
+import maryk.core.properties.types.numeric.UInt32
+import maryk.core.models.mappedConstructor
+
+data class Entry(val id: UInt, val note: String?) {
+    companion object : ObjectDataModel<Entry, Companion>(
+        Entry::class,
+        mappedConstructor { Entry(it[Entry::id], it[Entry::note]) }
+    ) {
+        val id by number(1u, UInt32, Entry::id)
+        val description by string(7u, Entry::note, maxSize = 120u)
+    }
+}
+```
+
+Here `values[Entry::id]` returns `UInt` and `values[Entry::note]` returns
+`String?`. The registered getter identifies the field even when its stored
+name is `description`. The decoder uses the existing field conversion and
+fails for an unregistered getter. A lambda such as `{ it.note }` has no
+property identity. Keep the existing index read for such a conversion.
+
+When switching imports, compare the stored required flag with the Kotlin
+type. For example, a nullable DTO property can still be mandatory in an
+existing schema. Keep the original definition for that field, using an
+import alias if needed. The two styles can coexist in one model. Custom
+delegates can also use the getter read when they register the original
+property reference unchanged.
+
+### Mapping multiple representations
+
+
+For native object fields, use a constructor and the Core getter imports.
+A root can embed this declaration using `embed(1u, Labels, Item::label)`.
+For a list, map or MultiType branch, use `EmbeddedValuesDefinition(dataModel = Labels)`.
+The native row type is `StoredValues<Label, Labels>`.
+
+```kotlin
+import maryk.core.models.ObjectDataModel
+import maryk.core.models.mappedConstructor
+import maryk.core.models.string
+
+data class Label(val text: String)
+
+object Labels : ObjectDataModel<Label, Labels>(
+    Label::class, mappedConstructor { Label(it[Label::text]) }
+) {
+    val text by string(1u, Label::text)
+}
+```
+
+The example needs no serializer or generated sources. Every native field must
+be bound. Kotlin checks getter types. The explicit constructor must account for
+any DTO-only defaults itself. Decode complete records only.
+
+### Keep an existing model base class
+
+A classic model can implement `MappedModel` directly. This is useful when
+a project already has a base class above `RootDataModel` or `DataModel`.
+Declare the bindings before the getters. Use the same DTO in another model
+with different field numbers when the two layouts have separate lifecycles.
+
+```kotlin
+import maryk.core.models.*
+
+data class Note(val text: String)
+
+object Notes : RootDataModel<Notes>(), MappedModel<Notes, Note> {
+    override val bindings = bindDto { Note(it[Note::text]) }
+    val text by string(1u, Note::text, maxSize = 100u)
+}
+
+val row = Notes.encode(Note("tea"))
+val note = Notes.decode(row)
+```
+
+`RootObjectDataModel` provides these bindings directly. A mapped constructor still supplies the DTO creation step. No
+compiler plugin, serializer or generated record is needed for this example.
+
 ## Check a schema before opening a store
 
 Validate the actual declarations in a common test. Keep a previous schema

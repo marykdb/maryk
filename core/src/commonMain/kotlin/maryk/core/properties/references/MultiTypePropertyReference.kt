@@ -14,7 +14,7 @@ import maryk.core.values.AbstractValues
 open class MultiTypePropertyReference<
     E : TypeEnum<T>,
     T: Any,
-    TO : Any,
+    TO,
     out D : MultiTypeDefinitionWrapper<E, T, TO, *, *>,
     out P : AnyPropertyReference
 > internal constructor(
@@ -23,7 +23,7 @@ open class MultiTypePropertyReference<
 ) : CanHaveComplexChildReference<TypedValue<E, T>, D, P, AbstractValues<*, *>>(
     propertyDefinition,
     parentReference
-), IsPropertyReferenceForValues<TypedValue<E, T>, TO, D, P>, HasEmbeddedPropertyReference<TypedValue<E, T>> {
+), IsPropertyReferenceForValues<TypedValue<E, T>, TO & Any, D, P>, HasEmbeddedPropertyReference<TypedValue<E, T>> {
     override val name = this.propertyDefinition.name
     override val completeName by lazy(this::generateCompleteName)
 

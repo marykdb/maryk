@@ -1,7 +1,7 @@
 package maryk.core.properties.exceptions
 
 import maryk.core.models.SimpleQueryModel
-import maryk.core.properties.definitions.number
+import maryk.core.models.getters.number
 import maryk.core.properties.definitions.string
 import maryk.core.properties.exceptions.ValidationExceptionType.INVALID_SIZE
 import maryk.core.properties.references.AnyPropertyReference
@@ -26,14 +26,10 @@ data class InvalidSizeException internal constructor(
     internal companion object : SimpleQueryModel<InvalidSizeException>() {
         val reference by addReference(InvalidSizeException::reference)
         val value by string(2u, InvalidSizeException::value)
-        val min by number(3u, InvalidSizeException::min, type = UInt32, required = false)
-        val max by number(4u, InvalidSizeException::max, type = UInt32, required = false)
+        val min by number(3u, UInt32, InvalidSizeException::min, required = false)
+        val max by number(4u, UInt32, InvalidSizeException::max, required = false)
 
-        override fun invoke(values: SimpleObjectValues<InvalidSizeException>) = InvalidSizeException(
-            reference = values(1u),
-            value = values(2u),
-            min = values(3u),
-            max = values(4u)
-        )
+        override fun invoke(values: SimpleObjectValues<InvalidSizeException>) =
+            values.construct(reference, value, min, max, ::InvalidSizeException)
     }
 }

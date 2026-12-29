@@ -15,11 +15,13 @@ import maryk.core.properties.definitions.contextual.ContextualModelReferenceDefi
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.contextual.IsDataModelReference
 import maryk.core.properties.definitions.contextual.ModelContext
+import maryk.core.properties.definitions.wrapper.ConstructorArgument
 import maryk.core.properties.definitions.wrapper.DefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.EmbeddedObjectDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.nullable
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCacheReader
@@ -185,12 +187,12 @@ class EmbeddedObjectDefinition<DO : Any, DM : IsTypedObjectDataModel<DO, *, CXI,
             )
         )
 
-        override fun invoke(values: ObjectValues<EmbeddedObjectDefinition<*, *, *, *>, Model>): EmbeddedObjectDefinition<*, *, *, *> = EmbeddedObjectDefinition<Any, IsTypedObjectDataModel<Any, *, IsPropertyContext, IsPropertyContext>, IsPropertyContext, IsPropertyContext>(
-            required = values(1u),
-            final = values(2u),
-            dataModel = values(3u),
-            default = values(4u)
-        )
+        private val modelProvider = ConstructorArgument(dataModel) {
+            invoke<() -> IsTypedObjectDataModel<Any, *, IsPropertyContext, IsPropertyContext>>(Model.dataModel.index)
+        }
+
+        override fun invoke(values: ObjectValues<EmbeddedObjectDefinition<*, *, *, *>, Model>): EmbeddedObjectDefinition<*, *, *, *> =
+            values.construct(required, final, modelProvider, default.nullable(), ::EmbeddedObjectDefinition)
     }
 }
 
@@ -211,7 +213,7 @@ fun <DO : Any, P : IsTypedObjectDataModel<DO, IsObjectDataModel<DO>, CXI, CX>, C
     )
 }
 
-fun <TO: Any, DO: Any, EDO : Any, DM : IsTypedObjectDataModel<EDO, DM, CXI, CX>, CXI: IsPropertyContext, CX: IsPropertyContext> IsObjectDataModel<DO>.embedObject(
+fun <TO, DO: Any, EDO : Any, DM : IsTypedObjectDataModel<EDO, DM, CXI, CX>, CXI: IsPropertyContext, CX: IsPropertyContext> IsObjectDataModel<DO>.embedObject(
     index: UInt,
     getter: (DO) -> TO?,
     dataModel: () -> DM,

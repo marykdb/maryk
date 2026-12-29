@@ -20,9 +20,7 @@ data class InvalidValueException(
         val reference by addReference(InvalidValueException::reference)
         val value by string(2u, InvalidValueException::value)
 
-        override fun invoke(values: SimpleObjectValues<InvalidValueException>) = InvalidValueException(
-            reference = values(1u),
-            value = values(2u)
-        )
+        override fun invoke(values: SimpleObjectValues<InvalidValueException>) =
+            values.construct(reference, value, ::InvalidValueException)
     }
 }

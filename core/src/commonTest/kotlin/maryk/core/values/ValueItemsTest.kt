@@ -1,5 +1,8 @@
 package maryk.core.values
 
+import maryk.core.models.RootDataModel
+import maryk.core.properties.definitions.string
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.types.MutableTypedValue
 import maryk.core.properties.types.TypedValue
 import maryk.test.models.EmbeddedMarykModel
@@ -13,6 +16,51 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ValueItemsTest {
+    private object Sparse : RootDataModel<Sparse>() {
+        val early by string(2u)
+        val late by string(121u)
+        val missing by string(119u)
+    }
+
+    @Test
+    fun directAndSparseReadsMatchTheStoredItemsAfterMutations() {
+        val row = MutableValueItems()
+        val keys = listOf(1u, 2u, 3u, 7u, 31u, 256u, Int.MAX_VALUE.toUInt(), UInt.MAX_VALUE)
+        val probes = keys.flatMap { listOf(it - 1u, it, it + 1u) }
+        fun checkReads() {
+            for (key in probes) {
+                val expected = row.list.firstOrNull { it.index == key }
+                assertSame(expected, row.getValueItem(key))
+                assertEquals(expected?.value, row[key])
+                assertEquals(expected != null, row.contains(key))
+            }
+        }
+        checkReads()
+        for (key in keys.reversed()) {
+            row[key] = "v$key"
+            checkReads()
+        }
+        for (key in keys) {
+            row.remove(key)
+            checkReads()
+        }
+    }
+
+    @Test
+    fun seekIntoSparseRowsPreservesOrderOwnershipAndUnsortedGraphs() {
+        val values = MutableValueItems((1..64).map { ValueItem((it * 2).toUInt(), "v$it") }.toMutableList())
+        val tail = values.copySelecting(RootPropRefGraph<Sparse>(listOf(Sparse.missing, Sparse.late)))
+        assertTrue(tail.list.isEmpty())
+        values[121u] = "last"
+        val projected = values.copySelecting(RootPropRefGraph<Sparse>(listOf(Sparse.missing, Sparse.late)))
+        assertEquals(listOf(ValueItem(121u, "last")), projected.list)
+        val unsorted = values.copySelecting(RootPropRefGraph<Sparse>(listOf(Sparse.late, Sparse.early)))
+        assertEquals(listOf(ValueItem(2u, "v1"), ValueItem(121u, "last")), unsorted.list)
+        projected[121u] = "changed"
+        assertEquals("last", values[121u])
+        assertNull(values[UInt.MAX_VALUE])
+        assertNull(values[0u])
+    }
     @Test
     fun copyingIntoEmptyItemsKeepsOwnedOrderAndOmitsDeletionMarkers() {
         val source = MutableValueItems(ValueItem(2u, "two"), ValueItem(4u, "four"))

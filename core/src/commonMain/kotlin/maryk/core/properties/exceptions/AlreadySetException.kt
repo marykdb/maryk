@@ -21,8 +21,6 @@ data class AlreadySetException(
         val reference by addReference(AlreadySetException::reference)
 
         override fun invoke(values: SimpleObjectValues<AlreadySetException>) =
-            AlreadySetException(
-                reference = values(1u)
-            )
+            values.construct(reference, ::AlreadySetException)
     }
 }

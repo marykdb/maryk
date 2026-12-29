@@ -101,8 +101,7 @@ data class Normalize(
             fromSerializable = { it?.toStringIndexablePropertyReference() }
         )
 
-        override fun invoke(values: ObjectValues<Normalize, Model>) = Normalize(
-            reference = values(1u)!!
-        )
+        override fun invoke(values: ObjectValues<Normalize, Model>) =
+            values.construct(reference, ::Normalize)
     }
 }

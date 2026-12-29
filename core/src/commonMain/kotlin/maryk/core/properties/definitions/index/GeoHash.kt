@@ -141,9 +141,9 @@ data class GeoHash private constructor(
         )
 
         override fun invoke(values: ObjectValues<GeoHash, Model>) = GeoHash(
-            reference = values(1u),
-            precisionBits = values(2u),
-            useStoredCoordinates = when (val format = values<UInt>(3u)) {
+            reference = values.required(reference),
+            precisionBits = values.required(precisionBits),
+            useStoredCoordinates = when (val format = values.required(coordinateFormat)) {
                 INPUT_COORDINATES -> false
                 STORED_COORDINATES -> true
                 else -> throw IllegalArgumentException("Unsupported GeoHash coordinate format $format")

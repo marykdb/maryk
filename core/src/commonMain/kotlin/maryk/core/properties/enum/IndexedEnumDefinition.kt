@@ -1,5 +1,6 @@
 package maryk.core.properties.enum
 
+import kotlin.reflect.KClass
 import maryk.core.definitions.MarykPrimitiveDescriptor
 import maryk.core.definitions.PrimitiveType
 import maryk.core.exceptions.DefNotFoundException
@@ -14,6 +15,7 @@ import maryk.core.properties.definitions.list
 import maryk.core.properties.definitions.map
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.contextual
+import maryk.core.properties.definitions.wrapper.optionalListArgument
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
@@ -21,7 +23,6 @@ import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken
 import maryk.lib.exceptions.ParseException
-import kotlin.reflect.KClass
 
 /** Enum Definitions with a [name] and [cases] */
 open class IndexedEnumDefinition<E : IndexedEnum> internal constructor(
@@ -151,14 +152,19 @@ open class IndexedEnumDefinition<E : IndexedEnum> internal constructor(
             valueDefinition = StringDefinition()
         )
 
+        private val indices = reservedIndices.optionalListArgument()
+        private val names = reservedNames.optionalListArgument()
+
         override fun invoke(values: ObjectValues<IndexedEnumDefinition<IndexedEnum>, Model>): IndexedEnumDefinition<IndexedEnum> =
-            IndexedEnumDefinition(
-                name = values(1u),
-                optionalCases = values(2u),
-                reservedIndices = values(3u),
-                reservedNames = values(4u),
-                unknownCreator = { index, name -> IndexedEnumComparable(index, name) }
-            )
+            values.construct(name, indices, names) { name, indices, names ->
+                IndexedEnumDefinition(
+                    optionalCases = values(cases.index),
+                    name = name,
+                    reservedIndices = indices,
+                    reservedNames = names,
+                    unknownCreator = { index, label -> IndexedEnumComparable(index, label) }
+                )
+            }
 
         override val Serializer = object: ObjectDataModelSerializer<IndexedEnumDefinition<IndexedEnum>, Model, ContainsDefinitionsContext, EnumNameContext>(this) {
             override fun writeJson(

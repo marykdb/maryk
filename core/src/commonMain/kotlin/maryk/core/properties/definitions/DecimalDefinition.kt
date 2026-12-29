@@ -253,38 +253,32 @@ class DecimalDefinition(
         val final by boolean(2u, DecimalDefinition::final, default = false)
         val unique by boolean(3u, DecimalDefinition::unique, default = false)
         val scale by number(4u, DecimalDefinition::scale, type = UInt32)
-        val minValue by string(
+        val minValue by string<Decimal?, DecimalDefinition, IsPropertyContext>(
             5u,
             getter = DecimalDefinition::minValue,
             toSerializable = { value, _: IsPropertyContext? -> value?.toString() },
             fromSerializable = { it?.let(Decimal::parse) },
         )
-        val maxValue by string(
+        val maxValue by string<Decimal?, DecimalDefinition, IsPropertyContext>(
             6u,
             getter = DecimalDefinition::maxValue,
             toSerializable = { value, _: IsPropertyContext? -> value?.toString() },
             fromSerializable = { it?.let(Decimal::parse) },
         )
-        val default by string(
+        val default by string<Decimal?, DecimalDefinition, IsPropertyContext>(
             7u,
             getter = DecimalDefinition::default,
             toSerializable = { value, _: IsPropertyContext? -> value?.toString() },
             fromSerializable = { it?.let(Decimal::parse) },
         )
-        val reversedStorage by boolean(8u, DecimalDefinition::reversedStorage, required = false)
+        val reversedStorage by boolean<Boolean?, DecimalDefinition, IsPropertyContext>(8u, DecimalDefinition::reversedStorage, required = false)
         val byteSize by number(9u, DecimalDefinition::byteSize, type = SInt32, default = 8)
 
-        override fun invoke(values: SimpleObjectValues<DecimalDefinition>) = DecimalDefinition(
-            scale = values(4u),
-            required = values(1u),
-            final = values(2u),
-            unique = values(3u),
-            minValue = values(5u),
-            maxValue = values(6u),
-            default = values(7u),
-            reversedStorage = values(8u),
-            byteSize = values(9u),
-        )
+        override fun invoke(values: SimpleObjectValues<DecimalDefinition>) =
+            values.construct(
+                scale, required, final, unique,
+                minValue, maxValue, default, reversedStorage, byteSize, ::DecimalDefinition
+            )
     }
 }
 
@@ -312,7 +306,7 @@ fun IsValuesDataModel.decimal(
     )
 }
 
-fun <TO : Any, DO : Any> IsObjectDataModel<DO>.decimal(
+fun <TO, DO : Any> IsObjectDataModel<DO>.decimal(
     index: UInt,
     getter: (DO) -> TO?,
     scale: UInt,
@@ -346,7 +340,7 @@ fun <TO : Any, DO : Any> IsObjectDataModel<DO>.decimal(
         byteSize = byteSize,
     )
 
-fun <TO : Any, DO : Any, CX : IsPropertyContext> IsObjectDataModel<DO>.decimal(
+fun <TO, DO : Any, CX : IsPropertyContext> IsObjectDataModel<DO>.decimal(
     index: UInt,
     getter: (DO) -> TO?,
     scale: UInt,

@@ -10,8 +10,8 @@ import maryk.core.models.IsTypedObjectDataModel
 import maryk.core.models.IsValueDataModel
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.migration.convertLegacyFloatingPointBytes
-import maryk.core.models.migration.readsLegacyValueStorage
 import maryk.core.models.migration.convertToReleasedFloatingPointBytes
+import maryk.core.models.migration.readsLegacyValueStorage
 import maryk.core.models.migration.writesReleasedTransportForFingerprint
 import maryk.core.properties.IsPropertyContext
 import maryk.core.properties.definitions.PropertyDefinitionType.Value
@@ -25,16 +25,19 @@ import maryk.core.properties.definitions.wrapper.FixedBytesDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
 import maryk.core.properties.definitions.wrapper.ObjectDefinitionWrapperDelegateLoader
 import maryk.core.properties.definitions.wrapper.contextual
-import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.exceptions.InvalidSizeException
+import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.types.ValueDataObject
 import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.query.ContainsDefinitionsContext
 import maryk.core.values.ObjectValues
+import maryk.core.values.construct
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
 import maryk.lib.exceptions.ParseException
+
+private typealias DecodedValueObject = ValueObjectDefinition<ValueDataObject, IsValueDataModel<ValueDataObject, *>>
 
 private typealias GenericValueModelDefinition = ValueObjectDefinition<*, *>
 
@@ -230,14 +233,10 @@ data class ValueObjectDefinition<DO : ValueDataObject, DM : IsValueDataModel<DO,
         )
 
         override fun invoke(values: ObjectValues<ValueObjectDefinition<*, *>, Model>): GenericValueModelDefinition =
-            ValueObjectDefinition(
-                required = values(1u),
-                final = values(2u),
-                unique = values(3u),
-                dataModel = values(4u),
-                minValue = values(5u),
-                maxValue = values(6u),
-                default = values(7u)
+            values.construct(
+                DecodedValueObject::required, DecodedValueObject::final, DecodedValueObject::unique,
+                DecodedValueObject::dataModel, DecodedValueObject::minValue, DecodedValueObject::maxValue,
+                DecodedValueObject::default, ::ValueObjectDefinition,
             )
     }
 }
@@ -264,7 +263,7 @@ fun <DO : ValueDataObject, DM : IsValueDataModel<DO, DM>> IsValuesDataModel.valu
     )
 }
 
-fun <TO: Any, DO: Any, VDO: ValueDataObject, DM : IsValueDataModel<VDO, DM>> IsObjectDataModel<DO>.valueObject(
+fun <TO, DO: Any, VDO: ValueDataObject, DM : IsValueDataModel<VDO, DM>> IsObjectDataModel<DO>.valueObject(
     index: UInt,
     getter: (DO) -> TO?,
     dataModel: DM,
@@ -280,7 +279,7 @@ fun <TO: Any, DO: Any, VDO: ValueDataObject, DM : IsValueDataModel<VDO, DM>> IsO
 ): ObjectDefinitionWrapperDelegateLoader<FixedBytesDefinitionWrapper<VDO, TO, IsPropertyContext, ValueObjectDefinition<VDO, DM>, DO>, DO, IsPropertyContext> =
     valueObject(index, getter, dataModel, name, required, final, sensitive, unique, minValue, maxValue, default, alternativeNames, toSerializable = null)
 
-fun <TO: Any, DO: Any, VDO: ValueDataObject, DM : IsValueDataModel<VDO, DM>, CX: IsPropertyContext> IsObjectDataModel<DO>.valueObject(
+fun <TO, DO: Any, VDO: ValueDataObject, DM : IsValueDataModel<VDO, DM>, CX: IsPropertyContext> IsObjectDataModel<DO>.valueObject(
     index: UInt,
     getter: (DO) -> TO?,
     dataModel: DM,

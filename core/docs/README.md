@@ -21,7 +21,7 @@ Add a store when you need to save, query or version the record.
 | Task | Start with |
 | --- | --- |
 | Save, edit, delete or page through records | [Reading and writing](query/reads-writes.md) and [property operations](properties/operations.md) |
-| Return a subset of fields | [Property references](properties/references.md) and [reference graphs](reference-graphs.md) |
+| Return a subset of fields | [Property references](properties/references.md) and [field selections](field-selections.md) |
 | Find and summarize records | [Filters](filters.md) and [aggregations](aggregations.md) |
 | Use a response in another request | [Collect and inject](collectAndInject.md) |
 | Coordinate writes across records | [Atomic requests and transactions](query.md#choosing-a-write-boundary) |

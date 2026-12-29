@@ -3,11 +3,13 @@ package maryk.core.properties.graph
 import maryk.core.exceptions.TypeException
 import maryk.core.models.IsDataModel
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.definitions.wrapper.ListDefinitionWrapper
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.IsPropertyReferenceForValues
 import maryk.core.properties.references.IsPropertyReferenceWithParent
 import maryk.core.properties.references.ValueWithFixedBytesPropertyReference
 import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
+import maryk.core.values.ObjectValues
 
 /** Defines a graph element */
 interface IsPropRefGraph<in DM : IsDataModel> {
@@ -53,4 +55,14 @@ interface IsPropRefGraph<in DM : IsDataModel> {
         }
         return matchesSelection(properties, reference.unwrap())
     }
+}
+
+// Protobuf can omit a repeated field. Only a root or a map wildcard accepts that as an empty selection.
+internal fun <D : Any, M : IsDataModel> ObjectValues<D, *>.sortedNodes(
+    field: ListDefinitionWrapper<*, IsPropRefGraphNode<Nothing>, *, D>,
+    allowOmitted: Boolean = false
+): List<IsPropRefGraphNode<M>> {
+    val nodes = if (allowOmitted) invoke<List<IsPropRefGraphNode<M>>?>(field.index).orEmpty()
+        else invoke<List<IsPropRefGraphNode<M>>>(field.index)
+    return nodes.sortedBy { it.index }
 }

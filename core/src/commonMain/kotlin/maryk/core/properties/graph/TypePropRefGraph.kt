@@ -149,9 +149,9 @@ data class TypePropRefGraph<
 
         override fun invoke(values: ObjectValues<TypePropRefGraph<*, *, *>, Companion>): TypePropRefGraph<*, *, *> =
             TypePropRefGraph<IsValuesDataModel, IsValuesDataModel, TypeEnum<Values<IsValuesDataModel>>>(
-                parent = values(1u),
-                type = values(2u) as TypeEnum<Values<IsValuesDataModel>>,
-                properties = values<List<IsPropRefGraphNode<IsValuesDataModel>>>(3u).sortedBy { it.index }
+                parent = values(parent.index),
+                type = values(type.index),
+                properties = values.sortedNodes(properties)
             )
 
         override val Serializer = object: ObjectDataModelSerializer<TypePropRefGraph<*, *, *>, Companion, ContainsDataModelContext<*>, GraphContext>(this) {

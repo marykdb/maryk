@@ -93,7 +93,7 @@ skip Maryk presence markers. See [collection compatibility](protobuf-compatibili
 before exchanging empty values or collection-valued incrementing-map commands.
 
 ## Tips
-- Combine with property graphs to serialize only required fields, reducing bytes on the wire. See [Selecting with Graphs](../reference-graphs.md).
+- Combine with field selections to serialize only required fields, reducing bytes on the wire. See [Field selections](../field-selections.md).
 - Length‑delimited embedded values make nested selections efficient.
 
 ## Related
@@ -109,7 +109,8 @@ add as `userKey` and writes each byte to `byteSink.write(Byte)`.
 
 ### Example: Serialize a batched Requests payload
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.protobuf.WriteCache
 import maryk.core.query.DefinitionsContext
@@ -119,8 +120,8 @@ import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 
 val req = Requests(
-    User.get(userKey, select = User.graph { listOf(username) }),
-    User.scan(select = User.graph { listOf(username) })
+    User.get(userKey, select = User.select { +username }),
+    User.scan(select = User.select { +username })
 )
 
 // Context with known models

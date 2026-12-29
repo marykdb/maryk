@@ -139,8 +139,8 @@ data class PropRefGraph<DM : IsValuesDataModel, DMS : IsValuesDataModel> interna
 
         override fun invoke(values: ObjectValues<PropRefGraph<*, *>, Companion>): PropRefGraph<*, *> =
             PropRefGraph<IsValuesDataModel, IsValuesDataModel>(
-                parent = values(1u),
-                properties = values<List<IsPropRefGraphNode<IsValuesDataModel>>>(2u).sortedBy { it.index }
+                parent = values(parent.index),
+                properties = values.sortedNodes(properties)
             )
 
         override val Serializer = object: ObjectDataModelSerializer<PropRefGraph<*, *>, Companion, ContainsDataModelContext<*>, GraphContext>(this) {

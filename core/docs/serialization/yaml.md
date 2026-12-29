@@ -74,7 +74,7 @@ Quote the original value to preserve its spelling and offset as text.
 ## Related
 
 - [Properties](../properties/README.md)
-- [Selecting with Graphs](../reference-graphs.md)
+- [Field selections](../field-selections.md)
 
 ## Requests & Responses
 
@@ -85,7 +85,8 @@ YAML can also carry store requests and responses. Use the `Requests` envelope to
 Use the key from a successful `User` add as `userKey`. Put the imports at the top of the file.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
@@ -97,7 +98,7 @@ import maryk.yaml.YamlWriter
 val req = Requests(
     User.get(
         userKey,
-        select = User.graph { listOf(username) }
+        select = User.select { +username }
     )
 )
 

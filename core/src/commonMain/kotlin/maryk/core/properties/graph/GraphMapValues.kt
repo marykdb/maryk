@@ -84,8 +84,8 @@ data class GraphMapValues internal constructor(
         )
 
         override fun invoke(values: ObjectValues<GraphMapValues, Companion>) = GraphMapValues(
-            mapReference = values(1u),
-            properties = values<List<IsPropRefGraphNode<IsDataModel>>?>(2u).orEmpty().sortedBy { it.index },
+            mapReference = values(mapReference.index),
+            properties = values.sortedNodes(properties, allowOmitted = true),
         )
 
         override val Serializer = object : ObjectDataModelSerializer<GraphMapValues, Companion, ContainsDataModelContext<*>, GraphContext>(this) {

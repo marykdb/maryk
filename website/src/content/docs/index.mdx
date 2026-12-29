@@ -2,12 +2,12 @@
 title: Maryk
 head:
   - tag: title
-    content: Maryk — One model. Every layer.
+    content: Maryk — Typed Kotlin models and versioned storage
 description: Define your data once in Kotlin. Reuse the same model for validation, serialization, querying, and versioned storage across platforms.
 template: splash
 hero:
-  title: 'One model.<br /><span class="hero-accent">Every layer.</span>'
-  tagline: Maryk is a Kotlin Multiplatform library. Define a model once to validate input, exchange JSON, query records and read earlier versions.
+  title: 'Kotlin models.<br /><span class="hero-accent">Versioned data.</span>'
+  tagline: Define fields, keys and indexes once in Kotlin. Validate input, fetch selected fields and follow changes across devices with the same model.
   image:
     file: ../../assets/maryk-hero.webp
     alt: Maryk’s layered M with a browser window and data-storage blocks
@@ -45,6 +45,8 @@ Maryk checks Jane’s values when you call `validate`.
 a fresh Memory store.
 
 [Run the first store tutorial →](tutorials/first-store/)
+
+Use typed paths directly for selective reads.
 </div>
 <div>
 
@@ -186,6 +188,7 @@ with RocksDB. When the program exits, open `people.db` in the
 <ExploreCard icon="magnifier" title="A searchable catalog" description="Choose indexes for sorting, prefix lookup and matching across fields." href="guides/build-searchable-catalog/" />
 <ExploreCard icon="clock" title="A live view" description="Catch up on missed changes and follow new ones in order." href="querying/updates/" />
 <ExploreCard icon="database" title="A multi-record edit" description="Choose per-record writes, an atomic change set or a serializable transaction." href="querying/#choosing-a-write-boundary" />
+<ExploreCard icon="magnifier" title="A small response" description="Select nested fields, bind filters and read typed results without loading a complete record." href="guides/typed-queries/" />
 <ExploreCard icon="list-format" title="A report" description="Run bounded SQL queries, joins and aggregations over the same records." href="querying/sql/" />
 </div>
 

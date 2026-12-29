@@ -1,5 +1,7 @@
 package maryk.core.properties.graph
 
+import kotlinx.atomicfu.atomic
+import maryk.core.query.dsl.SelectedField
 import maryk.core.exceptions.ContextNotFoundException
 import maryk.core.models.ContextualDataModel
 import maryk.core.models.IsRootDataModel
@@ -40,6 +42,39 @@ internal class FlatProjectionNodes<DM : IsRootDataModel>(
 data class RootPropRefGraph<DM : IsRootDataModel> internal constructor(
     override val properties: List<IsPropRefGraphNode<DM>>
 ) : IsPropRefGraph<DM> {
+    // Only properties participate in equality, copying and the wire format.
+    // Local paths can be narrower than the graph sent to the store.
+    var model: DM? = null
+        private set
+    internal var requested: List<SelectedField>? = null
+        private set
+
+    internal constructor(
+        properties: List<IsPropRefGraphNode<DM>>, model: DM, requested: List<SelectedField>? = null
+    ) : this(properties) {
+        this.model = model
+        this.requested = requested
+    }
+
+    /** One optional adapter per graph. Core never needs a dependency on record readers. */
+    class Adapter<P : Any>
+    private class Cached(val adapter: Adapter<*>, val plan: Any)
+    private val cache = atomic<Cached?>(null)
+
+    /** Cache only the immutable interpretation of these paths, never a row or a request. */
+    fun <P : Any> prepared(adapter: Adapter<P>, build: () -> P): P {
+        val existing = cache.value
+        if (existing == null) {
+            val fresh = build()
+            if (cache.compareAndSet(null, Cached(adapter, fresh))) return fresh
+        }
+        val cached = existing ?: checkNotNull(cache.value)
+        if (cached.adapter !== adapter) return build()
+        // The private adapter identity fixes P even on platforms with type erasure.
+        @Suppress("UNCHECKED_CAST")
+        return cached.plan as P
+    }
+
     companion object : ContextualDataModel<RootPropRefGraph<*>, Companion, ContainsDataModelContext<*>, GraphContext>(
         contextTransformer = {
             it.toGraphContext(it?.dataModel)
@@ -92,7 +127,7 @@ data class RootPropRefGraph<DM : IsRootDataModel> internal constructor(
         override fun invoke(values: ObjectValues<RootPropRefGraph<*>, Companion>): RootPropRefGraph<*> =
             RootPropRefGraph<IsRootDataModel>(
                 // Protobuf omits an empty repeated field; an empty selection is meaningful.
-                properties = values<List<IsPropRefGraphNode<IsRootDataModel>>?>(1u).orEmpty().sortedBy { it.index }
+                properties = values.sortedNodes(properties, allowOmitted = true)
             )
 
         override val Serializer = object: ObjectDataModelSerializer<RootPropRefGraph<*>, Companion, ContainsDataModelContext<*>, GraphContext>(this) {

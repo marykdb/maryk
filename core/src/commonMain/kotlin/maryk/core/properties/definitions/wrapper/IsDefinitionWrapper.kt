@@ -51,7 +51,7 @@ typealias AnyOutDefinitionWrapper = IsDefinitionWrapper<out Any, out Any, IsProp
  */
 interface IsDefinitionWrapper<T : Any, TO : Any, in CX : IsPropertyContext, in DO> :
     IsSerializablePropertyDefinition<T, CX>,
-    IsPropRefGraphNode<IsValuesDataModel> {
+    IsPropRefGraphNode<IsValuesDataModel>, ProjectionField<T?> {
     override val index: UInt
     val name: String
     val alternativeNames: Set<String>?
@@ -235,10 +235,10 @@ interface IsDefinitionWrapper<T : Any, TO : Any, in CX : IsPropertyContext, in D
             val type = typedDefinition.type
 
             return mapOfPropertyDefWrappers[type]?.invoke(
-                values(index.index),
-                values(name.index),
-                values(alternativeNames.index),
-                values(sensitive.index),
+                values.required(index),
+                values.required(name),
+                values.optional(alternativeNames),
+                values.required(sensitive),
                 typedDefinition.value
             ) ?: throw DefNotFoundException("Property type $type not found")
         }

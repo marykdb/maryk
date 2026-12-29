@@ -69,7 +69,8 @@ so changing `displayName` cannot move records between pages. Guard each write wi
 the version you read and inspect its status before continuing.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.changes.Change
 import maryk.core.query.changes.change
 import maryk.core.query.pairs.with
@@ -82,7 +83,7 @@ var cursor: ScanCursor? = null
 do {
     val page = store.execute(
         Customer.scan(
-            select = Customer.graph { listOf(name, displayName) },
+            select = Customer.select { +name; +displayName },
             limit = 256u,
             allowTableScan = true,
             cursor = cursor,

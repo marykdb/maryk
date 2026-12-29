@@ -562,7 +562,7 @@ class InMemoryDataStore private constructor(
             keepAllVersions: Boolean = false,
             keepUpdateHistoryIndex: Boolean = false,
             dataModelsById: Map<UInt, IsRootDataModel>,
-        ) = InMemoryDataStore(
+        ): InMemoryDataStore = InMemoryDataStore(
             keepAllVersions = keepAllVersions,
             keepUpdateHistoryIndex = keepUpdateHistoryIndex,
             dataModelsById = dataModelsById,

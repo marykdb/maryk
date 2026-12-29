@@ -9,11 +9,12 @@ node_modules/
 # local cache directory (optional)
 .generated/
 
-# generated from core/docs at build time
+# generated from module documentation at build time
 src/content/docs/data-modeling/**
 src/content/docs/querying/**
 src/content/docs/serialization/**
 src/content/docs/stores/**
+src/content/docs/guides/typed-queries.mdx
 
 # logs
 npm-debug.log*

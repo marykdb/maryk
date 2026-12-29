@@ -93,14 +93,15 @@ read the first page of people and look up the
 first record in full only when the page contains a match.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.TransactionStatus
 import maryk.datastore.shared.transaction
 
 val result = store.transaction(readOnly = true) { tx ->
-    val names = Person.graph { listOf(lastName) }
+    val names = Person.select { +lastName }
     val page = tx.executeCommittedRead(
         Person.scan(select = names, limit = 20u, allowTableScan = true)
     )

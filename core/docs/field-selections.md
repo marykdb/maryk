@@ -1,6 +1,15 @@
-# Property Reference Graphs
+# Field selections
 
-Property reference graphs define which properties to retrieve in a query. They allow you to select specific fields and nested structures instead of fetching entire objects. A graph can range from a list of top-level properties to a combination of embedded graphs, map keys and type-specific selections.
+Use `Model.select { ... }` to choose which fields a query returns. A list
+screen can request a name and a city while the editor loads the complete
+record. The same selection can include embedded fields, map entries and
+specific MultiType variants.
+
+Core includes both the original delegates and the typed declarations in
+`maryk.refs.dsl.*`. Import `maryk.core.query.dsl.select` for the selection
+block, `maryk.refs.*` for typed paths and `maryk.core.query.*` for queries.
+Use `result.read { name }` to distinguish `FieldValue.NotSelected` from
+`FieldValue.Present(null)` on an optional field. Neither form needs a DTO.
 
 The examples below use a fictitious `User` model for a social application. It contains the
 following properties:
@@ -16,18 +25,32 @@ following properties:
 
 ## Basic usage
 
-Use the `graph` DSL to list the properties you want to retrieve:
+Start with `User.select`. Each plus adds one field to the request. The result is
+a `RootPropRefGraph<User>` and works with both `get` and `scan`. These examples
+use classic Core properties. For declarations from `maryk.refs.dsl`, see
+[typed queries and projections](typed-queries.md).
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        name,
-        age
-    )
+import maryk.core.query.dsl.*
+import maryk.core.query.requests.get
+
+val summary = User.select {
+    +name
+    +age
 }
+val request = User.get(key, select = summary)
+val extended = User.select { +summary; +roles }
+val keysOnly = User.selectKeys()
 ```
 
-This graph can then be supplied to a request through the `select` parameter.
+An empty selection block fails. Use `selectKeys()` to request only keys and
+metadata. Existing `User.graph { listOf(name, age) }` calls produce the same
+storage graph as `summary`. You can reuse a graph in a block with `+summary`.
+
+A partial native row only contains returned values. To distinguish an omitted
+field from an absent optional field, keep the original selection and use a
+typed projection. Serializing the graph preserves the storage nodes. A local
+reader may track a narrower path, such as a single list position.
 
 Multiple branches for the same property are combined. For example, two map-key
 branches select both entries, and separate embedded branches select the union of
@@ -40,36 +63,28 @@ cannot be dropped and its child index interpreted as a different root property.
 Selections apply to current and historical reads, live snapshots, and replacement
 values in live updates.
 
-## Embedded graphs
+## Embedded fields
 
-For embedded data models, create a sub-graph by calling `graph` on the embedded definition:
+Use `address.select` with a Core embedded wrapper. Its existing
+`address { city }` operator creates a reference. With a typed declaration
+you can group the fields directly as `address { +street; +city }`.
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        graph(address) {
-            listOf(
-                street,
-                city
-            )
-        }
-    )
+val location = User.select {
+    address.select {
+        +street
+        +city
+    }
 }
 ```
 
 ## Map keys
 
-Maps can target specific keys. Optionally, you can define a sub-graph for the map value if it is an embedded model:
+Choose a key and include the fields to read from its embedded value.
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        preferences.graph("theme") {
-            listOf(
-                value
-            )
-        }
-    )
+val theme = User.select {
+    preferences["theme"] { +value }
 }
 ```
 
@@ -88,23 +103,18 @@ subscription can refresh the row to preserve that distinction.
 To retrieve a whole map entry without selecting its fields, reference that entry:
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        preferences["notifications"]
-    )
-}
+val entry = User.select { +preferences["notifications"] }
 ```
 
 ## Every embedded map value
 
-Use `eachValueGraph` in a finite Get or Scan to select the same fields under
-every key of a map or incrementing map of embedded values.
+Use `each` in a finite Get or Scan to select the same fields under every key
+of a map or incrementing map. It builds the same node as `eachValueGraph`.
 
 ```kotlin
-import maryk.core.properties.graph.eachValueGraph
-
-val graph = User.graph {
-    listOf(preferences.eachValueGraph { listOf(value) }, preferences["notifications"])
+val graph = User.select {
+    preferences.each { +value }
+    +preferences["notifications"]
 }
 ```
 
@@ -126,41 +136,27 @@ detect the selection even when it appears inside a nested graph.
 
 ## Multi-type values
 
-For multi-type properties, `withTypeGraph` lets you build a graph for a specific type:
+Use the declared discriminator to select fields of an embedded variant.
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        contact.withTypeGraph(ContactType.Email) {
-            listOf(
-                address
-            )
-        }
-    )
+val email = User.select {
+    contact[ContactType.Email] { +address }
 }
 ```
 
 ## Combining operations
 
-Graphs can mix different operations to construct complex selections:
+Reuse an earlier selection and add branches at different depths.
 
 ```kotlin
-val graph = User.graph {
-    listOf(
-        name,
-        roles,
-        preferences["language"],
-        graph(address) {
-            listOf(city)
-        },
-        contact.withTypeGraph(ContactType.Email) {
-            listOf(address)
-        }
-    )
+val fields = User.select {
+    +name
+    +roles
+    +preferences["language"]
+    address.select { +city }
+    +email
 }
 ```
-
-This graph combines basic properties, map keys, type-specific selections, and nested embedded graphs.
 
 Incrementing-map updates for selected keys use resolved additions with the
 allocated datastore keys. Allocation commands are excluded from partial-map

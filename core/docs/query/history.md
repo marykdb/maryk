@@ -41,14 +41,15 @@ has `firstName` and `lastName` string fields. The store retains all versions and
 store's `use` block after the edit.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.requests.getChanges
 import maryk.core.query.requests.scanChanges
 
 val revisions = execute(
     Person.getChanges(
         added.key,
-        select = Person.graph { listOf(firstName, lastName) },
+        select = Person.select { +firstName; +lastName },
         fromVersion = added.version,
         maxVersions = 100u,
         filterSoftDeleted = false,
@@ -70,7 +71,7 @@ val page = execute(
     Person.scanChanges(
         startKey = added.key,
         includeStart = true,
-        select = Person.graph { listOf(firstName, lastName) },
+        select = Person.select { +firstName; +lastName },
         limit = 50u,
         fromVersion = added.version,
         maxVersions = 100u,

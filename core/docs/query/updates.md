@@ -44,12 +44,13 @@ successful add result for a person you edited. Run this in the `use` block
 of a store that retains versions. Put the imports at the top of the file.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.requests.getUpdates
 import maryk.core.query.requests.scanUpdates
 import maryk.core.query.responses.updates.processUpdateResponse
 
-val names = Person.graph { listOf(firstName, lastName) }
+val names = Person.select { +firstName; +lastName }
 val changes = execute(
     Person.getUpdates(
         added.key,

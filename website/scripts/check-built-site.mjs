@@ -20,6 +20,8 @@ const site = new URL(canonical[1]);
 assert.equal(site.protocol, 'https:', 'Published canonical URLs must use HTTPS');
 assert.equal(site.pathname, '/', 'The website must be built at the domain root');
 const pages = files(dist).filter(path => path.endsWith('.html'));
+const oldSelections = resolve(dist, 'querying/reference-graphs/index.html');
+assert.ok(pages.includes(oldSelections), 'Keep the original graph URLs working');
 const notFoundPage = resolve(dist, '404.html');
 assert.ok(pages.includes(notFoundPage), 'The host needs a top-level 404.html');
 let checked = 0;
@@ -67,6 +69,13 @@ for (const page of pages) {
     const html = readFileSync(page, 'utf8');
     const pageURL = new URL(relative(dist, page).replaceAll('\\', '/'), site);
     const tree = fromHtml(html);
+    if (page === oldSelections) {
+        const target = '/querying/field-selections/';
+        assert.equal(find(tree, n => n.tagName === 'meta' && n.properties.httpEquiv?.includes('refresh'))?.properties.content, '0;url=' + target);
+        assert.equal(find(tree, n => n.tagName === 'a')?.properties.href, target);
+        assert.ok(pages.includes(resolve(dist, '.' + target, 'index.html')));
+        continue;
+    }
     anchors.set(page, checkPageStructure(tree, page));
     if (page === notFoundPage) {
         const robots = find(tree, node => node.tagName === 'meta' && node.properties.name === 'robots');

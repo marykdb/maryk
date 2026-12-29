@@ -148,12 +148,13 @@ Only the operations you pass are written. A projection may omit fields that
 would be lost if you replaced their entire parent.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.requests.changeIfCurrent
 import maryk.core.query.responses.statuses.ValidationFail
 import maryk.datastore.shared.getOrNull
 
-val names = Person.graph { listOf(lastName) }
+val names = Person.select { +lastName }
 val row = requireNotNull(dataStore.getOrNull(Person, personKey, select = names))
 val edit = row.changeIfCurrent(Change(Person.ref { lastName } with "Lee"))
 val status = dataStore.execute(edit).statuses.single()
@@ -181,11 +182,12 @@ If other properties can change independently, compare the selected values
 before constructing a guarded write.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.query.requests.changeIfCurrent
 import maryk.datastore.shared.getIfUnchanged
 
-val names = Person.graph { listOf(lastName) }
+val names = Person.select { +lastName }
 val current = dataStore.getIfUnchanged(Person, personKey, originalVersion, names)
 if (current != null) {
     val result = dataStore.execute(current.changeIfCurrent(Change(Person.ref { lastName } with "Lee")))
@@ -252,7 +254,7 @@ recovery against the persistent store you deploy.
 
 With [`GetRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/GetRequest.kt),
 multiple specific objects can be queried by their [key](../key.md).
-To select a subset of values in the query, use `select` with a [graph](../reference-graphs.md).
+Use `Model.select { ... }` to build a [field selection](../field-selections.md) for a subset of the fields.
 It is possible to filter the results with [filters](../filters.md) or include soft-deleted results by
 passing `filterSoftDeleted=false`.
 
@@ -334,7 +336,7 @@ val getRequest = Person.run {
 
 Use [`ScanRequest`](../../src/commonMain/kotlin/maryk/core/query/requests/ScanRequest.kt)
 to read an ordered page of records. The default limit is 100. Use `where` with
-[filters](../filters.md) to choose rows and `select` with a [graph](../reference-graphs.md)
+[filters](../filters.md) to choose rows and `select` with a [field selection](../field-selections.md)
 to choose fields. The [`ValuesResponse`](../../src/commonMain/kotlin/maryk/core/query/responses/ValuesResponse.kt)
 contains a list of [records](../../src/commonMain/kotlin/maryk/core/query/ValuesWithMetaData.kt)
 with `key`, `values`, `firstVersion`, `lastVersion`, and `isDeleted`.

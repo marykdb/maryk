@@ -17,6 +17,60 @@ Start here when you want to understand the data contract. Stores and tools build
 
 For full navigation, see [core/docs/README.md](docs/README.md).
 
+## Typed fields and queries
+
+Core supplies `maryk.refs.dsl.*` for model declarations, `maryk.refs.*` for
+paths and projected values, and `maryk.core.query.*` for typed query construction.
+Import `maryk.datastore.shared.execute` to execute a typed query on a store.
+These imports work without Kotlin Serialization or code generation.
+
+See [field selections](docs/field-selections.md) and
+[typed queries](docs/typed-queries.md#use-a-field-directly-without-generation).
+
+## Descriptor-defined records
+
+When an application already has a typed schema, register its fields once with
+[`FieldLayout`](src/commonMain/kotlin/maryk/core/records/FieldLayout.kt).
+The result is a regular embedded `DataModel`. The type parameter ties each
+field to its application type, including fields with the same numeric index.
+
+```kotlin
+import maryk.textProperty
+import maryk.core.records.Field
+import maryk.core.records.FieldLayout
+import maryk.core.records.get
+import maryk.core.values.Values
+
+data class Label(val title: String)
+
+val title = Field.Text<Label>(1u, "title", max = 80)
+val labels = FieldLayout("Label", title)
+val titleProperty = labels.textProperty(Label::title)
+val item: Values<FieldLayout<Label>> = labels.record { this[title] = "Visit" }
+val restored = Label(requireNotNull(item[title]))
+```
+
+Use `record` to build a complete record and `checked` on native values before
+constructing an application object. Native reads can contain a partial selection.
+The typed `select` extension returns a separate projection. An unselected field
+is different from a selected nullable field with no value. See the
+[embedding and ProtoBuf tests](src/commonTest/kotlin/maryk/core/records/FieldLayoutTest.kt).
+
+Use `Field.Native<M, T>` for a property with a specific storage definition.
+For example, `Field.Native<Label, String>(1u, "title", StringDefinition(maxSize = 80u))`
+registers that exact definition with the regular Maryk property wrapper.
+Import `maryk.core.properties.definitions.StringDefinition` for this example.
+For a list of embedded records, import
+`maryk.core.properties.definitions.embeddedListDefinition` and use
+`embeddedListDefinition(dataModel = { labels }, required = false, maxSize = 50u)`.
+The list can be absent. Its elements remain required and are validated against
+the child model, just like elements of a delegated list.
+
+The [registry test](src/commonTest/kotlin/maryk/core/records/RecordTypesTest.kt)
+checks every transportable property kind and all ten numeric representations.
+For dynamically declared enum and multi-type cases, supply stable numeric IDs to
+[`indexedOptions` and `variantType`](src/commonMain/kotlin/maryk/core/records/RecordTypes.kt).
+
 ## Constructing objects inside Core
 
 Keep the concrete `invoke` on the model. Existing JVM clients call that exact

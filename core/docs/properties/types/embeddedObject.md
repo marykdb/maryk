@@ -32,28 +32,28 @@ handles its own fields.
 import maryk.core.models.ObjectDataModel
 import maryk.core.properties.definitions.embedObject
 import maryk.core.properties.definitions.string
-import maryk.core.values.ObjectValues
+import maryk.core.models.mappedConstructor
 
 data class Address(val city: String) {
-    companion object : ObjectDataModel<Address, Companion>(Address::class) {
+    companion object : ObjectDataModel<Address, Companion>(
+        Address::class,
+        mappedConstructor { Address(it[Address::city]) }
+    ) {
         val city by string(index = 1u, getter = Address::city)
-
-        override fun invoke(values: ObjectValues<Address, Companion>) =
-            Address(city = values(city.index))
     }
 }
 
 data class Contact(val address: Address?) {
-    companion object : ObjectDataModel<Contact, Companion>(Contact::class) {
+    companion object : ObjectDataModel<Contact, Companion>(
+        Contact::class,
+        mappedConstructor { Contact(it[Contact::address]) }
+    ) {
         val address by embedObject(
             index = 1u,
             getter = Contact::address,
             required = false,
             dataModel = { Address }
         )
-
-        override fun invoke(values: ObjectValues<Contact, Companion>) =
-            Contact(address = values(address.index))
     }
 }
 ```

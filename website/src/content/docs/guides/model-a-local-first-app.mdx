@@ -81,6 +81,9 @@ object Account : RootDataModel<Account>() {
 }
 ```
 
+The downloadable project uses the classic `graph` syntax. With the
+[field selection DSL](../../querying/field-selections/), use `select` for the same request.
+
 To show an email and display name without the time zone, select just those
 fields. The outer `Account.graph` uses `maryk.core.models.graph`.
 The nested `graph(profile)` needs `maryk.core.properties.graph.graph`.

@@ -9,8 +9,7 @@ import maryk.core.properties.definitions.embed
 import maryk.core.properties.definitions.string
 import maryk.core.properties.definitions.index.UUIDv7Key
 import maryk.core.properties.definitions.index.Multiple
-import maryk.core.query.filters.Equals
-import maryk.core.query.pairs.with
+import maryk.core.query.dsl.eq
 import maryk.core.query.requests.scan
 import maryk.core.query.orders.ascending
 import maryk.core.query.orders.checkOrder
@@ -97,7 +96,7 @@ class SchemaChecksTest {
 
     @Test fun orderMatchesActualKeyOrIndex() {
         val order = Grouped.title.ref().ascending()
-        Grouped.scan(where = Equals(Grouped.group.ref() with "tea"), order = order).checkOrder()
+        Grouped.scan(where = Grouped.group eq "tea", order = order).checkOrder()
         assertFailsWith<RequestException> { Grouped.scan(order = order).checkOrder() }
         Indexed.checkOrder(Indexed.title.ref().ascending())
         assertFailsWith<RequestException> { Original.checkOrder(Original.title.ref().ascending()) }

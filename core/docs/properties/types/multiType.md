@@ -126,8 +126,11 @@ object User : RootDataModel<User>() {
 
 Select the name and the two fields of the email variant.
 ```kotlin
-val emailFields = User.graph {
-    listOf(name, contact.withTypeGraph(ContactMT.Email) { listOf(address, verified) })
+import maryk.core.query.dsl.*
+
+val emailFields = User.select {
+    +name
+    contact[ContactMT.Email] { +address; +verified }
 }
 ```
 
@@ -161,7 +164,7 @@ object Message : RootDataModel<Message>() {
 }
 
 // Each map key identifies one attachment.
-val messageFields = Message.graph { listOf(text, attachments) }
+val messageFields = Message.select { +text; +attachments }
 ```
 
 Use a keyed map for structured or multi-type collection entries; public list/set

@@ -3,7 +3,12 @@
 
 # Maryk: Kotlin Multiplatform Data Modeling and Storage
 
-Maryk lets you define a strongly typed data model once, then use that same model for validation, serialization, querying, storage, tooling, and sync across Kotlin Multiplatform targets.
+Maryk is a Kotlin Multiplatform library for typed data models and versioned storage.
+Define a model with Kotlin delegates. Use its fields to validate a value, query just
+the parts you need, change a nested property and read an earlier revision.
+
+Start with Core and a store. Use [typed paths](core/docs/query.md#select-fields-without-generating-records)
+for projections, filters and ordering directly on classic models.
 
 Use Maryk when you want:
 

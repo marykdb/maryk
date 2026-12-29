@@ -10,6 +10,7 @@ const coreDocs = resolve(repoRoot, 'core', 'docs');
 
 export const map = [
   // Core concepts
+  ['src/content/docs/guides/typed-queries.mdx', 'typed-queries.md'],
   ['src/content/docs/data-modeling/datamodels.mdx', 'datamodel.md'],
   ['src/content/docs/data-modeling/data-design.mdx', 'data-design.md'],
   ['src/content/docs/data-modeling/index-design.mdx', 'index-design.md'],
@@ -18,7 +19,7 @@ export const map = [
   ['src/content/docs/data-modeling/versioning.mdx', 'versioning.md'],
   ['src/content/docs/querying/index.mdx', 'query.md'],
   ['src/content/docs/querying/sql.mdx', '../sql/README.md'],
-  ['src/content/docs/querying/reference-graphs.mdx', 'reference-graphs.md'],
+  ['src/content/docs/querying/field-selections.mdx', 'field-selections.md'],
   ['src/content/docs/querying/filters.mdx', 'filters.md'],
   ['src/content/docs/querying/aggregations.mdx', 'aggregations.md'],
   ['src/content/docs/querying/collect-inject.mdx', 'collectAndInject.md'],
@@ -187,6 +188,7 @@ export function rewriteLinks(md, prefix, source, routes = documentationRoutes(re
 }
 
 export const removedTargets = [
+  'src/content/docs/querying/reference-graphs.mdx',
   'src/content/docs/stores/indexeddb/operations.mdx',
   'src/content/docs/stores/indexeddb/migrations-encryption-testing.mdx',
 ];

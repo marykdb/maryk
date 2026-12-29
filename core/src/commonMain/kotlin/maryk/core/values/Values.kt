@@ -1,5 +1,6 @@
 package maryk.core.values
 
+
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.TypedValuesDataModel
 import maryk.core.models.ValuesCollectorContext
@@ -19,6 +20,24 @@ import maryk.core.query.changes.IsChange
 import maryk.core.query.pairs.IsReferenceValueOrNullPair
 import maryk.core.query.pairs.ReferenceValuePair
 
+/** Common read surface for stored rows and snapshots of explicitly selected fields. */
+interface ReadableValues<M : Any> {
+    /** Present when the source is a model-bound Maryk row. */
+    val rowModel: IsValuesDataModel?
+    operator fun <V> get(field: ValueField<M, V>): V
+}
+
+/** M is the source type, V includes any nullability along the path. */
+interface ValueField<M : Any, V> {
+    val read: (M) -> V
+}
+
+/** A model-bound read whose result type includes field and parent nullability. */
+interface RowRead<D : IsValuesDataModel, V> : ValueField<Values<D>, V> {
+    val owner: D
+    override val read: (Values<D>) -> V
+}
+
 typealias ValuesImpl = Values<IsValuesDataModel>
 
 /**
@@ -28,7 +47,33 @@ data class Values<DM : IsValuesDataModel> internal constructor(
     override val dataModel: DM,
     override val values: IsValueItems,
     override val context: RequestContext? = null
-) : AbstractValues<Any, DM>() {
+) : AbstractValues<Any, DM>(), ReadableValues<Values<DM>> {
+    override val rowModel: DM get() = dataModel
+
+    override operator fun <V> get(field: ValueField<Values<DM>, V>): V {
+        if (field is RowRead<*, *>) require(field.owner === dataModel) { "Foreign row field" }
+        return field.read(this)
+    }
+
+    @OptIn(kotlin.experimental.ExperimentalTypeInference::class)
+    @OverloadResolutionByLambdaReturnType
+    @kotlin.jvm.JvmName("invokeRowRead")
+    operator fun <V> invoke(field: DM.() -> RowRead<DM, V>): V {
+        return this[dataModel.field()]
+    }
+
+    /** Resolve marked scalars without weakening their owner or nullability. */
+    @OptIn(kotlin.experimental.ExperimentalTypeInference::class)
+    @OverloadResolutionByLambdaReturnType
+    @kotlin.jvm.JvmName("invokeRequired")
+    operator fun <T : Any> invoke(
+        field: DM.() -> maryk.core.properties.definitions.wrapper.DeclaredRead<DM, T>
+    ): T {
+        val path = dataModel.field()
+        require(path.owner === dataModel)
+        return checkNotNull(this[path.scalar.ref(null)]) { "Missing required value" }
+    }
+
     /** make a copy of Values and add new pairs from [block] */
     fun copy(block: DM.() -> Unit): Values<DM> {
         val items = ValuesCollectorContext.collect(dataModel, false) { collected ->

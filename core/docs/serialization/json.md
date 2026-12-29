@@ -52,7 +52,7 @@ val values = User.Serializer.readJson(reader)
 Model and collection decoders require the closing `}` or `]` before returning a
 value. Truncated input is rejected even when earlier fields or items were read.
 Custom decoders for reference/value pairs, collection mutations, comparison
-filters, and property-reference graphs also require all their inner and outer
+filters, and property-field selections also require all their inner and outer
 closing tokens. A truncated mutation or selection does
 not become a partially decoded request. A named `CollectRequest` wrapper contains
 exactly one request; extra fields are rejected.
@@ -62,7 +62,7 @@ unknown fields are skipped using the same rules as other models.
 ## Interoperability
 
 - Ideal for public APIs and cross‑language tooling.
-- Combine with property graphs to limit fields and keep payloads small. See [Selecting with Graphs](../reference-graphs.md).
+- Combine with field selections to limit fields and keep payloads small. See [Field selections](../field-selections.md).
 
 ## Related
 
@@ -78,7 +78,8 @@ JSON can also carry store requests and responses. Wrap operations in `Requests` 
 Use the `User` model above. Put the imports at the top of the file.
 
 ```kotlin
-import maryk.core.models.graph
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.query.DefinitionsContext
 import maryk.core.query.RequestContext
@@ -88,7 +89,7 @@ import maryk.json.JsonWriter
 
 // Build a scan that selects only username and filters soft deletes
 val req = Requests(
-    User.scan(select = User.graph { listOf(username) }, filterSoftDeleted = true)
+    User.scan(select = User.select { +username }, filterSoftDeleted = true)
 )
 
 // Context with known models

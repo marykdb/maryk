@@ -157,9 +157,9 @@ data class GraphMapItem<K : Any, DM : IsDataModel> internal constructor(
         )
 
         override fun invoke(values: ObjectValues<GraphMapItem<*, *>, Companion>): GraphMapItem<*, *> = GraphMapItem<Any, IsDataModel>(
-            mapReference = values(1u),
-            key = values(2u),
-            properties = values<List<IsPropRefGraphNode<IsDataModel>>>(3u).sortedBy { it.index }
+            mapReference = values(mapReference.index),
+            key = values.required(key),
+            properties = values.sortedNodes(properties)
         )
 
         override val Serializer = object : ObjectDataModelSerializer<GraphMapItem<*, *>, Companion, ContainsDataModelContext<*>, GraphContext>(this) {

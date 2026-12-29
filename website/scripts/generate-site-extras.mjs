@@ -115,7 +115,8 @@ export function readPages(dist) {
         target.replace(/^src\/content\/docs\//, '').replace(/(?:^|\/)index\.mdx$/, '/').replace(/\.mdx$/, '/').replace(/^\//, ''),
         source.startsWith('../') ? source.slice(3) : `core/docs/${source}`,
     ]));
-    return files(dist).filter(path => path.endsWith('.html') && !path.endsWith('/404.html')).sort().map(path => {
+    return files(dist).filter(path => path.endsWith('.html') && !path.endsWith('/404.html')
+        && !path.endsWith('/querying/reference-graphs/index.html')).sort().map(path => {
         const html = readFileSync(path, 'utf8');
         const tree = fromHtml(html);
         const canonical = find(tree, node => node.tagName === 'link' && node.properties.rel?.includes('canonical'))?.properties.href;

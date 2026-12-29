@@ -1,13 +1,13 @@
 # Designing Data with Maryk
 
-This guide helps you design data models that read and write efficiently in Maryk. You’ll learn how to decide when to embed data, when to split into separate models with references, how to use MultiType for polymorphic shapes, how keys influence locality, and how graphs let you fetch only what you need.
+This guide helps you design data models that read and write efficiently in Maryk. You’ll learn how to decide when to embed data, when to split into separate models with references, how to use MultiType for polymorphic shapes, how keys influence locality, and how field selections let you fetch only what you need.
 
 What you’ll learn
 - A simple mental model for Maryk data.
 - How to choose between embedding and referencing.
 - When to reach for MultiType or ValueDataModel.
 - How keys shape query performance.
-- How graphs keep payloads small.
+- How field selections keep payloads small.
 
 ## Start with these choices
 
@@ -18,7 +18,7 @@ Most designs begin with four decisions:
 | Is this a top-level thing users search, sync, or edit on its own? | Make it a `RootDataModel`. |
 | Is this data always read with its parent and bounded in size? | Embed it. |
 | Is this collection unbounded or independently updated? | Split it into its own root and reference it. |
-| Do screens only need a few fields? | Use reference graphs instead of reshaping the model. |
+| Do screens only need a few fields? | Use field selections instead of reshaping the model. |
 
 Keep the first model boring. Add references, secondary indexes, and MultiType only when the access pattern needs them.
 
@@ -32,7 +32,7 @@ flowchart TB
     Start -->|No| Bounded{"Bounded and read with its parent?"}
     Bounded -->|Yes| Embed["Embed a DataModel in the parent"]
     Bounded -->|No| Split["Separate root with a reference"]
-    Embed --> Graph["Use a reference graph to select fields"]
+    Embed --> Graph["Select the fields you need"]
     Split --> Graph
 ```
 
@@ -44,24 +44,22 @@ flowchart TB
 | RootDataModel | a top‑level model that can be stored and queried. Roots define keys and optional secondary ordered/search indexes. See [Keys](key.md). |
 | Secondary indexes | ordered tuple indexes and search indexes built from composable index operators. See [Index Design](index-design.md). |
 | Properties | rich types including embedded objects, lists/sets/maps, references, and [MultiType](properties/types/multiType.md). |
-| Queries | filter using property references and select fields with reference graphs. See [Property References](properties/references.md) and [Reference Graphs](reference-graphs.md). |
+| Queries | choose which rows to read and which fields to return. See [Property References](properties/references.md) and [Field selections](field-selections.md). |
 | Versioning | evolve safely with built‑in schema/data versioning. See [Versioning](versioning.md). |
 
-Maryk rewards colocating related data, then using graphs to fetch only what you need.
+You can store related data together and load just the fields a screen needs.
 
 If you are new to Maryk, read sections 2, 3, 7, and 8 first. The MultiType and ValueDataModel sections are useful once your model has variant shapes or compact value objects.
 
-## 2) Query only what you need (graphs)
+## 2) Query only what you need
 
-Embedding is practical because queries don’t have to return whole objects. A reference graph describes exactly which properties to read, including nested fields and type‑specific `multiType` selections.
+Embedding is practical because queries don’t have to return whole objects. A field selection describes exactly which properties to read, including nested fields and type‑specific `multiType` selections.
 
 Example — select a user’s `name` and only the `city` inside an embedded `address`:
 ```kotlin
-val g = User.graph {
-    listOf(
-        name,
-        graph(address) { listOf(city) }
-    )
+val g = User.select {
+    +name
+    address.select { +city }
 }
 ```
 Keep this in mind as you make design choices below.
@@ -79,7 +77,7 @@ Split into a separate root + reference when:
 - The child needs its own lifecycle, permissions, or global queries.
 - You anticipate independent write contention on the child.
 
-Tip: Even when you embed, use graphs to keep reads lean.
+Use `select` to limit the fields returned from an embedded model.
 
 ## 4) Embedding in practice
 
@@ -100,12 +98,13 @@ object User : RootDataModel<User>() {
 Why this works well
 - One round‑trip to read the user and address.
 - Atomic updates and shared versioning.
-- With graphs, you don’t over‑fetch.
+- The list screen can load just the city.
 
-Graph example — pick only what matters:
+Use the same selection for an abbreviated address.
 ```kotlin
-val g = User.graph {
-    listOf(name, graph(address) { listOf(city) })
+val g = User.select {
+    +name
+    address.select { +city }
 }
 ```
 
@@ -116,7 +115,7 @@ val g = User.graph {
 When to use
 - Variant depends on context (Email vs Phone contact).
 - Keep related data embedded while allowing shape differences.
-- Read variant‑specific fields via graphs.
+- Select fields by variant.
 
 When to avoid
 - Many variants that must be queried globally as first‑class objects → separate roots.
@@ -188,7 +187,7 @@ object OrderLine : RootDataModel<OrderLine>(
 Guidelines
 - Design composite keys for your dominant scans (by parent, by time, etc.).
 - Add indexes only for real secondary lookups (e.g., by `sku`).
-- Keep reads efficient using graphs; for enrichment across models, see [Collect & Inject](collectAndInject.md).
+- Select only the fields you need. For enrichment across models, see [Collect & Inject](collectAndInject.md).
 
 ## 8) Keys and locality patterns
 
@@ -251,11 +250,11 @@ Prefer denormalizing stable fields (names, slugs). Avoid duplicating highly vola
 - Could the collection grow unbounded? If yes, separate root.
 - Do variants fit a small, known set? Consider MultiType.
 - What secondary lookups matter? Add only those indexes.
-- Can I shrink payloads with graphs? Always define select graphs for hot paths.
+- Which fields does each frequent query need? Make the selection explicit.
 
 Further reading
 - [Data Models](datamodel.md)
 - [Property References](properties/references.md)
-- [Reference Graphs](reference-graphs.md)
+- [Field selections](field-selections.md)
 - [Keys](key.md)
 - [Versioning](versioning.md)

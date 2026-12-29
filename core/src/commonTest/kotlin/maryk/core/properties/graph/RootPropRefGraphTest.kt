@@ -11,6 +11,9 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
 import maryk.core.query.RequestContext
+import maryk.core.query.dsl.select
+import maryk.core.query.dsl.unaryPlus
+import kotlin.test.assertEquals
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
 import kotlin.test.assertFalse
@@ -59,6 +62,19 @@ class RootPropRefGraphTest {
         ),
         dataModel = TestMarykModel
     )
+
+    @Test
+    fun selectionKeepsTheOriginalWireGraph() {
+        val selected = TestMarykModel.select { +graph.properties }
+        assertEquals(graph, selected)
+        assertEquals(selected, graph)
+        assertEquals(graph.hashCode(), selected.hashCode())
+        checkProtoBufConversion(selected, RootPropRefGraph, { context })
+        assertEquals(checkJsonConversion(graph, RootPropRefGraph, { context }),
+            checkJsonConversion(selected, RootPropRefGraph, { context }))
+        assertEquals(checkYamlConversion(graph, RootPropRefGraph, { context }),
+            checkYamlConversion(selected, RootPropRefGraph, { context }))
+    }
 
     @Test
     fun containsReference() {

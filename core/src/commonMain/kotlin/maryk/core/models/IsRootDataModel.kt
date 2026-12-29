@@ -168,7 +168,7 @@ fun <DM : IsRootDataModel> DM.graph(
     runner: DM.() -> List<IsPropRefGraphNode<DM>>
 ): RootPropRefGraph<DM> {
     val nodes = runner(this).sortedBy { it.index }
-    return RootPropRefGraph(if (nodes.all { it is IsDefinitionWrapper<*, *, *, *> }) FlatProjectionNodes(nodes) else nodes)
+    return RootPropRefGraph(if (nodes.all { it is IsDefinitionWrapper<*, *, *, *> }) FlatProjectionNodes(nodes) else nodes, this)
 }
 
 /** Get Key based on [values] */

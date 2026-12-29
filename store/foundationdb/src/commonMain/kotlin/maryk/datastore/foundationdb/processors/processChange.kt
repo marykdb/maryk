@@ -2,6 +2,7 @@ package maryk.datastore.foundationdb.processors
 
 import maryk.datastore.foundationdb.transactionReceiptFloorKey
 
+import maryk.datastore.shared.changeVersionFailure
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import kotlinx.coroutines.currentCoroutineContext
 import maryk.core.properties.definitions.validateValueWithRef
@@ -83,7 +84,6 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.Values
 import maryk.datastore.foundationdb.clusterlog.ClusterLogChange
@@ -248,10 +248,7 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                 return@runRequestTransaction ChangeSuccess(latestVersion, emptyList())
             }
             if (lastVersion != null && latestVersion != lastVersion) {
-                return@runRequestTransaction ValidationFail(
-                    VersionMismatch(lastVersion, latestVersion),
-                    "Expected version $lastVersion, found $latestVersion",
-                )
+                return@runRequestTransaction changeVersionFailure(lastVersion, latestVersion)
             }
 
             // Recompute inside each retry: another writer may have committed a newer record.

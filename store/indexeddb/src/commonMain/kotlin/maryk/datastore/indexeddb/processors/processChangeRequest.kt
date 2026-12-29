@@ -26,7 +26,6 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.indexeddb.IndexedDbDataStore
 import maryk.datastore.indexeddb.IndexedDbRecordMeta
@@ -38,6 +37,7 @@ import maryk.datastore.indexeddb.decodeRecordMeta
 import maryk.datastore.indexeddb.encodeChangeJournalPayload
 import maryk.datastore.indexeddb.encodeStorageValue
 import maryk.datastore.indexeddb.tableQualifierFromRowKey
+import maryk.datastore.shared.changeVersionFailure
 import maryk.datastore.shared.checkRecordDirectory
 import maryk.datastore.shared.UniqueException
 import maryk.datastore.shared.diffIndexValues
@@ -107,10 +107,7 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
 
                 val expectedVersion = objectChange.lastVersion
                 if (expectedVersion != null && currentMeta.lastVersion != expectedVersion) {
-                    statuses += ValidationFail(
-                        VersionMismatch(expectedVersion, currentMeta.lastVersion),
-                        "Expected version $expectedVersion, found ${currentMeta.lastVersion}",
-                    )
+                    statuses += changeVersionFailure(expectedVersion, currentMeta.lastVersion)
                     return@transaction
                 }
 

@@ -24,6 +24,7 @@ import maryk.core.properties.definitions.IsComparableDefinition
 import maryk.core.properties.definitions.IsEmbeddedValuesDefinition
 import maryk.core.properties.definitions.IsListDefinition
 import maryk.core.properties.definitions.IsSimpleValueDefinition
+import maryk.datastore.shared.changeVersionFailure
 import maryk.datastore.shared.mayContainUniqueValues
 import maryk.core.properties.definitions.IsMapDefinition
 import maryk.core.properties.definitions.IsMultiTypeDefinition
@@ -79,7 +80,6 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.memory.processors.changers.createCountUpdater
 import maryk.datastore.memory.processors.changers.deleteByReference
@@ -132,10 +132,7 @@ internal suspend fun <DM : IsRootDataModel> processChange(
 
         // Check if version is within range
         if (lastVersion != null && objectToChange.lastVersion.compareTo(lastVersion) != 0) {
-            ValidationFail(
-                VersionMismatch(lastVersion, objectToChange.lastVersion.timestamp),
-                "Expected version $lastVersion, found ${objectToChange.lastVersion.timestamp}",
-            )
+            changeVersionFailure(lastVersion, objectToChange.lastVersion.timestamp)
         } else {
             processChangeIntoStore(
                 dataModel,

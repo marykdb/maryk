@@ -166,7 +166,10 @@ if (status is ValidationFail) {
 ```
 
 Change and Delete report a stale guard as a `ValidationFail` with optional
-`versionMismatch` details. Older peers and unrelated validation failures may
+`versionMismatch` details. A failed Change still carries an object-level
+`InvalidValueException` with the original prefix
+`Version of object was different than given:`. Use the typed versions in new
+code. Older peers and unrelated validation failures may
 omit them. A missing record has its own `DoesNotExist` status. Review the
 latest record before deciding whether to reapply an edit. Transaction
 conflicts have separate [retry semantics](transactions.md#retries-and-commit-recovery).

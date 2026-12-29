@@ -2,6 +2,7 @@ package maryk.datastore.rocksdb.processors
 
 import maryk.datastore.rocksdb.writeRecordHistory
 
+import maryk.datastore.shared.changeVersionFailure
 import maryk.datastore.shared.decodeStoredSoftDeleteFlag
 import maryk.core.properties.definitions.validateValueWithRef
 import maryk.core.properties.definitions.validateValueType
@@ -91,7 +92,6 @@ import maryk.core.query.responses.statuses.DoesNotExist
 import maryk.core.query.responses.statuses.IsChangeResponseStatus
 import maryk.core.query.responses.statuses.ServerFail
 import maryk.core.query.responses.statuses.ValidationFail
-import maryk.core.query.responses.statuses.VersionMismatch
 import maryk.core.values.Values
 import maryk.datastore.rocksdb.RocksDBDataStore
 import maryk.datastore.rocksdb.HistoricTableColumnFamilies
@@ -186,10 +186,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processChange(
         return ChangeSuccess(latestVersionFromStore, emptyList())
     }
     if (lastVersion != null && latestVersionFromStore != lastVersion) {
-        return ValidationFail(
-            VersionMismatch(lastVersion, latestVersionFromStore),
-            "Expected version $lastVersion, found $latestVersionFromStore",
-        )
+        return changeVersionFailure(lastVersion, latestVersionFromStore)
     }
     return applyChanges(
         dataModel,

@@ -46,10 +46,7 @@ interface IsPropRefGraph<in DM : IsDataModel> {
     fun contains(reference: IsPropertyReference<*, *, *>): Boolean {
         // Built-in root scalars have a one-element path. Custom references can
         // override unwrap(), so retain the full matcher for every other shape.
-        if ((reference::class == ValueWithFixedBytesPropertyReference::class ||
-                reference::class == ValueWithFlexBytesPropertyReference::class) &&
-            (reference as IsPropertyReferenceWithParent<*, *, *, *>).parentReference == null
-        ) {
+        if (reference.isDirectRootScalar()) {
             val index = (reference as IsPropertyReferenceForValues<*, *, *, *>).index
             return properties.any { it.index == index }
         }
@@ -57,12 +54,29 @@ interface IsPropRefGraph<in DM : IsDataModel> {
     }
 }
 
+internal fun IsPropertyReference<*, *, *>.isDirectRootScalar(): Boolean =
+    (this::class == ValueWithFixedBytesPropertyReference::class ||
+            this::class == ValueWithFlexBytesPropertyReference::class) &&
+        (this as IsPropertyReferenceWithParent<*, *, *, *>).parentReference == null
+
 // Protobuf can omit a repeated field. Only a root or a map wildcard accepts that as an empty selection.
 internal fun <D : Any, M : IsDataModel> ObjectValues<D, *>.sortedNodes(
     field: ListDefinitionWrapper<*, IsPropRefGraphNode<Nothing>, *, D>,
     allowOmitted: Boolean = false
 ): List<IsPropRefGraphNode<M>> {
-    val nodes = if (allowOmitted) invoke<List<IsPropRefGraphNode<M>>?>(field.index).orEmpty()
-        else invoke<List<IsPropRefGraphNode<M>>>(field.index)
+    // Graph fields convert each element independently. An empty list needs no conversion.
+    val raw = original(field.index)
+    if (raw is List<*> && raw.isEmpty()) return emptyList()
+
+    val definition = requireNotNull(dataModel[field.index])
+    val nodes = if (allowOmitted) readField<List<IsPropRefGraphNode<M>>?>(definition, raw).orEmpty()
+        else readField<List<IsPropRefGraphNode<M>>>(definition, raw)
+    // The element converter already allocated a fresh list. Wire order is normally sorted.
+    if (nodes !== raw && field.fromSerializable != null) {
+        for (i in 1 until nodes.size) {
+            if (nodes[i - 1].index > nodes[i].index) return nodes.sortedBy { it.index }
+        }
+        return nodes
+    }
     return nodes.sortedBy { it.index }
 }

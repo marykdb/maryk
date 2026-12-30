@@ -45,7 +45,7 @@ internal fun graphMapValues(
 
 /** Graph nodes store local indexes; dropping an ancestor would select a different property. */
 internal fun requireLocalGraphReference(reference: IsPropertyReference<*, *, *>) {
-    if (reference.unwrap().size != 1) throw ParseException("Use nested graph branches for nonlocal property references")
+    if (!reference.isDirectRootScalar() && reference.unwrap().size != 1) throw ParseException("Use nested graph branches for nonlocal property references")
 }
 
 internal fun graphPropertyDefinition(value: IsTransportablePropRefGraphNode): IsDefinitionWrapper<*, *, *, *> {

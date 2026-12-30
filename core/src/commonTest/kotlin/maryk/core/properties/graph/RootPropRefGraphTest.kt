@@ -14,6 +14,8 @@ import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.query.dsl.select
 import maryk.core.query.dsl.unaryPlus
+import maryk.core.values.ValueItem
+import maryk.core.values.ValueItems
 import kotlin.test.assertEquals
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
@@ -23,6 +25,30 @@ import kotlin.test.expect
 
 
 class RootPropRefGraphTest {
+    @Test
+    fun omittedAndExplicitlyEmptyGraphsKeepIndependentPlans() {
+        val values = RootPropRefGraph.asValues(TestMarykModel.graph { emptyList() })
+        val explicit = values.toDataObject()
+        val omitted = values.copy(values = ValueItems()).toDataObject()
+        assertTrue(explicit.properties.isEmpty())
+        assertEquals(explicit, omitted)
+        val adapter = RootPropRefGraph.Adapter<String>()
+        assertEquals("explicit", explicit.prepared(adapter) { "explicit" })
+        assertEquals("omitted", omitted.prepared(adapter) { "omitted" })
+    }
+
+    @Test
+    fun decodedGraphOwnsItsSortedNodes() {
+        val expected = TestMarykModel.graph { listOf(string, int) }
+        val values = RootPropRefGraph.asValues(expected)
+        for (order in listOf(expected.properties, expected.properties.reversed())) {
+            val wire = requireNotNull(RootPropRefGraph.properties.toSerializable!!(order, null)).toMutableList()
+            val decoded = values.copy(values = ValueItems(ValueItem(RootPropRefGraph.properties.index, wire))).toDataObject()
+            wire.clear()
+            assertEquals(expected, decoded)
+        }
+    }
+
     @Test
     fun rootGraphsRoundTripThroughObjectValues() {
         val expected = TestMarykModel.graph { listOf(string, int) }

@@ -12,6 +12,8 @@ import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
 import maryk.core.query.RequestContext
+import maryk.core.query.dsl.SelectedField
+import maryk.core.query.dsl.requestedFields
 import maryk.core.query.dsl.select
 import maryk.core.query.dsl.unaryPlus
 import maryk.core.values.ValueItem
@@ -19,6 +21,8 @@ import maryk.core.values.ValueItems
 import kotlin.test.assertEquals
 import maryk.test.models.TestMarykModel
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.expect
@@ -54,6 +58,44 @@ class RootPropRefGraphTest {
         val expected = TestMarykModel.graph { listOf(string, int) }
         assertEquals(expected, RootPropRefGraph.asValues(expected).toDataObject())
         assertEquals(graph, RootPropRefGraph.asValues(graph).toDataObject())
+    }
+
+    @Test
+    fun addingAPrebuiltSelectionPreservesTheFirstPathAndRequestOrder() {
+        val other = TestMarykModel.select { +string }
+        val selection = TestMarykModel.select {
+            +int
+            +other
+            +int
+        }
+
+        assertEquals(TestMarykModel.graph { listOf(string, int) }, selection)
+        val paths = selection.requestedFields(TestMarykModel).map { (it as SelectedField.Node).node }
+        assertEquals(listOf(TestMarykModel.int, TestMarykModel.string, TestMarykModel.int), paths)
+    }
+
+    @Test
+    fun singleLeafSnapshotsTheSourceAndPreservesListBounds() {
+        val source = mutableListOf<IsPropRefGraphNode<TestMarykModel>>(TestMarykModel.string)
+        val snapshot = TestMarykModel.graph { source }
+        source[0] = TestMarykModel.int
+
+        assertEquals(TestMarykModel.select { +string }, snapshot)
+        assertEquals(1, snapshot.properties.size)
+        assertSame(TestMarykModel.string, snapshot.properties[0])
+        assertFailsWith<IndexOutOfBoundsException> { snapshot.properties[-1] }
+        assertFailsWith<IndexOutOfBoundsException> { snapshot.properties[1] }
+    }
+
+    @Test
+    fun singleLeafPlansStayLocalToTheGraphAndAdapter() {
+        val selected = TestMarykModel.select { +string }
+        val adapter = RootPropRefGraph.Adapter<Any>()
+        val plan = Any()
+        assertSame(plan, selected.prepared(adapter) { plan })
+        assertEquals("other", selected.prepared(RootPropRefGraph.Adapter<String>()) { "other" })
+        assertSame(plan, selected.prepared(adapter) { error("Expected the cached plan") })
+        assertEquals("new", TestMarykModel.graph { listOf(string) }.prepared(adapter) { "new" })
     }
 
     @Test

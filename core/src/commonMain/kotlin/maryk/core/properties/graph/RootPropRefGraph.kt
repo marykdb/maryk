@@ -27,12 +27,35 @@ import maryk.json.IsJsonLikeWriter
 import maryk.json.JsonToken
 import maryk.lib.exceptions.ParseException
 
-/** A flat projection owns its sorted list and contains only leaf definitions. */
-internal class FlatProjectionNodes<DM : IsRootDataModel>(
-    private val nodes: List<IsPropRefGraphNode<DM>>,
-) : AbstractList<IsPropRefGraphNode<DM>>(), RandomAccess {
+/** Only immutable lists of leaf definitions may be shared by owned requests. */
+internal sealed class FlatProjectionNodes<DM : IsRootDataModel> :
+    AbstractList<IsPropRefGraphNode<DM>>(), RandomAccess
+
+private class SingleLeaf<DM : IsRootDataModel>(
+    private val node: IsPropRefGraphNode<DM>
+) : FlatProjectionNodes<DM>() {
+    override val size get() = 1
+    override fun get(index: Int): IsPropRefGraphNode<DM> {
+        if (index != 0) throw IndexOutOfBoundsException("Index $index, size 1")
+        return node
+    }
+}
+
+private class SortedLeaves<DM : IsRootDataModel>(
+    private val nodes: List<IsPropRefGraphNode<DM>>
+) : FlatProjectionNodes<DM>() {
     override val size get() = nodes.size
     override fun get(index: Int) = nodes[index]
+}
+
+internal fun <DM : IsRootDataModel> List<IsPropRefGraphNode<DM>>.sortedProjectionNodes(): List<IsPropRefGraphNode<DM>> {
+    if (size == 1) {
+        val node = this[0]
+        if (node is IsDefinitionWrapper<*, *, *, *>) return SingleLeaf(node)
+        return listOf(node)
+    }
+    val sorted = sortedBy { it.index }
+    return if (sorted.all { it is IsDefinitionWrapper<*, *, *, *> }) SortedLeaves(sorted) else sorted
 }
 
 /**

@@ -35,7 +35,7 @@ class Fields<M : IsValuesDataModel> internal constructor(internal val model: M) 
         fun <C : IsValuesDataModel, V> reference(model: C, block: context(Fields<C>) C.() -> V): V {
             val scope = Fields(model)
             val result = block(scope, model)
-            require(scope.storage == null && scope.paths == null) { "Use + for every field in a selection block" }
+            require(scope.firstNode == null && scope.storage == null && scope.paths == null) { "Use + for every field in a selection block" }
             return result
         }
 
@@ -50,14 +50,35 @@ class Fields<M : IsValuesDataModel> internal constructor(internal val model: M) 
     // Reading a single path needs the model context but no collection buffers.
     private var storage: MutableList<IsPropRefGraphNode<M>>? = null
     private var paths: MutableList<SelectedField>? = null
-    internal val nodes get() = storage ?: mutableListOf<IsPropRefGraphNode<M>>().also { storage = it }
-    internal val requested get() = paths ?: mutableListOf<SelectedField>().also { paths = it }
+    // Keep a single selection inline until a second field needs collection buffers.
+    private var firstNode: IsPropRefGraphNode<M>? = null
+    private var firstPath: SelectedField? = null
+    internal val nodes get() = storage ?: mutableListOf<IsPropRefGraphNode<M>>().also {
+        firstNode?.let(it::add)
+        storage = it
+    }
+    internal val requested get() = paths ?: mutableListOf<SelectedField>().also {
+        firstPath?.let(it::add)
+        paths = it
+    }
+
+    private fun append(node: IsPropRefGraphNode<M>, path: SelectedField) {
+        if (firstNode == null && storage == null && paths == null) {
+            firstNode = node
+            firstPath = path
+        } else {
+            nodes.add(node)
+            requested.add(path)
+        }
+    }
+
+    internal fun collectedNodes(): List<IsPropRefGraphNode<M>> = storage ?: listOfNotNull(firstNode)
+    internal fun snapshotPaths(): List<SelectedField> = paths?.toList() ?: listOfNotNull(firstPath)
 
     fun include(field: RowRead<M, *>, storage: IsPropRefGraphNode<M>) {
         requireOwner(field.owner)
         validate(storage)
-        nodes.add(storage)
-        requested.add(SelectedField.Path(field))
+        append(storage, SelectedField.Path(field))
     }
 
     fun include(field: RowRead<M, *>, storage: List<IsPropRefGraphNode<M>>) {
@@ -71,15 +92,13 @@ class Fields<M : IsValuesDataModel> internal constructor(internal val model: M) 
     internal fun branch(build: ((Fields<*>) -> Unit) -> IsPropRefGraphNode<M>) {
         var children: List<SelectedField>? = null
         val node = build { children = it.requested.toList() }
-        nodes.add(node)
-        requested.add(SelectedField.Node(node, children))
+        append(node, SelectedField.Node(node, children))
     }
 
     /** Include native branches, including prebuilt subgraphs from mapped models. */
     fun include(node: IsPropRefGraphNode<M>) {
         validate(node)
-        nodes.add(node)
-        requested.add(SelectedField.Node(node))
+        append(node, SelectedField.Node(node))
     }
 
     private fun validate(node: IsPropRefGraphNode<M>) {
@@ -110,7 +129,17 @@ private fun <M : IsValuesDataModel> M.collect(block: context(Fields<M>) M.() -> 
 /** A store looks up one branch per key/variant. Join sibling paths before that lookup. */
 private fun <D : IsDataModel> List<IsPropRefGraphNode<D>>.coalesce(): List<IsPropRefGraphNode<D>> {
     if (size < 2) return this
-    if (all { it is IsDefinitionWrapper<*, *, *, *> }) return distinctBy { it.index }
+    if (all { it is IsDefinitionWrapper<*, *, *, *> }) {
+        // Most small projections already have unique fields. Avoid a hash set and a second list.
+        if (size <= 8) {
+            for (i in 1 until size) {
+                val index = this[i].index
+                for (j in 0 until i) if (this[j].index == index) return distinctBy { it.index }
+            }
+            return this
+        }
+        return distinctBy { it.index }
+    }
     return groupBy { it.index }.values.flatMap { fields ->
         val whole = fields.firstOrNull { it is IsDefinitionWrapper<*, *, *, *> }
         if (whole != null) return@flatMap listOf(whole)
@@ -152,10 +181,10 @@ fun <M : IsRootDataModel> RootPropRefGraph<M>.requestedFields(owner: M): List<Se
 fun <M : IsRootDataModel> M.select(block: context(Fields<M>) M.() -> Unit): RootPropRefGraph<M> {
     val fields = Fields(this)
     block(fields, this)
-    require(fields.nodes.isNotEmpty()) { "Empty selection" }
-    val sorted = fields.nodes.coalesce().sortedBy { it.index }
-    val nodes = if (sorted.all { it is IsDefinitionWrapper<*, *, *, *> }) FlatProjectionNodes(sorted) else sorted
-    return RootPropRefGraph(nodes, this, fields.requested.toList())
+    val collected = fields.collectedNodes()
+    require(collected.isNotEmpty()) { "Empty selection" }
+    val nodes = collected.coalesce().sortedProjectionNodes()
+    return RootPropRefGraph(nodes, this, fields.snapshotPaths())
 }
 
 context(scope: Fields<M>)

@@ -4,6 +4,7 @@ import kotlinx.datetime.LocalTime
 import maryk.checkJsonConversion
 import maryk.checkProtoBufConversion
 import maryk.checkYamlConversion
+import maryk.core.models.asValues
 import maryk.core.models.graph
 import maryk.core.properties.definitions.contextual.DataModelReference
 import maryk.core.properties.definitions.wrapper.FlexBytesDefinitionWrapper
@@ -22,6 +23,13 @@ import kotlin.test.expect
 
 
 class RootPropRefGraphTest {
+    @Test
+    fun rootGraphsRoundTripThroughObjectValues() {
+        val expected = TestMarykModel.graph { listOf(string, int) }
+        assertEquals(expected, RootPropRefGraph.asValues(expected).toDataObject())
+        assertEquals(graph, RootPropRefGraph.asValues(graph).toDataObject())
+    }
+
     @Test
     fun rootScalarSubclassesRetainTheirCustomReferencePaths() {
         val selected = TestMarykModel.graph { listOf(string) }

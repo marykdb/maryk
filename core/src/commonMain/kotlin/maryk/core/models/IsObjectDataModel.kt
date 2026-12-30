@@ -9,6 +9,7 @@ import maryk.core.properties.definitions.wrapper.ObjectListDefinitionWrapper
 import maryk.core.properties.exceptions.ValidationException
 import maryk.core.properties.exceptions.ValidationUmbrellaException
 import maryk.core.properties.exceptions.createValidationUmbrellaException
+import maryk.core.properties.graph.RootPropRefGraph
 import maryk.core.properties.references.IsPropertyReference
 import maryk.core.query.RequestContext
 import maryk.core.values.EmptyValueItems
@@ -68,6 +69,11 @@ fun <DO : Any, DM : IsObjectDataModel<DO>> DM.asValues(
     val mutableMap = MutableValueItems()
 
     for (property in this) {
+        // The graph decoder expects tagged wire nodes, while the getter returns native definitions.
+        if (dataObject is RootPropRefGraph<*> && property === RootPropRefGraph.properties) {
+            property.getPropertyAndSerialize(dataObject, null)?.let { mutableMap[property.index] = it }
+            continue
+        }
         // A request or response getter returns the model. Its decoder expects a model reference.
         if (property.definition is ContextualModelReferenceDefinition<*, *, *> && property.toSerializable != null) {
             property.getPropertyAndSerialize(dataObject, context)?.let { mutableMap[property.index] = it }

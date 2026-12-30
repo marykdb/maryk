@@ -10,7 +10,9 @@ the parts you need, change a nested property and read an earlier revision.
 Start with Core and a store. Use [typed paths](core/docs/query.md#select-fields-without-generating-records)
 for projections, filters and ordering directly on classic models. Add
 [Kotlin records](serialization/README.md) per model when you need a serializer-backed constructor or
-a mapping to an existing transport type.
+a mapping to an existing transport type. Services, session-aware clients and
+offline synchronization are optional. The application controls authorization
+and decides what leaves the store.
 
 Use Maryk when you want:
 

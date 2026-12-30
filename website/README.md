@@ -13,6 +13,7 @@ Part of this site is generated from repository docs before every build. Other pa
   - `store/rocksdb/documentation/**`
   - `generator/README.md`
   - `serialization/README.md` and `serialization/docs/**`
+  - `service/README.md`
   - `cli/docs/commands.md`
   - `app/docs/README.md`
 - Sync script: `scripts/sync-core-docs.mjs`

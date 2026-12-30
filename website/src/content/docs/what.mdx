@@ -20,6 +20,8 @@ flowchart TB
     Model --> Requests["Typed requests"]
     Model --> Records["Optional Kotlin records"]
     Records --> Requests
+    Records --> Service["Application service"]
+    Service --> Client["Client and optional sync"]
     Values --> Serialization["JSON, YAML or ProtoBuf"]
     Values --> Requests
     Requests --> Store["Datastore"]
@@ -28,6 +30,8 @@ flowchart TB
 
 Use [Kotlin object mappings](../data-modeling/records/) when a Kotlin constructor or
 a named result improves application code. A [typed projection](../guides/typed-queries/)
+selects the fields to read. A [service](../guides/services-and-sync/) decides which
+operations and fields a client can access.
 
 ## From a field to a record
 

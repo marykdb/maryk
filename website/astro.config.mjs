@@ -69,6 +69,7 @@ export default defineConfig({
                         {label: 'Design Sync-Friendly Keys', slug: 'guides/design-sync-friendly-keys'},
                         {label: 'Build a Searchable Catalog', slug: 'guides/build-searchable-catalog'},
                         {label: 'Typed Queries and Projections', slug: 'guides/typed-queries'},
+                        {label: 'Services, Clients and Sync', slug: 'guides/services-and-sync'},
                         {label: 'Adopt Records Gradually', slug: 'guides/adopt-records'},
                         {label: 'Changing Models Safely', slug: 'guides/change-models-safely'},
                         {label: 'Inspect a Remote Store', slug: 'guides/expose-remote-store-and-inspect-it'},

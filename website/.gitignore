@@ -15,6 +15,7 @@ src/content/docs/querying/**
 src/content/docs/serialization/**
 src/content/docs/stores/**
 src/content/docs/guides/adopt-records.mdx
+src/content/docs/guides/services-and-sync.mdx
 src/content/docs/guides/typed-queries.mdx
 
 # logs

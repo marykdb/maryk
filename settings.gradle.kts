@@ -92,11 +92,11 @@ include(
     ":app",
 )
 
-// Include the optional Kotlin serialization adapter in development or when staging its publications.
-// The classic storage graph has no dependency on this module or its compiler plugin.
-if (providers.gradleProperty("maryk.includeSerialization").orNull != "false") {
+// Include the optional record stack in development or when staging its publications.
+// The classic storage graph has no dependency on these modules or their compiler tools.
+if (providers.gradleProperty("maryk.includeSerialization").orElse(providers.gradleProperty("maryk.includeRecords")).orNull != "false") {
     include(
-        ":serialization",
+        ":serialization", ":service", ":service:engine", ":sync", ":client",
     )
 }
 

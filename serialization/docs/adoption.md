@@ -13,10 +13,13 @@ the artifacts you have chosen. Keep the same Maryk version across modules.
 | Construct a Kotlin object | `ObjectDataModel` and `values.construct(...)` in Core | Your constructor and property types |
 | Return less data | [Typed selections](../../core/docs/typed-queries.md) in Core | The full editor's write contract |
 | Reuse an existing transport type | A mapped model with typed getters | Existing wire names, default policy and custom storage adapters |
+| Add a service or offline client | [Only the required modules](../../service/README.md) | Authorization and retention decisions in the application |
 
-Declare a mapped `ObjectDataModel` per storage representation. Link nested
-models with `include(ChildModel)`. Use `MessageModel.mapping` for storage.
-Classic Core applications need no new dependency.
+For applications using the experimental records module, replace
+`maryk-records` with `maryk-serialization`. Declare a mapped `ObjectDataModel`
+per storage representation. Link nested models with `include(ChildModel)`.
+Use `MessageModel.mapping` for storage and `DeviceCodec(MessageModel)` in
+`:sync`. Classic Core applications need no new dependency.
 
 The serializer-aware `Ref(path, serializer, read)` factory remains in
 `:serialization`. Import `maryk.refs.serializer` to read serializer metadata.

@@ -13,7 +13,7 @@ mapping module, Kotlin Serialization, KSP or the Kotlin compiler.
 
 Core alone provides typed fields, nested selections, filters and ordering.
 Add a store to execute queries. Add `:serialization` for Kotlin serializers,
-DTO mappings and numbered JSON.
+DTO mappings and numbered JSON. Add `:sync` for device replication.
 Import `maryk.refs.dsl.*` for native declarations with typed results by default.
 `val name by string(1u)` reads a `String` and
 `val note by string(2u).optional()` reads a `String?`.
@@ -97,7 +97,9 @@ Import `maryk.mapping` for the default mapping. The object owns the layout.
 `DetailStorage.mappedModel()` share the same schema instance. A named mapping
 such as `DetailStorage.mapping("ArchivedDetails")` or an explicit binding
 creates a separate representation. Keep that mapping for its reads and writes.
-Keep explicit mappings for schemas with custom conversion functions. A bare schema alone cannot infer those functions.
+With `:sync`, `DeviceCodec(DetailStorage)` uses the linked children and the
+same field numbers. Keep explicit mappings for schemas with custom conversion
+functions. A bare schema alone cannot infer those functions.
 
 ## Map a classic model directly
 
@@ -241,3 +243,18 @@ StockModel.validateMapping(items.on(Stock::items))
 ```
 
 The overload without a key descriptor keeps the unsigned 16-bit default.
+
+## Optional persistent datasets
+
+The JVM adapter in `:service:engine` stores a [dataset](../service/src/commonMain/kotlin/maryk/contract/Dataset.kt)
+as an envelope with a stable external id, a revision and a typed embedded body.
+It keeps a separate receipt for each writer and request id. This layout is for
+new datasets. Existing tables can stay on their original models and ids.
+
+Pass a factory to `maryk.engine.Store.open` and register the provided roots on
+your chosen engine. Keep model ids 1 and 2 available for the receipts and stream
+head in that store. Dataset ids start at 10. Use a separate directory if an
+existing application already uses those ids. The factory can add other roots
+under free ids. The adapter owns the returned datastore, requires retained
+versions and the update history index, and closes it on shutdown. Its repository
+API is synchronous. See the [RocksDB example](../service/engine/src/test/kotlin/maryk/engine/StoreTest.kt).

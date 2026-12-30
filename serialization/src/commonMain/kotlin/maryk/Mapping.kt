@@ -15,7 +15,7 @@ import maryk.core.models.MappedCodec
 import maryk.core.models.IsValuesDataModel
 import maryk.core.models.definitions.DataModelDefinition
 import maryk.core.values.Values as NativeValues
-import maryk.sync.PayloadCodec
+import maryk.serialization.PayloadCodec
 import kotlin.reflect.KProperty1
 import kotlin.time.Instant
 

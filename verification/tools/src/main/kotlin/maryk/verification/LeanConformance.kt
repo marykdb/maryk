@@ -104,6 +104,7 @@ internal fun checkBrowserSuite(project: String, task: String, cases: List<TestCa
 }
 
 private class LeanConformance(private val repo: Path) {
+    private val sourcesByPath = mutableMapOf<Path, String>()
     private val proofRoot = repo.resolve("verification/lean")
     private val testCases = mutableMapOf<Pair<String, String>, List<TestCase>>()
 
@@ -115,6 +116,7 @@ private class LeanConformance(private val repo: Path) {
         excludedReportProject: String?,
         checkBrowserSuites: Boolean,
     ) {
+        sourcesByPath.clear()
         val contracts = proofRoot.resolve("conformance.json").readObject()
         val runtime = proofRoot.resolve("runtime-evidence.json").readObject()
         val sources = Files.walk(proofRoot.resolve("Maryk")).use { paths ->
@@ -207,7 +209,7 @@ private class LeanConformance(private val repo: Path) {
     }
 
     private fun checkKotlinSymbol(path: Path, symbol: String): String {
-        val content = if (path.isRegularFile()) path.readText() else ""
+        val content = sourcesByPath.getOrPut(path) { if (path.isRegularFile()) path.readText() else "" }
         val declaration = Regex("""\bfun\s+[^\n(]*\b${Regex.escape(symbol)}\s*\(""")
         require(declaration.containsMatchIn(content)) { "Missing function $symbol in ${repo.relativize(path)}" }
         return content

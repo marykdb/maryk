@@ -100,7 +100,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
     var insertionIndex = -1
     scanRequest.checkMaxVersions(keepAllVersions)
 
-    DBAccessor(this).use { dbAccessor ->
+    val response = DBAccessor(this).use { dbAccessor ->
         dbAccessor.getIterator(sequentialReadOptions, columnFamilies.table).use { currentIterator ->
         val historicReadIterator = (columnFamilies as? HistoricTableColumnFamilies)?.let {
             dbAccessor.getIterator(sequentialReadOptions, it.historic.table)
@@ -306,18 +306,17 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanUpdatesRequest(
             sortingKeys = sortingKeys?.map { Bytes(it) },
         )
 
-        storeAction.response.complete(
-            UpdatesResponse(
-                dataModel = scanRequest.dataModel,
-                updates = updates,
-                orderedView = orderedViewRows?.let { InitialValuesUpdate(lastResponseVersion, it) },
-                dataFetchType = dataFetchType,
-            )
+        UpdatesResponse(
+            dataModel = scanRequest.dataModel,
+            updates = updates,
+            orderedView = orderedViewRows?.let { InitialValuesUpdate(lastResponseVersion, it) },
+            dataFetchType = dataFetchType,
         )
         }
         }
         }
     }
+    storeAction.response.complete(response)
 }
 
 private fun <DM : IsRootDataModel> RocksDBDataStore.reconcileRemovedKeys(

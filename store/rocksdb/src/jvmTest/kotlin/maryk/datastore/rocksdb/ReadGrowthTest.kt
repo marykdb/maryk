@@ -39,16 +39,22 @@ class ReadGrowthTest {
                 assertEquals(512, count)
                 return store.diagnostics()
             }
-            val before = store.diagnostics()
-            val warm = readAllPages()
-            assertTrue(warm.blockCacheUsageBytes > 0)
-            assertTrue(warm.blockCachePinnedBytes <= before.blockCachePinnedBytes)
-            repeat(4) {
-                val sample = readAllPages()
-                assertTrue(sample.blockCachePinnedBytes <= warm.blockCachePinnedBytes, "Pinned blocks grew: $sample")
-                assertTrue(sample.blockCacheUsageBytes <= sample.blockCacheCapacityBytes, "Cache exceeded capacity: $sample")
-                // Allow background flush and compaction to open additional table readers.
-                assertTrue(sample.tableReaderBytes <= warm.tableReaderBytes + 1024 * 1024, "Readers grew: $sample")
+            // Flush and compaction jobs also pin cache blocks. Isolate the page reader
+            // after the synchronous flush so every sample has the same baseline.
+            store.db.pauseBackgroundWork()
+            try {
+                val before = store.diagnostics()
+                val warm = readAllPages()
+                assertTrue(warm.blockCacheUsageBytes > 0)
+                assertTrue(warm.blockCachePinnedBytes <= before.blockCachePinnedBytes, "Pinned blocks grew: $before -> $warm")
+                repeat(4) {
+                    val sample = readAllPages()
+                    assertTrue(sample.blockCachePinnedBytes <= warm.blockCachePinnedBytes, "Pinned blocks grew: $sample")
+                    assertTrue(sample.blockCacheUsageBytes <= sample.blockCacheCapacityBytes, "Cache exceeded capacity: $sample")
+                    assertTrue(sample.tableReaderBytes <= warm.tableReaderBytes + 1024 * 1024, "Readers grew: $sample")
+                }
+            } finally {
+                store.db.continueBackgroundWork()
             }
         } finally {
             store.close()

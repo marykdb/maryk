@@ -55,7 +55,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
     var lastEmittedOrderKey: ByteArray? = null
     var originalWindow: IndexScanWindow? = null
 
-    readContext.withAccessor(this) { transaction ->
+    val response = readContext.withAccessor(this) { transaction ->
         val columnToScan = if (scanRequest.toVersion != null && columnFamilies is HistoricTableColumnFamilies) {
             columnFamilies.historic.table
         } else columnFamilies.table
@@ -161,26 +161,25 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanRequest(
                     true
                 }
 
-                storeAction.response.complete(
-                    ValuesResponse(
-                        dataModel = scanRequest.dataModel,
-                        values = valuesWithMeta,
-                        aggregations = aggregator?.toResponse(),
-                        dataFetchType = dataFetchType,
-                        nextCursor = lastEmittedKey
-                            ?.takeIf { result.count == scanRequest.limit || pageBudget?.isFull == true }
-                            ?.let {
-                                scanRequest.createCursor(
-                                    it,
-                                    lastEmittedOrderKey,
-                                    originalWindow.takeIf { dataFetchType is FetchByIndexScan },
-                                )
-                            },
-                    )
+                ValuesResponse(
+                    dataModel = scanRequest.dataModel,
+                    values = valuesWithMeta,
+                    aggregations = aggregator?.toResponse(),
+                    dataFetchType = dataFetchType,
+                    nextCursor = lastEmittedKey
+                        ?.takeIf { result.count == scanRequest.limit || pageBudget?.isFull == true }
+                        ?.let {
+                            scanRequest.createCursor(
+                                it,
+                                lastEmittedOrderKey,
+                                originalWindow.takeIf { dataFetchType is FetchByIndexScan },
+                            )
+                        },
                 )
             }
         } finally {
             rowIterator?.close()
         }
     }
+    storeAction.response.complete(response)
 }

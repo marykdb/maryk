@@ -1,5 +1,6 @@
 package maryk.datastore.rocksdb
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runTest
 import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.toByteArray
@@ -23,9 +24,13 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
+import maryk.datastore.rocksdb.processors.processScanRequest
 import maryk.datastore.rocksdb.processors.readTransactionIntoValuesWithMetaData
+import maryk.datastore.shared.StoreAction
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.deleteFolder
+import maryk.rocksdb.ColumnFamilyHandle
+import maryk.rocksdb.ReadOptions
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -46,6 +51,46 @@ private object EncryptedProjectionModel : RootDataModel<EncryptedProjectionModel
 }
 
 class ProjectionSeekTest {
+    @Test
+    fun scanClosesItsIteratorsBeforePublishingThePage() = runTest {
+        val folder = createTestDBFolder("projection-close-before-response")
+        val model = CollectionProjectionModel
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to model))
+        try {
+            assertIs<AddSuccess<CollectionProjectionModel>>(store.execute(model.add(
+                model.create { entries with mapOf("a" to "b"); title with "value" },
+            )).statuses.single())
+            var opened = 0
+            var closed = 0
+            var outstandingAtCompletion: Int? = null
+            val accessor = object : DBAccessor(store) {
+                override fun getIterator(readOptions: ReadOptions, columnFamilyHandle: ColumnFamilyHandle): DBIterator {
+                    opened++
+                    return object : DBIterator(store.db.newIterator(columnFamilyHandle, readOptions)) {
+                        override fun close() {
+                            super.close()
+                            closed++
+                        }
+                    }
+                }
+            }
+            val action = StoreAction(model.scan(allowTableScan = true), CompletableDeferred())
+            action.response.invokeOnCompletion { outstandingAtCompletion = opened - closed }
+            accessor.use {
+                RocksDBReadContext.create(store.db, it).use { context ->
+                    store.processScanRequest(action, context)
+                }
+            }
+            assertEquals("value", action.response.await().values.single().values { title })
+            assertTrue(opened > 0)
+            assertEquals(0, outstandingAtCompletion)
+            assertEquals(opened, closed)
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
     @Test
     fun incompleteSoftDeleteMarkerCannotExposeADeletedRecord() = runTest {
         val folder = createTestDBFolder("projection-incomplete-soft-delete")

@@ -32,7 +32,7 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanChangesRequest(
     val dbIndex = getDataModelId(scanRequest.dataModel)
     val columnFamilies = getColumnFamilies(dbIndex)
 
-    DBAccessor(this).use { dbAccessor ->
+    val response = DBAccessor(this).use { dbAccessor ->
         val changeVersion = scanRequest.changeReadVersion(columnFamilies)
         val columnToScan = if ((changeVersion != null || scanRequest.maxVersions > 1u) && columnFamilies is HistoricTableColumnFamilies) {
             columnFamilies.historic.table
@@ -105,16 +105,15 @@ internal fun <DM : IsRootDataModel> RocksDBDataStore.processScanChangesRequest(
                 }
             }
 
-            storeAction.response.complete(
-                ChangesResponse(
-                    dataModel = scanRequest.dataModel,
-                    changes = objectChanges,
-                    dataFetchType = dataFetchType,
-                )
+            ChangesResponse(
+                dataModel = scanRequest.dataModel,
+                changes = objectChanges,
+                dataFetchType = dataFetchType,
             )
             }
         }
     }
+    storeAction.response.complete(response)
 }
 
 private fun ScanChangesRequest<*>.needsSoftDeleteFallback() =

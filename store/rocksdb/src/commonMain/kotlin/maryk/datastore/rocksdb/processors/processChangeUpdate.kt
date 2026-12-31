@@ -45,7 +45,7 @@ internal suspend fun <DM : IsRootDataModel> RocksDBDataStore.processChangeUpdate
                 key = update.key,
                 version = HLC(update.version),
                 objectToAdd = addedValues,
-                isDeleted = changes.filterIsInstance<ObjectSoftDeleteChange>().lastOrNull()?.isDeleted ?: false,
+                isDeleted = (changes.lastOrNull { it is ObjectSoftDeleteChange } as? ObjectSoftDeleteChange)?.isDeleted ?: false,
                 ignoreIfVersionNotNewer = true,
             ) {
                 updateToEmit = it

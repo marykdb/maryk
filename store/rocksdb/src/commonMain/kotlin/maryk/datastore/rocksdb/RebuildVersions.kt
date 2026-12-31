@@ -80,10 +80,12 @@ internal fun DBIterator.forEachRebuildVersion(
             if (isValid() && key().contentEquals(end)) next()
         }
         val ordered = versions.sorted()
-        val count = minOf(pageSize, ordered.size)
-        for (index in 0 until count) visit(ordered[index])
-        if (!more && count == ordered.size) return
-        lower = ordered[count - 1] + 1uL
+        // Trimming only discards versions strictly above the retained upper bound.
+        // Every remaining version is part of the complete prefix, including the
+        // tail accumulated since the last trim. Do not fetch that tail again.
+        for (version in ordered) visit(version)
+        if (!more) return
+        lower = ordered.last() + 1uL
         first = false
     }
 }

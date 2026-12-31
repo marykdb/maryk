@@ -221,6 +221,7 @@ private fun countUnexpectedHistoricalIndexRows(
         Triple(createIndexKeyPrefix(index.referenceStorageByteArray.bytes), index, model.indexSelection(listOf(index)))
     }
     val options = store.maintenanceReadOptions
+    var previousScope = scopes.firstOrNull()
     var unexpected = 0L
     transaction.getIterator(options, families.historic.table).use { table ->
         transaction.getIterator(options, families.historic.index).use { rows ->
@@ -232,10 +233,14 @@ private fun countUnexpectedHistoricalIndexRows(
                 val versionOffset = row.size - VERSION_BYTE_SIZE
                 val ownerOffset = versionOffset - model.Meta.keyByteSize
                 val deletedMarker = marker.contentEquals(TRUE_ARRAY)
-                val scope = scopes.firstOrNull { (prefix, index, _) ->
+                // Length-prefixed index identifiers are disjoint and adjacent in the iterator.
+                // Always validate the value layout, even when the previous prefix matches.
+                fun matches(prefix: ByteArray, parts: Int) =
                     ownerOffset > prefix.size && row.matchesRangePart(0, prefix) &&
-                        findIndexValueSize(row, prefix.size, versionOffset, model.Meta.keyByteSize, index.indexPartCount) >= 0
-                }
+                        findIndexValueSize(row, prefix.size, versionOffset, model.Meta.keyByteSize, parts) >= 0
+                val scope = previousScope?.takeIf { matches(it.first, it.second.indexPartCount) }
+                    ?: scopes.firstOrNull { matches(it.first, it.second.indexPartCount) }
+                previousScope = scope
                 if (scope == null || marker.isNotEmpty() && !marker.contentEquals(FALSE_ARRAY) && !deletedMarker) {
                     unexpected++
                     rows.next()

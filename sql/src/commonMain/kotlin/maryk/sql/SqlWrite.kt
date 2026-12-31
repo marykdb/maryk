@@ -234,26 +234,35 @@ internal class SqlWriter(private val sql: MarykSql) {
 
     internal fun mutationPairs(table: SqlTable, columns: List<CatalogColumn>, row: List<SqlValue>, original: Values<*>?): List<IsReferenceValueOrNullPair<Any>> {
         if (columns.all { it.indices.size == 1 }) return columns.mapIndexed { i, column -> pair(column, row[i]) }
-        val missing = linkedMapOf<List<UInt>, IsValuesDataModel>()
-        for (column in columns) {
+        // Group each leaf by its first absent parent while resolving its storage path.
+        val missing = linkedMapOf<List<UInt>, Pair<IsValuesDataModel, MutableList<Int>>>()
+        val direct = mutableListOf<Int>()
+        columns@ for ((position, column) in columns.withIndex()) {
             var model: IsValuesDataModel = table.model
             var values: Any? = original
             for (depth in 0 until column.indices.lastIndex) {
                 val definition = model[column.indices[depth]]!!.definition as IsEmbeddedValuesDefinition<*, *>
                 values = (values as? Values<*>)?.original(column.indices[depth])
-                if (values == null) { missing[column.indices.take(depth + 1)] = definition.dataModel; break }
+                if (values == null) {
+                    val prefix = column.indices.take(depth + 1)
+                    missing.getOrPut(prefix) { definition.dataModel to mutableListOf() }.second.add(position)
+                    continue@columns
+                }
                 model = definition.dataModel
             }
+            direct.add(position)
         }
-        fun under(column: CatalogColumn, prefix: List<UInt>) = column.indices.take(prefix.size) == prefix
-        val result = columns.zip(row).filter { (column, _) -> missing.keys.none { under(column, it) } }.map { (column, value) -> pair(column, value) }.toMutableList()
-        for ((prefix, model) in missing) {
-            val entries = columns.zip(row).filter { under(it.first, prefix) }
-            val native = entries.mapNotNull { (column, value) -> nativeValue(column, value)?.let { column to it } }
+        val result = direct.mapTo(mutableListOf()) { pair(columns[it], row[it]) }
+        for ((prefix, group) in missing) {
+            val (model, entries) = group
+            val native = entries.mapNotNull { position ->
+                val column = columns[position]
+                nativeValue(column, row[position])?.let { column to it }
+            }
             // Assigning NULL to an absent optional leaf does not create an empty parent.
             if (native.isEmpty()) continue
             val value = nestedValues(model, prefix.size, native)
-            val path = entries.first().first.column.name.split('.').take(prefix.size).joinToString(".")
+            val path = columns[entries.first()].column.name.split('.').take(prefix.size).joinToString(".")
             @Suppress("UNCHECKED_CAST")
             val reference = table.model.getPropertyReferenceByName(path) as IsPropertyReference<Any, IsValueDefinitionWrapper<Any, *, IsPropertyContext, *>, *>
             result += reference with value

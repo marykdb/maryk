@@ -27,7 +27,7 @@ import maryk.core.protobuf.WireType.LENGTH_DELIMITED
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.protobuf.addProtoByteLength
-import maryk.core.protobuf.reserveLength
+import maryk.core.protobuf.cacheLength
 import maryk.core.values.ObjectValues
 import maryk.json.IsJsonLikeReader
 import maryk.json.IsJsonLikeWriter
@@ -170,22 +170,18 @@ interface IsMapDefinition<K : Any, V : Any, CX : IsPropertyContext> :
         for ((key, item) in canonicalMigrationEntries(value, context)) {
             totalByteLength = totalByteLength.addProtoByteLength(ProtoBuf.calculateKeyLength(index.toUInt()))
 
-            // Cache length for length delimiter
-            val container = cacher.reserveLength()
-
-            var fieldLength = 0
-            fieldLength = fieldLength.addProtoByteLength(
-                keyDefinition.calculateTransportByteLengthWithKey(1, key, cacher, context)
-            )
-            fieldLength = fieldLength.addProtoByteLength(
-                if (!context.writesReleasedTransportForFingerprint() && valueDefinition.needsEmptyCollectionMarker(item, context)) {
-                    ProtoBuf.calculateKeyLength(EMPTY_COLLECTION_TAG_OFFSET + 2u) + 1
-                } else valueDefinition.calculateTransportByteLengthWithKey(2, item, cacher, context)
-            )
-            container?.length = fieldLength // set length for value
-            fieldLength = fieldLength.addProtoByteLength(fieldLength.calculateVarByteLength()) // Add field length for length delimiter
-
-            totalByteLength = totalByteLength.addProtoByteLength(fieldLength)
+            val fieldLength = cacher.cacheLength {
+                var length = 0
+                length = length.addProtoByteLength(
+                    keyDefinition.calculateTransportByteLengthWithKey(1, key, cacher, context)
+                )
+                length.addProtoByteLength(
+                    if (!context.writesReleasedTransportForFingerprint() && valueDefinition.needsEmptyCollectionMarker(item, context)) {
+                        ProtoBuf.calculateKeyLength(EMPTY_COLLECTION_TAG_OFFSET + 2u) + 1
+                    } else valueDefinition.calculateTransportByteLengthWithKey(2, item, cacher, context)
+                )
+            }
+            totalByteLength = totalByteLength.addProtoByteLength(fieldLength).addProtoByteLength(fieldLength.calculateVarByteLength())
         }
         return totalByteLength
     }

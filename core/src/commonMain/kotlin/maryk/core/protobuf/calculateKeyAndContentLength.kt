@@ -18,17 +18,9 @@ internal inline fun calculateKeyAndContentLength(
     totalByteLength = totalByteLength.addProtoByteLength(ProtoBuf.calculateKeyLength(index))
 
     if (wireType == LENGTH_DELIMITED) {
-        // Take care length container is first cached before value is calculated
-        // Otherwise byte lengths contained by value could be cached before
-        // This way order is maintained
-        val container = cacher.reserveLength()
-
-        // calculate field length
-        contentLengthCalculator().let {
-            container?.length = it
-            totalByteLength = totalByteLength.addProtoByteLength(it)
-            totalByteLength = totalByteLength.addProtoByteLength(it.calculateVarByteLength())
-        }
+        val length = cacher.cacheLength(contentLengthCalculator)
+        totalByteLength = totalByteLength.addProtoByteLength(length)
+        totalByteLength = totalByteLength.addProtoByteLength(length.calculateVarByteLength())
     } else {
         // calculate field length
         totalByteLength = totalByteLength.addProtoByteLength(contentLengthCalculator())

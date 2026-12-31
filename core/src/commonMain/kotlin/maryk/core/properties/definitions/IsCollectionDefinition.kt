@@ -30,7 +30,7 @@ import maryk.core.protobuf.WireType.VAR_INT
 import maryk.core.protobuf.WriteCacheReader
 import maryk.core.protobuf.WriteCacheWriter
 import maryk.core.protobuf.addProtoByteLength
-import maryk.core.protobuf.reserveLength
+import maryk.core.protobuf.cacheLength
 import maryk.core.query.writesMigrationSchemaIdentity
 import maryk.lib.extensions.compare.compareTo
 import maryk.core.query.RequestContext
@@ -183,19 +183,17 @@ interface IsCollectionDefinition<T : Any, C : Collection<T>, in CX : IsPropertyC
                 @Suppress("UNCHECKED_CAST")
                 val valueDefinition = this.valueDefinition as IsValueDefinition<T, CX>
 
-                // Cache length for length delimiter
-                val container = cacher.reserveLength()
-
-                orderedValues.forEachIndexed { position, item ->
-                    if (injectionContext != null) {
-                        injectionContext.collectInjectLevel(this, this.getItemPropertyRefCreator(position.toUInt(), item))
+                val contentLength = cacher.cacheLength {
+                    orderedValues.forEachIndexed { position, item ->
+                        if (injectionContext != null) {
+                            injectionContext.collectInjectLevel(this, this.getItemPropertyRefCreator(position.toUInt(), item))
+                        }
+                        totalByteSize = totalByteSize.addProtoByteLength(
+                            valueDefinition.calculateTransportByteLength(item, cacher, context)
+                        )
                     }
-                    totalByteSize = totalByteSize.addProtoByteLength(
-                        valueDefinition.calculateTransportByteLength(item, cacher, context)
-                    )
+                    totalByteSize
                 }
-                val contentLength = totalByteSize
-                container?.length = contentLength
 
                 totalByteSize = totalByteSize.addProtoByteLength(ProtoBuf.calculateKeyLength(index.toUInt()))
                 totalByteSize = totalByteSize.addProtoByteLength(contentLength.calculateVarByteLength())

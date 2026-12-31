@@ -52,20 +52,28 @@ object SchemaBuildEngine {
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     )
 
-    fun discoverSchemas(roots: Iterable<Path>): List<Path> =
-        roots.flatMap { root ->
+    fun discoverSchemas(roots: Iterable<Path>): List<Path> {
+        val files = linkedSetOf<Path>()
+        for (root in roots) {
             when {
-                Files.notExists(root) -> emptyList()
+                Files.notExists(root) -> continue
                 root.isDirectory() -> Files.walk(root).use { paths ->
-                    paths.filter(Files::isRegularFile)
-                        .filter(::isSchema)
-                        .toList()
+                    paths.filter(Files::isRegularFile).filter(::isSchema).forEach { files.add(it) }
                 }
-                isSchema(root) -> listOf(root)
-                else -> emptyList()
+                isSchema(root) -> files.add(root)
             }
-        }.distinct()
-            .sortedBy { it.toAbsolutePath().normalize().toString() }
+        }
+        return orderedSchemas(files.toList())
+    }
+
+    // Normalizing a path in a sort comparator repeated the filesystem-independent work
+    // for every comparison. Keep the original paths for diagnostics and stable ties.
+    private fun orderedSchemas(files: List<Path>): List<Path> {
+        if (files.size < 2) return files
+        val keyed = files.map { it.toAbsolutePath().normalize().toString() to it }
+        if ((1 until keyed.size).all { keyed[it - 1].first <= keyed[it].first }) return files
+        return keyed.sortedBy { it.first }.map { it.second }
+    }
 
     fun load(schemaFiles: List<Path>): List<LoadedSchema> {
         if (schemaFiles.isEmpty()) {
@@ -73,7 +81,7 @@ object SchemaBuildEngine {
         }
 
         val context = DefinitionsConversionContext()
-        val loaded = schemaFiles.sortedBy { it.toAbsolutePath().normalize().toString() }.map { path ->
+        val loaded = orderedSchemas(schemaFiles).map { path ->
             val model = try {
                 val text = path.readText()
                 val reader = if (path.extension.lowercase() == "json") {
@@ -93,12 +101,10 @@ object SchemaBuildEngine {
             LoadedSchema(path, model)
         }
 
-        loaded.groupBy { it.model.Meta.name }
-            .filterValues { it.size > 1 }
-            .toSortedMap()
-            .entries
-            .firstOrNull()
-            ?.let { (name, duplicates) ->
+        val names = mutableSetOf<String>()
+        loaded.asSequence().map { it.model.Meta.name }.filterNot { names.add(it) }.minOrNull()
+            ?.let { name ->
+                val duplicates = loaded.filter { it.model.Meta.name == name }
                 throw SchemaBuildException(
                     "Duplicate model name $name in ${duplicates.joinToString { it.path.toAbsolutePath().toString() }}",
                 )

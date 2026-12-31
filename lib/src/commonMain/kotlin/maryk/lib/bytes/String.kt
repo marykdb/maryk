@@ -41,7 +41,7 @@ fun initString(length: Int, reader: () -> Byte): String {
     }
     // A nested supplier must not overwrite a leased buffer. Large inputs still
     // grow incrementally so a bogus declared length cannot force a huge allocation.
-    var bytes = ByteArray(minOf(length, INITIAL_STRING_BUFFER_SIZE))
+    var bytes = ByteArray(minOf(length, INITIAL_STRING_BUFFER_SIZE * 2))
     var index = 0
     while (index < length) {
         if (index == bytes.size) {

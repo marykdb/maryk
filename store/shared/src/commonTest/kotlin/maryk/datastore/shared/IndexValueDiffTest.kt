@@ -6,6 +6,20 @@ import kotlin.test.assertSame
 
 class IndexValueDiffTest {
     @Test
+    fun membershipMatchesPairwiseComparisonWithDuplicatesAndHashCollisions() {
+        val samples = listOf(byteArrayOf(0, 31), byteArrayOf(1, 0), byteArrayOf(), byteArrayOf(3))
+        val random = kotlin.random.Random(189)
+        repeat(250) {
+            fun row() = List(random.nextInt(1, 40)) { samples.random(random).copyOf() }
+            val old = row()
+            val new = if (it % 4 == 0) old.map { bytes -> bytes.copyOf() } else row()
+            val actual = diffIndexValues(old, new)
+            assertContentEquals(old.filter { a -> new.none { it.contentEquals(a) } }, actual.removed)
+            assertContentEquals(new.filter { b -> old.none { it.contentEquals(b) } }, actual.added)
+        }
+    }
+
+    @Test
     fun tinyDifferencesPreserveOrderDuplicatesAndArrayOwnership() {
         val first = byteArrayOf(1)
         val second = byteArrayOf(2)

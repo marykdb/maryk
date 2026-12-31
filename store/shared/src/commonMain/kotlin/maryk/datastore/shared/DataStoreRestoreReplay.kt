@@ -190,8 +190,9 @@ internal class StagedBackupReader(
 
     /** Merge checks must inspect the owned bytes that will be replayed. */
     fun snapshotLastChunk(modelName: String, recordCount: Int): DataStoreBackupChunk {
+        require(recordCount >= 0) { "Record count must be non-negative" }
         val allocations = mutableMapOf<Key<IsRootDataModel>, HistoryBackupAllocations>()
-        val decoded = records.takeLast(recordCount).map { staged ->
+        val decoded = records.subList((records.size - recordCount).coerceAtLeast(0), records.size).map { staged ->
             check(staged.modelName == modelName)
             val record = codec.decode(modelName, staged.bytes)
             if (staged.allocations.isNotEmpty()) allocations[record.key] = staged.allocations

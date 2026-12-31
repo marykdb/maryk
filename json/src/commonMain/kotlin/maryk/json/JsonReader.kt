@@ -761,21 +761,9 @@ class JsonReader private constructor(
     private sealed class SkipCharType {
         object None : SkipCharType()
         object StartNewEscaped : SkipCharType()
-        open class UtfChar(val charType: Char, private val charCount: Int) : SkipCharType() {
-            private var chars: CharArray = CharArray(charCount)
-            private var index = 0
-            fun addCharAndHasReachedEnd(char: Char): Boolean {
-                chars[index++] = char
-                return index == charCount
-            }
-
-            open fun toCharString(): String {
-                return chars.concatToString().toInt(16).toChar().toString()
-            }
-
-            fun toOriginalChars(): String {
-                return chars.concatToString(0, index)
-            }
+        class UtfChar : SkipCharType() {
+            var code = 0
+            var remaining = 4
         }
     }
 
@@ -820,12 +808,14 @@ class JsonReader private constructor(
                     'n' -> addCharAndResetSkipChar("\n")
                     'r' -> addCharAndResetSkipChar("\r")
                     't' -> addCharAndResetSkipChar("\t")
-                    'u' -> SkipCharType.UtfChar('u', 4)
+                    'u' -> SkipCharType.UtfChar()
                     else -> throwJsonException()
                 }
                 is SkipCharType.UtfChar -> if (lastChar.lowercaseChar().isLowerHexChar()) {
-                    if (skipChar.addCharAndHasReachedEnd(lastChar)) {
-                        addCharAndResetSkipChar(skipChar.toCharString())
+                    skipChar.code = (skipChar.code shl 4) or lastChar.digitToInt(16)
+                    if (--skipChar.remaining == 0) {
+                        stringRead.value.append(skipChar.code.toChar())
+                        SkipCharType.None
                     } else {
                         skipChar
                     }

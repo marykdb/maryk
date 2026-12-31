@@ -73,22 +73,16 @@ internal fun <DM : IsRootDataModel> DM.recordHistoryToVersionedChanges(
         allChanges.sortWith(historyVersionOrder)
     }
 
-    val creationChanges = allChanges.filter { ObjectCreate in it.versionedChange.changes }
-    val nonCreationChanges = allChanges.filterNot { ObjectCreate in it.versionedChange.changes }
+    val (creationChanges, nonCreationChanges) = allChanges.partition { ObjectCreate in it.versionedChange.changes }
     if (keepAllVersions && maxVersions > 1u && nonCreationChanges.size.toUInt() <= maxVersions) return allChanges
     val keptNonCreationChanges = nonCreationChanges.takeLast(minOf(nonCreationChanges.size.toUInt(), maxVersions).toInt())
-    val laterChangedReferencesByRecord = keptNonCreationChanges
-        .groupBy { it.record }
-        .mapValues { (_, changes) ->
-            changes.flatMapTo(mutableSetOf()) { recordChange ->
-                recordChange.versionedChange.changes.flatMap { change ->
-                    when (change) {
-                        is Change -> change.referenceValuePairs.map { it.reference }
-                        else -> emptyList()
-                    }
-                }
-            }
+    val laterChangedReferencesByRecord = mutableMapOf<DataRecord<DM>, MutableSet<AnyPropertyReference>>()
+    for ((record, revision) in keptNonCreationChanges) {
+        for (change in revision.changes) if (change is Change) {
+            val references = laterChangedReferencesByRecord.getOrPut(record) { mutableSetOf() }
+            for (pair in change.referenceValuePairs) references.add(pair.reference)
         }
+    }
 
     val normalizedCreationChanges = creationChanges.map { creationChange ->
         val laterChangedReferences = laterChangedReferencesByRecord[creationChange.record].orEmpty()

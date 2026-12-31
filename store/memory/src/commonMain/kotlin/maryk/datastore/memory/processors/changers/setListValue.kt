@@ -27,11 +27,30 @@ internal fun <T : Any> setListValue(
     }
     writeListToStorage(prefix.size, reference::writeStorageBytes, writer,
         reference.comparablePropertyDefinition, newList)
-    val expectedReferences = expected.mapTo(hashSetOf()) { Bytes(it.first) }
 
     var changed = originalCount != newList.size
-    val currentReferences = values.asSequence().map { it.reference }
-        .filter { it.matchesRangePart(0, prefix) }.toList()
+    // Storage qualifiers are ordered. Only this contiguous prefix can be removed.
+    val start = values.binarySearch { it.reference compareTo prefix }.let { if (it < 0) it.inv() else it }
+    // Equal list sizes alone are insufficient for embedded items. Check every
+    // stored qualifier, including the first one beyond the proposed subtree.
+    if (expected.size <= values.size - start &&
+        values.getOrNull(start + expected.size)?.reference?.matchesRangePart(0, prefix) != true &&
+        expected.indices.all { values[start + it].reference.contentEquals(expected[it].first) }
+    ) {
+        for (i in expected.indices) {
+            val (qualifier, value) = expected[i]
+            if (setValueAtIndex(values, start + i, qualifier, value, version, keepAllVersions) != null) changed = true
+        }
+        return changed
+    }
+
+    val expectedReferences = expected.mapTo(hashSetOf()) { Bytes(it.first) }
+    val currentReferences = mutableListOf<ByteArray>()
+    for (i in start until values.size) {
+        val qualifier = values[i].reference
+        if (!qualifier.matchesRangePart(0, prefix)) break
+        currentReferences.add(qualifier)
+    }
     for (qualifier in currentReferences) {
         if (Bytes(qualifier) !in expectedReferences) {
             val index = values.binarySearch { it.reference compareTo qualifier }

@@ -997,16 +997,20 @@ private fun hasSameStorageValues(
 ): Boolean {
     if (currentValues.size != expectedValues.size) return false
 
-    val sortedCurrent = currentValues.sortedWith { left, right -> left.first.compareTo(right.first) }
-    val sortedExpected = expectedValues.sortedWith { left, right -> left.first.compareTo(right.first) }
-
-    for (index in sortedCurrent.indices) {
-        val current = sortedCurrent[index]
-        val expected = sortedExpected[index]
-        if (!current.first.contentEquals(expected.first)) return false
+    // Prefix reads already follow qualifier order. Only sort a replacement if its
+    // writer emitted a different order, then compare from the start.
+    for (index in currentValues.indices) {
+        val current = currentValues[index]
+        val expected = expectedValues[index]
+        if (!current.first.contentEquals(expected.first)) {
+            val sorted = expectedValues.sortedWith { left, right -> left.first.compareTo(right.first) }
+            return currentValues.indices.all { i ->
+                currentValues[i].first.contentEquals(sorted[i].first) &&
+                    valuesEqual(currentValues[i].second, sorted[i].second)
+            }
+        }
         if (!valuesEqual(current.second, expected.second)) return false
     }
-
     return true
 }
 

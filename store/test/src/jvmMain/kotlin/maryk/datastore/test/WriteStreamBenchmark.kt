@@ -45,11 +45,13 @@ suspend fun runWriteStreamBenchmark(
         val options = WriteStreamOptions(maxItems = group)
         repeat(9) { round ->
             val offset = round % methods.size
-            for (method in methods.drop(offset) + methods.take(offset)) {
+            for (index in methods.indices) {
+                val method = methods[(index + offset) % methods.size]
                 val rows = values.map { model.key(it) to it }
-                val adds = rows.map { model.add(it) }
-                val blocks = adds.chunked(group)
-                val multi = rows.chunked(group).map { model.add(*it.toTypedArray()) }
+                val batched = method == "multi" || method == "multiStage" || method == "bulkAdd"
+                val adds = if (batched) emptyList() else rows.map { model.add(it) }
+                val blocks = if (method == "single") emptyList() else adds.chunked(group)
+                val multi = if (batched) rows.chunked(group).map { model.add(*it.toTypedArray()) } else emptyList()
                 val time = measureTime {
                     when (method) {
                         "single" -> for (request in adds) store.execute(request)
@@ -79,7 +81,7 @@ suspend fun runWriteStreamBenchmark(
                     }
                 }
                 for (part in rows.chunked(group)) {
-                    val persisted = store.execute(model.get(*part.map { it.first }.toTypedArray())).values
+                    val persisted = store.execute(model.get(*Array(part.size) { part[it].first })).values
                     check(persisted.associate { it.key to it.values[ref] } == part.associate { it.first to it.second[ref] })
                 }
                 if (round >= 2) samples.getValue(method).add(time.inWholeMicroseconds)

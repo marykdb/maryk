@@ -238,7 +238,7 @@ private fun <DM : IsRootDataModel> DM.prepareScalarSelection(
 ): PreparedRecordSelection {
     // Retired qualifiers may still carry retained revision evidence.
     if (toVersion != null && !Meta.reservedIndices.isNullOrEmpty()) return fallback
-    val selected = select?.properties ?: if (toVersion != null) this.toList() else null
+    val selected = select?.properties ?: if (toVersion != null && size <= 16) this.toList() else null
     if (selected == null || selected.size > 16) return fallback
     val softDeleteQualifier = byteArrayOf(SOFT_DELETE_INDICATOR)
     if (selected.isEmpty()) {
@@ -331,10 +331,13 @@ internal fun <DM : IsRootDataModel> DM.prepareRecordRead(
     }
     val marker = recordPrefix to tr.get(recordPrefix)
     return if (toVersion == null) {
-        PreparedRecordRead(listOf(marker) + qualifiers.map { qualifier ->
+        val points = ArrayList<Pair<ByteArray, FdbFuture<ByteArray?>>>(qualifiers.size + 1)
+        points.add(marker)
+        for (qualifier in qualifiers) {
             val storageKey = packKey(recordPrefix, qualifier)
-            storageKey to tr.get(storageKey)
-        }, emptyList(), budget, softDeleteKey)
+            points.add(storageKey to tr.get(storageKey))
+        }
+        PreparedRecordRead(points, emptyList(), budget, softDeleteKey)
     } else {
         val historicFromVersion = selection.historicFromVersion
         if (historicFromVersion > toVersion) return PreparedRecordRead(listOf(marker), emptyList(), budget)

@@ -4,6 +4,7 @@ import maryk.core.properties.definitions.isScalarProtoBufAssignment
 
 import maryk.core.inject.Inject
 import maryk.core.inject.InjectWithReference
+import maryk.core.models.BaseDataModel
 import maryk.core.models.IsObjectDataModel
 import maryk.core.models.IsTypedDataModel
 import maryk.core.models.IsValuesDataModel
@@ -259,12 +260,30 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
         }
     }
 
+    // Both passes must visit exactly the same fields in the same order. Custom serializers
+    // may also handle absent fields, so only skip them for the standard Values serializer.
+    private inline fun visitFields(
+        values: V,
+        action: (IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>, Any?) -> Unit
+    ) {
+        val schema: IsTypedDataModel<DO> = model
+        val fields = schema.iterator()
+        if (values is Values<*> && values.values is MutableValueItems && values.size < model.size &&
+            schema is BaseDataModel<DO> && schema.inIndexOrder(fields) && this::class == DataModelSerializer::class
+        ) {
+            for (item in values) {
+                val definition = schema.registeredField(item.index) ?: continue
+                action(definition, item.value)
+            }
+        } else {
+            for (definition in fields) action(definition, values.original(definition.index))
+        }
+    }
+
     override fun calculateProtoBufLength(values: V, cacher: WriteCacheWriter, context: CX?): Int {
         requireKnownProtoBufFields(values, context)
         var totalByteLength = 0
-        for (definition in model) {
-            val originalValue = values.original(definition.index)
-
+        visitFields(values) { definition, originalValue ->
             totalByteLength = totalByteLength.addProtoByteLength(
                 protoBufLengthToAddForField(originalValue, definition, cacher, context)
             )
@@ -321,9 +340,7 @@ open class DataModelSerializer<DO: Any, V: IsValues<DM>, DM: IsTypedDataModel<DO
 
     override fun writeProtoBuf(values: V, cacheGetter: WriteCacheReader, writer: (byte: Byte) -> Unit, context: CX?) {
         requireKnownProtoBufFields(values, context)
-        for (definition in model) {
-            val originalValue = values.original(definition.index)
-
+        visitFields(values) { definition, originalValue ->
             writeProtoBufField(originalValue, definition, cacheGetter, writer, context)
         }
     }

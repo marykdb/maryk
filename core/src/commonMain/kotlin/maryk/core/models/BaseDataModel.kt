@@ -29,13 +29,22 @@ import maryk.lib.exceptions.ParseException
  * Contains all property definitions and ways to retrieve them by plain or byte encoded name or index.
  */
 abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
-    override fun iterator(): MutableIterator<AnyTypedDefinitionWrapper<DO>> {
-        // Removing from the list alone would leave the property addressable by name and index.
-        val properties = _allProperties.iterator()
-        return object : MutableIterator<AnyTypedDefinitionWrapper<DO>> by properties {
-            override fun remove(): Nothing = throw UnsupportedOperationException("Model properties cannot be removed through an iterator")
-        }
+    // Only the built-in iterator guarantees registration order. A custom model can override it.
+    private class RegisteredFields<D : Any>(val owner: BaseDataModel<D>) : MutableIterator<AnyTypedDefinitionWrapper<D>> {
+        private val fields = owner._allProperties.listIterator()
+
+        // An overriding model may advance super.iterator() before returning it.
+        val atStart get() = fields.nextIndex() == 0
+        override fun hasNext() = fields.hasNext()
+        override fun next() = fields.next()
+        override fun remove(): Nothing = throw UnsupportedOperationException("Model properties cannot be removed through an iterator")
     }
+
+    override fun iterator(): MutableIterator<AnyTypedDefinitionWrapper<DO>> = RegisteredFields(this)
+
+    private var fieldsInIndexOrder = true
+    internal fun inIndexOrder(fields: Iterator<*>) =
+        fieldsInIndexOrder && fields is RegisteredFields<*> && fields.owner === this && fields.atStart
 
     private val _allProperties: MutableList<IsDefinitionWrapper<Any, Any, IsPropertyContext, DO>> =
         mutableListOf()
@@ -61,7 +70,9 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
 
     override operator fun get(name: String) = nameToDefinition[name]
 
-    override operator fun get(index: UInt): AnyTypedDefinitionWrapper<DO>? {
+    override operator fun get(index: UInt): AnyTypedDefinitionWrapper<DO>? = registeredField(index)
+
+    internal fun registeredField(index: UInt): AnyTypedDefinitionWrapper<DO>? {
         val slot = index.toInt() - 1
         val candidate = _allProperties.getOrNull(slot)
         return if (candidate != null && candidate.index == index) candidate else indexToDefinition[index]
@@ -87,6 +98,7 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
         val default = (wrapper.definition as? HasDefaultValueDefinition<*>)?.default
         if (default != null) wrapper.validate(newValue = default)
 
+        if (_allProperties.isNotEmpty() && _allProperties.last().index > wrapper.index) fieldsInIndexOrder = false
         _allProperties.add(wrapper)
         indexToDefinition[wrapper.index] = wrapper
         nameToDefinition[wrapper.name] = wrapper
@@ -98,6 +110,7 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
     internal fun appendPropertyBatch(elements: Collection<AnyTypedDefinitionWrapper<DO>>): Boolean {
         val start = _allProperties.size
         val previousDefaults = defaultProperties
+        val previousOrder = fieldsInIndexOrder
         try {
             for (element in elements) addSingle(element)
         } catch (failure: Throwable) {
@@ -108,6 +121,7 @@ abstract class BaseDataModel<DO : Any> : IsTypedDataModel<DO> {
                 for (alias in added.alternativeNames.orEmpty()) nameToDefinition.remove(alias)
             }
             defaultProperties = previousDefaults
+            fieldsInIndexOrder = previousOrder
             throw failure
         }
         return _allProperties.size != start

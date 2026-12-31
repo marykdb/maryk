@@ -574,8 +574,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                         val keep = mutableListOf<ByteArray>()
                                         var didWrite = false
                                         val writer = createValueWriter(dataModelId, tr, tableDirs, key, versionBytes, keep, current, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim, allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan) { didWrite = true }
-                                        if (!hasCurrentComplexValue(current, reference)) checkParentReference(reference)
-                                        if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
+                                        if (!hadPrev) checkParentReference(reference)
+                                        if (!hadPrev && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
                                         @Suppress("UNCHECKED_CAST")
@@ -600,8 +600,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                         val keep = mutableListOf<ByteArray>()
                                         var didWrite = false
                                         val writer = createValueWriter(dataModelId, tr, tableDirs, key, versionBytes, keep, current, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim, allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan) { didWrite = true }
-                                        if (!hasCurrentComplexValue(current, reference)) checkParentReference(reference)
-                                        if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
+                                        if (!hadPrev) checkParentReference(reference)
+                                        if (!hadPrev && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
                                         writeListToStorage(reference.calculateStorageByteLength(), reference::writeStorageBytes, writer, reference.propertyDefinition, value)
@@ -625,8 +625,8 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                         val keep = mutableListOf<ByteArray>()
                                         var didWrite = false
                                         val writer = createValueWriter(dataModelId, tr, tableDirs, key, versionBytes, keep, current, skipCurrentUniqueOwnership = targetIsDeleted, onUniqueClaim = rememberUniqueClaim, allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan) { didWrite = true }
-                                        if (!hasCurrentComplexValue(current, reference)) checkParentReference(reference)
-                                        if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
+                                        if (!hadPrev) checkParentReference(reference)
+                                        if (!hadPrev && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
                                         writeSetToStorage(reference.calculateStorageByteLength(), reference::writeStorageBytes, writer, reference.propertyDefinition, value)
@@ -672,8 +672,9 @@ private suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processNormaliz
                                             allowUniqueOwnershipRepairScan = allowUniqueOwnershipRepairScan,
                                             onWrite = { didWrite = true },
                                         )
-                                        if (!hasCurrentComplexValue(current, reference)) checkParentReference(reference)
-                                        if (!hasCurrentComplexValue(current, reference) && reference is MapValueReference<*, *, *>) {
+                                        val hadPrev = hasCurrentComplexValue(current, reference)
+                                        if (!hadPrev) checkParentReference(reference)
+                                        if (!hadPrev && reference is MapValueReference<*, *, *>) {
                                             handleMapAdditionCount(tr, tableDirs, key, reference, versionBytes)
                                         }
                                         writeTypedValueToStorage(reference.calculateStorageByteLength(), reference::writeStorageBytes, writer, reference.propertyDefinition, value)

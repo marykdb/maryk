@@ -181,12 +181,18 @@ internal fun <DM : IsRootDataModel> DM.prepareStructuralRecordRead(
             ?: throw RequestException("No historic table present so cannot use `toVersion` on get")
     }
     val recordPrefix = packKey(prefix, key)
-    val qualifiers = select.properties.map { node ->
-        (this[node.index] ?: throw RequestException("Unknown structural root ${node.index}")).ref().toStorageByteArray()
-    } + listOf(byteArrayOf(SOFT_DELETE_INDICATOR))
-    val prefixes = qualifiers.map { qualifier ->
-        packKey(recordPrefix, if (toVersion == null) qualifier else encodeZeroFreeUsing01(qualifier))
-    }.distinctBy(::Bytes).sortedWith { first, second -> first.compareTo(second) }
+    val prefixes = ArrayList<ByteArray>(select.properties.size + 1)
+    val seen = mutableSetOf<Bytes>()
+    fun addPrefix(qualifier: ByteArray) {
+        if (seen.add(Bytes(qualifier))) {
+            prefixes.add(packKey(recordPrefix, if (toVersion == null) qualifier else encodeZeroFreeUsing01(qualifier)))
+        }
+    }
+    for (node in select.properties) {
+        addPrefix((this[node.index] ?: throw RequestException("Unknown structural root ${node.index}")).ref().toStorageByteArray())
+    }
+    addPrefix(byteArrayOf(SOFT_DELETE_INDICATOR))
+    prefixes.sortWith { first, second -> first.compareTo(second) }
     val marker = recordPrefix to tr.get(recordPrefix)
     val ranges = ArrayList<PreparedRangeRead>(prefixes.size)
     try {

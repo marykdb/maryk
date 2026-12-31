@@ -9,6 +9,8 @@ internal enum class SqlTokenStyle { WORD, KEYWORD, FUNCTION, STRING, IDENTIFIER,
 internal data class SqlEditorToken(val start: Int, val end: Int, val text: String, val style: SqlTokenStyle)
 internal data class SqlCompletion(val label: String, val insertion: String, val detail: String, val start: Int, val end: Int)
 
+private val sourceKeywords = setOf("FROM", "JOIN", "UPDATE", "INTO", "USING")
+
 private val keywords = setOf(
     "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE", "AS", "DISTINCT", "ALL",
     "ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET", "FETCH FIRST", "ROWS ONLY", "ASC", "DESC",
@@ -92,13 +94,16 @@ internal fun sqlCompletions(text: String, caret: Int, catalog: SqlCatalog?, expl
     val start = current?.start ?: caret
     val end = current?.end ?: caret
     val prefix = text.substring(start, caret).removePrefix("\"").replace("\"\"", "\"")
-    val before = tokens.filter { it.end <= start && it.style != SqlTokenStyle.COMMENT }
+    val preceding = tokens.subList(0, tokens.indexOfLast { it.end <= start } + 1)
+    val before = if (preceding.any { it.style == SqlTokenStyle.COMMENT }) {
+        preceding.filterNot { it.style == SqlTokenStyle.COMMENT }
+    } else preceding
     if (!explicit && prefix.isEmpty() && before.lastOrNull()?.text != ".") return emptyList()
     val tables = catalog?.tables.orEmpty()
     val aliases = mutableMapOf<String, SqlTable>()
     val sources = mutableListOf<Pair<SqlTable, String>>()
     for (index in tokens.indices) {
-        if (tokens[index].style != SqlTokenStyle.KEYWORD || tokens[index].text.uppercase() !in setOf("FROM", "JOIN", "UPDATE", "INTO", "USING")) continue
+        if (tokens[index].style != SqlTokenStyle.KEYWORD || tokens[index].text.uppercase() !in sourceKeywords) continue
         val name = tokens.getOrNull(index + 1) ?: continue
         var after = index + 2
         val schema = if (tokens.getOrNull(after)?.text == ".") name.name() else null
@@ -130,13 +135,24 @@ internal fun sqlCompletions(text: String, caret: Int, catalog: SqlCatalog?, expl
         val alias = tokens.getOrNull(cursor)?.takeIf { it.style in setOf(SqlTokenStyle.WORD, SqlTokenStyle.IDENTIFIER) }?.name() ?: "unnest"
         collectionAliases[alias.lowercase()] = columns + if (ordinal) listOf(SqlColumn("ordinality", SqlType.INT64, false)) else emptyList()
     }
-    val result = mutableListOf<SqlCompletion>()
+    val result = linkedMapOf<String, SqlCompletion>()
+    val inCollection = before.indexOfLast { it.text.equals("UNNEST", true) } > before.indexOfLast { it.text == ")" }
     fun add(label: String, insertion: String, detail: String) {
-        if (label.startsWith(prefix, ignoreCase = true)) result += SqlCompletion(label, insertion, detail, start, end)
+        if (result.size < 10 && insertion !in result && label.startsWith(prefix, ignoreCase = true)) {
+            result[insertion] = SqlCompletion(label, insertion, detail, start, end)
+        }
+    }
+    fun addTables() {
+        for (table in tables) {
+            if (result.size == 10) return
+            if (table.name.startsWith(prefix, ignoreCase = true)) add(table.name, sqlTableName(table), "Table · ${table.schema}")
+        }
     }
     fun columns(table: SqlTable, qualifier: String? = null) {
-        val inCollection = before.indexOfLast { it.text.equals("UNNEST", true) } > before.indexOfLast { it.text == ")" }
-        table.columns.filter { it.type != SqlType.ANY || inCollection && it.name in table.collectionNames }.forEach { column ->
+        for (column in table.columns) {
+            if (result.size == 10) return
+            if (column.type == SqlType.ANY && !(inCollection && column.name in table.collectionNames)) continue
+            if (!column.name.startsWith(prefix, ignoreCase = true)) continue
             val path = column.name.split('.').joinToString(".", transform = ::sqlIdentifier)
             val insertion = if (qualifier != null) "${sqlIdentifier(qualifier)}.$path" else path
             val source = qualifier?.let { "$it · ${table.name}" } ?: table.name
@@ -165,16 +181,16 @@ internal fun sqlCompletions(text: String, caret: Int, catalog: SqlCatalog?, expl
         } else if (table != null) columns(table)
         else if (qualifier.equals("information_schema", true)) listOf("tables", "columns", "indexes").forEach { add(it, it, "Catalog metadata") }
         else tables.filter { it.schema.equals(qualifier, true) }.forEach { add(it.name, sqlIdentifier(it.name), "Table · ${it.schema}") }
-    } else if (before.lastOrNull()?.text?.uppercase() in setOf("FROM", "JOIN", "INTO", "UPDATE", "USING")) {
-        tables.forEach { add(it.name, sqlTableName(it), "Table · ${it.schema}") }
+    } else if (before.lastOrNull()?.text?.uppercase() in sourceKeywords) {
+        addTables()
     } else {
         if (sources.isEmpty()) tables.forEach { columns(it) }
         else sources.forEach { (table, qualifier) -> columns(table, qualifier.takeIf { sources.size > 1 }) }
         keywords.forEach { add(it, it, "Keyword") }
         functions.forEach { add(it, "$it(", "Function") }
-        tables.forEach { add(it.name, sqlTableName(it), "Table · ${it.schema}") }
+        addTables()
     }
-    return result.distinctBy { it.insertion }.take(10)
+    return result.values.toList()
 }
 
 internal fun applySqlCompletion(text: String, completion: SqlCompletion): Pair<String, Int> {

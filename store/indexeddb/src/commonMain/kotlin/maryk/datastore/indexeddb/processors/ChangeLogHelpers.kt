@@ -18,7 +18,6 @@ import maryk.core.query.changes.decodeStoredChange
 import maryk.core.query.requests.add
 import maryk.core.query.requests.change
 import maryk.core.query.requests.delete
-import maryk.datastore.indexeddb.IndexedDbRecordMeta
 import maryk.datastore.indexeddb.IndexedDbSensitiveFieldSupport
 import maryk.datastore.indexeddb.IndexedDbByteStore
 import maryk.datastore.indexeddb.IndexedDbWriteOperation
@@ -166,10 +165,9 @@ internal fun MutableList<IndexedDbWriteOperation>.addHistoricSnapshot(
     storeName: String,
     keyBytes: ByteArray,
     version: ULong,
-    meta: IndexedDbRecordMeta,
-    rows: List<Pair<ByteArray, ByteArray>>,
+    snapshot: ByteArray,
 ) {
-    put(storeName, createHistoricSnapshotRowKey(keyBytes, version), encodeHistoricSnapshot(meta, rows))
+    put(storeName, createHistoricSnapshotRowKey(keyBytes, version), snapshot)
 }
 
 internal fun MutableList<IndexedDbWriteOperation>.addHistoricIndexRows(

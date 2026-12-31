@@ -149,9 +149,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                 }
                 val firstVersion = currentCoroutineContext()[RestoreCreationContext]
                     ?.firstVersion(request.dataModel, key, version.timestamp) ?: version.timestamp
+                val snapshotRows = tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue }
                 val currentSnapshot = encodeCurrentSnapshot(
                     IndexedDbRecordMeta(firstVersion, version.timestamp, isDeleted),
-                    tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
+                    snapshotRows,
                 )
                 operations.put(
                     keyStoreName,
@@ -166,13 +167,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processAddRequest
                 }
                 if (keepAllVersions) {
                     operations.put("meta", updateHistoryLifetimeKey(modelId, key.bytes), Uuid.random().toByteArray())
-                    operations.addHistoricSnapshot(
-                        historicTableStoreName,
-                        key.bytes,
-                        version.timestamp,
-                        IndexedDbRecordMeta(version.timestamp, version.timestamp, isDeleted),
-                        tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
-                    )
+                    // Restores can have an earlier creation time than this history entry.
+                    val historicSnapshot = if (firstVersion == version.timestamp) currentSnapshot else
+                        encodeHistoricSnapshot(IndexedDbRecordMeta(version.timestamp, version.timestamp, isDeleted), snapshotRows)
+                    operations.addHistoricSnapshot(historicTableStoreName, key.bytes, version.timestamp, historicSnapshot)
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, key.bytes, indexRows, version.timestamp, active = !isDeleted)
                     operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, uniqueRows, version.timestamp, active = !isDeleted)
                 }

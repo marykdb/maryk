@@ -179,22 +179,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processDeleteRequ
                     operations.put(hardDeleteHistoryStoreName, createHardDeleteHistoryRowKey(key.bytes, version.timestamp), byteArrayOf(1))
                 }
             } else {
-                operations.put(
-                    keyStoreName,
-                    key.bytes,
-                    encodeCurrentSnapshot(
-                        IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, true),
-                        oldTableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
-                    )
+                val encoded = encodeCurrentSnapshot(
+                    IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, true),
+                    oldTableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
                 )
+                operations.put(keyStoreName, key.bytes, encoded)
                 if (keepAllVersions) {
-                    operations.addHistoricSnapshot(
-                        historicTableStoreName,
-                        key.bytes,
-                        version.timestamp,
-                        IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, true),
-                        oldTableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, key.bytes) to rowValue },
-                    )
+                    operations.addHistoricSnapshot(historicTableStoreName, key.bytes, version.timestamp, encoded)
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, key.bytes, oldIndexRows, version.timestamp, active = true)
                     operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, oldUniqueRows, version.timestamp, active = false)
                 }

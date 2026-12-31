@@ -159,13 +159,10 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                             tableQualifierFromRowKey(rowKey, keyBytes) to rowValue
                         }
                         val meta = IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted)
-                        operations.put(
-                            keyStoreName,
-                            keyBytes,
-                            encodeCurrentSnapshot(meta, currentRows),
-                        )
+                        val encoded = encodeCurrentSnapshot(meta, currentRows)
+                        operations.put(keyStoreName, keyBytes, encoded)
                         val changePayload = if (keepAllVersions) {
-                            operations.addHistoricSnapshot(historicTableStoreName, keyBytes, version.timestamp, meta, currentRows)
+                            operations.addHistoricSnapshot(historicTableStoreName, keyBytes, version.timestamp, encoded)
                             operations.addChangeLog(request.dataModel, modelId, sensitiveFields, changeStoreName,
                                 keyBytes, version.timestamp, emptyList(), retainWatermark = true)
                         } else null
@@ -267,22 +264,13 @@ internal suspend fun <DM : IsRootDataModel> IndexedDbDataStore.processChangeRequ
                     .forEach { (key, _) -> operations.delete(tableStoreName, key) }
                 storagePlan.tableRows.filter { (key, value) -> oldTableValues[Bytes(key)]?.contentEquals(value) != true }
                     .forEach { (key, value) -> operations.put(tableStoreName, key, value) }
-                operations.put(
-                    keyStoreName,
-                    keyBytes,
-                    encodeCurrentSnapshot(
-                        IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted),
-                        storagePlan.tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, keyBytes) to rowValue },
-                    )
+                val encoded = encodeCurrentSnapshot(
+                    IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted),
+                    storagePlan.tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, keyBytes) to rowValue },
                 )
+                operations.put(keyStoreName, keyBytes, encoded)
                 if (keepAllVersions) {
-                    operations.addHistoricSnapshot(
-                        historicTableStoreName,
-                        keyBytes,
-                        version.timestamp,
-                        IndexedDbRecordMeta(currentMeta.firstVersion, version.timestamp, targetIsDeleted),
-                        storagePlan.tableRows.map { (rowKey, rowValue) -> tableQualifierFromRowKey(rowKey, keyBytes) to rowValue },
-                    )
+                    operations.addHistoricSnapshot(historicTableStoreName, keyBytes, version.timestamp, encoded)
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, keyBytes, oldIndexRows, version.timestamp, active = false)
                     operations.addHistoricIndexRows(historicIndexStoreName, historicIndexCleanupStoreName, keyBytes, storagePlan.indexRows, version.timestamp, active = true)
                     operations.addHistoricUniqueRows(historicUniqueStoreName, historicUniqueCleanupStoreName, oldUniqueRows, version.timestamp, active = false)

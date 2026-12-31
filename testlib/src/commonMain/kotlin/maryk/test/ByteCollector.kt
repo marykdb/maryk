@@ -12,10 +12,7 @@ open class ByteCollector {
         reset()
         bytes.apply {
             if (this != null && this.size == count) {
-                // recycle
-                for (it in 0..this.lastIndex) {
-                    this[it] = 0
-                }
+                fill(0)
             } else {
                 bytes = ByteArray(count)
             }

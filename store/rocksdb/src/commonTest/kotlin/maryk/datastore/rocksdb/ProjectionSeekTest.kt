@@ -24,6 +24,7 @@ import maryk.core.query.responses.statuses.DeleteSuccess
 import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.processors.LAST_VERSION_INDICATOR
 import maryk.datastore.rocksdb.processors.SOFT_DELETE_INDICATOR
+import maryk.datastore.rocksdb.processors.helpers.projectedQualifierRetriever
 import maryk.datastore.rocksdb.processors.processScanRequest
 import maryk.datastore.rocksdb.processors.readTransactionIntoValuesWithMetaData
 import maryk.datastore.shared.StoreAction
@@ -32,6 +33,7 @@ import maryk.deleteFolder
 import maryk.rocksdb.ColumnFamilyHandle
 import maryk.rocksdb.ReadOptions
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -85,6 +87,54 @@ class ProjectionSeekTest {
             assertTrue(opened > 0)
             assertEquals(0, outstandingAtCompletion)
             assertEquals(opened, closed)
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun projectedSeeksPreserveExactKeysAcrossGapsAndDifferentQualifierLengths() = runTest {
+        val folder = createTestDBFolder("projection-key-reuse")
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to CollectionProjectionModel))
+        try {
+            val table = store.getColumnFamilies(CollectionProjectionModel).table
+            val key = ByteArray(16) { (it * 31).toByte() }
+            val nextKey = ByteArray(16) { -1 }
+            val selected = listOf(
+                byteArrayOf(2), byteArrayOf(4), byteArrayOf(6), byteArrayOf(6),
+                byteArrayOf(8, 1), byteArrayOf(8, 2), byteArrayOf(8, 3),
+                byteArrayOf(127), byteArrayOf(-128), byteArrayOf(-1),
+            )
+            val present = listOf(selected[0], selected[1], selected[2], selected[4], selected[6], selected[8])
+            store.db.put(table, key, key)
+            for (suffix in present) store.db.put(table, key + suffix, suffix)
+            for (i in 1..7 step 2) store.db.put(table, key + i.toByte(), key)
+            store.db.put(table, key + byteArrayOf(8, 2, 1), key)
+            store.db.put(table, nextKey, key)
+            store.db.put(table, nextKey + selected.last(), key)
+
+            DBIterator(store.db.newIterator(table, store.sequentialReadOptions)).use { iterator ->
+                iterator.seek(key)
+                val keys = mutableListOf<ByteArray>()
+                val readers = mutableListOf<() -> ByteArray>()
+                val read = requireNotNull(projectedQualifierRetriever(iterator, key, selected) { keys += it })
+                while (read { reader, size -> readers += { ByteArray(size, reader) } }) {
+                    assertContentEquals(present[readers.lastIndex], iterator.value())
+                }
+                assertEquals(present.size, readers.size)
+                for (i in present.indices) {
+                    assertContentEquals(key + present[i], keys[i])
+                    assertContentEquals(present[i], readers[i]())
+                }
+
+                // At the end of the table a duplicate must not cause a seek back to the last cell.
+                iterator.seek(nextKey)
+                val repeated = listOf(selected.last(), selected.last().copyOf())
+                val last = requireNotNull(projectedQualifierRetriever(iterator, nextKey, repeated) {})
+                assertTrue(last { reader, size -> assertContentEquals(selected.last(), ByteArray(size, reader)) })
+                repeat(2) { assertTrue(!last { _, _ -> error("Read the same cell twice") }) }
+            }
         } finally {
             store.close()
             deleteFolder(folder)

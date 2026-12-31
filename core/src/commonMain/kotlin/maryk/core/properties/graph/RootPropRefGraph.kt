@@ -48,6 +48,21 @@ private class SortedLeaves<DM : IsRootDataModel>(
     override fun get(index: Int) = nodes[index]
 }
 
+/** Sort an owned copy once. Equal indexes become adjacent without a second list or a hash set. */
+internal fun <DM : IsRootDataModel> List<IsPropRefGraphNode<DM>>.distinctSortedLeaves(): FlatProjectionNodes<DM> {
+    val sorted = ArrayList(this)
+    sorted.sortBy { it.index }
+    var count = 0
+    for (i in sorted.indices) {
+        val node = sorted[i]
+        if (count > 0 && node.index == sorted[count - 1].index) continue
+        if (i != count) sorted[count] = node
+        count++
+    }
+    if (count < sorted.size) sorted.subList(count, sorted.size).clear()
+    return SortedLeaves(sorted)
+}
+
 internal fun <DM : IsRootDataModel> List<IsPropRefGraphNode<DM>>.sortedProjectionNodes(): List<IsPropRefGraphNode<DM>> {
     if (size == 1) {
         val node = this[0]

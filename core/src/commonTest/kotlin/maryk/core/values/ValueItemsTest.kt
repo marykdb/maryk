@@ -1,5 +1,6 @@
 package maryk.core.values
 
+import maryk.core.models.graph
 import maryk.core.models.RootDataModel
 import maryk.core.properties.definitions.string
 import maryk.core.properties.graph.RootPropRefGraph
@@ -16,6 +17,20 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class ValueItemsTest {
+    @Test
+    fun narrowFlatSelectionsSkipMissingValuesAndRepeatedIndexes() {
+        val fields = Sparse.graph { listOf(late, missing, early, early) }
+        val dense = MutableValueItems((1..128).map { ValueItem(it.toUInt(), "v$it") }.toMutableList())
+        val sparse = MutableValueItems(dense.list.filter { it.index % 2u == 0u }.toMutableList())
+        assertEquals(listOf(2u, 119u, 121u), dense.copySelecting(fields).map { it.index })
+        assertEquals(listOf(2u), sparse.copySelecting(fields).map { it.index })
+        sparse[121u] = "last"
+        val selected = sparse.copySelecting(fields)
+        assertEquals(listOf(ValueItem(2u, "v2"), ValueItem(121u, "last")), selected.list)
+        selected.remove(2u)
+        assertEquals("v2", sparse[2u])
+    }
+
     private object Sparse : RootDataModel<Sparse>() {
         val early by string(2u)
         val late by string(121u)

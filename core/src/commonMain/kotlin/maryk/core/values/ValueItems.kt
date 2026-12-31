@@ -6,6 +6,7 @@ import maryk.core.models.IsTypedDataModel
 import maryk.core.properties.definitions.copyDefaultValue
 import maryk.core.properties.definitions.HasDefaultValueDefinition
 import maryk.core.properties.definitions.wrapper.IsDefinitionWrapper
+import maryk.core.properties.graph.FlatProjectionNodes
 import maryk.core.properties.graph.IsPropRefGraph
 import maryk.core.properties.graph.IsPropRefGraphNode
 import maryk.core.properties.graph.selectionReference
@@ -58,14 +59,28 @@ interface IsValueItemsImpl : IsValueItems {
             else ValueItem(item.index, projectSelectionValue(item.value, node.selectionReference(), select))
 
         // DSL and decoded graphs are sorted. Custom graphs can present nodes in any order.
-        // Seek once for a narrow selection near the end of a wide row.
+        // Look up scattered leaves directly instead of scanning the intervening fields.
         val first = nodes.firstOrNull()?.index ?: return MutableValueItems(projected)
+        if (source.size >= 32 && nodes.size in 2..8 && nodes is FlatProjectionNodes<*> &&
+            nodes.last().index - first >= 24u
+        ) {
+            var previous = first
+            for (i in nodes.indices) {
+                val index = nodes[i].index
+                if (i == 0 || index != previous) source.itemAtIndex(index)?.let { projected.add(it) }
+                previous = index
+            }
+            return MutableValueItems(projected)
+        }
         var valuePosition = if (source.size >= 32 && first > source[15].index) {
             val position = source.searchItemByIndex(first)
             if (position < 0) position.inv() else position
         } else 0
         var previousIndex = 0u
-        for (node in nodes) {
+        // Custom graphs may supply a sequential list.
+        val sequential = if (nodes is RandomAccess) null else nodes.iterator()
+        for (nodeIndex in nodes.indices) {
+            val node = sequential?.next() ?: nodes[nodeIndex]
             val index = node.index
             if (index < previousIndex) {
                 projected.clear()

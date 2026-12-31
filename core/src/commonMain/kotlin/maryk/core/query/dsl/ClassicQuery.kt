@@ -183,7 +183,9 @@ fun <M : IsRootDataModel> M.select(block: context(Fields<M>) M.() -> Unit): Root
     block(fields, this)
     val collected = fields.collectedNodes()
     require(collected.isNotEmpty()) { "Empty selection" }
-    val nodes = collected.coalesce().sortedProjectionNodes()
+    val nodes = if (collected.size > 8 && collected.all { it is IsDefinitionWrapper<*, *, *, *> }) {
+        collected.distinctSortedLeaves()
+    } else collected.coalesce().sortedProjectionNodes()
     return RootPropRefGraph(nodes, this, fields.snapshotPaths())
 }
 

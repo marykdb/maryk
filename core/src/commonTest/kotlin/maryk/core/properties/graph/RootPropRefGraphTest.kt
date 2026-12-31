@@ -30,6 +30,54 @@ import kotlin.test.expect
 
 class RootPropRefGraphTest {
     @Test
+    fun largeFlatGraphsFindBoundaryFieldsAndRejectMissingIndexes() {
+        val wide = TestMarykModel.graph { List(32) { string } + listOf(uint, reference) }
+        assertTrue(wide.contains(TestMarykModel.ref { string }))
+        assertTrue(wide.contains(TestMarykModel.ref { uint }))
+        assertTrue(wide.contains(TestMarykModel.ref { reference }))
+        assertFalse(wide.contains(TestMarykModel.ref { int }))
+        assertFalse(wide.contains(alias(TestMarykModel.string.ref(), TestMarykModel.int.ref())))
+    }
+
+    @Test
+    fun wideSelectionsDeduplicateStorageWithoutReorderingRequestedPaths() {
+        val fields = TestMarykModel.graph {
+            listOf(string, int, uint, double, dateTime, bool, enum, list, set, map, valueObject, reference)
+        }.properties
+        for (size in listOf(8, 9, fields.size)) {
+            val ordered = fields.take(size)
+            val requested = ordered.reversed() + ordered.first() + ordered.last()
+            val selection = TestMarykModel.select { +requested }
+
+            assertEquals(ordered, selection.properties)
+            assertEquals(requested, selection.requestedFields(TestMarykModel).map { (it as SelectedField.Node).node })
+            assertEquals(selection, RootPropRefGraph.asValues(selection).toDataObject())
+        }
+        val repeated = TestMarykModel.select { repeat(16) { +string } }
+        assertEquals(TestMarykModel.graph { listOf(string) }, repeated)
+        assertEquals(16, repeated.requestedFields(TestMarykModel).size)
+    }
+
+    @Test
+    fun wideMixedSelectionsKeepDistinctMapKeys() {
+        val selection = TestMarykModel.select {
+            +string
+            +int
+            +uint
+            +double
+            +dateTime
+            +bool
+            +list
+            +set
+            +incMap[2u]
+            +incMap[3u]
+        }
+        assertTrue(selection.contains(TestMarykModel.ref { incMap.at(2u) }))
+        assertTrue(selection.contains(TestMarykModel.ref { incMap.at(3u) }))
+        assertFalse(selection.contains(TestMarykModel.ref { incMap.at(4u) }))
+    }
+
+    @Test
     fun omittedAndExplicitlyEmptyGraphsKeepIndependentPlans() {
         val values = RootPropRefGraph.asValues(TestMarykModel.graph { emptyList() })
         val explicit = values.toDataObject()

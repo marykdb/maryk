@@ -48,7 +48,16 @@ interface IsPropRefGraph<in DM : IsDataModel> {
         // override unwrap(), so retain the full matcher for every other shape.
         if (reference.isDirectRootScalar()) {
             val index = (reference as IsPropertyReferenceForValues<*, *, *, *>).index
-            return properties.any { it.index == index }
+            val nodes = properties
+            if (nodes is FlatProjectionNodes<*>) {
+                if (nodes.size >= 32) {
+                    if (nodes[0].index == index) return true
+                    return nodes.binarySearch { it.index.compareTo(index) } >= 0
+                }
+                for (i in nodes.indices) if (nodes[i].index == index) return true
+                return false
+            }
+            return nodes.any { it.index == index }
         }
         return matchesSelection(properties, reference.unwrap())
     }

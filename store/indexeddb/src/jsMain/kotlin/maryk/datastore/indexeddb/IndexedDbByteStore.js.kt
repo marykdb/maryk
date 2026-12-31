@@ -183,8 +183,8 @@ private class BrowserIndexedDbByteStore(
         return suspendCancellableCoroutine { continuation ->
             val transaction = database.transaction(arrayOf(log,index), "readonly")
             val result = scheduleShortLogWindows(transaction.objectStore(log), transaction.objectStore(index),
-                keys.map { it.toIndexedDbKey() }.toTypedArray(), starts.map { it.toIndexedDbKey() }.toTypedArray(),
-                ends.map { it.toIndexedDbKey() }.toTypedArray())
+                Array(keys.size) { keys[it].toIndexedDbKey() }, Array(starts.size) { starts[it].toIndexedDbKey() },
+                Array(ends.size) { ends[it].toIndexedDbKey() })
             continuation.invokeOnCancellation { abortTransaction(transaction) }
             transaction.oncomplete = { _: dynamic ->
                 if (continuation.isActive) continuation.resumeWith(runCatching {
@@ -627,7 +627,7 @@ private class BrowserIndexedDbByteStore(
             return
         }
 
-        val transaction = database.transaction(writes.map { it.storeName }.distinct().sorted().toTypedArray(), "readwrite")
+        val transaction = database.transaction(writes.mapTo(mutableSetOf()) { it.storeName }.sorted().toTypedArray(), "readwrite")
         val completion = observeCompletion(transaction)
         val proof: (() -> Unit)?
         try {

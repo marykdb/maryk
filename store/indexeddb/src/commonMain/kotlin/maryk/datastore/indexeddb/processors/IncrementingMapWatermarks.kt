@@ -62,9 +62,13 @@ internal suspend fun prepareIncrementingMapWatermarks(
     val originalByReference = originalMaxima.associateBy { Bytes(it.reference.toStorageByteArray()) }
     val operations = mutableListOf<IndexedDbWriteOperation>()
     var advanced = false
-    val maximumByReference = maxima.groupBy { Bytes(it.reference.toStorageByteArray()) }
-    for ((qualifier, candidates) in maximumByReference) {
-        val maximum = candidates.maxBy { it.key }
+    val maximumByReference = linkedMapOf<Bytes, IncrementingMapMaximum>()
+    for (candidate in maxima) {
+        val qualifier = Bytes(candidate.reference.toStorageByteArray())
+        val current = maximumByReference[qualifier]
+        if (current == null || candidate.key > current.key) maximumByReference[qualifier] = candidate
+    }
+    for ((qualifier, maximum) in maximumByReference) {
         val reference = maximum.reference
         val previous = readIncrementingMapMaximum(byteStore, modelId, keyBytes, reference)
         val original = originalByReference[qualifier]?.key

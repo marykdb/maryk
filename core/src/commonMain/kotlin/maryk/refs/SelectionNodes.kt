@@ -55,7 +55,7 @@ fun <D : IsValuesDataModel> D.selectionNodes(paths: List<List<Step>>): List<IsPr
         step.branch == null && (0 until i).none { paths[it].first().index == step.index }
     }) return paths.map { path ->
         val field = selectionFieldAt(path.first())
-        if (path.size == 1) field else graph(field as EmbedField) { selectionNodes(listOf(path.drop(1))) }
+        if (path.size == 1) field else graph(field as EmbedField) { selectionNodes(listOf(path.subList(1, path.size))) }
     }
     return paths.groupBy { it.first().index }.flatMap { (_, siblings) ->
         val field = selectionFieldAt(siblings.first().first())
@@ -71,7 +71,7 @@ fun <D : IsValuesDataModel> D.selectionNodes(paths: List<List<Step>>): List<IsPr
             branch is Branch.Case && (field as MultiField).definition(branch.type) !is IsEmbeddedValuesDefinition<*, *>
         }) return@flatMap listOf(field)
         siblings.groupBy { it.first().branch }.map { (branch, paths) ->
-            val sub = paths.map { it.drop(1) }
+            val sub = paths.map { it.subList(1, it.size) }
             // A native keyed graph narrows numbered child fields only. Fetch that entry when
             // the next selector is an anonymous key, case or list position, then narrow in RowField.
             val whole = sub.any { it.isEmpty() || it.first().index == 0u }

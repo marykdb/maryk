@@ -84,6 +84,19 @@ interface IsValueItemsImpl : IsValueItems {
             val index = node.index
             if (index < previousIndex) {
                 projected.clear()
+                // A stable sort preserves the first branch for each index without
+                // boxing every source index in a hash lookup.
+                if ((this is MutableValueItems || this is MutableValueItemsView) &&
+                    source is RandomAccess && source.size >= 32 && nodes.size >= 16
+                ) {
+                    val ordered = nodes.sortedWith { a, b -> a.index.compareTo(b.index) }
+                    for (i in ordered.indices) {
+                        val candidate = ordered[i]
+                        if (i > 0 && candidate.index == ordered[i - 1].index) continue
+                        source.itemAtIndex(candidate.index)?.let { projected.add(project(it, candidate)) }
+                    }
+                    return MutableValueItems(projected)
+                }
                 return MutableValueItems(source.mapNotNullTo(projected) { item ->
                     nodes.firstOrNull { it.index == item.index }?.let { project(item, it) }
                 })
@@ -158,6 +171,9 @@ internal fun List<ValueItem>.searchItemByIndex(index: UInt): Int {
 val EmptyValueItems: IsValueItems get() = MutableValueItems()
 @Suppress("FunctionName")
 fun ValueItems(vararg item: ValueItem): IsValueItems = MutableValueItems(*item)
+
+// The JVM compatibility entry points receive the same sorted backing list.
+private class MutableValueItemsView(override val list: MutableList<ValueItem>) : IsValueItemsImpl
 
 @JvmInline
 value class MutableValueItems(
@@ -263,17 +279,13 @@ value class MutableValueItems(
         @JvmSynthetic
         @JvmName("copyAdding-FehYPOA")
         internal fun copyAddingFromJvm(list: MutableList<ValueItem>, toAdd: Iterable<ValueItem>): MutableList<ValueItem> =
-            valueItemsView(list).copyAdding(toAdd).list
+            MutableValueItemsView(list).copyAdding(toAdd).list
 
         @JvmStatic
         @JvmSynthetic
         @JvmName("copySelecting-FehYPOA")
         internal fun copySelectingFromJvm(list: MutableList<ValueItem>, select: IsPropRefGraph<*>): MutableList<ValueItem> =
-            valueItemsView(list).copySelecting(select).list
-
-        private fun valueItemsView(items: MutableList<ValueItem>): IsValueItemsImpl = object : IsValueItemsImpl {
-            override val list = items
-        }
+            MutableValueItemsView(list).copySelecting(select).list
     }
 
     override fun toString() = list.joinToString(separator = ", ", prefix = "{", postfix = "}")

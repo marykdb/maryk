@@ -105,6 +105,8 @@ class ValueItemsTest {
         assertEquals(listOf(ValueItem(121u, "last")), projected.list)
         val unsorted = values.copySelecting(RootPropRefGraph<Sparse>(listOf(Sparse.late, Sparse.early)))
         assertEquals(listOf(ValueItem(2u, "v1"), ValueItem(121u, "last")), unsorted.list)
+        val repeated = RootPropRefGraph<Sparse>(List(10) { listOf(Sparse.late, Sparse.missing, Sparse.early) }.flatten())
+        assertEquals(unsorted.list, values.copySelecting(repeated).list)
         projected[121u] = "changed"
         assertEquals("last", values[121u])
         assertNull(values[UInt.MAX_VALUE])

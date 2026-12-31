@@ -1608,7 +1608,7 @@ class RemoteDataStore private constructor(
     }
 
     private fun validateLocalModelCompatibility(model: IsRootDataModel) {
-        val remoteModel = dataModelsById.values.firstOrNull { it.Meta.name == model.Meta.name } ?: return
+        val remoteModel = dataModelIdsByString[model.Meta.name]?.let(dataModelsById::get) ?: return
         val reasons = mutableListOf<String>()
         if (model.isMigrationNeeded(remoteModel, migrationReasons = reasons) is MigrationStatus.NeedsMigration) {
             throw IllegalArgumentException(
@@ -1621,7 +1621,7 @@ class RemoteDataStore private constructor(
     private fun orderedScanStart(request: ScanUpdatesRequest<*>?, payload: ByteArray): OrderedScanStart {
         if (request?.startKey == null) return OrderedScanStart.Stable
         // Compatible client definitions can omit or reorder indexes. Plan with the server's request binding.
-        val model = dataModelsById.values.firstOrNull { it.Meta.name == request.dataModel.Meta.name } ?: return OrderedScanStart.Unknown
+        val model = dataModelIdsByString[request.dataModel.Meta.name]?.let(dataModelsById::get) ?: return OrderedScanStart.Unknown
         val scan = if (model === request.dataModel) request else {
             val requests = RemoteStoreCodec.decode(Requests.Serializer, payload, requestContext(model))
             val rawRequests: List<Any> = requests.requests

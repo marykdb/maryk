@@ -89,7 +89,7 @@ data class Values<DM : IsValuesDataModel> internal constructor(
 
     /** Copy values and add or replace one raw root value item for datastore materialization. */
     fun copyWithValue(index: UInt, value: Any): Values<DM> {
-        val items = MutableValueItems(values.toMutableList())
+        val items = values.mutableCopy()
         if (value is Unit || (value as? TypedValue<*, *>)?.value is Unit) items.remove(index)
         else items[index] = value
         return Values(dataModel, items, context)
@@ -113,18 +113,14 @@ data class Values<DM : IsValuesDataModel> internal constructor(
     fun change(changes: List<IsChange>): Values<DM> =
         if (changes.isEmpty()) this
         else {
-            val valueItemsToChange = MutableValueItems(mutableListOf())
+            val valueItemsToChange = MutableValueItems(ArrayList(1))
             changes.forEach { change ->
                 change.changeValues { ref, valueChanger ->
                     valueItemsToChange.copyFromOriginalAndChange(values, ref.index, valueChanger)
                 }
             }
-            // Completed working slots replace roots; copyAdding deliberately merges embedded values.
-            val changedItems = MutableValueItems(values.toMutableList())
-            for ((index, value) in valueItemsToChange) {
-                if (value is Unit || (value as? TypedValue<*, *>)?.value is Unit) changedItems.remove(index)
-            }
-            for ((index, value) in valueItemsToChange.toImmutableValueItems()) changedItems[index] = value
+            val changedItems = values.mutableCopy()
+            changedItems.applyReplacements(valueItemsToChange)
             Values(dataModel, changedItems, context)
         }
 

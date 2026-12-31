@@ -18,6 +18,40 @@ import kotlin.test.assertTrue
 
 class ValueItemsTest {
     @Test
+    fun stagedReplacementsMatchSequentialWritesAndKeepSourceRowsIntact() {
+        val random = kotlin.random.Random(712)
+        val indices = (1..96).map { it.toUInt() } + listOf(0u, Int.MAX_VALUE.toUInt(), UInt.MAX_VALUE)
+        repeat(300) {
+            val original = MutableValueItems()
+            val staged = MutableValueItems()
+            val expected = mutableMapOf<UInt, Any>()
+            for (index in indices.shuffled(random)) {
+                if (random.nextBoolean()) {
+                    original[index] = "original-$index"
+                    expected[index] = "original-$index"
+                }
+            }
+            val before = original.list.toList()
+            repeat(random.nextInt(1, 120)) {
+                val index = indices.random(random)
+                if (random.nextBoolean()) {
+                    staged[index] = Unit
+                    expected.remove(index)
+                } else {
+                    val value = "replacement-$it"
+                    staged[index] = value
+                    expected[index] = value
+                }
+            }
+            val copy = original.mutableCopy()
+            copy.applyReplacements(staged)
+            assertEquals(expected.keys.sorted(), copy.map { it.index })
+            assertEquals(expected, copy.associate { it.index to it.value })
+            assertEquals(before, original.list)
+        }
+    }
+
+    @Test
     fun narrowFlatSelectionsSkipMissingValuesAndRepeatedIndexes() {
         val fields = Sparse.graph { listOf(late, missing, early, early) }
         val dense = MutableValueItems((1..128).map { ValueItem(it.toUInt(), "v$it") }.toMutableList())

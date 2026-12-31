@@ -151,6 +151,7 @@ internal fun List<ValueItem>.searchItemByIndex(index: UInt): Int {
     // Always check the stored number, as projections and custom schemas have gaps.
     val slot = index.toInt() - 1
     if (slot >= 0 && slot < size && this[slot].index == index) return slot
+    if (isEmpty() || last().index < index) return size.inv()
     return binarySearch { it.index compareTo index }
 }
 
@@ -236,7 +237,7 @@ value class MutableValueItems(
     }
 
     fun fillWithPairs(dataModel: IsTypedDataModel<*>, pairs: Array<out ValueItem?>, setDefaults: Boolean) {
-        pairs.filterNotNull().forEach { this += it }
+        for (item in pairs) if (item != null) this += item
         if (setDefaults) {
             setWithDefaults(dataModel)
         }
@@ -250,9 +251,9 @@ value class MutableValueItems(
     }
 
     private fun setWithDefaults(dataModel: IsTypedDataModel<*>) {
-        dataModel.allWithDefaults
-            .filter { this[it.index] == null }
-            .forEach { this[it.index] = (it.definition as HasDefaultValueDefinition<*>).copyDefaultValue()!! }
+        for (field in dataModel.allWithDefaults) {
+            if (this[field.index] == null) this[field.index] = (field.definition as HasDefaultValueDefinition<*>).copyDefaultValue()!!
+        }
     }
 
     companion object {
@@ -300,18 +301,37 @@ internal fun mutableValueCreator(valueToChange: Any?, preserveValues: Boolean = 
     else -> valueToChange
 }
 
+internal fun IsValueItems.mutableCopy() =
+    MutableValueItems(if (this is MutableValueItems) ArrayList(list) else toMutableList())
+
+/** Staged roots replace their previous contents, even when the value is an embedded model. */
+internal fun MutableValueItems.applyReplacements(staged: MutableValueItems) {
+    for (i in staged.list.indices) {
+        val item = staged.list[i]
+        val value = item.value
+        val slot = list.searchItemByIndex(item.index)
+        if (value is Unit || (value as? TypedValue<*, *>)?.value is Unit) {
+            if (slot >= 0) list.removeAt(slot)
+        } else {
+            val immutable = value.toImmutableValue()
+            val replacement = if (immutable === value) item else ValueItem(item.index, immutable)
+            if (slot < 0) list.add(-slot - 1, replacement) else list[slot] = replacement
+        }
+    }
+}
+
 /** Mutable typed wrappers belong to a change's working copy, not its returned values. */
 internal fun IsValueItems.toImmutableValueItems(): IsValueItems {
     var result: MutableValueItems? = null
     for ((index, value) in this) {
         if (value is Unit || (value as? TypedValue<*, *>)?.value is Unit) {
-            if (result == null) result = MutableValueItems(toMutableList())
+            if (result == null) result = mutableCopy()
             result.remove(index)
             continue
         }
         val immutable = value.toImmutableValue()
         if (immutable !== value) {
-            if (result == null) result = MutableValueItems(toMutableList())
+            if (result == null) result = mutableCopy()
             result[index] = immutable
         }
     }

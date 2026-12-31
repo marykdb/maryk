@@ -25,7 +25,7 @@ internal class LayoutSpec(
     val reservedIndices: List<UInt>, val reservedNames: List<String>,
     val properties: Map<String, StoredGetter>
 ) {
-    fun omittedDefaults() = properties.values.filter { it.omitDefault }.mapTo(mutableSetOf()) { it.wireName }
+    fun omittedDefaults() = properties.values.mapNotNullTo(mutableSetOf()) { if (it.omitDefault) it.wireName else null }
 }
 
 internal class LayoutIndex(private val byName: Map<String, LayoutSpec>) {

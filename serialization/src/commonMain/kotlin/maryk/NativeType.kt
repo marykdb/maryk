@@ -52,9 +52,14 @@ internal fun IsTransportablePropertyDefinitionType<*>.toJson(value: Any): JsonEl
     val encoded = Json.parseToJsonElement(buildString { codec.writeJsonValue(value, JsonWriter { append(it) }) })
     // Receipts compare numbered payloads. Insertion order has no meaning for sets and maps.
     return when (propertyDefinitionType) {
-        PropertyDefinitionType.Set -> JsonArray(encoded.jsonArray.sortedBy { it.toString() })
+        PropertyDefinitionType.Set -> JsonArray(
+            encoded.jsonArray.let { elements ->
+                if (elements.size < 4) elements.sortedBy { it.toString() }
+                else elements.map { it.toString() to it }.sortedBy { it.first }.map { it.second }
+            }
+        )
         PropertyDefinitionType.Map, PropertyDefinitionType.IncMap -> JsonObject(
-            encoded.jsonObject.entries.sortedBy { it.key }.associate { it.toPair() }
+            encoded.jsonObject.entries.sortedBy { it.key }.associateBy({ it.key }, { it.value })
         )
         else -> encoded
     }

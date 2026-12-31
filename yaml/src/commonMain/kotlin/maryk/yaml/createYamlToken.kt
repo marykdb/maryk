@@ -127,7 +127,7 @@ internal fun createYamlValueToken(
                     findInfinity(value)?.let { return it }
                     findInt(value)?.let { return it }
                     findFloat(value)?.let { return it }
-                    findTimestamp(value)?.let { return it }
+                    if (value.length >= 8 && value[4] == '-') findTimestamp(value)?.let { return it }
                     Value(value, ValueType.String)
                 }
             }

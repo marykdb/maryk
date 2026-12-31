@@ -115,17 +115,17 @@ private sealed class SkipCharType {
         }
 
         open fun toCharString() =
-            chars.joinToString(separator = "").toInt(16).toChar().toString()
+            chars.concatToString().toInt(16).toChar().toString()
 
         fun toOriginalChars() =
-            chars.sliceArray(0 until index).joinToString(separator = "")
+            chars.concatToString(0, index)
     }
 
     /** UTF 32 char skip found */
     class Utf32Char : UtfChar(charType = 'U', charCount = 8) {
         override fun toCharString() =
             try {
-                fromCodePoint(chars.joinToString(separator = "").toInt(16))
+                fromCodePoint(chars.concatToString().toInt(16))
             } catch (error: IllegalArgumentException) {
                 throw InvalidYamlContent(error.message ?: "Invalid Unicode code point")
             }

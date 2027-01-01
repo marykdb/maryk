@@ -558,6 +558,11 @@ class YamlWriter(
 
     private fun hasImplicitScalarType(value: String): Boolean {
         if (value in nullValues || value in trueValues || value in falseValues || value in nanValues || value == "<<" || value == "=") return true
+        // The remaining implicit forms all start with a digit, sign or decimal point.
+        when (value.firstOrNull() ?: return false) {
+            in '0'..'9', '+', '-', '.' -> Unit
+            else -> return false
+        }
         // Some readers accept underscores immediately after a decimal point.
         if (value.startsWith("._") || value.startsWith("+._") || value.startsWith("-._") || infinityRegEx.matches(value)) return true
         if (base2RegEx.matches(value)

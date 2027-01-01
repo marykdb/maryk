@@ -10,6 +10,27 @@ import kotlin.test.assertTrue
 
 internal class YamlWriterTest {
     @Test
+    fun stringValuesAndKeysRetainScalarLookalikes() {
+        for (text in listOf("Word", "nullish", "één", "TRUE", "Null", "0x12", "-.Inf", ".NaN", "2024-12-01", "12:34:56")) {
+            val output = buildString {
+                YamlWriter(::append).apply {
+                    writeStartObject()
+                    writeStringFieldName(text)
+                    writeString(text)
+                    writeEndObject()
+                }
+            }
+            createYamlReader(output).apply {
+                assertStartObject()
+                assertFieldName(text)
+                assertValue(text)
+                assertEndObject()
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun largeBlocksPreserveIndentationChompingAndFollowingFields() {
         for (ending in listOf("", "\n", "\n\n\n")) {
             val value = "\n  \n" + "🍋 trailing  \n".repeat(1200) + "last" + ending

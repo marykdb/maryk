@@ -17,6 +17,34 @@ import kotlin.test.expect
 
 internal class JsonReaderTest {
     @Test
+    fun stringSourceMatchesStreamingTokensAndLocations() {
+        for (text in listOf("", "één", "🍋", "name".repeat(1024), "a\\tb", "\\uD83C\\uDF4B", "a\\\"b")) {
+            val source = "{\r\n \"$text\": [\"$text\", \"end\"]}"
+            val direct = JsonReader(source)
+            var index = 0
+            val streaming = JsonReader { source.getOrNull(index++) }
+            repeat(7) {
+                assertEquals(tokenKey(streaming.nextToken()), tokenKey(direct.nextToken()))
+                assertEquals(streaming.lineNumber, direct.lineNumber)
+                assertEquals(streaming.columnNumber, direct.columnNumber)
+            }
+        }
+        // Kotlin/JS may replace lone surrogates in string literals during compilation.
+        val high = charArrayOf(Char.MIN_HIGH_SURROGATE).concatToString()
+        val low = charArrayOf(Char.MIN_LOW_SURROGATE).concatToString()
+        for (invalid in listOf(high, low, "\u0000", "\\q", "\n")) {
+            val source = "{\"key\":\"prefix$invalid\"}"
+            val direct = JsonReader(source)
+            var index = 0
+            val streaming = JsonReader { source.getOrNull(index++) }
+            assertFailsWith<InvalidJsonContent> { collectTokenKeys(direct) }
+            assertFailsWith<InvalidJsonContent> { collectTokenKeys(streaming) }
+            assertEquals(streaming.lineNumber, direct.lineNumber)
+            assertEquals(streaming.columnNumber, direct.columnNumber)
+        }
+    }
+
+    @Test
     fun skippingPartialCopiesPreservesResumptionAndCompletedTokens() {
         val source = "{\"key\\u0031\":\"long\\uD83C\\uDF4Btext\",\"value\":123456789}"
         fun read(capture: Boolean): List<JsonToken> {

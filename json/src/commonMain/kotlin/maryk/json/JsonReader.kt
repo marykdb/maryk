@@ -61,10 +61,59 @@ private class LambdaJsonCharReader(
     override fun read(): Char = reader() ?: throw ExceptionWhileReadingJson()
 }
 
+private fun Char.unescapedJsonChar(): Char? = when (this) {
+    '"', '\\', '/' -> this
+    'b' -> '\b'
+    'f' -> '\u000C'
+    'n' -> '\n'
+    'r' -> '\r'
+    't' -> '\t'
+    else -> null
+}
+
 private class StringJsonCharReader(
     private val value: String
 ) : JsonCharReader {
-    private var index = 0
+    var index = 0
+        private set
+
+    /** Commit only complete strings. The streaming parser handles Unicode escapes and diagnostics. */
+    fun readCompleteString(): String? {
+        var start = index
+        var end = start
+        var decoded: StringBuilder? = null
+        while (end < value.length) {
+            // Scan an ordinary span without allocating or modifying the reader state.
+            while (end < value.length) {
+                val next = value[end]
+                if (next < ' ' || next == '"' || next == '\\' || next.isSurrogate()) break
+                end++
+            }
+            if (end == value.length) return null
+            val char = value[end]
+            when {
+                char == '"' -> {
+                    val text = decoded?.appendRange(value, start, end)?.toString() ?: value.substring(start, end)
+                    index = end + 1
+                    return text
+                }
+                char == '\\' -> {
+                    val escaped = value.getOrNull(end + 1)?.unescapedJsonChar() ?: return null
+                    if (decoded == null) decoded = StringBuilder(maxOf(16, end - start + 1))
+                    decoded.appendRange(value, start, end).append(escaped)
+                    end++
+                    start = end + 1
+                }
+                char.isHighSurrogate() -> {
+                    if (end + 1 >= value.length || !value[end + 1].isLowSurrogate()) return null
+                    end++
+                }
+                else -> return null
+            }
+            end++
+        }
+        return null
+    }
 
     override fun read(): Char {
         if (index >= value.length) {
@@ -769,6 +818,17 @@ class JsonReader private constructor(
     private fun readStringValue(
         mode: StringReadMode,
     ) {
+        if (reader is StringJsonCharReader && readReplay == null && storedValue.isNullOrEmpty()) {
+            val start = reader.index
+            val text = reader.readCompleteString()
+            if (text != null) {
+                lastChar = '"'
+                columnNumber += reader.index - start
+                storedValue = text
+                finishString(mode)
+                return
+            }
+        }
         suspendedStringRead = StringReadState(mode, StringBuilder(storedValue.orEmpty()))
         read()
         continueStringRead()
@@ -785,11 +845,6 @@ class JsonReader private constructor(
                 throwJsonException()
             }
 
-            fun addCharAndResetSkipChar(value: String): SkipCharType {
-                stringRead.value.append(value)
-                return SkipCharType.None
-            }
-
             stringRead.skipChar = when (skipChar) {
                 SkipCharType.None -> when (lastChar) {
                     '\\' -> SkipCharType.StartNewEscaped
@@ -798,17 +853,11 @@ class JsonReader private constructor(
                         SkipCharType.None
                     }
                 }
-                SkipCharType.StartNewEscaped -> when (lastChar) {
-                    'b' -> addCharAndResetSkipChar("\b")
-                    '"' -> addCharAndResetSkipChar("\"")
-                    '\\' -> addCharAndResetSkipChar("\\")
-                    '/' -> addCharAndResetSkipChar("/")
-                    'f' -> addCharAndResetSkipChar("\u000C")
-                    'n' -> addCharAndResetSkipChar("\n")
-                    'r' -> addCharAndResetSkipChar("\r")
-                    't' -> addCharAndResetSkipChar("\t")
-                    'u' -> SkipCharType.UtfChar()
-                    else -> throwJsonException()
+                SkipCharType.StartNewEscaped -> if (lastChar == 'u') {
+                    SkipCharType.UtfChar()
+                } else {
+                    stringRead.value.append(lastChar.unescapedJsonChar() ?: throwJsonException())
+                    SkipCharType.None
                 }
                 is SkipCharType.UtfChar -> if (lastChar.lowercaseChar().isLowerHexChar()) {
                     skipChar.code = (skipChar.code shl 4) or lastChar.digitToInt(16)
@@ -828,7 +877,11 @@ class JsonReader private constructor(
         if (storedValue!!.hasUnpairedSurrogates()) {
             throwJsonException()
         }
-        currentToken = when (stringRead.mode) {
+        finishString(stringRead.mode)
+    }
+
+    private fun finishString(mode: StringReadMode) {
+        currentToken = when (mode) {
             StringReadMode.VALUE -> constructJsonValueToken(storedValue)
             StringReadMode.FIELD_NAME -> FieldName(storedValue)
         }
@@ -836,14 +889,14 @@ class JsonReader private constructor(
         suspendedStringRead = null
         if (typeStack != null) {
             readSkipWhitespace(
-                if (stringRead.mode == StringReadMode.FIELD_NAME) {
+                if (mode == StringReadMode.FIELD_NAME) {
                     WhitespaceReadResume.FINISH_FIELD_NAME
                 } else {
                     WhitespaceReadResume.NEXT_TOKEN
                 }
             )
         }
-        if (stringRead.mode == StringReadMode.FIELD_NAME) {
+        if (mode == StringReadMode.FIELD_NAME) {
             finishFieldName()
         }
     }

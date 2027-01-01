@@ -2,7 +2,7 @@ package maryk.lib.bytes
 
 import maryk.lib.stringDecodeBufferPool
 
-private const val INITIAL_STRING_BUFFER_SIZE = 10_000
+private const val MAX_INITIAL_STRING_BYTES = 64 * 1024
 
 private const val MIN_SUPPLEMENTARY_CODE_POINT = 0x010000
 
@@ -41,7 +41,7 @@ fun initString(length: Int, reader: () -> Byte): String {
     }
     // A nested supplier must not overwrite a leased buffer. Large inputs still
     // grow incrementally so a bogus declared length cannot force a huge allocation.
-    var bytes = ByteArray(minOf(length, INITIAL_STRING_BUFFER_SIZE * 2))
+    var bytes = ByteArray(minOf(length, MAX_INITIAL_STRING_BYTES))
     var index = 0
     while (index < length) {
         if (index == bytes.size) {

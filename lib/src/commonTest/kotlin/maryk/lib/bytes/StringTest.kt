@@ -8,6 +8,18 @@ import maryk.lib.recyclableByteArray
 
 class StringTest {
     @Test
+    fun utf8DecodingKeepsBoundariesAndRejectsAnIncompleteTail() {
+        for (size in listOf(10_000, 10_001, 20_001, 65_535, 65_536, 65_537)) {
+            val text = "a".repeat(size - 1) + "🙂"
+            val bytes = text.encodeToByteArray()
+            var offset = 0
+            expect(text) { initString(bytes.size) { bytes[offset++] } }
+            offset = 0
+            assertFailsWith<CharacterCodingException> { initString(bytes.size - 1) { bytes[offset++] } }
+        }
+    }
+
+    @Test
     fun asciiGroupsPreserveUnicodeAndSurrogateBoundaries() {
         for (length in 0..19) {
             val prefix = "a".repeat(length)

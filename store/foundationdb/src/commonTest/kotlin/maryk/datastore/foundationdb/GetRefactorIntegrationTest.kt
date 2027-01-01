@@ -71,6 +71,30 @@ private class CountingRefactorProvider : ContextualFieldEncryptionProvider {
 
 class GetRefactorIntegrationTest {
     @Test
+    fun narrowReadsRetainOrderAndDuplicatesAcrossWindowBoundaries() = runBoundedIntegrationTest {
+        val provider = CountingRefactorProvider()
+        val store = openStore(provider)
+        try {
+            val rows = (1..67).map { number ->
+                RefactorRecord.create {
+                    title with "item-$number"
+                    entries with listOf("entry")
+                    amount with number
+                }
+            }
+            val keys = store.execute(RefactorRecord.add(*rows.toTypedArray())).statuses.map {
+                assertIs<AddSuccess<RefactorRecord>>(it).key
+            }
+            val requested = keys.reversed() + keys.take(3)
+            provider.decryptions.value = 0
+            val result = store.unpooled(RefactorRecord.get(*requested.toTypedArray(),
+                select = RefactorRecord.graph { listOf(title) }))
+            assertEquals(requested, result.values.map { it.key })
+            assertEquals(0, provider.decryptions.value)
+        } finally { store.close() }
+    }
+
+    @Test
     fun historicalFanOutFiltersConsecutiveEntriesForOneRecordOnce() = runBoundedIntegrationTest {
         val provider = CountingRefactorProvider()
         val store = openStore(provider)

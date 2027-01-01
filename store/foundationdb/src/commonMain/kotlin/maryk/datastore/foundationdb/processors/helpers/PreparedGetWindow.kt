@@ -20,13 +20,16 @@ internal class GetReadPreparation<DM : IsRootDataModel>(
     val singleCurrentKey = request.keys.singleOrNull()?.takeIf { request.toVersion == null }
     private val nonemptyProjection = request.select?.properties?.isNotEmpty() == true
     private val selection = request.dataModel.prepareRecordSelection(request.select, request.toVersion)
+    // Overlap small point projections only. Keep the range and history read bounds unchanged.
+    val windowSize = if (request.toVersion == null && nonemptyProjection &&
+        (selection.qualifiers?.size ?: Int.MAX_VALUE) <= 4) 32 else GET_READ_WINDOW_SIZE
     private val reuseSoftDelete = request.keys.size > 1 || (singleCurrentKey != null && nonemptyProjection && request.filterSoftDeleted)
 
     /** Only the previously proven shapes may overlap schema validation. */
     fun prepareEarly(tr: Transaction): PreparedGetWindow<DM>? {
         val currentBatch = request.keys.size > 1 && request.toVersion == null && nonemptyProjection && selection.qualifiers != null
         val keys = when {
-            currentBatch -> request.keys.take(GET_READ_WINDOW_SIZE).distinct()
+            currentBatch -> request.keys.take(windowSize).distinct()
             singleCurrentKey != null -> request.keys
             else -> return null
         }

@@ -24,7 +24,6 @@ import maryk.datastore.foundationdb.processors.helpers.readHLCTimestampIfExact
 import maryk.datastore.foundationdb.processors.helpers.PreparedRecordRead
 import maryk.datastore.foundationdb.processors.helpers.GetReadPreparation
 import maryk.datastore.foundationdb.processors.helpers.PreparedGetWindow
-import maryk.datastore.foundationdb.processors.helpers.GET_READ_WINDOW_SIZE
 import maryk.datastore.shared.RequestRecordCache
 import maryk.datastore.shared.Cache
 import maryk.datastore.shared.StoreAction
@@ -76,8 +75,8 @@ internal suspend fun <DM : IsRootDataModel> FoundationDBDataStore.processGetRequ
             else RequestRecordCache.create(getRequest.keys)
             val memoizedBytes = records?.let { HashMap<Key<DM>, Long>() }
             // Limit outstanding row reads so wide records cannot multiply memory without bound.
-            for (offset in getRequest.keys.indices step GET_READ_WINDOW_SIZE) {
-                val keys = getRequest.keys.subList(offset, minOf(offset + GET_READ_WINDOW_SIZE, getRequest.keys.size))
+            for (offset in getRequest.keys.indices step preparation.windowSize) {
+                val keys = getRequest.keys.subList(offset, minOf(offset + preparation.windowSize, getRequest.keys.size))
                 val preparedKeys = if (records == null) keys else keys.distinct().filterNot(records::contains)
                 val window = preparation.prepareWindow(tr, preparedKeys, earlyWindow)
                 try {

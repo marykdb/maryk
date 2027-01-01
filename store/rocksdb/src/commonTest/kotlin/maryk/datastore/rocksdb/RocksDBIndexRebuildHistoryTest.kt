@@ -31,6 +31,7 @@ import maryk.createTestDBFolder
 import maryk.datastore.rocksdb.metadata.LEGACY_INDEX_KEY_FORMAT_VERSION
 import maryk.datastore.rocksdb.metadata.readStoreMetaFile
 import maryk.datastore.rocksdb.metadata.writeStoreMetaFile
+import maryk.datastore.rocksdb.processors.helpers.toReversedVersionBytes
 import maryk.deleteFolder
 import maryk.datastore.shared.encryption.AesGcmHmacSha256EncryptionProvider
 import maryk.datastore.shared.encryption.ContextualFieldEncryptionProvider
@@ -109,6 +110,52 @@ class RocksDBIndexRebuildHistoryTest {
                     assertIs<FetchByIndexScan>(response.dataFetchType)
                     assertEquals(listOf(added.key), response.values.map { it.key })
                 }
+            }
+        } finally {
+            store.close()
+            deleteFolder(folder)
+        }
+    }
+
+    @Test
+    fun rebuildOrdersUnsignedRevisionsAndValidatesBeforeVisiting() = runTest {
+        val folder = createTestDBFolder("rebuild-unsigned")
+        val store = RocksDBDataStore.open(relativePath = folder, dataModelsById = mapOf(1u to RebuiltFanoutModel))
+        try {
+            val table = (store.getColumnFamilies(RebuiltFanoutModel) as HistoricTableColumnFamilies).historic.table
+            val key = ByteArray(16) { 1 }
+            val boundary = Long.MAX_VALUE.toULong()
+            val versions = (0uL..39uL).toList() + listOf(boundary, boundary + 1uL, ULong.MAX_VALUE)
+            // Move from oversized to short keys so stale buffer bytes cannot supply a revision.
+            val qualifiers = listOf(ByteArray(96) { 1 }, byteArrayOf(2), byteArrayOf(3, 4))
+            store.db.put(table, key, key)
+            store.db.put(table, key + byteArrayOf(0), key)
+            for (qualifier in qualifiers) for (revision in versions) {
+                store.db.put(table, key + qualifier + revision.toReversedVersionBytes(), key)
+            }
+            store.db.put(table, byteArrayOf(2), key)
+            val expectedCells = listOf<ULong?>(null) + qualifiers.flatMap { versions.reversed() }
+            DBIterator(store.db.newIterator(table, store.sequentialReadOptions)).use { iterator ->
+                for (page in listOf(1, 2, 7, 32, 4096, Int.MAX_VALUE)) {
+                    val checked = mutableListOf<ULong?>()
+                    val visited = mutableListOf<ULong>()
+                    iterator.forEachRebuildVersion(key, 0uL, ULong.MAX_VALUE, validate = { checked.add(it) }, pageSize = page) {
+                        assertEquals(expectedCells.size, checked.size)
+                        visited.add(it)
+                    }
+                    assertEquals(expectedCells, checked)
+                    assertEquals(versions, visited, "page size $page")
+                }
+            }
+            // Decorated iterators can charge work per key. A scratch-buffer probe must
+            // neither bypass their key() overrides nor charge an oversized key twice.
+            val decorated = object : DBIterator(store.db.newIterator(table, store.sequentialReadOptions)) {
+                override fun readKey(target: ByteArray): Int = error("Unexpected extra key probe")
+            }
+            decorated.use { iterator ->
+                val visited = mutableListOf<ULong>()
+                iterator.forEachRebuildVersion(key, 0uL, null, pageSize = 3) { visited.add(it) }
+                assertEquals(versions, visited)
             }
         } finally {
             store.close()

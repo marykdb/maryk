@@ -6,6 +6,25 @@ import kotlin.test.assertSame
 
 class IndexValueDiffTest {
     @Test
+    fun matchingPrefixesHandleOddTailsAndUnequalLengths() {
+        for (size in listOf(5, 6, 9, 10, 511, 512)) {
+            val old = List(size) { byteArrayOf((it shr 8).toByte(), it.toByte()) }
+            val copy = old.map { it.copyOf() }
+            val extra = byteArrayOf(-1, -1)
+            assertContentEquals(emptyList(), diffIndexValues(old, copy).removed)
+            assertContentEquals(emptyList(), diffIndexValues(old, copy).added)
+            assertContentEquals(listOf(extra), diffIndexValues(old, copy + listOf(extra)).added)
+            assertContentEquals(listOf(extra), diffIndexValues(copy + listOf(extra), old).removed)
+            for (index in size - 2 until size) {
+                val changed = copy.toMutableList().apply { this[index] = extra }
+                val diff = diffIndexValues(old, changed)
+                assertSame(old[index], diff.removed.single())
+                assertSame(extra, diff.added.single())
+            }
+        }
+    }
+
+    @Test
     fun permutationsAndSparseEditsKeepAllUnmatchedOccurrencesInOrder() {
         for (size in listOf(5, 8, 9, 128)) {
             val old = List(size) { byteArrayOf(it.toByte()) }

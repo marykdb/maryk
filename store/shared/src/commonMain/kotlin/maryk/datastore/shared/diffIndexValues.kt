@@ -19,8 +19,7 @@ fun diffIndexValues(oldValues: List<ByteArray>, newValues: List<ByteArray>): Ind
     // Check each candidate against the entire opposite list to preserve duplicates.
     if (oldValues is RandomAccess && newValues is RandomAccess && oldValues.size - newValues.size in -1..1) {
         val size = minOf(oldValues.size, newValues.size)
-        var at = 0
-        while (at < size && oldValues[at].contentEquals(newValues[at])) at++
+        val at = commonPrefix(oldValues, newValues, size)
         if (at == size && oldValues.size == newValues.size) return IndexValueDiff(emptyList(), emptyList())
         val removed = if (oldValues.size >= newValues.size) oldValues.getOrNull(at) else null
         val added = if (newValues.size >= oldValues.size) newValues.getOrNull(at) else null
@@ -157,4 +156,16 @@ private fun List<ByteArray>.missingAt(other: List<ByteArray>, changes: IntArray)
 private fun List<ByteArray>.misses(value: ByteArray): Boolean {
     for (i in indices) if (this[i].contentEquals(value)) return false
     return true
+}
+
+// Compare two positions per iteration on long unchanged prefixes. The shorter
+// list bounds both reads and an odd final element is checked separately.
+private fun commonPrefix(old: List<ByteArray>, new: List<ByteArray>, size: Int): Int {
+    var i = 0
+    while (i < size - 1) {
+        if (!old[i].contentEquals(new[i])) return i
+        if (!old[i + 1].contentEquals(new[i + 1])) return i + 1
+        i += 2
+    }
+    return if (i < size && !old[i].contentEquals(new[i])) i else size
 }

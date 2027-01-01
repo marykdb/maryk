@@ -1,9 +1,19 @@
 package maryk.verification
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 class BrowserSuiteTest {
+    @Test
+    fun methodIndexKeepsEveryResultWithinItsClass() {
+        val failures = listOf(chrome, firefox.copy(passed = false), TestCase("jsBrowserTest.Sample", "case()", true))
+        val other = TestCase("Other", "case()", true)
+        val index = (failures + other).indexByMethod("jsBrowserTest")
+        assertEquals(failures, index["Sample" to "case"])
+        assertEquals(listOf(other), index["Other" to "case"])
+    }
+
     private fun result(browser: String, method: String = "case", target: String = "js") =
         TestCase("Sample", "$method[$target, browser, $browser, Linux]", true)
 

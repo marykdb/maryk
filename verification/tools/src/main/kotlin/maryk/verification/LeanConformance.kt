@@ -106,6 +106,7 @@ internal fun checkBrowserSuite(project: String, task: String, cases: List<TestCa
 private class LeanConformance(private val repo: Path) {
     private val sourcesByPath = mutableMapOf<Path, String>()
     private val proofRoot = repo.resolve("verification/lean")
+    private val resultsByMethod = mutableMapOf<Pair<String, String>, Map<Pair<String, String>, List<TestCase>>>()
     private val testCases = mutableMapOf<Pair<String, String>, List<TestCase>>()
 
     fun check(
@@ -217,10 +218,10 @@ private class LeanConformance(private val repo: Path) {
 
     private fun verifyExecution(selection: TestSelection, requireWebKit: Boolean) {
         val (project, task, className, method) = selection
-        val matching = testCases.getOrPut(project to task) { readTestCases(project, task) }.filter { case ->
-            case.className.removePrefix("$task.") == className &&
-                case.name.substringBefore('[').substringBefore('(') == method
+        val index = resultsByMethod.getOrPut(project to task) {
+            testCases.getOrPut(project to task) { readTestCases(project, task) }.indexByMethod(task)
         }
+        val matching = index[className to method].orEmpty()
         val label = "$project:$task ${selection.selector}"
         require(matching.isNotEmpty()) { "Required Kotlin test did not run: $label" }
         for (case in matching) require(case.passed) { "Required Kotlin test did not pass: $label (${case.name})" }
@@ -296,4 +297,9 @@ private fun JsonReader.readValue(token: JsonToken): Any? = when (token) {
     }
     is JsonToken.Value<*> -> token.value
     else -> error("Expected a JSON value, got $token")
+}
+
+// Keep all browser variants and failed results when normalizing test suffixes.
+internal fun List<TestCase>.indexByMethod(task: String) = groupBy { case ->
+    case.className.removePrefix("$task.") to case.name.substringBefore('[').substringBefore('(')
 }

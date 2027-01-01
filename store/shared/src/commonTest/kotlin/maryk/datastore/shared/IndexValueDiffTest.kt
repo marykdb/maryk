@@ -20,6 +20,32 @@ class IndexValueDiffTest {
     }
 
     @Test
+    fun alignedChangesCheckMembershipAcrossBothUnchangedEnds() {
+        val old = List(12) { byteArrayOf(it.toByte()) }
+        fun checkChange(new: List<ByteArray>) {
+            for ((before, after) in listOf(old to new, new to old)) {
+                val result = diffIndexValues(before, after)
+                // ByteArray equality in these lists also checks ownership and encounter order.
+                assertContentEquals(before.filter { a -> after.none { it.contentEquals(a) } }, result.removed)
+                assertContentEquals(after.filter { b -> before.none { it.contentEquals(b) } }, result.added)
+            }
+        }
+        fun copy() = old.map { it.copyOf() }.toMutableList()
+        for (i in old.indices) {
+            checkChange(copy().apply { removeAt(i) })
+            checkChange(copy().apply { add(i, old.last().copyOf()) })
+            checkChange(copy().apply { this[i] = byteArrayOf(90) })
+            for (j in i + 1 until old.size) {
+                checkChange(copy().apply { this[i] = old[j].copyOf(); this[j] = old[i].copyOf() })
+                checkChange(copy().apply { this[i] = old.last().copyOf(); this[j] = old.first().copyOf() })
+                checkChange(copy().apply { this[i] = byteArrayOf(90); this[j] = byteArrayOf(90) })
+            }
+        }
+        checkChange(copy().apply { add(byteArrayOf(99)) })
+        checkChange(copy().apply { this[0] = byteArrayOf(90); this[4] = byteArrayOf(91); this[11] = byteArrayOf(92) })
+    }
+
+    @Test
     fun tinyDifferencesPreserveOrderDuplicatesAndArrayOwnership() {
         val first = byteArrayOf(1)
         val second = byteArrayOf(2)

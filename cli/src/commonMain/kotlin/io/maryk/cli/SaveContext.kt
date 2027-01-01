@@ -237,10 +237,12 @@ private val windowsReservedSaveFileNames = setOf(
     "LPT9",
 )
 
+private val invalidFilename = Regex("[^A-Za-z0-9._-]")
+
 internal fun sanitizeSaveFileName(value: String): String {
     val normalized = value
         .trim()
-        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .replace(invalidFilename, "_")
         .trim('.')
         .ifBlank { "data" }
 

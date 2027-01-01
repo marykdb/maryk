@@ -4,6 +4,16 @@ import kotlin.test.Test
 
 class PlainStringReaderTest {
     @Test
+    fun plainWordsResemblingScalarsStayStrings() {
+        for (word in listOf("Word", "nullish", "YesPlease", "NaN", "ABCD-12-01", "één", "٠١٢٣")) {
+            createYamlReader(word).apply {
+                assertValue(word)
+                assertEndDocument()
+            }
+        }
+    }
+
+    @Test
     fun commentLineEndsPlainScalarInsteadOfFoldingIntoIt() {
         createYamlReader("first\n# comment\n second").apply {
             assertValue("first")

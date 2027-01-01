@@ -124,6 +124,11 @@ internal fun createYamlValueToken(
                 in falseValues -> Value(false, Bool)
                 in nanValues -> Value(Double.NaN, ValueType.Float)
                 else -> {
+                    // All remaining implicit non-string forms start with a digit, sign or decimal point.
+                    when (value.firstOrNull() ?: return Value(value, ValueType.String)) {
+                        in '0'..'9', '+', '-', '.' -> Unit
+                        else -> return Value(value, ValueType.String)
+                    }
                     findInfinity(value)?.let { return it }
                     findInt(value)?.let { return it }
                     findFloat(value)?.let { return it }

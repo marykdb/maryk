@@ -176,9 +176,15 @@ internal class RecordDecoder(private val record: NativeValues<*>) : AbstractDeco
         if (current === record) return this
         if (current is TypedValue<*, *>) return VariantDecoder(current as TypedValue<*, *>)
         if (descriptor.kind == StructureKind.LIST) return ItemsDecoder((current as Collection<*>).toList())
-        if (descriptor.kind == StructureKind.MAP) return ItemsDecoder(
-            (current as Map<*, *>).flatMap { (key, value) -> listOf(key, value) }
-        )
+        if (descriptor.kind == StructureKind.MAP) {
+            val entries = current as Map<*, *>
+            val parts = ArrayList<Any?>(entries.size * 2)
+            for ((key, value) in entries) {
+                parts.add(key)
+                parts.add(value)
+            }
+            return ItemsDecoder(parts)
+        }
         return RecordDecoder(current as NativeValues<*>)
     }
 

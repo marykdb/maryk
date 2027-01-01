@@ -26,6 +26,7 @@ import maryk.core.query.requests.ScanRequest
 import maryk.core.query.requests.get
 import maryk.core.query.requests.scan
 import maryk.core.query.responses.ValuesResponse
+import maryk.datastore.shared.ScanBatchStore
 import maryk.datastore.shared.ScanPageProgress
 import maryk.datastore.shared.ScanType.IndexScan
 import maryk.datastore.shared.Transaction
@@ -747,17 +748,37 @@ internal class SqlRuntime(
                 }
                 if (page.nextCursor == null) filters.clear()
             }
-            for (filter in filters.values) {
+            // Keep the logical SQL budget per probe, independent of how many HTTP calls are used.
+            val batch = (sql.dataStore as? ScanBatchStore)?.takeIf {
+                readOptions.consistency == SqlConsistency.Current && filters.size > 1 &&
+                    filters.keys.all { key -> key.length <= 1024 } && table.model.Meta.keyByteSize <= 1024
+            }
+            suspend fun probe(filter: IsFilter): ScanRequest<IsRootDataModel> {
                 budget.checkpoint()
                 snapshot()
                 budget.request()
-                val page = fetchSinglePage(table.model.scan(select = select, where = filter, limit = 1u,
-                    toVersion = budget.snapshotVersion, allowTableScan = false))
+                return table.model.scan(select = select, where = filter, limit = 1u,
+                    toVersion = budget.snapshotVersion, allowTableScan = false)
+            }
+            fun accept(page: ValuesResponse<IsRootDataModel>) {
                 budget.fetched(page.values.size)
                 budget.accessed("${table.schema}.${table.name}", SqlAccessPath.UNKNOWN_SCAN, null, page.values.size)
                 page.values.singleOrNull()?.let {
                     memory.retain(keyBytes)
                     keys += SqlValue.Key(table.model.Meta.name, it.key)
+                }
+            }
+            if (batch == null) {
+                for (filter in filters.values) accept(fetchSinglePage(probe(filter)))
+            } else {
+                for (group in filters.values.chunked(64)) {
+                    val requests = group.map { probe(it) }
+                    val pages = batch.executeScans(requests)
+                    if (pages.size != requests.size) throw SqlException(SqlErrorCode.CONSISTENCY, "Incomplete unique lookup batch")
+                    for (i in requests.indices) {
+                        ScanPageProgress(requests[i]).validate(pages[i])
+                        accept(pages[i])
+                    }
                 }
             }
             keys.sortBy { it.value }

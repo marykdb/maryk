@@ -1,13 +1,19 @@
 package maryk.datastore.remote
 
+import maryk.core.models.IsRootDataModel
 import maryk.core.properties.types.Decimal
+import maryk.core.query.requests.ScanRequest
+import maryk.core.query.responses.ValuesResponse
 import maryk.core.query.requests.add
 import maryk.core.query.responses.statuses.AddSuccess
 import maryk.datastore.memory.InMemoryDataStore
+import maryk.datastore.shared.IsDataStore
+import maryk.datastore.shared.ScanBatchStore
 import maryk.sql.MarykSql
 import maryk.sql.SqlOptions
 import maryk.sql.SqlValue
 import maryk.sql.conformance.SqlConformanceItem
+import maryk.sql.conformance.SqlConformanceStructured
 import maryk.sql.conformance.assertSqlConformance
 import maryk.sql.conformance.sqlConformanceModels
 import kotlin.test.Test
@@ -16,6 +22,42 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class SqlConformanceTest {
+    @Test
+    fun uniqueTextProbesPreserveOrderAndLogicalBudgetAcrossBatches() = runBoundedIntegrationTest {
+        val store = InMemoryDataStore.open(dataModelsById = sqlConformanceModels)
+        val server = RemoteStoreServer(store).start("127.0.0.1", 0, wait = false)
+        try {
+            val model = SqlConformanceStructured
+            val rows = (1..80).map { i -> model.create { id with i.toULong(); code with "code$i" } }
+            store.execute(model.add(*rows.toTypedArray())).statuses.forEach { assertIs<AddSuccess<*>>(it) }
+            val remote = RemoteDataStore.connect(RemoteStoreConfig(baseUrl = "http://127.0.0.1:${server.awaitBoundPort()}"))
+            try {
+                val batchSizes = mutableListOf<Int>()
+                val counting = object : IsDataStore by remote, ScanBatchStore {
+                    override suspend fun <DM : IsRootDataModel> executeScans(
+                        requests: List<ScanRequest<DM>>
+                    ): List<ValuesResponse<DM>> {
+                        batchSizes += requests.size
+                        return remote.executeScans(requests)
+                    }
+                }
+                val sql = MarykSql.create(counting)
+                val terms = (1..90).joinToString(",") { "'code$it'" }
+                val run = sql.prepare(
+                    "SELECT code FROM SqlConformanceStructured WHERE code IN ($terms, 'code5', NULL) ORDER BY __key DESC"
+                ).execute()
+                val codes = mutableListOf<SqlValue>()
+                run.rows.collect { codes += it[0] }
+                assertEquals<List<SqlValue>>((80 downTo 1).map { SqlValue.Text("code$it") }, codes)
+                assertEquals(91, run.awaitCompletion().storeRequests)
+                assertEquals(listOf(64, 26), batchSizes.toList())
+            } finally { remote.close() }
+        } finally {
+            server.stop(0, 1_000)
+            store.close()
+        }
+    }
+
     @Test
     fun largeSqlScanResumesShortHttpPagesInKeyOrder() = runBoundedIntegrationTest {
         val store = InMemoryDataStore.open(dataModelsById = sqlConformanceModels)

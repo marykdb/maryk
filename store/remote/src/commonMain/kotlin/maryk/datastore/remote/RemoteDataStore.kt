@@ -13,6 +13,7 @@ import maryk.datastore.shared.isPersistableModelName
 import maryk.datastore.shared.ScanPageCapture
 import maryk.datastore.shared.RowStreamStore
 import maryk.datastore.shared.ScanPageProgress
+import maryk.datastore.shared.ScanBatchStore
 import maryk.datastore.shared.ScanPageStore
 import maryk.datastore.shared.StateBackupDataStore
 import maryk.datastore.shared.DataStoreReadBudgetExceeded
@@ -226,7 +227,7 @@ class RemoteDataStore private constructor(
     private val supportsMapValueGraphs: Boolean,
     private val supportsScanPages: Boolean,
     private val supportsRowStream: Boolean,
-) : IsDataStore, ScanPageStore, RowStreamStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, HardDeleteHistoryProvider {
+) : IsDataStore, ScanBatchStore, ScanPageStore, RowStreamStore, MigrationAdmin, ConditionalSnapshotVersionProvider, AtomicDataStore, TransactionalDataStore, VersionedRestoreDataStore, StateBackupDataStore, HistoryBackupAllocationSource, HistoryBackupCoverage, RestoreTargetCreationVerifier, RetainedDeletedHistorySource, HardDeleteHistoryProvider {
     override val retainsHardDeletedHistory: Boolean? get() = if (keepAllVersions) supportsRetainedDeletedLifetimes else false
     private val streamingRequests = RemoteStreamingRequests()
     private val readSchema = atomic(stateSchema)
@@ -615,6 +616,13 @@ class RemoteDataStore private constructor(
         if (request.aggregations != null) throw RequestException("Scan prefixes cannot include aggregations")
         @Suppress("UNCHECKED_CAST")
         return executeBatchDirect(Requests(request), scanCapture = capture).single() as ValuesResponse<DM>
+    }
+
+    override suspend fun <DM : IsRootDataModel> executeScans(requests: List<ScanRequest<DM>>): List<ValuesResponse<DM>> {
+        if (requests.isEmpty()) return emptyList()
+        // The batch decoder checks each response against the corresponding request descriptor.
+        @Suppress("UNCHECKED_CAST")
+        return execute(Requests(requests)) as List<ValuesResponse<DM>>
     }
 
     /** Execute an ordered request batch in one remote round trip. */

@@ -213,7 +213,11 @@ private fun <DM : IsValuesDataModel> DM.readQualifier(
                 val ref = definition.ref(parentReference)
 
                 if (select?.contains(ref) == false) {
-                    null // Skip since not in select
+                    // The decoded property header is common to all its child qualifiers.
+                    if (refStoreType == LIST || refStoreType == MAP || refStoreType == SET || refStoreType == EMBED) {
+                        addToCache(currentOffset - 1) { _, _ -> }
+                    }
+                    null
                 } else {
                     readQualifierOfType(
                         qualifierReader,

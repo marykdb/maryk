@@ -7,6 +7,7 @@ import maryk.core.exceptions.StorageException
 import maryk.core.extensions.bytes.writeVarIntWithExtraInfo
 import maryk.core.models.RootDataModel
 import maryk.core.models.emptyValues
+import maryk.core.models.graph
 import maryk.core.properties.definitions.string
 import maryk.core.properties.references.ReferenceType.VALUE
 import maryk.core.properties.types.invoke
@@ -69,6 +70,34 @@ class ReadStorageToValuesKtTest {
         assertFailsWith<DefNotFoundException> {
             model.readStorageToValues(qualifiers(qualifier(1_100u)), null) { _, _ -> error("Unknown payload read") }
         }
+    }
+
+    @Test
+    fun skippingCollectionAndEmbeddedChildrenResumesAtSelectedSiblings() {
+        val fields = TestMarykModel.graph { listOf(string, multi, setOfString) }
+        val payloads = mutableSetOf<String>()
+        var i = -1
+        val projected = TestMarykModel.readStorageToValues(
+            getQualifier = { handle ->
+                val row = valuesAsStorables.getOrNull(++i)
+                if (row != null) {
+                    val bytes = row.first.hexToByteArray()
+                    handle({ bytes[it] }, bytes.size)
+                }
+                row != null
+            },
+            select = fields,
+            processValue = { _, _ ->
+                payloads.add(valuesAsStorables[i].first)
+                valuesAsStorables[i].second
+            }
+        )
+        assertEquals(setOf("09", "69", "8b01", "8b0103616263", "8b0103646566", "8b0103676869"), payloads)
+        assertEquals(TestMarykModel.create(setDefaults = false) {
+            string with "hello world"
+            multi with S1("test")
+            setOfString with setOf("abc", "def", "ghi")
+        }, projected)
     }
 
     @Test

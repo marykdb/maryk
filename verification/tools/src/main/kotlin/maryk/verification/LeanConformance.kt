@@ -57,6 +57,9 @@ fun main(args: Array<String>) {
 }
 
 private val browserTargets = mapOf("jsBrowserTest" to "js", "wasmJsBrowserTest" to "wasmJs")
+private val browserEnvironments = browserTargets.mapValues { (_, target) ->
+    Regex("""\[$target, browser, ([^,\]]+)""")
+}
 private val browserSuites = listOf("core", "json", "lib", "sql", "store/indexeddb", "store/memory", "store/shared", "yaml")
 private val leanImport = Regex("""^import[ \t]+(Maryk(?:\.\w+)+)[ \t]*$""", RegexOption.MULTILINE)
 private val kotlinPackage = Regex("""^package (\S+)""", RegexOption.MULTILINE)
@@ -226,8 +229,7 @@ private class LeanConformance(private val repo: Path) {
         require(matching.isNotEmpty()) { "Required Kotlin test did not run: $label" }
         for (case in matching) require(case.passed) { "Required Kotlin test did not pass: $label (${case.name})" }
 
-        browserTargets[task]?.let { target ->
-            val environment = Regex("""\[$target, browser, ([^,\]]+)""")
+        browserEnvironments[task]?.let { environment ->
             val browsers = matching.mapNotNull { environment.find(it.name)?.groupValues?.get(1) }.map(::browserName)
             for (browser in requiredBrowsers(project, requireWebKit)) {
                 require(browser in browsers) {

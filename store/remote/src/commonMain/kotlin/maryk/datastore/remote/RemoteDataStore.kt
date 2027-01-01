@@ -1651,8 +1651,14 @@ class RemoteDataStore private constructor(
                 typeEnums = definitionsContext.typeEnums.toMutableMap(),
             )
         )
-        localModels.filterNot(::isDecodedRemoteModel).forEach { model ->
-            requestDefinitions.dataModels[model.Meta.name] = DataModelReference(model)
+        // Batches of scans often repeat the same model. Keep identity and override order intact.
+        var previous: IsRootDataModel? = null
+        for (model in localModels) {
+            if (model === previous) continue
+            previous = model
+            if (!isDecodedRemoteModel(model)) {
+                requestDefinitions.dataModels[model.Meta.name] = DataModelReference(model)
+            }
         }
         return RequestContext(requestDefinitions, dataModel = dataModel)
     }

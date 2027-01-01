@@ -1,11 +1,21 @@
 package maryk.core.properties.definitions.index
 
 fun splitStringForIndex(value: String, splitOn: SplitOn): List<String> = when (splitOn) {
-    SplitOn.Whitespace -> value
-        .splitToSequence(' ', '\t', '\n', '\r')
-        .filter { it.isNotEmpty() }
-        .toList()
+    SplitOn.Whitespace -> buildList { value.forEachWhitespaceToken { add(it) } }
     SplitOn.WordBoundary -> splitOnWordBoundaries(value)
+}
+
+internal inline fun String.forEachWhitespaceToken(emit: (String) -> Unit) {
+    var start = 0
+    for (index in indices) {
+        when (this[index]) {
+            ' ', '\t', '\n', '\r' -> {
+                if (start < index) emit(substring(start, index))
+                start = index + 1
+            }
+        }
+    }
+    if (start < length) emit(substring(start))
 }
 
 private fun splitOnWordBoundaries(value: String): List<String> {

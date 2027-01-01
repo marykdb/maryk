@@ -26,6 +26,53 @@ import kotlin.test.assertFailsWith
 import kotlin.test.expect
 
 class MultipleTest {
+    @Test
+    fun whitespaceTokensUseOnlyTheFourStorageSeparators() {
+        val text = " \t one\r\ntwo   three\u00a0four\u2003five\t "
+        assertEquals(listOf("one", "two", "three\u00a0four\u2003five"), splitStringForIndex(text, SplitOn.Whitespace))
+        assertEquals(emptyList(), splitStringForIndex("\r\n\t ", SplitOn.Whitespace))
+        assertEquals(listOf("last"), splitStringForIndex("last", SplitOn.Whitespace))
+    }
+
+    @Test
+    fun tokenProductsPreserveOrderAndDuplicatesAcrossSuffixLimits() {
+        val model = NestedAnyOfModel
+        val index = Multiple(Split(model.prefix.ref(), SplitOn.Whitespace), Split(model.first.ref(), SplitOn.Whitespace))
+        val key = byteArrayOf(1, 0, 3)
+        val suffixes = listOf("", "a a b", "x".repeat(17_000)) +
+            listOf(64, 65).map { count -> List(count) { "k$it" }.joinToString(" ") }
+        for (suffix in suffixes) {
+            fun entries(text: String) = index.toStorageByteArraysForIndex(model.create {
+                prefix with text
+                first with suffix
+            }, key).map(::Bytes)
+
+            val parts = listOf("one", "two", "one")
+            assertEquals(parts.flatMap { entries(it) }, entries(parts.joinToString(" ")))
+        }
+    }
+
+    @Test
+    fun streamedStringTokensMatchTheStoredCodecBeforeDeduplication() {
+        val model = NestedAnyOfModel
+        val field = model.first.ref()
+        for (source in listOf(field, Normalize(field))) {
+            for (mode in listOf(SplitOn.Whitespace, SplitOn.WordBoundary)) {
+                val split = Split(source, mode)
+                for (text in listOf("", "a a", "Één–Twee 🍋", "A\tB\r\nC", "a\u0000b", "日本語", null)) {
+                    val row = model.create {
+                        prefix with "x"
+                        if (text != null) first with text
+                    }
+                    val streamed = mutableListOf<Bytes>()
+                    split.forEachStorageByteArray(row) { streamed += Bytes(it) }
+                    assertEquals(split.toStorageByteArrays(row).map(::Bytes), streamed.distinct())
+                    if (text == "a a") assertEquals(2, streamed.size)
+                }
+            }
+        }
+    }
+
     private class StreamingCollectionsValuesGetter(
         private val mapReference: AnyPropertyReference,
         private val mapKeys: List<Any>,

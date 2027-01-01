@@ -6,6 +6,8 @@ import maryk.core.models.IsRootDataModel
 import maryk.core.models.SingleValueDataModel
 import maryk.core.properties.definitions.InternalMultiTypeDefinition
 import maryk.core.properties.definitions.list
+import maryk.core.properties.definitions.StringDefinition
+import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.TypedValue
 import maryk.core.query.DefinitionsConversionContext
@@ -49,6 +51,13 @@ data class Multiple private constructor(
         val partLengths = IntArray(references.size)
         val keySize = key?.size ?: 0
 
+        val suffix = if (references.size == 2 && references[0] is Split) {
+            (references[1] as? Split)?.takeIf {
+                it.reference::class == ValueWithFlexBytesPropertyReference::class &&
+                    it.reference.componentDefinition() is StringDefinition
+            }?.let(::SplitSuffix)
+        } else null
+
         fun appendCombination(depth: Int, valueBytesLength: Int, lengthBytesLength: Int) {
             if (depth == references.size) {
                 val totalLength = valueBytesLength
@@ -72,7 +81,7 @@ data class Multiple private constructor(
                 return
             }
 
-            references[depth].forEachIndexComponent(values) { option ->
+            val consume: (ByteArray) -> Unit = { option ->
                 selectedValues[depth] = option
                 partLengths[depth] = option.size
                 appendCombination(
@@ -81,6 +90,8 @@ data class Multiple private constructor(
                     lengthBytesLength = lengthBytesLength.checkedIndexByteLengthPlus(option.size.calculateVarByteLength())
                 )
             }
+            if (depth == 1 && suffix != null) suffix.emitComponents(values, consume)
+            else references[depth].forEachIndexComponent(values, consume)
         }
 
         appendCombination(depth = 0, valueBytesLength = 0, lengthBytesLength = 0)
@@ -208,4 +219,30 @@ internal fun Int.checkedIndexByteLengthPlus(addend: Int): Int {
     require(addend >= 0) { "Index byte length cannot be negative: $addend" }
     require(this <= Int.MAX_VALUE - addend) { "Index byte length exceeds Int range" }
     return this + addend
+}
+
+/** Replay a small built-in token suffix for this record only. Keep the first pass streaming. */
+private class SplitSuffix(private val split: Split) {
+    private var firstPass = true
+    private var components: MutableList<ByteArray>? = ArrayList()
+
+    fun emitComponents(values: IsValuesGetter, emit: (ByteArray) -> Unit) {
+        if (!firstPass) {
+            components?.forEach(emit) ?: split.forEachIndexComponent(values, emit)
+            return
+        }
+        firstPass = false
+        var remaining = 16 * 1024
+        split.forEachIndexComponent(values) { bytes ->
+            components?.let { retained ->
+                if (retained.size == 64 || bytes.size > remaining) {
+                    components = null
+                } else {
+                    remaining -= bytes.size
+                    retained.add(bytes)
+                }
+            }
+            emit(bytes)
+        }
+    }
 }

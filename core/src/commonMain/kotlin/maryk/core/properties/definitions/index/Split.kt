@@ -5,18 +5,21 @@ import maryk.core.extensions.bytes.writeVarBytes
 import maryk.core.models.IsRootDataModel
 import maryk.core.models.TypedObjectDataModel
 import maryk.core.properties.definitions.InternalMultiTypeDefinition
+import maryk.core.properties.definitions.StringDefinition
 import maryk.core.properties.definitions.contextual.ContextTransformerDefinition
 import maryk.core.properties.definitions.enum
 import maryk.core.properties.definitions.number
 import maryk.core.properties.definitions.wrapper.contextual
 import maryk.core.properties.references.AnyPropertyReference
 import maryk.core.properties.references.IsIndexablePropertyReference
+import maryk.core.properties.references.ValueWithFlexBytesPropertyReference
 import maryk.core.properties.types.Bytes
 import maryk.core.properties.types.TypedValue
 import maryk.core.properties.types.numeric.UInt32
 import maryk.core.query.DefinitionsConversionContext
 import maryk.core.values.IsValuesGetter
 import maryk.core.values.ObjectValues
+import maryk.lib.bytes.calculateUTF8ByteLength
 
 /** A tokenized component can leave a record without an index entry, even after an ordered prefix. */
 fun IsIndexable.hasSplitComponent(): Boolean = when (this) {
@@ -88,6 +91,19 @@ data class Split private constructor(
         val source = when (reference) {
             is Normalize -> reference.reference
             else -> reference
+        }
+        // Only the built-in string codec has an identity UTF-8 round trip.
+        if (source::class == ValueWithFlexBytesPropertyReference::class && source.componentDefinition() is StringDefinition) {
+            val text = source.getValueOrNull(values) ?: return
+            text.calculateUTF8ByteLength() // Reject malformed UTF-16 before emitting any component.
+            fun emitToken(part: String) {
+                // Preserve both normalization passes of splitTokens and Normalize.writeStorageBytes.
+                val token = if (reference is Normalize) normalizeStringForIndex(normalizeStringForIndex(part)) else part
+                emit(token.encodeToByteArray())
+            }
+            if (on == SplitOn.Whitespace) text.forEachWhitespaceToken(::emitToken)
+            else splitStringForIndex(text, on).forEach(::emitToken)
+            return
         }
         source.forEachStorageByteArray(values) { bytes ->
             reference.splitTokens(bytes, on).forEach { splitValue ->

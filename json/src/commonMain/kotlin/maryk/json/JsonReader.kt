@@ -158,12 +158,11 @@ class JsonReader private constructor(
         var stage = NumberReadStage.INTEGER
         var isFloatingPoint = false
 
-        fun canFinish() = stage in setOf(
-            NumberReadStage.INTEGER_ZERO,
-            NumberReadStage.INTEGER,
-            NumberReadStage.FRACTION,
-            NumberReadStage.EXPONENT,
-        )
+        fun canFinish() = when (stage) {
+            NumberReadStage.INTEGER_ZERO, NumberReadStage.INTEGER,
+            NumberReadStage.FRACTION, NumberReadStage.EXPONENT -> true
+            else -> false
+        }
     }
 
     private class WhitespaceReadState(

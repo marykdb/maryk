@@ -6,6 +6,29 @@ import kotlin.test.assertSame
 
 class IndexValueDiffTest {
     @Test
+    fun permutationsAndSparseEditsKeepAllUnmatchedOccurrencesInOrder() {
+        for (size in listOf(5, 8, 9, 128)) {
+            val old = List(size) { byteArrayOf(it.toByte()) }
+            fun check(new: List<ByteArray>) {
+                for ((before, after) in listOf(old to new, new to old)) {
+                    val diff = diffIndexValues(before, after)
+                    assertContentEquals(before.filter { a -> after.none { it.contentEquals(a) } }, diff.removed)
+                    assertContentEquals(after.filter { b -> before.none { it.contentEquals(b) } }, diff.added)
+                }
+            }
+            check(old.reversed().map { it.copyOf() })
+            for (edits in 3..5) {
+                val new = old.map { it.copyOf() }.toMutableList()
+                for (i in 0 until edits) {
+                    val index = i * (size - 1) / (edits - 1)
+                    new[index] = if (i == 1) old.last().copyOf() else byteArrayOf(-1)
+                }
+                check(new)
+            }
+        }
+    }
+
+    @Test
     fun membershipMatchesPairwiseComparisonWithDuplicatesAndHashCollisions() {
         val samples = listOf(byteArrayOf(0, 31), byteArrayOf(1, 0), byteArrayOf(), byteArrayOf(3))
         val random = kotlin.random.Random(189)

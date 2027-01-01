@@ -15,12 +15,13 @@ fun diffIndexValues(oldValues: List<ByteArray>, newValues: List<ByteArray>): Ind
     if (oldValues.size <= 4 && newValues.size <= 4) {
         return IndexValueDiff(oldValues.absentIn(newValues), newValues.absentIn(oldValues))
     }
-    // A single insertion, deletion or up to two replacements leave the rest aligned.
+    // A single insertion, deletion or up to four replacements leave the rest aligned.
     // Check each candidate against the entire opposite list to preserve duplicates.
     if (oldValues is RandomAccess && newValues is RandomAccess && oldValues.size - newValues.size in -1..1) {
         val size = minOf(oldValues.size, newValues.size)
         var at = 0
         while (at < size && oldValues[at].contentEquals(newValues[at])) at++
+        if (at == size && oldValues.size == newValues.size) return IndexValueDiff(emptyList(), emptyList())
         val removed = if (oldValues.size >= newValues.size) oldValues.getOrNull(at) else null
         val added = if (newValues.size >= oldValues.size) newValues.getOrNull(at) else null
         var left = at + if (removed == null) 0 else 1
@@ -39,14 +40,41 @@ fun diffIndexValues(oldValues: List<ByteArray>, newValues: List<ByteArray>): Ind
                     newValues.missingPair(oldValues, at, second),
                 )
             }
+            if (size > 8) return diffSparseOrDense(oldValues, newValues, at, second, left)
         }
         if (left == oldValues.size) {
             return IndexValueDiff(
-                if (removed != null && newValues.none { it.contentEquals(removed) }) listOf(removed) else emptyList(),
-                if (added != null && oldValues.none { it.contentEquals(added) }) listOf(added) else emptyList()
+                if (removed != null && newValues.misses(removed)) listOf(removed) else emptyList(),
+                if (added != null && oldValues.misses(added)) listOf(added) else emptyList()
             )
         }
     }
+    return if (oldValues.size <= 8 && newValues.size <= 8) {
+        diffSmall(oldValues, newValues)
+    } else diffByMembership(oldValues, newValues)
+}
+
+// Track every matching occurrence, including duplicates on either side.
+private fun diffSmall(old: List<ByteArray>, new: List<ByteArray>): IndexValueDiff {
+    var retained = 0
+    var present = 0
+    for (i in old.indices) {
+        val value = old[i]
+        for (j in new.indices) {
+            if (value.contentEquals(new[j])) {
+                retained = retained or (1 shl i)
+                present = present or (1 shl j)
+            }
+        }
+    }
+    return IndexValueDiff(old.unmarked(retained), new.unmarked(present))
+}
+
+private fun List<ByteArray>.unmarked(mask: Int): List<ByteArray> =
+    if (mask == (1 shl size) - 1) emptyList()
+    else filterIndexed { index, _ -> mask and (1 shl index) == 0 }
+
+private fun diffByMembership(oldValues: List<ByteArray>, newValues: List<ByteArray>): IndexValueDiff {
     // Mark membership once per distinct old value. Filtering the original lists
     // preserves duplicate occurrences, encounter order and the actual byte arrays.
     val membership = HashMap<IndexValueKey, IndexValueKey>(oldValues.size)
@@ -90,12 +118,43 @@ private fun List<ByteArray>.absentIn(other: List<ByteArray>): List<ByteArray> {
 private fun List<ByteArray>.missingPair(other: List<ByteArray>, first: Int, second: Int): List<ByteArray> {
     val a = this[first]
     val b = this[second]
-    val missingA = other.none { it.contentEquals(a) }
-    val missingB = other.none { it.contentEquals(b) }
+    val missingA = other.misses(a)
+    val missingB = other.misses(b)
     return when {
         missingA && missingB -> listOf(a, b)
         missingA -> listOf(a)
         missingB -> listOf(b)
         else -> emptyList()
     }
+}
+
+// Up to four candidate scans per side remain linear. Stop at the fifth
+// mismatch so dense changes still use the general membership table.
+private fun diffSparseOrDense(
+    old: List<ByteArray>, new: List<ByteArray>, first: Int, second: Int, third: Int,
+): IndexValueDiff {
+    var fourth = -1
+    for (i in third + 1 until old.size) {
+        if (old[i].contentEquals(new[i])) continue
+        if (fourth >= 0) return diffByMembership(old, new)
+        fourth = i
+    }
+    val changes = intArrayOf(first, second, third, fourth)
+    return IndexValueDiff(old.missingAt(new, changes), new.missingAt(old, changes))
+}
+
+private fun List<ByteArray>.missingAt(other: List<ByteArray>, changes: IntArray): List<ByteArray> {
+    val result = ArrayList<ByteArray>(changes.size)
+    for (index in changes) {
+        if (index < 0) break
+        val candidate = this[index]
+        if (other.misses(candidate)) result.add(candidate)
+    }
+    return result
+}
+
+// Called only for random-access inputs so candidate checks need no iterators.
+private fun List<ByteArray>.misses(value: ByteArray): Boolean {
+    for (i in indices) if (this[i].contentEquals(value)) return false
+    return true
 }

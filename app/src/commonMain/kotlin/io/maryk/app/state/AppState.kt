@@ -53,6 +53,7 @@ import io.maryk.app.data.resolveTimeTravel
 import io.maryk.app.data.runCatchingDocumentInput
 import io.maryk.app.data.rowExportModelFileParts
 import io.maryk.app.data.serializeRecordToYaml
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -106,10 +107,13 @@ import kotlin.time.Instant
 private const val checkingHistoricalCutoff = "Checking the historical cutoff…"
 
 @Stable
-class BrowserState(
+class BrowserState internal constructor(
     private val connector: StoreConnector,
     private val scope: CoroutineScope,
+    private val transferDispatcher: CoroutineDispatcher,
 ) {
+    constructor(connector: StoreConnector, scope: CoroutineScope) : this(connector, scope, Dispatchers.IO)
+
     val sqlConsole = SqlConsoleState(scope).also { it.onStoreChanged = ::refreshAfterSqlWrite }
 
     fun runSql(parameterCount: Int, explain: Boolean = false) {
@@ -1764,7 +1768,7 @@ class BrowserState(
         exportToastMessage = null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                val result = withContext(Dispatchers.IO) { runCatchingNonFatal { export() } }
+                val result = withContext(transferDispatcher) { runCatchingNonFatal { export() } }
                 if (activeConnection !== connection) return@launch
                 result.onSuccess {
                     exportToastMessage = successMessage
@@ -1842,12 +1846,12 @@ class BrowserState(
                 val loadedSnapshot = if (snapshot != null) {
                     Result.success(snapshot)
                 } else {
-                    withContext(Dispatchers.IO) { runCatchingDocumentInput { ImportSnapshot.read(request.path) } }
+                    withContext(transferDispatcher) { runCatchingDocumentInput { ImportSnapshot.read(request.path) } }
                 }
                 if (activeConnection !== connection) return@launchStoreWrite
                 // A parser failure after a write starts cannot be reported as a clean input rejection.
                 var writeStarted = false
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(transferDispatcher) {
                     runCatchingDocumentInput(parseFailureIsInput = { !writeStarted }) {
                         val context = model.createRequestContext()
                         val input = loadedSnapshot.getOrThrow()

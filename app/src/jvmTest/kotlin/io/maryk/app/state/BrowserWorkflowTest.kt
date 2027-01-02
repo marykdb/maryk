@@ -16,6 +16,8 @@ import io.maryk.app.data.exportModelDataToFolder
 import io.maryk.app.data.parseValuesFromYaml
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -38,6 +40,7 @@ import maryk.json.JsonWriter
 import maryk.sql.SqlValue
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.Executor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -97,7 +100,7 @@ class BrowserWorkflowTest {
     }
 
     @Test
-    fun modelSelectionImportsTheSameSnapshotThatWasDetected() = withBrowser { browser, folder ->
+    fun modelSelectionImportsTheSameSnapshotThatWasDetected() = withBrowser(queueTransfers = true) { browser, folder ->
         val path = folder.resolve("arbitrary-name.json")
         val anotherPath = folder.resolve("another-name.json")
         Files.writeString(path, importRecord(3u, "original"))
@@ -493,7 +496,7 @@ class BrowserWorkflowTest {
     }
 
     @Test
-    fun modelAndAllDataExportsUseTheSelectedHistoricalCutoff() = withBrowser { browser, folder ->
+    fun modelAndAllDataExportsUseTheSelectedHistoricalCutoff() = withBrowser(queueTransfers = true) { browser, folder ->
         val model = assertNotNull(browser.currentDataModel())
         val filename = dataExportFileName(model, DataExportFormat.JSON, includeVersionHistory = false)
         val single = Files.createDirectory(folder.resolve("single"))
@@ -609,9 +612,18 @@ class BrowserWorkflowTest {
         assertFalse(browser.scanResults.single { it.key == second.key }.isDeleted)
     }
 
-    private fun withBrowser(test: suspend CoroutineScope.(BrowserState, Path) -> Unit) = runBlocking {
+    private fun withBrowser(
+        queueTransfers: Boolean = false,
+        test: suspend CoroutineScope.(BrowserState, Path) -> Unit,
+    ) = runBlocking {
         val folder = Files.createTempDirectory("maryk-workflow-")
-        val browser = BrowserState(StoreConnector(), this)
+        val browser = if (queueTransfers) {
+            // Queue transfers on this event loop so close is requested before the transfer can finish.
+            val transfers = Executor { task -> launch { task.run() } }.asCoroutineDispatcher()
+            BrowserState(StoreConnector(), this, transfers)
+        } else {
+            BrowserState(StoreConnector(), this)
+        }
         try {
             val database = folder.resolve("db").toString()
             val store = RocksDBDataStore.open(relativePath = database, dataModelsById = mapOf(1u to WorkflowRecord))

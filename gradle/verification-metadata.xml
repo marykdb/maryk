@@ -22601,6 +22601,9 @@
          <artifact name="kotlinx-serialization-core-iosArm64Main-1.13.0.klib">
             <sha256 value="99925d6d6964f27800451d781c647e28d8acb02085cba3d433c32697f33f0e4d" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-core-iosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-core-iosarm64-1.13.0.module">
             <sha256 value="6898ef605b705b08a78183293fb4bd016b9aabc3b4e62526a5c6b0a3c9466101" origin="Maven Central"/>
          </artifact>
@@ -22631,6 +22634,9 @@
          <artifact name="kotlinx-serialization-core-iosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="61ab4ec165cd8c36e8d17d64aa0caad3a40999c1ee8059d47a14a4f0fd416c92" origin="Verified against Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-core-iossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-core-iossimulatorarm64-1.13.0.module">
             <sha256 value="e9035c0d89c7597a18711e777712a3e31816c00f9fdc634be4cfb41efc0542d0" origin="Verified against Maven Central"/>
          </artifact>
@@ -22660,6 +22666,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-core-iosx64" version="1.13.0">
          <artifact name="kotlinx-serialization-core-iosX64Main-1.13.0.klib">
             <sha256 value="d744327649131b230343b55299110603654486735078a07d5ae38628646a7290" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-core-iosx64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-core-iosx64-1.13.0.module">
             <sha256 value="f6a7e817ba79a3426ecb494b4807675442dabc241fe6648e03a5b5f0cd28affe" origin="Maven Central"/>
@@ -22921,6 +22930,9 @@
          <artifact name="kotlinx-serialization-core-tvosArm64Main-1.13.0.klib">
             <sha256 value="1a6bee04c83ed80c60c203582dde1c1f11cf95bcaaa63408c15e71ddf2998249" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-core-tvosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-core-tvosarm64-1.13.0.module">
             <sha256 value="67ecf291e988690d14a43eab6427394b163533a5cae4e8fb5249122c864b9d30" origin="Maven Central"/>
          </artifact>
@@ -22950,6 +22962,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-core-tvossimulatorarm64" version="1.13.0">
          <artifact name="kotlinx-serialization-core-tvosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="699cbc54432f49e9c41bd4c1326c8736b2e3a77322447a3b6bb264cd67302663" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-core-tvossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-core-tvossimulatorarm64-1.13.0.module">
             <sha256 value="ddaf0c68189e151c50f92aabf0ae70a8a78baa2d69dc8ecaef4abf4ad204afb8" origin="Maven Central"/>
@@ -23027,6 +23042,9 @@
          <artifact name="kotlinx-serialization-core-watchosArm64Main-1.13.0.klib">
             <sha256 value="5bfeec78cab7215f0e95b25c4d824f8bb85738600409ff895c2859a6e58e80ae" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-core-watchosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-core-watchosarm64-1.13.0.module">
             <sha256 value="f217419849c52a0063df0bdbb650d2334209549d80f895cf61f6c96e48b93955" origin="Maven Central"/>
          </artifact>
@@ -23057,6 +23075,9 @@
          <artifact name="kotlinx-serialization-core-watchosDeviceArm64Main-1.13.0.klib">
             <sha256 value="ea02e0e702a83f4db9683e46830b8b46a353a87d0e5a2b9d8304ba2f450a8ea5" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-core-watchosdevicearm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-core-watchosdevicearm64-1.13.0.module">
             <sha256 value="e71ce2e15e7fe861095aa8cc5e2f40070f2e025efac4c8e593bdec43d9bba0bf" origin="Maven Central"/>
          </artifact>
@@ -23086,6 +23107,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-core-watchossimulatorarm64" version="1.13.0">
          <artifact name="kotlinx-serialization-core-watchosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="626c56277816d3a446d55211be48a2fd8fa1dab0a9f4d7716cec75f94b082908" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-core-watchossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-core-watchossimulatorarm64-1.13.0.module">
             <sha256 value="f752fde44f2649b45120dd707e9dc21f61832235309494d5a13ee9707bd07609" origin="Maven Central"/>
@@ -23228,6 +23252,9 @@
          <artifact name="kotlinx-serialization-json-iosArm64Main-1.13.0.klib">
             <sha256 value="1fd6d76de4e014a149714bc935b1bb840ce7a98994a9d2d0f8ab6b9bae2ae525" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-json-iosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-json-iosarm64-1.13.0.module">
             <sha256 value="b0d393b0bc8a6553d1574e3612765ceda24765eb1aaa85407d8ea90ba056e756" origin="Maven Central"/>
          </artifact>
@@ -23247,6 +23274,9 @@
          <artifact name="kotlinx-serialization-json-iosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="f91fd0ac74bd703fae4aa940dd7997c486342a9a26aaad39b1a3e6273e6e1026" origin="Verified against Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-json-iossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-json-iossimulatorarm64-1.13.0.module">
             <sha256 value="5d138096d7f2e0ce7ef02e02ff5a31e39fdd6476918bb36b41a7d06eb9c84abc" origin="Verified against Maven Central"/>
          </artifact>
@@ -23265,6 +23295,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-json-iosx64" version="1.13.0">
          <artifact name="kotlinx-serialization-json-iosX64Main-1.13.0.klib">
             <sha256 value="3fb625d1f2c8363118b0067282a6c80b190f918ad675de576c12ec8682988431" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-json-iosx64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-json-iosx64-1.13.0.module">
             <sha256 value="cb2505b89a5719765a24a436cdf775d9404b0671fe46f0cd1c58324ae2508b17" origin="Maven Central"/>
@@ -23415,6 +23448,9 @@
          <artifact name="kotlinx-serialization-json-tvosArm64Main-1.13.0.klib">
             <sha256 value="0c01053a8895f4adaf3fde3ee0415b0bd11cc11ae2af1f627f4797f35a11403a" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-json-tvosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-json-tvosarm64-1.13.0.module">
             <sha256 value="3566aa39aec40a15365ddf0e40fd7733ac4b89a759877440c4537b8d8d4e460b" origin="Maven Central"/>
          </artifact>
@@ -23433,6 +23469,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-json-tvossimulatorarm64" version="1.13.0">
          <artifact name="kotlinx-serialization-json-tvosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="c713c8c36c2f3d841847081932116c4cdad06590fc1c8bf478fea205c1246738" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-json-tvossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-json-tvossimulatorarm64-1.13.0.module">
             <sha256 value="302fae931b65eabb6d33f34d3b80368d5636dcaf44b6a3a65ff74904f123181c" origin="Maven Central"/>
@@ -23480,6 +23519,9 @@
          <artifact name="kotlinx-serialization-json-watchosArm64Main-1.13.0.klib">
             <sha256 value="a21cb758bdf35534454341f797a499c10140f0353347dc7f57e0da089f2a9d29" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-json-watchosarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-json-watchosarm64-1.13.0.module">
             <sha256 value="a8626b432c3d45615401cd83c6fe9ba607cdcf93223848571b0a5819beae806d" origin="Maven Central"/>
          </artifact>
@@ -23499,6 +23541,9 @@
          <artifact name="kotlinx-serialization-json-watchosDeviceArm64Main-1.13.0.klib">
             <sha256 value="3a7a9b601bcb60b807e002ca075b3e86fce24eba325d43ecd7d04b62ce999e50" origin="Maven Central"/>
          </artifact>
+         <artifact name="kotlinx-serialization-json-watchosdevicearm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
+         </artifact>
          <artifact name="kotlinx-serialization-json-watchosdevicearm64-1.13.0.module">
             <sha256 value="d3374cae41836cf43ef123fd46e596cfc868613d3b4d8f54882746deeb077c3a" origin="Maven Central"/>
          </artifact>
@@ -23517,6 +23562,9 @@
       <component group="org.jetbrains.kotlinx" name="kotlinx-serialization-json-watchossimulatorarm64" version="1.13.0">
          <artifact name="kotlinx-serialization-json-watchosSimulatorArm64Main-1.13.0.klib">
             <sha256 value="740a2d26a310fee590d59c0165e630a7085df2b4ba1a75faa43ca373696743ef" origin="Maven Central"/>
+         </artifact>
+         <artifact name="kotlinx-serialization-json-watchossimulatorarm64-1.13.0-metadata.jar">
+            <sha256 value="c6deada2fac53b8ea6523dbda77597b128006674616f140f04df23264c6d1aa3" origin="Maven Central"/>
          </artifact>
          <artifact name="kotlinx-serialization-json-watchossimulatorarm64-1.13.0.module">
             <sha256 value="b7552d9d0173fc00a38635af816b5d8f06a9aa93cf2037c57502dbef186b1a58" origin="Maven Central"/>
